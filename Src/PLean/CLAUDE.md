@@ -63,7 +63,7 @@ dependency is lean-crush (`bump/4.36.0`).
 Examples are expensive to verify (minutes each). Build them one at a
 time, and use `pverify.only` / `pverify.profile` (below) to iterate on
 single obligations instead of re-running a whole example. `Examples.EPaxos`
-is far larger: 42 modules, and two to three hours from nothing on 16
+is far larger: 49 modules, and two to three hours from nothing on 16
 cores. Build it with `LEAN_NUM_THREADS=12 lake build Examples.EPaxos`
 (twelve of its modules at a time; see `docs/STATUS.md`).
 

@@ -1,13 +1,14 @@
 /-
-EPaxos*: the corrected Egalitarian Paxos of Ryabinin, Gotsman and Sutra (OPODIS 2025), and a
-proof of its Agreement property.
+EPaxos*: the corrected Egalitarian Paxos of Ryabinin, Gotsman and Sutra (OPODIS 2025), and
+proofs of its Agreement and Visibility properties (the paper's Invariants 1 and 2).
 
 - `Examples/EPaxos/Model.lean`: the protocol, its invariants, and an outline of the proof;
-- `Examples/EPaxos/Basics.lean`, `Examples/EPaxos/Agreement.lean`: the lemmas proved by hand;
+- `Examples/EPaxos/Basics.lean`, `Examples/EPaxos/Agreement.lean`,
+  `Examples/EPaxos/Visibility.lean`: the lemmas proved by hand;
 - `Examples/EPaxos/Steps/`: the obligations that are stated by hand, one file per lemma.
 
-`#pverify` proves the remaining obligations and assembles `EPaxos.safe` and
-`EPaxos.safety_holds`.
+`#pverify` proves the remaining obligations and assembles `EPaxos.safe`,
+`EPaxos.safety_holds` and `EPaxos.visible_holds`.
 -/
 import Examples.EPaxos.Steps.Preaccepts
 import Examples.EPaxos.Steps.Validations
@@ -47,5 +48,11 @@ import Examples.EPaxos.Steps.Fastpath
 import Examples.EPaxos.Steps.Safety
 import Examples.EPaxos.Steps.Safety_2
 import Examples.EPaxos.Steps.Handlers
+import Examples.EPaxos.Steps.VAcc
+import Examples.EPaxos.Steps.VVal
+import Examples.EPaxos.Steps.VRc
+import Examples.EPaxos.Steps.VDecided
+import Examples.EPaxos.Steps.VOrder
+import Examples.EPaxos.Steps.Visible
 
 #pverify EPaxos

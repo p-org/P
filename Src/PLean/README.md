@@ -105,8 +105,9 @@ MultiPaxos, where the steps that complete a quorum (and, in MultiPaxos,
 the merge of recovered votes) are proved by hand;
 [`docs/STATUS.md`](docs/STATUS.md) lists their numbers.
 [`Examples/EPaxos.lean`](Examples/EPaxos.lean) is a model of EPaxos\*, the
-corrected Egalitarian Paxos, with a proof of its Agreement property. It is
-the largest example by far, in 42 modules under `Examples/EPaxos/`; build it
+corrected Egalitarian Paxos, with proofs of its Agreement and Visibility
+properties. It is the largest example by far, in 49 modules under
+`Examples/EPaxos/`; build it
 with `LEAN_NUM_THREADS=12 lake build Examples.EPaxos`.
 
 ## Documents

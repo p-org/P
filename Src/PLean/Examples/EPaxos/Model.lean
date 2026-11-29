@@ -75,16 +75,22 @@ names a replica; and the bound on the number of replicas, `n ≥ max {2e + f + 1
 The parameters `f` (`maxFail`) and `e` (`fastFail`), `ballotOwner` and `conf` are otherwise
 arbitrary.
 
-Safety (`agreement`) is the paper's Invariant 1 and the TLA+'s `Agreement`: two replicas
-that committed a command hold the same payload and the same dependencies for it.
+Safety is the paper's Invariants 1 and 2, the two invariants the TLA+ checks:
+- `agreement` (Invariant 1, the TLA+'s `Agreement`): two replicas that committed a command
+  hold the same payload and the same dependencies for it;
+- `visibility` (Invariant 2, the TLA+'s `Visibility`): of two commands committed with
+  conflicting payloads other than `Nop`, one is among the dependencies of the other.
+The paper derives from the two the Consistency of the execution protocol (Figure 1, §D.2),
+which is not modelled.
 
 Deviations from the paper and its TLA+:
-- The bound on `n` is that of the paper's baseline protocol (Theorem 10), not the optimized
-  protocol's `n ≥ max {2e + f - 1, 2f + 1}` (Theorem 14), although the model has the
-  optimized protocol's lines. The proof below shows that a command conflicting with one
-  that has its fast quorum, and outside its dependencies, never passes line 57; that needs
-  `n - f > 2e`. At the smaller bound the paper's argument is by induction on the length of
-  the execution, which this proof does not have.
+- The bound on `n` is that of the paper's baseline protocol (Theorem 10), although the model
+  has the optimized protocol's lines: the proof covers the optimized protocol for these `n`
+  only, a part of what Theorem 14 covers (`n ≥ max {2e + f - 1, 2f + 1}`). The proof below
+  shows that a command conflicting with one that has its fast quorum, and outside its
+  dependencies, never passes line 57; that needs `n - f > 2e`. At the smaller bound the
+  paper's argument is by induction on the length of the execution, which this proof does
+  not have.
 - A replica that has accepted or committed a command ignores a `Validate` for it. The paper
   shows that such a replica gets none (Proposition 17, case (ii)): the coordinator waits for
   every `ValidateOK` before it proposes, and sends one `Validate` to each replica. That a
@@ -110,9 +116,18 @@ Proof. The invariants are in small lemmas, one kind of fact each:
   `belated`, `invalidated`);
 - where an accepted or a committed value comes from (`accepted`, `decisions`, `committed`,
   `reported`).
+- for Visibility: who an `AcceptOK` answers (`vacc`); what a replica keeps of a command it
+  validated (`vval`); the `ValidateOK`s a recovery counted, and what it kept of them (`vrc`,
+  `vwitness`); what line 86 tells of two commands a replica pre-accepted or validated
+  (`vorder`, with `invHas` for whether `I` has an entry for a command), and what line 72
+  told a recovery that proposed at line 73 (`vdecided`).
 `witnesses` has the invariants that conclude that a message exists. `ordering` is the
-paper's Invariant 8. The theorem has, with `agreement`, the paper's Invariants 9 and 10
-(`decided_proposed`, `fast_proposed`).
+paper's Invariant 8. The theorem `safety` has, with `agreement`, the paper's Invariant 10
+(`fast_proposed`) and Invariant 9 for a decided proposal (`decided_proposed`: decided once a
+quorum accepted it, or copied from a committed record); Invariant 9 as the paper states it,
+for a proposal a quorum accepted, is `commit_agrees` in `Examples/EPaxos/Agreement.lean`
+(for a quorum of `AcceptOK`s delivered to the coordinator). The theorem `visible` has
+Invariant 2.
 
 Three points of style are for the solvers. A lemma has few invariants: an obligation is a
 query for each invariant of its lemma and each path through the handler, with every
@@ -145,6 +160,25 @@ well, each with the premises it needs: with all of them, normalising an obligati
 hypotheses for each of its goals takes minutes. Where a step needs a chain of them (the
 proposal a recovery records when it ends is the first at its ballot; what line 86 computes),
 the chain is a lemma of `Examples/EPaxos/Basics.lean`.
+
+Visibility is proved as the paper's §D.1 proves it, by hand, as lemmas about one world
+(`Examples/EPaxos/Visibility.lean`). A decided value other than `Nop` has a root
+(Propositions 17 and 18; `root_ac`, by induction on ballots): a quorum answered the command's
+`PreAccept` with dependencies within it (the fast path, or the slow path at ballot 0), or a
+recovery validated it and proposed it at line 64 or 73. Of two such values of conflicting
+commands, a replica of both quorums relates them (`vis_core`): Invariant 8 when both are of
+the first kind; otherwise the replica answered a `Validate` of one, and line 86 left the
+other in `I` (then the recovery waited at line 73, until the other was decided with `Nop` or
+with dependencies that have the first), or among the validated dependencies, or with initial
+dependencies that have the first, or decided with `Nop` or such dependencies already
+(`vorder`, `vdecided`). A decision is named in these invariants by an `AcceptOK` of its
+ballot (`JDec`: the proposal at that ballot is decided, and with Agreement it is the value
+of every decision). The obligations of `visible` for the steps that commit take `vis_new`
+in place of the invariants (`Examples/EPaxos/Steps/Visible.lean`). The solvers do not carry
+a decision named this way over a step (a message exists, and every replica's record at its
+ballot is decided): the obligations of `vorder`, and six of `vdecided`, prove instead what
+the step changes, and a lemma carries the invariants over it (`vord_transfer`,
+`vdec_transfer`; `RunPost.mono`).
 -/
 
 import PLean
@@ -285,6 +319,9 @@ pmodule EPaxos
   function anyCom (a : set[tInv]) : Bool = a.support.any (fun (y : tInv) => y.com)
   function anyOut (a : set[tInv]) (q : set[PLean.MachineRef]) : Bool =
     a.support.any (fun (y : tInv) => !(q.mem y.cid.rep))
+  -- Whether `a` has an entry for the command `x`.
+  function invHas (a : set[tInv]) (x : tId) : Bool =
+    a.support.any (fun (y : tInv) => decide (y.cid = x))
   -- Line 72: every command of `a` is committed, with `Nop` or depending on `i`.
   function allClear (m : map[tId, tRec]) (a : set[tInv]) (i : tId) : Bool =
     a.support.all (fun (y : tInv) =>
@@ -1800,6 +1837,102 @@ pmodule EPaxos
         r1.cmd = r2.cmd ∧ r1.dep = r2.dep
   }
 
+  -- An `AcceptOK` answers a proposal of the coordinator of its ballot.
+  Lemma vacc {
+    invariant acceptok_leader : ∀ e : eAcceptOK, sent e s → leader e.cid e.ballot ∈ replicas
+    invariant acceptok_proposed :
+      ∀ (e : eAcceptOK) (l : Replica), sent e s → l.ref = leader e.cid e.ballot →
+        ({ cid := e.cid, bal := e.ballot } : tKey) ∈ l.ac
+  }
+
+  -- A replica that answered a `Validate` keeps a payload and an initial payload for the
+  -- command, at a ballot above 0.
+  Lemma vval {
+    invariant validate_ballot : ∀ e : eValidate, sent e s → e.ballot ≥ 1
+    invariant validated_known :
+      ∀ (w : eValidateOK) (x : Replica), sent w s → w.sender = x.ref → w.cid ∈ x.st
+    invariant validated_rec :
+      ∀ (w : eValidateOK) (x : Replica) (rec : tRec), sent w s → w.sender = x.ref →
+        x.st[w.cid]? = some rec → rec.initCmd ≠ 0 ∧ rec.cmd ≠ 0 ∧ rec.bal ≥ 1
+  }
+
+  -- The `ValidateOK`s a recovery counted: from its quorum, all of it once it proposes at line
+  -- 64 or 73; and none had an entry at line 64.
+  Lemma vrc {
+    invariant rc_vacks :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (x : PLean.MachineRef), l.rc[k]? = some a →
+        x ∈ a.vacks → x ∈ a.acks
+    invariant rc_vquorum :
+      ∀ (l : Replica) (k : tKey) (a : tRc), l.rc[k]? = some a →
+        (a.stage = 2 ∨ (a.stage = 3 ∧ (a.out = 64 ∨ a.out = 73))) →
+        (a.vacks.card : Int) ≥ (a.acks.card : Int)
+    invariant out_64_none :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (y : tInv), l.rc[k]? = some a → a.stage = 3 →
+        a.out = 64 → ¬ (y ∈ a.inv)
+  }
+
+  -- The `ValidateOK` behind a replica a recovery counted, whose entries it kept.
+  Lemma vwitness {
+    invariant vacks_replied :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (x : PLean.MachineRef), l.rc[k]? = some a →
+        x ∈ a.vacks →
+        ∃ v : eValidateOK, sent v s ∧ v.sender = x ∧ v.cid = k.cid ∧ v.ballot = k.bal ∧
+          (∀ y : tInv, y ∈ v.inv → y ∈ a.inv)
+  }
+
+  -- Line 73: the command of each entry was decided with `Nop` or with dependencies that have
+  -- the recovered command, unless its initial dependencies have it. A decision is named by an
+  -- `AcceptOK` of its ballot: the proposal there was decided with that value.
+  Lemma vdecided {
+    invariant out_73_decided :
+      ∀ (l : Replica) (k : tKey) (a : tRc) (y : tInv) (lj : Replica) (fj : tPa),
+        l.rc[k]? = some a → a.stage = 3 → a.out = 73 → y ∈ a.inv → lj.pa[y.cid]? = some fj →
+        ¬ (k.cid ∈ fj.deps) →
+        ∃ e : eAcceptOK, sent e s ∧ e.cid = y.cid ∧
+          (∀ (ld : Replica) (d : tAc),
+            ld.ac[({ cid := y.cid, bal := e.ballot } : tKey)]? = some d →
+            d.done = true ∧ (d.cmd = 1 ∨ k.cid ∈ d.deps))
+  }
+
+  -- What line 86 tells of two commands a replica pre-accepted or validated, whose initial
+  -- payloads conflict: the one it pre-accepted or validated second depends on the other, or
+  -- has the other in `I`, or the other was decided with `Nop` or depends on it.
+  Lemma vorder {
+    invariant validated_preok :
+      ∀ (v : eValidateOK) (p : ePreAcceptOK) (li lj : Replica) (fi fj : tPa), sent v s →
+        sent p s → v.sender = p.sender → v.cid ≠ p.cid → li.pa[v.cid]? = some fi →
+        lj.pa[p.cid]? = some fj → conflicts fi.cmd fj.cmd = true →
+        ¬ (v.cid ∈ p.deps) → ¬ (p.cid ∈ fi.deps) → invHas v.inv p.cid = false →
+        ∃ e : eAcceptOK, sent e s ∧ e.cid = p.cid ∧
+          (∀ (ld : Replica) (d : tAc),
+            ld.ac[({ cid := p.cid, bal := e.ballot } : tKey)]? = some d →
+            d.done = true ∧ (d.cmd = 1 ∨ v.cid ∈ d.deps))
+    invariant validated_pair :
+      ∀ (v w : eValidateOK) (li lj : Replica) (fi fj : tPa), sent v s → sent w s →
+        v.sender = w.sender → v.cid ≠ w.cid → li.pa[v.cid]? = some fi →
+        lj.pa[w.cid]? = some fj → conflicts fi.cmd fj.cmd = true →
+        ¬ (w.cid ∈ fi.deps) → ¬ (v.cid ∈ fj.deps) →
+        invHas v.inv w.cid = false → invHas w.inv v.cid = false →
+        ∃ e : eAcceptOK, sent e s ∧
+          ((e.cid = w.cid ∧
+            (∀ (ld : Replica) (d : tAc),
+              ld.ac[({ cid := w.cid, bal := e.ballot } : tKey)]? = some d →
+              d.done = true ∧ (d.cmd = 1 ∨ v.cid ∈ d.deps))) ∨
+           (e.cid = v.cid ∧
+            (∀ (ld : Replica) (d : tAc),
+              ld.ac[({ cid := v.cid, bal := e.ballot } : tKey)]? = some d →
+              d.done = true ∧ (d.cmd = 1 ∨ w.cid ∈ d.deps))))
+  }
+
+  Theorem visible {
+    -- Invariant 2 (Visibility) and the TLA+'s `Visibility`: of two commands committed with
+    -- conflicting payloads other than `Nop`, one is among the dependencies of the other.
+    invariant visibility :
+      ∀ (p q : Replica) (i j : tId) (r1 r2 : tRec), p.st[i]? = some r1 → q.st[j]? = some r2 →
+        i ≠ j → r1.phase = tPhase.Committed → r2.phase = tPhase.Committed →
+        r1.cmd ≠ 1 → r2.cmd ≠ 1 → conflicts r1.cmd r2.cmd = true → i ∈ r2.dep ∨ j ∈ r1.dep
+  }
+
   Proof {
     prove config ;
     prove senders using config ;
@@ -1847,6 +1980,24 @@ pmodule EPaxos
       inits, prereplies, candidates, values, voters, ordering, phase1, votes, promises, recovery,
       decisions, committed, reported, evidence, outcomes, validated, belated, invalidated,
       waiting, entries, com_entries, fastpath, witnesses, accepted ;
+    prove vacc using config, senders, leaders, owners, votes ;
+    prove vval using owners, records ;
+    prove vrc using recovery ;
+    prove vwitness ;
+    prove vdecided using config, senders, sizes, leaders, conflict_facts, owners, stages, records,
+      inits, prereplies, candidates, values, voters, ordering, phase1, votes, promises, recovery,
+      decisions, committed, reported, evidence, outcomes, validated, belated, invalidated,
+      waiting, entries, com_entries, fastpath, witnesses, accepted, vacc ;
+    prove vorder using config, senders, sizes, leaders, conflict_facts, owners, stages, records,
+      inits, prereplies, candidates, values, voters, ordering, phase1, votes, promises, recovery,
+      decisions, committed, reported, evidence, outcomes, validated, belated, invalidated,
+      waiting, entries, com_entries, fastpath, witnesses, accepted, vacc, vval, preaccepts,
+      validations ;
+    prove visible using config, senders, sizes, leaders, conflict_facts, owners, stages, records,
+      inits, prereplies, candidates, values, voters, ordering, phase1, votes, promises, recovery,
+      decisions, committed, reported, evidence, outcomes, validated, belated, invalidated,
+      waiting, entries, com_entries, fastpath, witnesses, accepted, safety, vacc, vval, vrc,
+      vwitness, vdecided, vorder ;
   }
 
 end EPaxos

@@ -40,6 +40,7 @@ again with nothing changed (every proof replayed through the kernel).
 | [`Paxos`](../Examples/Paxos.lean) | 337 | 322 | 0 | 136 s | 26 s |
 | [`FlexiblePaxos`](../Examples/FlexiblePaxos.lean) | 298 | 284 | 0 | 102 s | 21 s |
 | [`MultiPaxos`](../Examples/MultiPaxos.lean) | 203 | 195 | 0 | 292 s | 122 s |
+| [`EPaxos`](../Examples/EPaxos.lean) | 985 | see below | 14 | about 2.5 h | 18 min |
 
 After an edit, only what it affects is proved again. Adding an invariant
 to ClockBound's `topology` lemma sends 8 goals to the solver and takes
@@ -47,8 +48,9 @@ to ClockBound's `topology` lemma sends 8 goals to the solver and takes
 assume `topology`, whose other goals are reused. Removing it again sends
 none (28 s).
 
-Paxos, FlexiblePaxos and MultiPaxos are the only examples with manual
-proofs. Paxos has four. One is that two majorities share an Acceptor
+Of the examples in the table, Paxos, FlexiblePaxos, MultiPaxos and EPaxos
+(below) have manual proofs. Paxos has four. One is that two majorities share
+an Acceptor
 (`sizeof` is opaque to the solvers), a base case proved from
 `PSet.quorum_intersect`. The other three are the steps in which a Proposer
 completes a majority: each is a lemma about one world, proved by hand, that
@@ -67,6 +69,35 @@ about 40 obligations reuse goals proved for another target in the same run. With
 cache off (`pverify.cache false`) one earlier run did not finish in 50
 minutes; at the end one Lean thread was in `simp` with no solver running,
 and which obligation it was on was not tracked down.
+
+EPaxos (EPaxos\*, the corrected Egalitarian Paxos of Ryabinin, Gotsman and
+Sutra, OPODIS 2025: the commit and the recovery protocol, with Agreement
+as the safety property) is of another size, and is built differently. Its
+251 invariants are in 39 lemmas, most of them proved `using` others. With
+all the premises of a lemma, normalising an obligation takes minutes, so
+the obligations of 29 lemmas, of the theorem, and those that no handler
+fails are stated by hand, each with the premises it needs: 682 of the 985,
+in the 38 modules under `Examples/EPaxos/Steps/`. They call `pverify_auto`,
+so the solvers do nearly all of them. The steps that propose or decide take
+the argument for Agreement, which is proved by hand as lemmas about one
+world (`Examples/EPaxos/Agreement.lean`, about 1,700 lines), in place of the
+invariants. Three base cases are proved by hand as well, and the other 300
+obligations are left to `#pverify`.
+
+Its times are for 16 cores, and from nothing they add up to about two and
+a half hours. The step modules take 72 minutes with twelve of them built
+at a time (`LEAN_NUM_THREADS=12 lake build Examples.EPaxos`; the steps of
+one module are checked one after the other, and the modules take 5 to 35
+minutes each). The 300 automatic obligations take under an hour from an
+empty proof cache. `Examples/EPaxos.lean` itself takes 18 minutes when the
+cache has them, nearly all of it the kernel checking again what the
+hand-stated obligations rest on. The 14 trusted obligations are eleven
+steps of `witnesses`, whose invariants conclude that a message exists, one
+of `votes` and two of `recovery`; `EPaxos.safe` depends on
+`Crush.crushSorry` for them. The proof assumes the bound of the paper's
+baseline protocol, `n ≥ max {2e + f + 1, 2f + 1}`; the header of
+`Examples/EPaxos/Model.lean` lists this and the other deviations from the
+paper.
 
 An obligation that is not proved is reported with a counterexample when
 z3 finds one (see [`ProofSkill.md`](ProofSkill.md)).

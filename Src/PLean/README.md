@@ -91,8 +91,8 @@ lake build Examples.DistributedLock  # one example
 
 The first build downloads z3 and cvc5 into `.lake/build/bin`; put that
 directory first on your `PATH`. Verifying an example from scratch takes from
-seconds to minutes; a run after an edit proves again only what the edit
-affects.
+seconds to minutes (EPaxos, the exception, takes two to three hours); a run
+after an edit proves again only what the edit affects.
 
 ## Examples
 
@@ -104,6 +104,10 @@ Each one verifies with no manual proof, except Paxos, FlexiblePaxos and
 MultiPaxos, where the steps that complete a quorum (and, in MultiPaxos,
 the merge of recovered votes) are proved by hand;
 [`docs/STATUS.md`](docs/STATUS.md) lists their numbers.
+[`Examples/EPaxos.lean`](Examples/EPaxos.lean) is a model of EPaxos\*, the
+corrected Egalitarian Paxos, with a proof of its Agreement property. It is
+the largest example by far, in 42 modules under `Examples/EPaxos/`; build it
+with `LEAN_NUM_THREADS=12 lake build Examples.EPaxos`.
 
 ## Documents
 

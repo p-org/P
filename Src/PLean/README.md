@@ -91,17 +91,24 @@ lake build Examples.DistributedLock  # one example
 
 The first build downloads z3 and cvc5 into `.lake/build/bin`; put that
 directory first on your `PATH`. Verifying an example from scratch takes from
-seconds to minutes; a run after an edit proves again only what the edit
-affects.
+seconds to minutes (EPaxos, the exception, takes two to three hours); a run
+after an edit proves again only what the edit affects.
 
 ## Examples
 
 [`Examples/`](Examples/) has ports of P's tutorial protocols
 (DistributedLock, LockServer, RingLeader, ShardedKV, Consensus,
-TwoPhaseCommit, Paxos) and of a clock-bound service (ClockBound). Each one
-verifies with no manual proof, except Paxos, where the steps that complete
-a majority are proved by hand; [`docs/STATUS.md`](docs/STATUS.md) lists
-their numbers.
+TwoPhaseCommit, Paxos) and of a clock-bound service (ClockBound), and
+models of Flexible Paxos (FlexiblePaxos) and of MultiPaxos (MultiPaxos).
+Each one verifies with no manual proof, except Paxos, FlexiblePaxos and
+MultiPaxos, where the steps that complete a quorum (and, in MultiPaxos,
+the merge of recovered votes) are proved by hand;
+[`docs/STATUS.md`](docs/STATUS.md) lists their numbers.
+[`Examples/EPaxos.lean`](Examples/EPaxos.lean) is a model of EPaxos\*, the
+corrected Egalitarian Paxos, with proofs of its Agreement and Visibility
+properties. It is the largest example by far, in 49 modules under
+`Examples/EPaxos/`; build it
+with `LEAN_NUM_THREADS=12 lake build Examples.EPaxos`.
 
 ## Documents
 
@@ -109,7 +116,6 @@ their numbers.
 |---|---|
 | [`docs/STATUS.md`](docs/STATUS.md) | Current status and results |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | What is next |
-| [`docs/TransitionModel.md`](docs/TransitionModel.md) | The design of the model and the obligations |
 | [`docs/ProofSkill.md`](docs/ProofSkill.md) | Writing invariants and reading `#pverify`'s report |
 | [`CLAUDE.md`](CLAUDE.md) | Contributor guide: architecture, conventions, surface syntax |
 | [`docs/STYLE.md`](docs/STYLE.md) | Code style |

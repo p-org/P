@@ -349,3 +349,30 @@ class TestEventInfo:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestParseCheckerTraceReportedBug:
+    """The last <ErrorLog> line is the reported bug, and its category must not inherit an earlier one."""
+
+    def test_unrecognized_last_error_has_no_category_from_an_earlier_line(self):
+        trace = (
+            "<ErrorLog> Event 'eX' cannot be handled in state S\n"
+            "<ErrorLog> Something unrecognized went wrong\n"
+        )
+
+        result = PCompilerErrorParser.parse_checker_trace(trace)
+
+        assert result["error_message"] == "Something unrecognized went wrong"
+        assert result["error_type"] is None
+        assert result["event_involved"] is None
+
+    def test_last_error_log_gives_the_message_and_category(self):
+        trace = (
+            "<ErrorLog> Event 'eX' cannot be handled in state S\n"
+            "<ErrorLog> Assertion failed in Monitor M\n"
+        )
+
+        result = PCompilerErrorParser.parse_checker_trace(trace)
+
+        assert result["error_message"] == "Assertion failed in Monitor M"
+        assert result["error_type"] == "assertion_failure"

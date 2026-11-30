@@ -98,7 +98,8 @@ namespace PChecker.Runtime.Values
         public IPValue Clone()
         {
             var clone = new PSet(new HashSet<IPValue>());
-            foreach (var item in set) clone.Add(PValues.Clone(item));
+            // Add stores a frozen copy of each element, so the element is copied once.
+            foreach (var item in set) clone.Add(item);
             return clone;
         }
 

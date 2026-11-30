@@ -34,7 +34,13 @@ public class GoldenPModel implements PModel {
     public static Event _halt = new Event("_halt");
     public static Event eReq = new Event("eReq");
     public static Event eResp = new Event("eResp");
+    static void ffi_ForeignStep(List<Object> args) { 
+            PExForeignCode.ForeignStep((PMachineValue)args.get(0),
+            (PInt)args.get(1));
+     }
     // Skipping Interface 'GoldenMachine'
+
+    // Skipping Interface 'Peer'
 
     public static class GoldenMachine extends PMachine {
         
@@ -50,6 +56,7 @@ public class GoldenPModel implements PModel {
         };
         public PInt var_count = new PInt(0);
         public PSeq var_log = new PSeq();
+        public PMachineValue var_peer = null;
         
         public GoldenMachine(int id) {
             super("GoldenMachine", id, Init, Init
@@ -70,9 +77,20 @@ public class GoldenPModel implements PModel {
         Init_entry(
             PMachine currentMachine
         ) {
+            PMachineValue var_$tmp0 =
+                null;
+            
             PInt temp_var_0;
             temp_var_0 = (PInt) new PInt(0);
             var_count = temp_var_0;
+            
+            PMachineValue temp_var_1;
+            temp_var_1 = (PMachineValue) currentMachine.create(Peer.class);
+            var_$tmp0 = temp_var_1;
+            
+            PMachineValue temp_var_2;
+            temp_var_2 = (PMachineValue) var_$tmp0;
+            var_peer = temp_var_2;
             
             currentMachine.gotoState(Serving, null);
             return;
@@ -96,36 +114,51 @@ public class GoldenPModel implements PModel {
             PBool var_$tmp3 =
                 new PBool(false);
             
-            PInt temp_var_1;
-            temp_var_1 = (PInt) (var_count).add(var_n);
-            var_$tmp0 = temp_var_1;
+            PMachineValue var_$tmp4 =
+                null;
             
-            PInt temp_var_2;
-            temp_var_2 = (PInt) var_$tmp0;
-            var_count = temp_var_2;
+            PInt var_$tmp5 =
+                new PInt(0);
+            
+            PMachineValue var_$tmp6 =
+                null;
+            
+            Event var_$tmp7 =
+                null;
+            
+            PInt var_$tmp8 =
+                new PInt(0);
             
             PInt temp_var_3;
-            temp_var_3 = (PInt) var_log.size();
-            var_$tmp1 = temp_var_3;
+            temp_var_3 = (PInt) (var_count).add(var_n);
+            var_$tmp0 = temp_var_3;
             
             PInt temp_var_4;
-            temp_var_4 = (PInt) var_n;
-            var_$tmp2 = temp_var_4;
+            temp_var_4 = (PInt) var_$tmp0;
+            var_count = temp_var_4;
             
-            PSeq temp_var_5 = (PSeq) var_log;    
-            temp_var_5 = ((PSeq) var_log).add(var_$tmp1, var_$tmp2);
-            var_log = temp_var_5;
+            PInt temp_var_5;
+            temp_var_5 = (PInt) var_log.size();
+            var_$tmp1 = temp_var_5;
             
-            PBool temp_var_6;
-            temp_var_6 = (PBool) (var_count).gt(new PInt(10));
-            var_$tmp3 = temp_var_6;
+            PInt temp_var_6;
+            temp_var_6 = (PInt) var_n;
+            var_$tmp2 = temp_var_6;
             
-            PBool temp_var_7 = var_$tmp3;
-            if (temp_var_7.getValue()) {
+            PSeq temp_var_7 = (PSeq) var_log;    
+            temp_var_7 = ((PSeq) var_log).add(var_$tmp1, var_$tmp2);
+            var_log = temp_var_7;
+            
+            PBool temp_var_8;
+            temp_var_8 = (PBool) (var_count).gt(new PInt(10));
+            var_$tmp3 = temp_var_8;
+            
+            PBool temp_var_9 = var_$tmp3;
+            if (temp_var_9.getValue()) {
                 // 'then' branch
-                PInt temp_var_8;
-                temp_var_8 = (PInt) new PInt(0);
-                var_count = temp_var_8;
+                PInt temp_var_10;
+                temp_var_10 = (PInt) new PInt(0);
+                var_count = temp_var_10;
                 
             }
             else {
@@ -133,6 +166,58 @@ public class GoldenPModel implements PModel {
                 PExGlobal.getScheduler().getLogger().logModel(new PString("count={0}", var_count).toString());
                 
             }
+            
+            PMachineValue temp_var_11;
+            temp_var_11 = (PMachineValue) var_peer;
+            var_$tmp4 = temp_var_11;
+            
+            PInt temp_var_12;
+            temp_var_12 = (PInt) var_n;
+            var_$tmp5 = temp_var_12;
+            
+            ForeignFunctionInterface.accept(x -> ffi_ForeignStep(x), var_$tmp4, var_$tmp5);
+            
+            PMachineValue temp_var_13;
+            temp_var_13 = (PMachineValue) var_peer;
+            var_$tmp6 = temp_var_13;
+            
+            Event temp_var_14;
+            temp_var_14 = (Event) new Event(eResp);
+            var_$tmp7 = temp_var_14;
+            
+            PInt temp_var_15;
+            temp_var_15 = (PInt) var_count;
+            var_$tmp8 = temp_var_15;
+            
+            currentMachine.sendEvent(var_$tmp6, var_$tmp7, var_$tmp8);
+            
+        }
+        
+    }
+    
+    public static class Peer extends PMachine {
+        
+        static State Idle = new State("Idle", "Peer", StateTemperature.Warm) {
+        };
+        
+        public Peer(int id) {
+            super("Peer", id, Idle, Idle
+                
+            );
+            Idle.registerHandlers(
+                new EventHandler(eResp) {
+                    @Override public void handleEvent(PMachine machine, PValue<?> payload) {
+                        ((Peer)machine).Idle_eResp(machine, (PInt) payload);
+                    }
+                });
+        }
+        
+        void 
+        Idle_eResp(
+            PMachine currentMachine,
+            PInt var_n
+        ) {
+            PExGlobal.getScheduler().getLogger().logModel(new PString("peer got {0}", var_n).toString());
             
         }
         
@@ -176,35 +261,35 @@ public class GoldenPModel implements PModel {
             PString var_$tmp4 =
                 new PString("");
             
-            PInt temp_var_9;
-            temp_var_9 = (PInt) (var_total).add(var_n);
-            var_$tmp0 = temp_var_9;
+            PInt temp_var_16;
+            temp_var_16 = (PInt) (var_total).add(var_n);
+            var_$tmp0 = temp_var_16;
             
-            PInt temp_var_10;
-            temp_var_10 = (PInt) var_$tmp0;
-            var_total = temp_var_10;
+            PInt temp_var_17;
+            temp_var_17 = (PInt) var_$tmp0;
+            var_total = temp_var_17;
             
-            PBool temp_var_11;
-            temp_var_11 = (PBool) (var_total).ge(new PInt(0));
-            var_$tmp1 = temp_var_11;
+            PBool temp_var_18;
+            temp_var_18 = (PBool) (var_total).ge(new PInt(0));
+            var_$tmp1 = temp_var_18;
             
-            PBool temp_var_12 = var_$tmp1;
-            if (temp_var_12.getValue()) {
+            PBool temp_var_19 = var_$tmp1;
+            if (temp_var_19.getValue()) {
                 // 'then' branch
             }
             else {
                 // 'else' branch
-                PString temp_var_13;
-                temp_var_13 = (PString) new PString("golden.p:37:13");
-                var_$tmp2 = temp_var_13;
+                PString temp_var_20;
+                temp_var_20 = (PString) new PString("golden.p:52:13");
+                var_$tmp2 = temp_var_20;
                 
-                PString temp_var_14;
-                temp_var_14 = (PString) new PString("total must stay non-negative");
-                var_$tmp3 = temp_var_14;
+                PString temp_var_21;
+                temp_var_21 = (PString) new PString("total must stay non-negative");
+                var_$tmp3 = temp_var_21;
                 
-                PString temp_var_15;
-                temp_var_15 = (PString) new PString("{0} {1}", var_$tmp2, var_$tmp3);
-                var_$tmp4 = temp_var_15;
+                PString temp_var_22;
+                temp_var_22 = (PString) new PString("{0} {1}", var_$tmp2, var_$tmp3);
+                var_$tmp4 = temp_var_22;
                 
                 Assert.fromModel((var_$tmp1).getValue(), var_$tmp4);
             }

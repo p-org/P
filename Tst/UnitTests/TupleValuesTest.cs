@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using NUnit.Framework;
 using PChecker.Runtime.Values;
+using PChecker.Runtime.Values.Exceptions;
 
 namespace UnitTests
 {
@@ -197,6 +199,54 @@ namespace UnitTests
             Assert.Throws<NotSupportedException>(() => ((IList<string>)copy.Permissions).Add("eB"));
             Assert.IsFalse(machine.Permissions.Contains("eB"));
             Assert.AreSame(machine.Permissions, new PMachineValue(machine).Permissions);
+        }
+
+        [Test]
+        public void TupleKeysCannotChangeOnceStored()
+        {
+            var tuple = new PTuple((PInt)1, Seq(2));
+            var set = new PSet();
+            set.Add(tuple);
+            var key = (PTuple)set.First();
+
+            // The stored key is a copy, frozen with its fields, so changes through it fail.
+            Assert.Throws<PFrozenMutationException>(() => key[0] = (PInt)9);
+            Assert.Throws<PFrozenMutationException>(() => key.Update(0, (PInt)9));
+            Assert.Throws<PFrozenMutationException>(() => ((PSeq)key[1]).Add((PInt)3));
+            Assert.AreEqual((PInt)1, tuple[0]);
+        }
+
+        [Test]
+        public void NamedTupleKeysCannotChangeOnceStored()
+        {
+            var tuple = new PNamedTuple(new[] { "a", "b" }, (PInt)1, Seq(2));
+            var set = new PSet();
+            set.Add(tuple);
+            var key = (PNamedTuple)set.First();
+
+            Assert.Throws<PFrozenMutationException>(() => key["a"] = (PInt)9);
+            Assert.Throws<PFrozenMutationException>(() => ((PSeq)key["b"]).Add((PInt)3));
+            Assert.AreEqual((PInt)1, tuple["a"]);
+        }
+
+        [Test]
+        public void FieldValuesCannotBeWrittenThroughACast()
+        {
+            var tuple = new PTuple((PInt)1, (PInt)2);
+            Assert.Throws<InvalidCastException>(() => ((IPValue[])tuple.fieldValues)[0] = (PInt)9);
+            Assert.AreEqual((PInt)1, tuple[0]);
+        }
+
+        [Test]
+        public void ClonedTupleIsNotFrozen()
+        {
+            var tuple = new PTuple((PInt)1, (PInt)2);
+            var set = new PSet();
+            set.Add(tuple);
+            var clone = (PTuple)((PTuple)set.First()).Clone();
+
+            clone[0] = (PInt)9;
+            Assert.AreEqual((PInt)9, clone[0]);
         }
     }
 }

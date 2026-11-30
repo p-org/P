@@ -34,7 +34,6 @@ namespace UnitTests
             var ev = new eSeq();
             Assert.IsNull(ev.Payload);
             Assert.AreEqual(0, ev.DefaultsCreated);
-            Assert.IsNull(((Event)new eSeq(new PSeq()).Clone()).Payload);
         }
 
         [Test]

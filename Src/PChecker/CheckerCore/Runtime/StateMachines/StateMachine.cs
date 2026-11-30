@@ -756,8 +756,25 @@ namespace PChecker.Runtime.StateMachines
         /// </remarks>
         public void SendEvent(PMachineValue target, Event ev)
         {
-            DeferCheckedSend(target, ev);
-            ev.Payload = PValues.Clone(ev.Payload);
+            // The caller keeps its event, so the deferred send gets an event of its own, with a copy of the
+            // payload: changing the caller's payload afterwards must not reach the target or the monitors.
+            Runtime.CheckForeignCaller(this, "SendEvent");
+            CheckSend(target, ev);
+            DeferSendEvent(target.Id, CopyEventWithPayload(ev), announce: true);
+        }
+
+        /// <summary>
+        /// Returns an event of the same type with a copy of the payload of <paramref name="ev"/>.
+        /// </summary>
+        private static Event CopyEventWithPayload(Event ev)
+        {
+            if (ev.Payload == null)
+            {
+                return ev;
+            }
+
+            var factory = AnnouncedEventFactories.GetOrAdd(ev.GetType(), CreateAnnouncedEventFactory);
+            return factory(PValues.Clone(ev.Payload));
         }
 
         /// <summary>

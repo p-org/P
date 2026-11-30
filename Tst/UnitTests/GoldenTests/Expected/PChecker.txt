@@ -56,6 +56,7 @@ namespace PImplementation
     {
         private PInt count = ((PInt)0);
         private PSeq log = new PSeq();
+        private PMachineValue peer = null;
         public class ConstructorEvent : Event{public ConstructorEvent(IPValue val) : base(val) { }}
         
         protected override Event GetConstructorEvent(IPValue value) { return new ConstructorEvent((IPValue)value); }
@@ -66,16 +67,18 @@ namespace PImplementation
             this.receives.Add(nameof(eReq));
             this.receives.Add(nameof(eResp));
             this.receives.Add(nameof(PHalt));
+            this.creates.Add(nameof(I_Peer));
         }
         
-        public void Anon(Event currentMachine_dequeuedEvent)
+        public async Task Anon(Event currentMachine_dequeuedEvent)
         {
             GoldenMachine currentMachine = this;
             count = (PInt)(((PInt)(0)));
+            peer = (PMachineValue)((await currentMachine.CreateInterfaceAsync<I_Peer>( currentMachine)));
             currentMachine.RaiseGotoStateEvent<Serving>();
             return;
         }
-        public void Anon_1(Event currentMachine_dequeuedEvent)
+        public async Task Anon_1(Event currentMachine_dequeuedEvent)
         {
             GoldenMachine currentMachine = this;
             PInt n = (PInt)(gotoPayload ?? ((Event)currentMachine_dequeuedEvent).Payload);
@@ -90,6 +93,11 @@ namespace PImplementation
             {
                 if (currentMachine.IsTraceEnabled) currentMachine.LogLine("" + ((PString) String.Format("count={0}",count)));
             }
+            currentMachine.BeginForeignCall();
+            GlobalFunctions.ForeignStep(peer, n, currentMachine);
+            await currentMachine.EndForeignCallAsync();
+            if (currentMachine.HasPendingTransition) return;
+            await currentMachine.SendEventAsync(peer, new eResp((PInt)(count)));
         }
         [Start]
         [OnEntry(nameof(Anon))]
@@ -104,6 +112,36 @@ namespace PImplementation
 }
 namespace PImplementation
 {
+    internal partial class Peer : StateMachine
+    {
+        public class ConstructorEvent : Event{public ConstructorEvent(IPValue val) : base(val) { }}
+        
+        protected override Event GetConstructorEvent(IPValue value) { return new ConstructorEvent((IPValue)value); }
+        public Peer() {
+            this.sends.Add(nameof(eReq));
+            this.sends.Add(nameof(eResp));
+            this.sends.Add(nameof(PHalt));
+            this.receives.Add(nameof(eReq));
+            this.receives.Add(nameof(eResp));
+            this.receives.Add(nameof(PHalt));
+        }
+        
+        public void Anon_2(Event currentMachine_dequeuedEvent)
+        {
+            Peer currentMachine = this;
+            PInt n_1 = (PInt)(gotoPayload ?? ((Event)currentMachine_dequeuedEvent).Payload);
+            this.gotoPayload = null;
+            if (currentMachine.IsTraceEnabled) currentMachine.LogLine("" + ((PString) String.Format("peer got {0}",n_1)));
+        }
+        [Start]
+        [OnEventDoAction(typeof(eResp), nameof(Anon_2))]
+        class Idle : State
+        {
+        }
+    }
+}
+namespace PImplementation
+{
     internal partial class GoldenMonitor : Monitor
     {
         private PInt total = ((PInt)0);
@@ -111,23 +149,23 @@ namespace PImplementation
             observes.Add(nameof(eReq));
         }
         
-        public void Anon_2(Event currentMachine_dequeuedEvent)
+        public void Anon_3(Event currentMachine_dequeuedEvent)
         {
             GoldenMonitor currentMachine = this;
-            PInt n_1 = (PInt)(gotoPayload ?? ((Event)currentMachine_dequeuedEvent).Payload);
+            PInt n_2 = (PInt)(gotoPayload ?? ((Event)currentMachine_dequeuedEvent).Payload);
             this.gotoPayload = null;
-            total = (PInt)(((PInt)((total) + (n_1))));
+            total = (PInt)(((PInt)((total) + (n_2))));
             if (((PBool)((total) >= (((PInt)(0))))))
             {
             }
             else
             {
-                currentMachine.Assert(((PBool)false),"Assertion Failed: " + ((PString) String.Format("{0} {1}",((PString) String.Format("golden.p:37:13")),((PString) String.Format("total must stay non-negative")))));
+                currentMachine.Assert(((PBool)false),"Assertion Failed: " + ((PString) String.Format("{0} {1}",((PString) String.Format("golden.p:52:13")),((PString) String.Format("total must stay non-negative")))));
                 throw new PUnreachableCodeException();
             }
         }
         [Start]
-        [OnEventDoAction(typeof(eReq), nameof(Anon_2))]
+        [OnEventDoAction(typeof(eReq), nameof(Anon_3))]
         class Counting : State
         {
         }
@@ -139,10 +177,15 @@ namespace PImplementation
         public I_GoldenMachine (StateMachineId machine, List<string> permissions) : base(machine, permissions) { }
     }
     
+    public class I_Peer : PMachineValue {
+        public I_Peer (StateMachineId machine, List<string> permissions) : base(machine, permissions) { }
+    }
+    
     public partial class PHelper {
         public static void InitializeInterfaces() {
             PInterfaces.Clear();
             PInterfaces.AddInterface(nameof(I_GoldenMachine), nameof(eReq), nameof(eResp), nameof(PHalt));
+            PInterfaces.AddInterface(nameof(I_Peer), nameof(eReq), nameof(eResp), nameof(PHalt));
         }
     }
     

@@ -164,8 +164,9 @@ namespace Plang.Compiler.Backend
         /// <summary>
         /// Does the expression evaluate to a value that nothing else refers to? Accesses into values
         /// and choices from collections return elements of other values, and variables are visible
-        /// to the rest of the program. Everything else builds a new value: calls return copies (see
-        /// the return statement below), and operators, constructors and literals build new values.
+        /// to the rest of the program. Everything else builds a new value: a P function returns a copy
+        /// (see the return statement below), and operators, constructors and literals build new values.
+        /// A foreign function may return a value it still holds, so its result is not fresh.
         /// </summary>
         private bool IsFresh(IPExpr expr)
         {
@@ -183,6 +184,9 @@ namespace Plang.Compiler.Backend
                     return chooseExpr.SubExpr == null || IsImmutable(chooseExpr.Type);
                 case CastExpr castExpr:
                     return IsFresh(castExpr.SubExpr);
+                case FunCallExpr { Function.IsForeign: true }:
+                    // Foreign code may return a value it still holds, so its result is copied.
+                    return false;
                 default:
                     return true;
             }
@@ -863,7 +867,9 @@ namespace Plang.Compiler.Backend
             var root = LvalueRoot(lvalue);
             var fieldReadEarly = (readsRoot && root.Role.HasFlag(VariableRole.Field)) ||
                                  LvalueIndices(lvalue).Any(IsField);
-            var direct = (!NeedsCallStatement(call.Function) || !root.Role.HasFlag(VariableRole.Field)) &&
+            // A foreign call's result is copied, so it goes through a temporary like any other value that is not fresh.
+            var direct = !call.Function.IsForeign &&
+                         (!NeedsCallStatement(call.Function) || !root.Role.HasFlag(VariableRole.Field)) &&
                          !(fieldReadEarly && MayChangeFields(call.Function));
             if (direct)
             {
@@ -877,7 +883,7 @@ namespace Plang.Compiler.Backend
             (var temp, var store) = LowerToTemporary(new FunCallExpr(call.SourceLocation, call.Function, callArgs));
             (var lowLvalue, _, var lvalueDeps) =
                 LowerWithLvalue(lvalue, readsRoot, Enumerable.Empty<Operand>(), liftedAfter: true);
-            return lvalueDeps.Concat(callDeps).Append(store).Append(new AssignStmt(location, lowLvalue, temp)).ToList();
+            return lvalueDeps.Concat(callDeps).Append(store).Append(new AssignStmt(location, lowLvalue, CopyIfNeeded(temp))).ToList();
         }
 
         /// <summary>

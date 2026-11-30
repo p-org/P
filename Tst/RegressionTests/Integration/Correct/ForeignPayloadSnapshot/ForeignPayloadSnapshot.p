@@ -1,5 +1,5 @@
 // Foreign code sends, announces and creates a machine with a payload, and changes each payload
-// before it returns. Its sends, announces and creates are performed when it returns to P code,
+// before it returns, including through the event it sent. Its sends, announces and creates are performed when it returns to P code,
 // but monitors, the target and the created machine must observe each payload as it was when the
 // foreign code sent, announced or created with it.
 event eSeq: seq[int];

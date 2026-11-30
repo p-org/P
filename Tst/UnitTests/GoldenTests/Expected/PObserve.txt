@@ -20,6 +20,12 @@ package Golden.pobserve;
 import prt.exceptions.*;
 
 public class PObserveGlobal {
+    public static void ForeignStep(
+        Object machine, long target, long v) {
+         /* throws RaiseEventException, TransitionException */
+        // TODO
+    }
+    
 }
 
 
@@ -63,6 +69,7 @@ public class PMachines {
     private static Logger logger = Logger.getLogger(PMachines.class.getName());
     static { logger.setLevel(Level.OFF); };
     // StateMachine GoldenMachine elided 
+    // StateMachine Peer elided 
     public static class GoldenMonitor extends pobserve.runtime.Monitor<GoldenMonitor.PrtStates> implements Serializable {
         
         public static class Supplier implements java.util.function.Supplier<GoldenMonitor>, Serializable {
@@ -114,7 +121,7 @@ public class PMachines {
             }
             else
             {
-                TMP_tmp2 = "golden.p:37:13";
+                TMP_tmp2 = "golden.p:52:13";
                 TMP_tmp3 = "total must stay non-negative";
                 TMP_tmp4 = java.text.MessageFormat.format("{0} {1}", TMP_tmp2, TMP_tmp3);
                 tryAssert(TMP_tmp1, TMP_tmp4);

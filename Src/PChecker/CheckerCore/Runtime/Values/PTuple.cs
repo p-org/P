@@ -8,14 +8,19 @@ using PChecker.Runtime.Values.Exceptions;
 namespace PChecker.Runtime.Values
 {
     [Serializable]
-    public class PTuple : IPValue
+    public class PTuple : IPMutableValue
     {
         private readonly IPValue[] values;
 
         /// <summary>
+        /// Set once the tuple is stored as a set element or map key; its fields cannot change then.
+        /// </summary>
+        private bool isFrozen;
+
+        /// <summary>
         /// The field values. Use the indexer to change a field.
         /// </summary>
-        public IReadOnlyList<IPValue> fieldValues => values;
+        public IReadOnlyList<IPValue> fieldValues => Array.AsReadOnly(values);
 
         /// <summary>
         /// Creates a tuple of the specified values. The tuple does not keep the array, and when
@@ -61,7 +66,11 @@ namespace PChecker.Runtime.Values
         public IPValue this[int key]
         {
             get => values[key];
-            set => values[key] = value;
+            set
+            {
+                ThrowIfFrozen();
+                values[key] = value;
+            }
         }
 
         public IPValue Clone()
@@ -106,7 +115,26 @@ namespace PChecker.Runtime.Values
 
         public void Update(int index, IPValue val)
         {
+            ThrowIfFrozen();
             values[index] = val;
+        }
+
+        public void Freeze()
+        {
+            foreach (var value in values)
+            {
+                MutabilityHelper.EnsureFrozen(value);
+            }
+
+            isFrozen = true;
+        }
+
+        private void ThrowIfFrozen()
+        {
+            if (isFrozen)
+            {
+                throw new PFrozenMutationException();
+            }
         }
 
         public override int GetHashCode()
@@ -142,9 +170,14 @@ namespace PChecker.Runtime.Values
     }
 
     [Serializable]
-    public class PNamedTuple : IPValue
+    public class PNamedTuple : IPMutableValue
     {
         private readonly IPValue[] values;
+
+        /// <summary>
+        /// Set once the tuple is stored as a set element or map key; its fields cannot change then.
+        /// </summary>
+        private bool isFrozen;
 
         /// <summary>
         /// The field names. Tuples created by generated code share them with all tuples of their type.
@@ -154,7 +187,7 @@ namespace PChecker.Runtime.Values
         /// <summary>
         /// The field values. Use the indexer to change a field.
         /// </summary>
-        public IReadOnlyList<IPValue> fieldValues => values;
+        public IReadOnlyList<IPValue> fieldValues => Array.AsReadOnly(values);
 
         /// <summary>
         /// Read-only views of field name arrays, made when first asked for, so that tuples need no
@@ -199,7 +232,29 @@ namespace PChecker.Runtime.Values
         public IPValue this[string name]
         {
             get => values[IndexOf(name)];
-            set => values[IndexOf(name)] = value;
+            set
+            {
+                ThrowIfFrozen();
+                values[IndexOf(name)] = value;
+            }
+        }
+
+        public void Freeze()
+        {
+            foreach (var value in values)
+            {
+                MutabilityHelper.EnsureFrozen(value);
+            }
+
+            isFrozen = true;
+        }
+
+        private void ThrowIfFrozen()
+        {
+            if (isFrozen)
+            {
+                throw new PFrozenMutationException();
+            }
         }
 
         private int IndexOf(string name)

@@ -54,8 +54,44 @@ P 3.0 Changes
 - With `--explore`, which writes no traces, failing schedules are neither
   traced nor replayed.
 - New option `--no-activity-coverage` skips the activity coverage reports
-  (`.coverage.txt` and `.sci`), which take about a third of exploration time.
+  (`.coverage.txt` and `.sci`), which add time to every schedule explored.
   Scenario coverage is still collected (see Docs/docs/getstarted/usingP.md).
+- Schedules run on a dedicated thread with a 256 MB stack, not on a thread
+  pool thread (1.5 MB on macOS runs low after a few hundred levels of recursion
+  in P or foreign code). Only the pages used are committed.
+- Reaching the scheduling steps bound right after a handler ends no longer
+  reports a hot-state liveness bug at the end of the program. Master reported
+  one there, although the bound, not the end of the program, stopped the run.
+  The same seed can now report a different result and exit code.
+- Misuse of the runtime is an internal error (exit code 2), not a bug in the
+  P program: a scheduling point taken from a thread other than the scheduler's
+  (e.g. after .NET resumes an operation on the thread pool, which happens when
+  recursion runs the stack low), and an operation scheduled while it is not
+  waiting at a scheduling point. Inside a foreign call, a send from another
+  thread that the foreign code waits for is deferred to the scheduler's thread,
+  like a send from the same thread. Binding failures (`MissingMethodException`,
+  `MissingFieldException`) from code compiled for another P runtime are
+  internal errors that say to re-run `p compile`.
+- A P function that only announces stays synchronous (`void`): foreign code
+  that calls it back gets no `Task`.
+- A `CustomStateMachineRuntimeLogType` logger does not observe the replay
+  that traces a failing schedule; it sees the exploration only.
+- XML traces name the test, not a task, as the sender of a machine's first
+  event (`senderName`/`senderType` are "test", as for the creator).
+- Known gaps, not fixed here:
+  - The replay with tracing can number machines differently from exploration
+    when foreign code creates machines and generated code prints one of them
+    before its scheduling point; the replay then warns that it diverged.
+  - When .NET resumes a continuation on the thread pool during deep recursion,
+    that thread can keep running P or foreign code of the dead runtime until
+    its next runtime call fails; the error is still reported.
+  - `ControlledRuntime.CreateStateMachine` (not the foreign `StateMachine`
+    one) called from a C# handler is deferred until the handler's action
+    returns, so an action that creates a machine and then awaits its reply
+    waits on a machine that has not been created yet. Use
+    `StateMachine.CreateStateMachineAsync` from handlers.
+  - The version check compares a hand-bumped `Current` in
+    `GeneratedCodeVersionAttribute`; nothing ties a codegen change to bumping it.
 
 === PChecker runtime values used by foreign code ===
 - `PTuple.fieldValues` and `PNamedTuple.fieldValues` are now
@@ -64,6 +100,11 @@ P 3.0 Changes
   is now a `ReadOnlyCollection<string>`, because tuples of a type share their
   field names. Tuples can no longer grow: `new PNamedTuple()` is gone, and
   `new PTuple()` now makes an empty tuple that stays empty.
+- A tuple stored as a set element or map key is a frozen copy, with its
+  fields frozen too: changing it through the indexer, `Update`, or a field
+  value fails with `PFrozenMutationException`. Clones of it are not frozen.
+- `fieldValues` is read-only through a cast as well (it used to return the
+  backing array).
 - The tuple constructors copy the arrays they are given, as before.
   Generated code uses `PTuple.FromOwnedValues`/`PNamedTuple.FromOwnedValues`,
   which keep the array.
@@ -100,6 +141,18 @@ P 3.0 Changes
   passed to the foreign function (e.g. one saved by an earlier call) now stops
   the checker with an internal error (instead of reporting a bug in the P
   program), before monitors observe anything.
+- `StateMachine.SendEvent` gives the deferred send an event of its own, with a
+  copy of the payload. Changing the payload through the event after the call
+  does not change what the target or monitors receive.
+- A value that foreign code returns is copied when P code stores it, as a
+  value a P function returns is. (Master did not copy it.)
+- Full lowering (PEx and PObserve) changes, with no change in P semantics:
+  call arguments that read an element are copied; choose results, announce
+  payloads and formatted print arguments are copied or inlined. The generated
+  PEx and PObserve code differs from master's for the same program.
+- Map keys are copies: a new key stored by a map indexer is a frozen copy, and
+  so are the elements `PSet.UnionWith` adds. Foreign code that changes a key
+  object after it is used as a key no longer changes the stored key.
 
 === Multi-Error Type Checker (#957, #963, #965, #967, #970) ===
 - `p compile` now reports ALL type errors in one pass by default, sorted by

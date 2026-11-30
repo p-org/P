@@ -94,7 +94,8 @@ test tc [main=Main]: assert Watch in { Main, Other };
         public void AnnouncingFunctionsHaveNoMonitorOverload()
         {
             // Monitors cannot announce, so a global function that announces is not callable from one.
-            StringAssert.DoesNotContain("GlobalAnnounce(Monitor currentMachine)", generated);
+            // Any parameter name and spacing: the overload must not exist under any spelling.
+            Assert.That(generated, Does.Not.Match(@"GlobalAnnounce\(\s*Monitor\s+\w+\s*\)"));
         }
 
         [TestCase(@"public\s+async\s+Task\s+Sends\(\)", "await currentMachine.SendEventAsync(")]

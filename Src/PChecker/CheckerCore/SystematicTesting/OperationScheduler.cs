@@ -125,7 +125,7 @@ namespace PChecker.SystematicTesting
                 var continuation = op.Continuation;
                 if (continuation is null)
                 {
-                    NotifyAssertionFailure(string.Format(CultureInfo.InvariantCulture,
+                    NotifyInternalError(string.Format(CultureInfo.InvariantCulture,
                         "Operation '{0}' was scheduled, but it is not waiting at a scheduling point. Please make " +
                         "sure to avoid awaiting anything but P runtime operations inside state machine handlers. " +
                         "This also happens when P functions that send or create recurse so deeply that the stack " +
@@ -420,7 +420,7 @@ namespace PChecker.SystematicTesting
         {
             if (Environment.CurrentManagedThreadId != LoopThreadId)
             {
-                NotifyAssertionFailure(string.Format(CultureInfo.InvariantCulture,
+                NotifyInternalError(string.Format(CultureInfo.InvariantCulture,
                     "Thread '{0}' invoked a runtime method outside of the scheduler. Please make sure to avoid using " +
                     "concurrency APIs (e.g. 'Task.Run', 'Task.Delay' or 'Task.Yield' from the 'System.Threading.Tasks' " +
                     "namespace) inside state machine handlers. If you are using external libraries that are executing " +

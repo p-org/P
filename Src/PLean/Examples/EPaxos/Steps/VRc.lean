@@ -3,9 +3,14 @@ EPaxos*: the obligations of the lemmas `vrc` (the `ValidateOK`s a recovery count
 `vwitness` (the `ValidateOK` behind each), each with the premises it needs.
 -/
 import Examples.EPaxos.Visibility
+import Examples.EPaxos.Witness
 
 namespace EPaxos
 open PLean Std.WP
+
+/-! Checked proofs only: a goal whose solver proof crush cannot replay is left open, and closed
+here (see `Examples/EPaxos/Witness.lean`). -/
+set_option pverify.trust "reconstruct"
 
 vrc_step eSubmit => clear_premises; pverify_auto
 vrc_step ePreAccept => clear_premises; pverify_auto
@@ -60,7 +65,9 @@ vwitness_step eWaiting => pverify_auto
 vwitness_step eDecidePreAccept => pverify_auto
 vwitness_step eDecideAccept => pverify_auto
 vwitness_step eStartRecover => pverify_auto
-vwitness_step eDecideRecover => pverify_auto
+vwitness_step eDecideRecover =>
+  pverify_auto
+  all_goals witness_close
 vwitness_step eDecideValidate => pverify_auto
 vwitness_step eWaitCommitted => pverify_auto
 vwitness_step eWaitClear => pverify_auto

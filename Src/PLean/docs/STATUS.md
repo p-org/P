@@ -40,7 +40,7 @@ again with nothing changed (every proof replayed through the kernel).
 | [`Paxos`](../Examples/Paxos.lean) | 337 | 322 | 0 | 136 s | 26 s |
 | [`FlexiblePaxos`](../Examples/FlexiblePaxos.lean) | 298 | 284 | 0 | 102 s | 21 s |
 | [`MultiPaxos`](../Examples/MultiPaxos.lean) | 203 | 195 | 0 | 292 s | 122 s |
-| [`EPaxos`](../Examples/EPaxos.lean) | 1146 | see below | 15 | about 2.5 h | 20 min |
+| [`EPaxos`](../Examples/EPaxos.lean) | 1146 | see below | 0 | about 2.5 h | 21 min |
 
 After an edit, only what it affects is proved again. Adding an invariant
 to ClockBound's `topology` lemma sends 8 goals to the solver and takes
@@ -77,8 +77,8 @@ is of another size, and is built differently. Its 264 invariants are in 46
 lemmas and theorems, most of them proved `using` others. With all the
 premises of a lemma, normalising an obligation takes minutes, so the
 obligations of 35 lemmas, of the two theorems, and those that no handler
-fails are stated by hand, each with the premises it needs: 836 of the 1146,
-in the 44 modules under `Examples/EPaxos/Steps/`. They call `pverify_auto`,
+fails are stated by hand, each with the premises it needs: 846 of the 1146,
+in the 48 modules under `Examples/EPaxos/Steps/`. They call `pverify_auto`,
 so the solvers do nearly all of them. The steps that propose or decide take
 the argument for Agreement, which is proved by hand as lemmas about one
 world (`Examples/EPaxos/Agreement.lean`, about 1,700 lines), in place of the
@@ -87,22 +87,34 @@ invariants, and the steps that commit take the argument for Visibility
 carry the decisions that `vorder` and `vdecided` name over a step: the
 obligations of `vorder`, and six of `vdecided`, prove instead what the step
 changes, and a lemma the rest (`RunPost.mono`). Three base cases are
-proved by hand as well, and the other 307 obligations are left to
+proved by hand as well, and the other 297 obligations are left to
 `#pverify`.
 
 Its times are for 16 cores, and from nothing they add up to about two and
 a half hours. The step modules take 72 minutes with twelve of them built
 at a time (`LEAN_NUM_THREADS=12 lake build Examples.EPaxos`; the steps of
 one module are checked one after the other, and the modules take 5 to 35
-minutes each). The 307 automatic obligations take under an hour from an
-empty proof cache. `Examples/EPaxos.lean` itself takes 20 minutes when the
+minutes each). The 297 automatic obligations take under an hour from an
+empty proof cache. `Examples/EPaxos.lean` itself takes 21 minutes when the
 cache has them, nearly all of it the kernel checking again what the
 hand-stated obligations rest on. The other times are from before the proof
 of Visibility: its six step modules take 12 minutes built together (6 to 12
-minutes each). The 15 trusted obligations are eleven
-steps of `witnesses` and one of `vwitness`, whose invariants conclude that
-a message exists, one of `votes` and two of `recovery`; `EPaxos.safe` depends on
-`Crush.crushSorry` for them. The proof assumes the bound of the paper's
+minutes each).
+
+No obligation trusts the solver: `EPaxos.safe`, `EPaxos.safety_holds` and
+`EPaxos.visible_holds` depend on Lean's three axioms only. Fifteen
+obligations used to: eleven steps of `witnesses` and one of `vwitness`,
+whose invariants conclude that a message was sent, one of `votes` and two
+of `recovery`. The solvers prove them, but crush cannot replay 22 of their
+goals: 17 that a message was sent (an existential over the message's
+index, ends and payload), 3 equalities of keys, and 2 that need a phase's
+four cases. The modules that state them check proofs only
+(`pverify.trust "reconstruct"`, so that `pverify_auto` leaves those goals
+open), and the tactics of `Examples/EPaxos/Witness.lean` close them
+(`witness_close`, `split_close`). Ten of the fifteen were automatic, and
+are now stated by hand in `Steps/Witnesses_2.lean` to `Witnesses_5.lean`.
+Those four modules take 14 to 20 minutes each, built together. The proof
+assumes the bound of the paper's
 baseline protocol, `n ≥ max {2e + f + 1, 2f + 1}`; the header of
 `Examples/EPaxos/Model.lean` lists this and the other deviations from the
 paper.

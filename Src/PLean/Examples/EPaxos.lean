@@ -5,6 +5,8 @@ proofs of its Agreement and Visibility properties (the paper's Invariants 1 and 
 - `Examples/EPaxos/Model.lean`: the protocol, its invariants, and an outline of the proof;
 - `Examples/EPaxos/Basics.lean`, `Examples/EPaxos/Agreement.lean`,
   `Examples/EPaxos/Visibility.lean`: the lemmas proved by hand;
+- `Examples/EPaxos/Witness.lean`: the tactics that finish the goals whose solver proofs crush
+  cannot replay (that a message was sent, mostly);
 - `Examples/EPaxos/Steps/`: the obligations that are stated by hand, one file per lemma.
 
 `#pverify` proves the remaining obligations and assembles `EPaxos.safe`,
@@ -20,6 +22,10 @@ import Examples.EPaxos.Steps.Payloads
 import Examples.EPaxos.Steps.Kept
 import Examples.EPaxos.Steps.Voters
 import Examples.EPaxos.Steps.Witnesses
+import Examples.EPaxos.Steps.Witnesses_2
+import Examples.EPaxos.Steps.Witnesses_3
+import Examples.EPaxos.Steps.Witnesses_4
+import Examples.EPaxos.Steps.Witnesses_5
 import Examples.EPaxos.Steps.Ordering
 import Examples.EPaxos.Steps.Phase1
 import Examples.EPaxos.Steps.Phase1_2

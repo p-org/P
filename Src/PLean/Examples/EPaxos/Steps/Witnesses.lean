@@ -1,10 +1,14 @@
 /-
-EPaxos*: the obligations of the lemma `witnesses` (the message behind an entry of a record), each with the premises it needs.
+EPaxos*: the obligations of the lemma `witnesses` (the message behind an entry of a record), each with the premises it needs, part 1 of 5.
 -/
-import Examples.EPaxos.Basics
+import Examples.EPaxos.Witness
 
 namespace EPaxos
 open PLean Std.WP
+
+/-! Checked proofs only: a goal whose solver proof crush cannot replay is left open, and closed
+here (see `Examples/EPaxos/Witness.lean`). -/
+set_option pverify.trust "reconstruct"
 
 /-- `pre_voted` after a replica `dst` pre-accepts `c` and answers: the shape the obligation
 leaves. The new record's reply is the one just sent. -/
@@ -61,9 +65,10 @@ witnesses_step eValidateOK =>
 witnesses_step ePreAccept =>
   clear_premises
   pverify_auto
-  all_goals
-    (apply pre_voted_after_preaccept g dst pl.sender pl.cid _ (by assumption) (by assumption)
-      <;> assumption)
+  all_goals first
+    | (apply pre_voted_after_preaccept g dst pl.sender pl.cid _ (by assumption) (by assumption)
+        <;> assumption)
+    | witness_close
 
 /-! The theorems of this file are obligations of `#pverify EPaxos`: they are tagged here, together
 (see `lemma_step` in `Examples/EPaxos/Basics.lean`). -/

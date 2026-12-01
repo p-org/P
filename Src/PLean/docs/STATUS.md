@@ -41,6 +41,7 @@ again with nothing changed (every proof replayed through the kernel).
 | [`FlexiblePaxos`](../Examples/FlexiblePaxos.lean) | 298 | 284 | 0 | 102 s | 21 s |
 | [`MultiPaxos`](../Examples/MultiPaxos.lean) | 203 | 195 | 0 | 292 s | 122 s |
 | [`EPaxos`](../Examples/EPaxos.lean) | 1146 | see below | 0 | about 2.5 h | 21 min |
+| [`Raft`](../Examples/Raft.lean) | 681 | see below | 38 | about 2 h | 4 min |
 
 After an edit, only what it affects is proved again. Adding an invariant
 to ClockBound's `topology` lemma sends 8 goals to the solver and takes
@@ -48,8 +49,8 @@ to ClockBound's `topology` lemma sends 8 goals to the solver and takes
 assume `topology`, whose other goals are reused. Removing it again sends
 none (28 s).
 
-Of the examples in the table, Paxos, FlexiblePaxos, MultiPaxos and EPaxos
-(below) have manual proofs. Paxos has four. One is that two majorities share
+Of the examples in the table, Paxos, FlexiblePaxos, MultiPaxos, EPaxos and
+Raft (below) have manual proofs. Paxos has four. One is that two majorities share
 an Acceptor
 (`sizeof` is opaque to the solvers), a base case proved from
 `PSet.quorum_intersect`. The other three are the steps in which a Proposer
@@ -118,6 +119,33 @@ assumes the bound of the paper's
 baseline protocol, `n ≥ max {2e + f + 1, 2f + 1}`; the header of
 `Examples/EPaxos/Model.lean` lists this and the other deviations from the
 paper.
+
+Raft (after P's `Tutorial/6_Raft` and the TLA+ specification `raft.tla`) proves
+Election Safety, Log Matching, Leader Completeness, and State Machine Safety for
+the entries Leaders commit. Its 104 invariants are in 19 lemmas and theorems,
+with ghost records of the elections won (with the winner's log), of the commits
+(with the majority that acknowledged them), and of the follower's log in each
+acknowledgement. The obligations of the five lemmas behind Leader Completeness,
+and those of the step in which a Candidate completes a majority, are stated by
+hand with the premises each needs: 154 of the 681, in the modules under
+`Examples/Raft/Steps/`. The protocol's argument is proved by hand as lemmas
+about one world (`Examples/Raft/Lemmas.lean`): a Candidate that completes a
+majority is the first to win its term, a vote carries the voter's acknowledged
+entries to a Candidate whose log is at least as up to date, a commit is in every
+later election (by induction on terms), and a new Leader holds every committed
+entry. A Leader's `eHeartbeatTimeout` step is proved for the lemma `extension`
+by a frame transfer (`Examples/Raft/Transfer.lean`): left to the solvers with
+the lemma's thirteen invariants it ran for hours, and the transfer takes 15 s.
+
+38 obligations trust the solver: 30 of the lemma `acks`, whose `match_acked`
+says that an acknowledgement was sent (an existential over a message, which
+crush does not replay), and 8 large steps. `Raft.safe` and the four theorems
+depend on Lean's three axioms and `Crush.crushSorry`. The step modules take
+about 40 minutes built together (`LEAN_NUM_THREADS=4 lake build Examples.Raft`;
+`Steps/Election.lean` is the longest). The automatic obligations took over an
+hour with an empty proof cache, one of them
+(`Follower.eAppendEntries_correct_log_matching`) an hour by itself, and
+`Examples/Raft.lean` takes 4 minutes when the cache has them.
 
 An obligation that is not proved is reported with a counterexample when
 z3 finds one (see [`ProofSkill.md`](ProofSkill.md)).

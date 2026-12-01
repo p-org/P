@@ -109,6 +109,10 @@ corrected Egalitarian Paxos, with proofs of its Agreement and Visibility
 properties. It is the largest example by far, in 54 modules under
 `Examples/EPaxos/`; build it
 with `LEAN_NUM_THREADS=12 lake build Examples.EPaxos`.
+[`Examples/Raft.lean`](Examples/Raft.lean) is a model of Raft, after P's
+`Tutorial/6_Raft` and the TLA+ specification `raft.tla`, with proofs of
+Election Safety, Log Matching, Leader Completeness, and State Machine
+Safety for committed entries, in the modules under `Examples/Raft/`.
 
 ## Documents
 

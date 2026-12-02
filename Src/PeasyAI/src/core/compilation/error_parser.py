@@ -242,6 +242,9 @@ class PCompilerErrorParser:
             # Extract error log
             if '<ErrorLog>' in line:
                 result["error_message"] = line.split('<ErrorLog>')[-1].strip()
+                # The last ErrorLog is the reported bug, so its category must not inherit an earlier one.
+                result["error_type"] = None
+                result["event_involved"] = None
                 
                 # Check for specific error types
                 if 'cannot be handled' in line:

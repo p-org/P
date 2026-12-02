@@ -50,7 +50,10 @@ P 3.0 Changes
   the replay does not reproduce the bug (e.g. the program depends on static
   state in foreign code), the checker prints a warning and puts it at the top
   of the text trace; both traces still end with the bug found by
-  exploration. `--verbose` traces every schedule as it runs, as before.
+  exploration. A replay that runs past the end of the recorded schedule is
+  reported as not reproducing the bug, never as a deadlock, even when a
+  machine is blocked in a receive. `--verbose` traces every schedule as it
+  runs, as before.
 - With `--explore`, which writes no traces, failing schedules are neither
   traced nor replayed.
 - New option `--no-activity-coverage` skips the activity coverage reports
@@ -70,8 +73,10 @@ P 3.0 Changes
   waiting at a scheduling point. Inside a foreign call, a send from another
   thread that the foreign code waits for is deferred to the scheduler's thread,
   like a send from the same thread. Binding failures (`MissingMethodException`,
-  `MissingFieldException`) from code compiled for another P runtime are
-  internal errors that say to re-run `p compile`.
+  `MissingFieldException`, `TypeLoadException`) on a member or type of the P
+  runtime (namespace `PChecker`) are internal errors that say to re-run
+  `p compile`; the same exceptions raised for anything else, for example by
+  foreign code through reflection, are reported as bugs.
 - A P function that only announces stays synchronous (`void`): foreign code
   that calls it back gets no `Task`.
 - A `CustomStateMachineRuntimeLogType` logger does not observe the replay
@@ -137,6 +142,9 @@ P 3.0 Changes
   completed: ignore it, or read `.Result` for a function that returns a value
   (code that used the value directly must be changed). A P function called
   from foreign code must not `receive`.
+- The arguments of a foreign call are evaluated before the call, as P code: a
+  send or create in an argument takes its scheduling point then, and is not
+  deferred until the foreign function returns.
 - Calling `SendEvent`/`CreateInterface` on a machine other than the one
   passed to the foreign function (e.g. one saved by an earlier call) now stops
   the checker with an internal error (instead of reporting a bug in the P

@@ -639,8 +639,16 @@ namespace PChecker.SystematicTesting
 
             // MissingMemberException covers MissingMethodException and MissingFieldException. Native
             // library load failures (also TypeLoadExceptions) are not about P versions.
-            return ex is MissingMemberException ||
+            var isBindingException = ex is MissingMemberException ||
                    (ex is TypeLoadException && !(ex is DllNotFoundException) && !(ex is EntryPointNotFoundException));
+
+            // Foreign code can raise these exceptions itself (e.g. through reflection). Only a member or type
+            // of the P runtime means that the code was built for another version of P.
+            const string runtimeNamespace = "PChecker.";
+            return isBindingException &&
+                   ((ex.Message?.Contains(runtimeNamespace, StringComparison.Ordinal) ?? false) ||
+                    (ex is TypeLoadException typeLoad &&
+                     (typeLoad.TypeName?.StartsWith(runtimeNamespace, StringComparison.Ordinal) ?? false)));
         }
 
         /// <summary>

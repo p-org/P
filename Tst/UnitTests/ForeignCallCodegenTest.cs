@@ -52,24 +52,67 @@ machine Main {
 test tc [main=Main]: assert Watch in { Main };
 ";
 
+        /// <summary>
+        /// The arguments of the foreign call send and create: that P code must run as P code.
+        /// </summary>
+        private const string ArgumentsModel = @"
+event eB;
+
+fun ForeignWithArgs(m: Worker, n: int);
+
+machine Worker {
+  start state Init { ignore eB; }
+}
+
+machine Main {
+  var w: Worker;
+  fun Notify(): int { send w, eB; return 1; }
+  start state Init {
+    entry {
+      w = new Worker();
+      ForeignWithArgs(new Worker(), Notify());
+    }
+  }
+}
+
+test tc [main=Main]: { Main, Worker };
+";
+
         private static string generated;
+        private static string generatedArguments;
 
         [OneTimeSetUp]
         public void Compile()
+        {
+            generated = Generate(Model);
+            generatedArguments = Generate(ArgumentsModel);
+        }
+
+        private static string Generate(string model)
         {
             var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"ForeignCall_{Guid.NewGuid():N}"));
             try
             {
                 var inputFile = Path.Combine(dir.FullName, "model.p");
-                File.WriteAllText(inputFile, Model);
+                File.WriteAllText(inputFile, model);
                 var job = new CompilerConfiguration(new DiscardOutput(), dir, new[] { CompilerOutput.PChecker },
                     new[] { inputFile }, "ForeignCall");
-                generated = string.Join("\n", new Compiler().GenerateCodeInMemory(job).Select(f => f.Contents));
+                return string.Join("\n", new Compiler().GenerateCodeInMemory(job).Select(f => f.Contents));
             }
             finally
             {
                 try { dir.Delete(recursive: true); } catch (IOException) { }
             }
+        }
+
+        [Test]
+        public void ArgumentsOfAForeignCallAreEvaluatedBeforeItsPrologue()
+        {
+            // A send or a create in an argument takes its scheduling point as P code. Written after
+            // BeginForeignCall, it would be deferred as if foreign code had requested it.
+            Assert.That(generatedArguments, Does.Match(
+                @"currentMachine\.BeginForeignCall\(\);\s*GlobalFunctions\.ForeignWithArgs\(\s*\w+,\s*\w+,\s*currentMachine\);"));
+            Assert.That(generatedArguments, Does.Not.Match(@"BeginForeignCall\(\);[^;]*\bawait\b"));
         }
 
         [TestCase(@"public\s+async\s+Task\s+CallsForeign\(\)")]

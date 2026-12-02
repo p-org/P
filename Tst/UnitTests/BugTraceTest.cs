@@ -214,6 +214,22 @@ namespace UnitTests
         }
 
         [Test]
+        public void ReplayThatLeavesTheTraceWhileAMachineIsBlockedIsNotADeadlock()
+        {
+            // The replay runs past the end of the recorded schedule while a machine is blocked in a receive,
+            // and others can still run. That is a replay that diverged, not a deadlock of the program.
+            var (engine, json) = Check("tcCounterWaiting", Configuration());
+
+            var bug = engine.TestReport.BugReports.Single();
+            Assert.That(bug, Does.Match("counter hit [0-9]*[02468]$"));
+            Assert.That(engine.ReadableTrace, Does.StartWith(
+                "<StrategyLog> WARNING: Replaying the failing schedule to trace it did not reproduce the bug: the " +
+                "replay found no bug (Trace is not reproducible: execution is longer than trace)."));
+            Assert.That(engine.ReadableTrace, Does.Not.Contain("Deadlock"));
+            Assert.That(GetJsonEntries(json, "AssertionFailure"), Is.EqualTo(new[] { bug }));
+        }
+
+        [Test]
         public void TraceReportsTheBugWhenTheReplayFindsAnotherBug()
         {
             // The replay sees the next counter, so it fails with another bug than the schedule.

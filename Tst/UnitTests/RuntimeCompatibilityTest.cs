@@ -121,13 +121,28 @@ namespace UnitTests
             TestReport report;
             lock (PCheckerRunner.CheckerLock)
             {
-                report = Run(_ => throw new MissingFieldException("Field not found: 'PTuple.fieldValues'."), 5,
-                    out _);
+                report = Run(_ => throw new MissingFieldException(
+                    "Field not found: 'PChecker.Runtime.Values.PTuple.fieldValues'."), 5, out _);
             }
 
             Assert.That(report.BugReports, Is.Empty, "a binding failure is not a bug in the program");
             Assert.That(report.InternalErrors, Has.Count.EqualTo(1));
             Assert.That(report.InternalErrors.Single(), Does.Contain("re-run 'p compile'"));
+        }
+
+        [Test]
+        public void MissingMemberOutsideTheRuntimeIsABug()
+        {
+            TestReport report;
+            lock (PCheckerRunner.CheckerLock)
+            {
+                // Foreign code can raise this itself, e.g. through reflection: not a mismatch with the P runtime.
+                report = Run(_ => throw new MissingMethodException("Method not found: 'Acme.Widget.Frobnicate()'."), 5,
+                    out _);
+            }
+
+            Assert.That(report.InternalErrors, Is.Empty, "this is not a mismatch with the P runtime");
+            Assert.That(report.BugReports, Is.Not.Empty, "the exception is a bug in the code under test");
         }
 
         [Test]

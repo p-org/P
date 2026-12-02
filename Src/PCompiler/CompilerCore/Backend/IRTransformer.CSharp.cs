@@ -299,7 +299,10 @@ namespace Plang.Compiler.Backend
                     var lift = NeedsCallStatement(funCallExpr.Function) ||
                                (fieldReadEarly && MayChangeFields(funCallExpr.Function));
                     // A lifted call runs before the rest of the statement, so nothing has been read before it.
-                    (var args, var deps) = LowerOperands(Arguments(funCallExpr.Arguments), !lift && fieldReadEarly);
+                    // The generator writes the prologue of a foreign call before its arguments, so its arguments
+                    // are evaluated into temporaries first: P code in them must not run as foreign code.
+                    (var args, var deps) = LowerOperands(Arguments(funCallExpr.Arguments), !lift && fieldReadEarly,
+                        liftedAfter: ArgumentsRunBeforeForeignCall(funCallExpr.Function, funCallExpr.Arguments));
                     var call = new FunCallExpr(location, funCallExpr.Function, args);
                     if (!lift)
                     {
@@ -338,10 +341,12 @@ namespace Plang.Compiler.Backend
 
                 case StringExpr stringExpr:
                 {
-                    // Formatting only reads its arguments, so they are not copied. The full lowering
-                    // evaluates them into temporaries in order.
-                    (var args, var deps) = LowerOperands(stringExpr.Args.Select(arg => new Operand(arg, false, false)),
-                        fieldReadEarly);
+                    // Formatting reads its arguments only after all of them are evaluated, and the full lowering
+                    // evaluates each into a temporary in order. So an argument that the call in a later
+                    // argument could change is copied where it is evaluated; the others are not copied.
+                    var lastCall = stringExpr.Args.ToList().FindLastIndex(ContainsCall);
+                    (var args, var deps) = LowerOperands(
+                        stringExpr.Args.Select((arg, i) => new Operand(arg, false, i < lastCall)), fieldReadEarly);
                     return (new StringExpr(location, stringExpr.BaseString, args), deps);
                 }
 
@@ -646,8 +651,10 @@ namespace Plang.Compiler.Backend
 
                 case FunCallStmt funCallStmt:
                 {
-                    // Arguments are passed by value.
-                    (var args, var deps) = LowerOperands(Arguments(funCallStmt.ArgsList), false);
+                    // Arguments are passed by value. Those of a foreign call are evaluated into temporaries
+                    // before the call, so that P code in them does not run inside the foreign call.
+                    (var args, var deps) = LowerOperands(Arguments(funCallStmt.ArgsList), false,
+                        liftedAfter: ArgumentsRunBeforeForeignCall(funCallStmt.Function, funCallStmt.ArgsList));
                     deps.Add(new FunCallStmt(location, funCallStmt.Function, args));
                     return deps;
                 }
@@ -879,7 +886,8 @@ namespace Plang.Compiler.Backend
             }
 
             // Otherwise the call goes into a temporary (after the lvalue's indices, as in the full lowering).
-            (var callArgs, var callDeps) = LowerOperands(Arguments(call.Arguments), false);
+            (var callArgs, var callDeps) = LowerOperands(Arguments(call.Arguments), false,
+                liftedAfter: ArgumentsRunBeforeForeignCall(call.Function, call.Arguments));
             (var temp, var store) = LowerToTemporary(new FunCallExpr(call.SourceLocation, call.Function, callArgs));
             (var lowLvalue, _, var lvalueDeps) =
                 LowerWithLvalue(lvalue, readsRoot, Enumerable.Empty<Operand>(), liftedAfter: true);
@@ -1012,6 +1020,16 @@ namespace Plang.Compiler.Backend
 
         private static bool ContainsCall(IPExpr expr) => expr is FunCallExpr || Subexpressions(expr).Any(ContainsCall);
 
+        private static bool ContainsCreate(IPExpr expr) => expr is CtorExpr || Subexpressions(expr).Any(ContainsCreate);
+
+        /// <summary>
+        /// Must the arguments of a call be evaluated into temporaries before the call? The generator writes
+        /// the prologue of a foreign call before its arguments, and P code in an argument (a call, which may
+        /// send, or a create) must not run as foreign code: its scheduling points would be deferred.
+        /// </summary>
+        private static bool ArgumentsRunBeforeForeignCall(Function callee, IEnumerable<IPExpr> args) =>
+            callee.IsForeign && args.Any(arg => ContainsCall(arg) || ContainsCreate(arg));
+
         /// <summary>
         /// The generated C# iterates over the collection natively. It iterates over a snapshot, as the
         /// full lowering does, unless the collection is fresh: the body may change the collection.
@@ -1028,9 +1046,10 @@ namespace Plang.Compiler.Backend
             var body = LowerStatement(foreachStmt.Body);
             var item = foreachStmt.Item;
             // The elements of a set are frozen (they are its keys), and the full lowering gives the item a
-            // copy of each. Copy the item only if the function changes it in place.
+            // copy of each. A local item is copied only if the function changes it in place. Any other item
+            // (a machine field) can be changed by code that runs later, so it is always copied.
             if (collection.Type.Canonicalize() is SetType setType && !IsImmutable(setType.ElementType) &&
-                ChangesInPlace(originalBody, item))
+                (!item.Role.HasFlag(VariableRole.Local) || ChangesInPlace(originalBody, item)))
             {
                 var itemAccess = new VariableAccessExpr(location, item);
                 body.Insert(0, new AssignStmt(location, itemAccess, new CloneExpr(itemAccess)));

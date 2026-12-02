@@ -69,6 +69,12 @@ namespace PChecker.SystematicTesting.Strategies.Special
         internal string ErrorText { get; private set; }
 
         /// <summary>
+        /// Did the replay stop scheduling because it left the recorded trace? Then the schedule did not end
+        /// with the program: there is no deadlock to report, and the schedule is not fully explored.
+        /// </summary>
+        public bool HasDiverged { get; private set; }
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="ReplayStrategy"/> class.
         /// </summary>
         public ReplayStrategy(CheckerConfiguration checkerConfiguration, ScheduleTrace trace, bool isFair)
@@ -150,6 +156,8 @@ namespace PChecker.SystematicTesting.Strategies.Special
                             Error.ReportAndExit(ex.Message);
                         }
 
+                        // The scheduler must not take this for the end of the program.
+                        HasDiverged = true;
                         next = null;
                         return false;
                     }

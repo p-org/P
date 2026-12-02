@@ -764,17 +764,44 @@ namespace PChecker.Runtime.StateMachines
         }
 
         /// <summary>
-        /// Returns an event of the same type with a copy of the payload of <paramref name="ev"/>.
+        /// Returns a new event of the same type, with a copy of the payload of <paramref name="ev"/>, or without a
+        /// payload if it has none. The caller keeps <paramref name="ev"/> and may still change its payload.
         /// </summary>
         private static Event CopyEventWithPayload(Event ev)
         {
-            if (ev.Payload == null)
+            if (ev is HaltEvent || ev is PHalt || ev is DefaultEvent)
             {
+                // These carry no payload.
                 return ev;
             }
 
-            var factory = AnnouncedEventFactories.GetOrAdd(ev.GetType(), CreateAnnouncedEventFactory);
-            return factory(PValues.Clone(ev.Payload));
+            var payload = ev.Payload;
+            if (payload != null)
+            {
+                var factory = AnnouncedEventFactories.GetOrAdd(ev.GetType(), CreateAnnouncedEventFactory);
+                return factory(PValues.Clone(payload));
+            }
+
+            return PayloadlessEventFactories.GetOrAdd(ev.GetType(), CreatePayloadlessEventFactory)();
+        }
+
+        private static readonly ConcurrentDictionary<Type, Func<Event>> PayloadlessEventFactories = new();
+
+        /// <summary>
+        /// Builds a factory of events of the type without a payload: its parameterless constructor, or the
+        /// constructor that takes a payload, given null.
+        /// </summary>
+        private static Func<Event> CreatePayloadlessEventFactory(Type eventType)
+        {
+            var constructor = eventType.GetConstructor(Type.EmptyTypes);
+            if (constructor != null)
+            {
+                return Expression.Lambda<Func<Event>>(Expression.Convert(Expression.New(constructor), typeof(Event)))
+                    .Compile();
+            }
+
+            var withPayload = AnnouncedEventFactories.GetOrAdd(eventType, CreateAnnouncedEventFactory);
+            return () => withPayload(null);
         }
 
         /// <summary>

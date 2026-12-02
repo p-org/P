@@ -172,6 +172,14 @@ namespace PChecker.SystematicTesting
 
             if (!Strategy.GetNextOperation(current, Operations, out var next))
             {
+                if (Strategy.HasDiverged)
+                {
+                    // The replay left its recorded trace; the program did not end. That is neither a
+                    // deadlock nor a fully explored schedule.
+                    Stop();
+                    return Suspend(current);
+                }
+
                 CheckIfProgramHasDeadlocked(Operations);
 
                 Debug.WriteLine("<ScheduleDebug> Schedule explored.");

@@ -123,9 +123,46 @@ machine CounterInBug {
   }
 }
 
+event eNever;
+event eStep;
+
+machine Waiter {
+  start state Run {
+    entry {
+      receive { case eNever: { } }
+    }
+  }
+}
+
+// The schedule that finds the bug sees an even counter and stops there, while a Waiter is blocked in
+// a receive. Its replay sees the next, odd, counter, so it runs on past the end of the recorded schedule.
+// That leaves a blocked machine and enabled ones: the replay has diverged, it has not deadlocked.
+machine CounterWaiting {
+  var w: Waiter;
+  start state Run {
+    entry {
+      var c: int;
+      var i: int;
+      w = new Waiter();
+      while (i < 5) {
+        send this, eStep;
+        i = i + 1;
+      }
+      c = NextCounter();
+      assert c % 2 == 1, format("counter hit {0}", c);
+      send this, eStep;
+      send this, eStep;
+      send this, eStep;
+      send w, eNever;
+    }
+    ignore eStep;
+  }
+}
+
 test tcAssert [main=Race]: { Race, Receiver, Sender };
 test tcMaxSteps [main=Forever]: { Forever };
 test tcHotAtEnd [main=Requests]: assert Responded in { Requests };
 test tcTemperature [main=Ticker]: assert Progress in { Ticker };
 test tcCounter [main=Counter]: { Counter };
 test tcCounterInBug [main=CounterInBug]: { CounterInBug };
+test tcCounterWaiting [main=CounterWaiting]: { CounterWaiting, Waiter };

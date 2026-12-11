@@ -259,3 +259,5 @@ out/
 !**/src/main/**/out/
 !**/src/test/**/out/
 *.iml
+# Rust
+/target/

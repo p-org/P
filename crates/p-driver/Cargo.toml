@@ -1,0 +1,17 @@
+[package]
+name = "p-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Host-abstracted command driver and versioned JSON/NDJSON output for P"
+
+[dependencies]
+p-span.workspace = true
+p-diag.workspace = true
+p-syntax.workspace = true
+p-project.workspace = true
+p-sema.workspace = true
+serde.workspace = true
+serde_json.workspace = true

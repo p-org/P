@@ -1,0 +1,13 @@
+[package]
+name = "p-project"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "P project (.pproj) XML loader and source discovery (decoupled from p-syntax)"
+
+[dependencies]
+p-span.workspace = true
+p-diag.workspace = true
+roxmltree.workspace = true

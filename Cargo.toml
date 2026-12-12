@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/p-span",
+    "crates/p-diag",
+    "crates/p-syntax",
+    "crates/p-project",
+    "crates/p-sema",
+    "crates/p-driver",
+    "crates/p-cli",
+]
+
+[workspace.package]
+version = "4.0.0-alpha.1"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/p-org/P"
+rust-version = "1.85"
+
+[workspace.dependencies]
+p-span = { path = "crates/p-span" }
+p-diag = { path = "crates/p-diag" }
+p-syntax = { path = "crates/p-syntax" }
+p-project = { path = "crates/p-project" }
+p-sema = { path = "crates/p-sema" }
+p-driver = { path = "crates/p-driver" }
+roxmltree = "0.21"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+smol_str = { version = "0.3", features = ["serde"] }

@@ -261,3 +261,4 @@ out/
 *.iml
 # Rust
 /target/
+/.agents/teamwork/

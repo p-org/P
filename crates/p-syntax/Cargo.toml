@@ -1,0 +1,13 @@
+[package]
+name = "p-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Zero-I/O, trivia-preserving lexer, error-recovering parser, and AST for P"
+
+[dependencies]
+p-span.workspace = true
+p-diag.workspace = true
+smol_str.workspace = true

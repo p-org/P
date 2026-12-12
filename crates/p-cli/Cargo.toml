@@ -1,0 +1,15 @@
+[package]
+name = "p-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Single-binary command-line interface for P 4.0"
+
+[[bin]]
+name = "p"
+path = "src/main.rs"
+
+[dependencies]
+p-driver.workspace = true

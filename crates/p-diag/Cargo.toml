@@ -1,0 +1,12 @@
+[package]
+name = "p-diag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Multi-label diagnostics, rustc-style snippet rendering, and structured JSON diagnostic schemas for P"
+
+[dependencies]
+p-span.workspace = true
+serde.workspace = true

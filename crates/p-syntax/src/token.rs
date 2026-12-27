@@ -172,6 +172,8 @@ pub enum TokenKind {
     OrOr,       // ||
     Implies,    // ==>
     Iff,        // <==>
+    FatArrow,   // =>
+    Precedes,   // ≺ or <~
     EqEq,       // ==
     NotEq,      // !=
     Le,         // <=
@@ -330,6 +332,8 @@ impl TokenKind {
                 | OrOr
                 | Implies
                 | Iff
+                | FatArrow
+                | Precedes
                 | EqEq
                 | NotEq
                 | Le
@@ -471,6 +475,8 @@ impl TokenKind {
             OrOr => "'||'",
             Implies => "'==>'",
             Iff => "'<==>'",
+            FatArrow => "'=>'",
+            Precedes => "'≺'",
             EqEq => "'=='",
             NotEq => "'!='",
             Le => "'<='",

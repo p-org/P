@@ -88,6 +88,9 @@ impl<'a> Lexer<'a> {
                     } else if self.peek_at(1) == Some(b'=') {
                         self.pos += 2;
                         self.push(TokenKind::EqEq, start);
+                    } else if self.peek_at(1) == Some(b'>') {
+                        self.pos += 2;
+                        self.push(TokenKind::FatArrow, start);
                     } else {
                         self.pos += 1;
                         self.push(TokenKind::Eq, start);
@@ -97,6 +100,9 @@ impl<'a> Lexer<'a> {
                     if self.bytes[self.pos..].starts_with(b"<==>") {
                         self.pos += 4;
                         self.push(TokenKind::Iff, start);
+                    } else if self.peek_at(1) == Some(b'~') {
+                        self.pos += 2;
+                        self.push(TokenKind::Precedes, start);
                     } else if self.peek_at(1) == Some(b'=') {
                         self.pos += 2;
                         self.push(TokenKind::Le, start);
@@ -190,13 +196,17 @@ impl<'a> Lexer<'a> {
                 _ => {
                     let ch = self.src[self.pos..].chars().next().unwrap();
                     self.pos += ch.len_utf8();
-                    self.errors.push(
-                        Diagnostic::error(
-                            Span::new(self.file, start as u32, self.pos as u32),
-                            format!("unexpected character '{ch}'"),
-                        )
-                        .with_code("E0001"),
-                    );
+                    if ch == '≺' {
+                        self.push(TokenKind::Precedes, start);
+                    } else {
+                        self.errors.push(
+                            Diagnostic::error(
+                                Span::new(self.file, start as u32, self.pos as u32),
+                                format!("unexpected character '{ch}'"),
+                            )
+                            .with_code("E0001"),
+                        );
+                    }
                 }
             }
         }

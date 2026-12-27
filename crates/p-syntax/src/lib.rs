@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
-//! Zero-I/O, trivia-preserving lexer, AST, and typo suggestions for the P modeling language.
+//! Zero-I/O, trivia-preserving lexer, error-recovering parser, AST, and typo suggestions for P.
 
 pub mod ast;
 pub mod lexer;
+pub mod parser;
 pub mod suggest;
 pub mod token;
 
 pub use lexer::{LexOutput, lex};
+pub use parser::{ParseOutput, parse};
 pub use suggest::did_you_mean;
 pub use token::{Token, TokenKind, Trivia, TriviaKind, TriviaMap};
 
@@ -54,36 +56,56 @@ mod tests {
     }
 
     #[test]
-    fn lexes_verification_and_ghost_keywords() {
+    fn parses_plean_verification_and_ghost_constructs() {
         let mut sm = SourceMap::new();
-        let src = "ghost event eG; init-condition true; init-holds true; paxiom true; Theorem T {}";
-        let fid = sm.add_file("verif.p", src);
-        let out = lex(fid, src);
-        assert!(out.errors.is_empty());
-        let kinds: Vec<TokenKind> = out.tokens.iter().map(|t| t.kind).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                TokenKind::Ghost,
-                TokenKind::Event,
-                TokenKind::Ident,
-                TokenKind::Semi,
-                TokenKind::InitCondition,
-                TokenKind::True,
-                TokenKind::Semi,
-                TokenKind::InitCondition,
-                TokenKind::True,
-                TokenKind::Semi,
-                TokenKind::Axiom,
-                TokenKind::True,
-                TokenKind::Semi,
-                TokenKind::Theorem,
-                TokenKind::Ident,
-                TokenKind::LBrace,
-                TokenKind::RBrace,
-                TokenKind::Eof,
-            ]
-        );
+        let src = r#"
+ghost event eGhost: option[int];
+paxiom quorum_nonempty: true;
+init-holds forall (n: Node) :: stateOf(n) == 0;
+machine Node {
+  ghost var log: seq[int];
+  start state Idle {
+    entry {
+      var i: int;
+      while (i < 5)
+        invariant bound: i <= 5;
+        done_with i >= 5;
+        decreasing 5 - i;
+      {
+        ghost send this, eGhost, i;
+        i = i + 1;
+      }
+    }
+  }
+}
+Theorem safety {
+  invariant causal: forall (p: ePing, q: ePong) :: received(q) ==> p ≺ q && p <~ q;
+}
+"#;
+        let fid = sm.add_file("plean_ext.p", src);
+        let out = parse(fid, src);
+        assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+        assert_eq!(out.file.decls.len(), 5);
+    }
+
+    #[test]
+    fn rejects_retired_refines_and_float_ctor_with_e0090() {
+        let mut sm = SourceMap::new();
+        let src = r#"
+machine M {
+  start state S {
+    entry {
+      var x: float;
+      x = float(1, 2);
+    }
+  }
+}
+test t1 [main=M]: {M} refines {M};
+"#;
+        let fid = sm.add_file("retired.p", src);
+        let out = parse(fid, src);
+        assert_eq!(out.errors.len(), 2);
+        assert!(out.errors.iter().all(|e| e.code == Some("E0090")));
     }
 
     #[test]

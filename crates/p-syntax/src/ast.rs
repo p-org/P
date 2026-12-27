@@ -247,6 +247,7 @@ pub enum TypeExpr {
     Named(Ident),
     Seq(Box<TypeExpr>, Span),
     Set(Box<TypeExpr>, Span),
+    Option(Box<TypeExpr>, Span),
     Map(Box<TypeExpr>, Box<TypeExpr>, Span),
     Tuple(Vec<TypeExpr>, Span),
     NamedTuple(Vec<(Ident, TypeExpr)>, Span),
@@ -266,6 +267,7 @@ impl TypeExpr {
             | TypeExpr::Any(s)
             | TypeExpr::Seq(_, s)
             | TypeExpr::Set(_, s)
+            | TypeExpr::Option(_, s)
             | TypeExpr::Map(_, _, s)
             | TypeExpr::Tuple(_, s)
             | TypeExpr::NamedTuple(_, s)
@@ -273,6 +275,13 @@ impl TypeExpr {
             TypeExpr::Named(id) => id.span,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoopInvariant {
+    pub name: Option<Ident>,
+    pub body: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -321,13 +330,16 @@ pub enum Stmt {
     },
     While {
         cond: Expr,
+        invariants: Vec<LoopInvariant>,
+        done_with: Option<Expr>,
+        decreasing: Option<Expr>,
         body: Box<Stmt>,
         span: Span,
     },
     Foreach {
         item: Ident,
         collection: Expr,
-        invariants: Vec<Expr>,
+        invariants: Vec<LoopInvariant>,
         body: Box<Stmt>,
         span: Span,
     },
@@ -452,6 +464,7 @@ pub enum BinOp {
     Le,
     Ge,
     In,
+    Precedes,
     Eq,
     Ne,
     And,
@@ -541,7 +554,7 @@ pub enum Expr {
         arg: Option<Box<Expr>>,
         span: Span,
     },
-    // Verification expressions
+    // Verification / PLean expressions
     Is {
         expr: Box<Expr>,
         kind: Ident,
@@ -554,6 +567,13 @@ pub enum Expr {
     },
     Inflight(Box<Expr>, Span),
     Sent(Box<Expr>, Span),
+    Received(Box<Expr>, Span),
+    StateOf(Box<Expr>, Span),
+    NewSends {
+        binder: Ident,
+        body: Box<Expr>,
+        span: Span,
+    },
     Quant {
         kind: QuantKind,
         diff: bool,
@@ -597,6 +617,9 @@ impl Expr {
             | Expr::Targets { span: s, .. }
             | Expr::Inflight(_, s)
             | Expr::Sent(_, s)
+            | Expr::Received(_, s)
+            | Expr::StateOf(_, s)
+            | Expr::NewSends { span: s, .. }
             | Expr::Quant { span: s, .. }
             | Expr::Error(s) => *s,
         }
@@ -686,23 +709,14 @@ pub enum TWise {
 }
 
 #[derive(Debug, Clone)]
-pub enum TestDecl {
-    Safety {
-        name: Ident,
-        params: Vec<ParamBinding>,
-        assume: Option<Expr>,
-        twise: Option<TWise>,
-        main: Ident,
-        expr: ModExpr,
-        span: Span,
-    },
-    Refinement {
-        name: Ident,
-        main: Ident,
-        lhs: ModExpr,
-        rhs: ModExpr,
-        span: Span,
-    },
+pub struct TestDecl {
+    pub name: Ident,
+    pub params: Vec<ParamBinding>,
+    pub assume: Option<Expr>,
+    pub twise: Option<TWise>,
+    pub main: Ident,
+    pub expr: ModExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -738,6 +752,7 @@ pub struct InvariantGroupDecl {
 
 #[derive(Debug, Clone)]
 pub struct AxiomDecl {
+    pub name: Option<Ident>,
     pub body: Expr,
     pub span: Span,
 }

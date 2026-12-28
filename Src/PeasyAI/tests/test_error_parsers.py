@@ -1,10 +1,12 @@
 """
 Tests for core/compilation/error_parser.py and checker_error_parser.py.
 
-Covers: PCompilerErrorParser.parse, error categorization, CompilationResult,
-        parse_compilation_output, PCheckerErrorParser.parse, PCheckerErrorParser.analyze.
+Covers P 4.0 CompileReport v1 and CheckReport v1 structured JSON parsing,
+diagnostic-code classification, CompilationResult, PCheckerErrorParser,
+MachineState, and EventInfo.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -19,99 +21,193 @@ from core.compilation.error_parser import (
     ErrorType,
     ErrorCategory,
     CompilationResult,
+    parse_compile_report,
     parse_compilation_output,
 )
 from core.compilation.checker_error_parser import (
     PCheckerErrorParser,
     CheckerErrorCategory,
     CheckerError,
+    CheckReport,
+    CoverageSummary,
     MachineState,
     EventInfo,
+    parse_check_report,
 )
 
 
+def _compile_report(diagnostics, ok=None, lints=None):
+    payload = {
+        "schema_version": 1,
+        "ok": (len(diagnostics) == 0) if ok is None else ok,
+        "diagnostics": diagnostics,
+    }
+    if lints is not None:
+        payload["lints"] = lints
+    return json.dumps(payload)
+
+
+def _check_report(bug=None, ok=None, test_case="tcDemo", coverage=None):
+    payload = {
+        "schema_version": 1,
+        "ok": (bug is None) if ok is None else ok,
+        "test_case": test_case,
+        "mode": "bugfinding",
+        "schedules_explored": 10,
+        "bugs_found": 0 if bug is None else 1,
+        "lints": [],
+        "bug": bug,
+        "coverage": coverage,
+        "scenarios": None,
+    }
+    return json.dumps(payload)
+
+
 # ═══════════════════════════════════════════════════════════════════════
-# PCompilerErrorParser
+# PCompilerErrorParser (CompileReport v1)
 # ═══════════════════════════════════════════════════════════════════════
 
 class TestPCompilerErrorParser:
 
     def test_parse_parse_error(self):
-        output = "[Client.p] parse error: line 15:8 mismatched input 'var' expecting ')'"
+        output = _compile_report([
+            {
+                "severity": "error",
+                "code": "E0010",
+                "message": "unexpected token 'var'",
+                "span": {"file": "Client.p", "line": 15, "col": 8, "end_line": 15, "end_col": 11},
+            }
+        ])
         errors = PCompilerErrorParser.parse(output)
         assert len(errors) == 1
         e = errors[0]
         assert e.file == "Client.p"
         assert e.line == 15
         assert e.column == 8
+        assert e.code == "E0010"
         assert e.error_type == ErrorType.PARSE
-        assert "mismatched" in e.message
+        assert e.category == ErrorCategory.SYNTAX_ERROR
+        assert "unexpected token" in e.message
 
-    def test_parse_type_error(self):
-        output = "[Server.p] error: line 42:10 undefined event 'eTest'"
+    def test_parse_undefined_event(self):
+        output = _compile_report([
+            {
+                "severity": "error",
+                "code": "E0103",
+                "message": "undefined event 'eTest'",
+                "span": {"file": "Server.p", "line": 42, "col": 10, "end_line": 42, "end_col": 15},
+            }
+        ])
         errors = PCompilerErrorParser.parse(output)
         assert len(errors) == 1
-        assert errors[0].error_type == ErrorType.TYPE
+        assert errors[0].error_type == ErrorType.SEMANTIC
         assert errors[0].category == ErrorCategory.UNDEFINED_EVENT
 
-    def test_parse_semantic_error(self):
-        output = "[Error:] [Types.p:5:3] duplicates declaration of 'tConfig'"
+    def test_parse_duplicate_declaration(self):
+        output = _compile_report([
+            {
+                "severity": "error",
+                "code": "E0101",
+                "message": "duplicate declaration of 'tConfig'",
+                "span": {"file": "Types.p", "line": 5, "col": 3, "end_line": 5, "end_col": 10},
+            }
+        ])
         errors = PCompilerErrorParser.parse(output)
         assert len(errors) == 1
         assert errors[0].error_type == ErrorType.SEMANTIC
         assert errors[0].category == ErrorCategory.DUPLICATE_DECLARATION
 
     def test_parse_multiple_errors(self):
-        output = """
-[Client.p] parse error: line 10:5 extraneous input 'var' expecting ')'
-[Server.p] error: line 20:3 type 'tFoo' not found
-[Error:] [Types.p:5:3] duplicates declaration of 'tConfig'
-"""
+        output = _compile_report([
+            {
+                "severity": "error",
+                "code": "E0013",
+                "message": "variable declaration must precede statements",
+                "span": {"file": "Client.p", "line": 10, "col": 5},
+            },
+            {
+                "severity": "error",
+                "code": "E0104",
+                "message": "undefined type 'tFoo'",
+                "span": {"file": "Server.p", "line": 20, "col": 3},
+            },
+            {
+                "severity": "error",
+                "code": "E0101",
+                "message": "duplicate declaration of 'tConfig'",
+                "span": {"file": "Types.p", "line": 5, "col": 3},
+            },
+        ])
         errors = PCompilerErrorParser.parse(output)
         assert len(errors) == 3
+        assert [e.category for e in errors] == [
+            ErrorCategory.VAR_DECLARATION_ORDER,
+            ErrorCategory.UNDEFINED_TYPE,
+            ErrorCategory.DUPLICATE_DECLARATION,
+        ]
 
     def test_deduplication(self):
-        output = """
-[Client.p] parse error: line 10:5 some error
-[Client.p] parse error: line 10:5 some error
-"""
+        diag = {
+            "severity": "error",
+            "code": "E0010",
+            "message": "some syntax error",
+            "span": {"file": "Client.p", "line": 10, "col": 5},
+        }
+        output = _compile_report([diag, diag])
         errors = PCompilerErrorParser.parse(output)
         assert len(errors) == 1
 
     def test_no_errors(self):
-        output = "Compilation succeeded. Build succeeded."
+        output = _compile_report([])
         errors = PCompilerErrorParser.parse(output)
         assert len(errors) == 0
 
 
-class TestErrorCategorization:
+class TestErrorCodeClassification:
 
     def test_var_declaration_order(self):
-        cat = PCompilerErrorParser._categorize_error("extraneous input 'var' expecting ')'")
+        etype, cat = PCompilerErrorParser.classify_code("E0013")
+        assert etype == ErrorType.PARSE
         assert cat == ErrorCategory.VAR_DECLARATION_ORDER
 
     def test_undefined_event(self):
-        cat = PCompilerErrorParser._categorize_error("event 'eTest' not found in scope")
+        etype, cat = PCompilerErrorParser.classify_code("E0103")
+        assert etype == ErrorType.SEMANTIC
         assert cat == ErrorCategory.UNDEFINED_EVENT
 
     def test_undefined_type(self):
-        cat = PCompilerErrorParser._categorize_error("type 'tConfig' not found")
+        etype, cat = PCompilerErrorParser.classify_code("E0104")
+        assert etype == ErrorType.SEMANTIC
         assert cat == ErrorCategory.UNDEFINED_TYPE
 
     def test_duplicate_declaration(self):
-        cat = PCompilerErrorParser._categorize_error("duplicates declaration of 'eStart'")
+        etype, cat = PCompilerErrorParser.classify_code("E0101")
+        assert etype == ErrorType.SEMANTIC
         assert cat == ErrorCategory.DUPLICATE_DECLARATION
 
     def test_type_mismatch(self):
-        cat = PCompilerErrorParser._categorize_error("got type: int expected: bool")
+        etype, cat = PCompilerErrorParser.classify_code("E0201")
+        assert etype == ErrorType.TYPE
         assert cat == ErrorCategory.TYPE_MISMATCH
 
     def test_missing_semicolon(self):
-        cat = PCompilerErrorParser._categorize_error("expecting ';' at end of statement")
+        etype, cat = PCompilerErrorParser.classify_code("E0011")
+        assert etype == ErrorType.PARSE
         assert cat == ErrorCategory.MISSING_SEMICOLON
 
-    def test_unknown_error(self):
-        cat = PCompilerErrorParser._categorize_error("something completely unexpected")
+    def test_invalid_character(self):
+        etype, cat = PCompilerErrorParser.classify_code("E0001")
+        assert etype == ErrorType.PARSE
+        assert cat == ErrorCategory.INVALID_CHARACTER
+
+    def test_project_error(self):
+        etype, cat = PCompilerErrorParser.classify_code("P0004")
+        assert etype == ErrorType.SEMANTIC
+        assert cat == ErrorCategory.PROJECT_ERROR
+
+    def test_unknown_code(self):
+        etype, cat = PCompilerErrorParser.classify_code(None)
+        assert etype == ErrorType.UNKNOWN
         assert cat == ErrorCategory.UNKNOWN
 
 
@@ -152,26 +248,53 @@ class TestCompilationResult:
 
 class TestParseCompilationOutput:
 
-    def test_success_output(self):
-        output = "Building...\nCompilation succeeded\n~~ [PTool]: Thanks for using P! ~~"
+    def test_success_json_output(self):
+        output = _compile_report([])
         r = parse_compilation_output(output)
         assert r.success
+        assert r.schema_version == 1
         assert len(r.errors) == 0
 
-    def test_failure_output(self):
-        output = """
-[Client.p] parse error: line 10:5 extraneous input 'var'
-Build failed.
-"""
+    def test_failure_json_output(self):
+        output = _compile_report([
+            {
+                "severity": "error",
+                "code": "E0013",
+                "message": "var declaration after statement",
+                "span": {"file": "Client.p", "line": 10, "col": 5},
+                "help": "Move var declarations to top of block.",
+            }
+        ])
         r = parse_compilation_output(output)
         assert not r.success
         assert len(r.errors) == 1
+        assert r.errors[0].suggestion == "Move var declarations to top of block."
 
-    def test_warnings_extracted(self):
-        output = "Compilation succeeded\nwarning: unused variable 'x'"
-        r = parse_compilation_output(output)
+    def test_warnings_and_lints_extracted(self):
+        output = _compile_report(
+            [
+                {
+                    "severity": "warning",
+                    "code": "W0101",
+                    "message": "foreach order dependence",
+                    "span": {"file": "Client.p", "line": 8, "col": 5},
+                }
+            ],
+            ok=True,
+            lints=[
+                {
+                    "severity": "warning",
+                    "code": "L0101",
+                    "message": "dead state 'Unused'",
+                    "span": {"file": "Client.p", "line": 20, "col": 5},
+                }
+            ],
+        )
+        r = parse_compile_report(output)
         assert r.success
-        assert len(r.warnings) == 1
+        assert len(r.errors) == 0
+        assert len(r.warnings) == 2
+        assert len(r.lints) == 1
 
 
 class TestPCompilerErrorToDict:
@@ -181,29 +304,36 @@ class TestPCompilerErrorToDict:
             file="test.p", line=10, column=5,
             error_type=ErrorType.PARSE, category=ErrorCategory.MISSING_SEMICOLON,
             message="expecting ';'", raw_message="raw",
-            suggestion="Add semicolon",
+            suggestion="Add semicolon", code="E0011",
         )
         d = e.to_dict()
         assert d["file"] == "test.p"
         assert d["line"] == 10
         assert d["error_type"] == "parse"
         assert d["category"] == "missing_semicolon"
+        assert d["code"] == "E0011"
         assert d["suggestion"] == "Add semicolon"
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# PCheckerErrorParser
+# PCheckerErrorParser (CheckReport v1)
 # ═══════════════════════════════════════════════════════════════════════
 
 class TestPCheckerErrorParser:
 
     def test_parse_null_target(self):
-        trace = """
-<StateLog> 'Coordinator(1)' enters state 'SendCommit'
-<ErrorLog> Target in send cannot be null. Machine Coordinator(1) trying to send event eCommit to null target in state SendCommit
-"""
+        report = _check_report(
+            bug={
+                "category": "null_target",
+                "message": "Machine Coordinator(1) sent eCommit to null target",
+                "failing_machine": "Coordinator(1)",
+                "state": "SendCommit",
+                "event": "eCommit",
+                "shrunk_trace_summary": [],
+            }
+        )
         parser = PCheckerErrorParser()
-        error = parser.parse(trace)
+        error = parser.parse(report)
         assert error.category == CheckerErrorCategory.NULL_TARGET
         assert error.machine_type == "Coordinator"
         assert error.machine_id == "1"
@@ -211,119 +341,119 @@ class TestPCheckerErrorParser:
         assert error.machine_state == "SendCommit"
 
     def test_parse_unhandled_event(self):
-        trace = """
-<StateLog> 'Server(2)' enters state 'Active'
-<ErrorLog> Server(2) received event 'eShutdown' that cannot be handled
-"""
+        report = _check_report(
+            bug={
+                "category": "unhandled_event",
+                "message": "Server(2) received unhandled event eShutdown",
+                "failing_machine": "Server(2)",
+                "state": "Active",
+                "event": "PImplementation.eShutdown",
+                "shrunk_trace_summary": [],
+            }
+        )
         parser = PCheckerErrorParser()
-        error = parser.parse(trace)
+        error = parser.parse(report)
         assert error.category == CheckerErrorCategory.UNHANDLED_EVENT
         assert error.machine_type == "Server"
         assert error.event_name == "eShutdown"
 
-    def test_parse_unhandled_event_with_namespace(self):
-        trace = "<ErrorLog> Node(3) received event 'PImplementation.eLearn' that cannot be handled"
-        parser = PCheckerErrorParser()
-        error = parser.parse(trace)
-        assert error.category == CheckerErrorCategory.UNHANDLED_EVENT
-        assert error.event_name == "eLearn"
+    @pytest.mark.parametrize(
+        "cat_str,expected",
+        [
+            ("assertion_failure", CheckerErrorCategory.ASSERTION_FAILURE),
+            ("deadlock", CheckerErrorCategory.DEADLOCK),
+            ("liveness_violation", CheckerErrorCategory.LIVENESS_VIOLATION),
+            ("queue_overflow", CheckerErrorCategory.QUEUE_OVERFLOW),
+        ],
+    )
+    def test_parse_bug_categories(self, cat_str, expected):
+        report = _check_report(
+            bug={
+                "category": cat_str,
+                "message": f"synthetic {cat_str}",
+                "shrunk_trace_summary": [],
+            }
+        )
+        error = PCheckerErrorParser().parse(report)
+        assert error.category == expected
 
-    def test_parse_assertion_failure(self):
-        trace = "<ErrorLog> Assertion 'balance >= 0' failed in machine Account(1)"
+    def test_parse_unknown_or_empty(self):
         parser = PCheckerErrorParser()
-        error = parser.parse(trace)
-        assert error.category == CheckerErrorCategory.ASSERTION_FAILURE
-
-    def test_parse_deadlock(self):
-        trace = "<ErrorLog> Deadlock detected. All machines are blocked."
-        parser = PCheckerErrorParser()
-        error = parser.parse(trace)
-        assert error.category == CheckerErrorCategory.DEADLOCK
-
-    def test_parse_liveness_violation(self):
-        trace = "<ErrorLog> Monitor 'Liveness' detected hot state violation"
-        parser = PCheckerErrorParser()
-        error = parser.parse(trace)
-        assert error.category == CheckerErrorCategory.LIVENESS_VIOLATION
-
-    def test_parse_unknown_error(self):
-        trace = "Some output without any recognizable error pattern"
-        parser = PCheckerErrorParser()
-        error = parser.parse(trace)
-        assert error.category == CheckerErrorCategory.UNKNOWN
-
-    def test_parse_empty_trace(self):
-        parser = PCheckerErrorParser()
-        error = parser.parse("")
-        assert error.category == CheckerErrorCategory.UNKNOWN
+        assert parser.parse("unrecognized plain output").category == CheckerErrorCategory.UNKNOWN
+        assert parser.parse("").category == CheckerErrorCategory.UNKNOWN
 
 
 class TestPCheckerAnalyze:
 
-    def test_analyze_extracts_machines(self):
-        trace = """
-<StateLog> 'Client(1)' enters state 'Init'
-<StateLog> 'Server(2)' enters state 'Listening'
-<SendLog> 'Client(1)' in state 'Init' sent event 'eRequest' to 'Server(2)'
-<StateLog> 'Client(1)' enters state 'WaitingResponse'
-<ErrorLog> Server(2) received event 'eShutdown' that cannot be handled
-"""
+    def test_analyze_extracts_machines_and_summary(self):
+        report = _check_report(
+            bug={
+                "category": "unhandled_event",
+                "message": "Server(2) in state Listening received unhandled event eShutdown",
+                "failing_machine": "Server(2)",
+                "state": "Listening",
+                "event": "eShutdown",
+                "sender": "Client(1)",
+                "shrunk_steps": 3,
+                "original_steps": 20,
+                "shrunk_trace_summary": [
+                    {"step": 0, "kind": "create", "machine": "Client(1)", "state": "Init"},
+                    {"step": 1, "kind": "send", "machine": "Client(1)", "event": "eShutdown", "target": "Server(2)"},
+                    {"step": 2, "kind": "error", "machine": "Server(2)", "state": "Listening", "event": "eShutdown"},
+                ],
+            },
+            coverage={
+                "statements_pct": 80.0,
+                "branches_pct": 65.0,
+                "uncovered_handlers": ["Server::Listening::eShutdown"],
+                "uncovered_states": [],
+            },
+        )
         parser = PCheckerErrorParser()
-        analysis = parser.analyze(trace)
+        analysis = parser.analyze(report)
         assert "Client" in analysis.machines_involved
         assert "Server" in analysis.machines_involved
-        assert analysis.execution_steps > 0
-        assert len(analysis.last_actions) > 0
-
-    def test_analyze_generates_summary(self):
-        trace = """
-<StateLog> 'Worker(1)' enters state 'Active'
-<ErrorLog> Worker(1) received event 'eStop' that cannot be handled
-"""
-        parser = PCheckerErrorParser()
-        analysis = parser.analyze(trace)
+        assert analysis.execution_steps == 3
+        assert len(analysis.last_actions) == 3
+        assert analysis.coverage is not None
+        assert analysis.coverage.statements_pct == 80.0
         summary = analysis.get_summary()
         assert "PChecker Error Analysis" in summary
         assert "unhandled_event" in summary
 
 
-class TestMachineState:
+class TestMachineStateAndEventInfo:
 
-    def test_from_log_enters(self):
-        line = "<StateLog> 'Client(1)' enters state 'Init'"
-        ms = MachineState.from_log(line)
+    def test_machine_state_from_step(self):
+        ms = MachineState.from_step({"step": 0, "kind": "create", "machine": "Client(1)", "state": "Init"})
         assert ms is not None
         assert ms.machine_type == "Client"
         assert ms.machine_id == "1"
         assert ms.state == "Init"
 
-    def test_from_log_no_match(self):
-        line = "Some random log line"
-        ms = MachineState.from_log(line)
-        assert ms is None
+    def test_machine_state_missing_fields(self):
+        assert MachineState.from_step({"step": 0, "kind": "send"}) is None
 
-
-class TestEventInfo:
-
-    def test_from_send_log(self):
-        line = "<SendLog> 'Client(1)' in state 'Active' sent event 'eRequest with payload (42)' to 'Server(2)'"
-        ei = EventInfo.from_log(line)
+    def test_event_info_from_send_step(self):
+        ei = EventInfo.from_step(
+            {"step": 1, "kind": "send", "machine": "Client(1)", "event": "eRequest", "target": "Server(2)", "payload": 42}
+        )
         assert ei is not None
         assert ei.event_name == "eRequest"
         assert ei.sender == "Client(1)"
         assert ei.receiver == "Server(2)"
+        assert ei.payload == "42"
 
-    def test_from_dequeue_log(self):
-        line = "<DequeueLog> 'Server(2)' dequeued event 'eRequest with payload (42)'"
-        ei = EventInfo.from_log(line)
+    def test_event_info_from_error_step(self):
+        ei = EventInfo.from_step(
+            {"step": 2, "kind": "error", "machine": "Server(2)", "event": "eCancel"}
+        )
         assert ei is not None
-        assert ei.event_name == "eRequest"
+        assert ei.event_name == "eCancel"
         assert ei.receiver == "Server(2)"
 
-    def test_no_match(self):
-        line = "Just a regular line"
-        ei = EventInfo.from_log(line)
-        assert ei is None
+    def test_event_info_no_event(self):
+        assert EventInfo.from_step({"step": 0, "kind": "create", "machine": "Server(1)"}) is None
 
 
 if __name__ == "__main__":

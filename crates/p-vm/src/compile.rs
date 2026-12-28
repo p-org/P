@@ -1,1 +1,2361 @@
 //! Core P IR -> 3-address register bytecode compiler (strips `ghost`, Wave 2B `W2B-1`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use p_diag::{Diagnostic, codes};
+use p_ir::p_sema::hir::{
+    ConstVal, EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind, HirLValue,
+    HirLValueKind, HirStateAction, HirStmt, PureId, VarId, VarRole,
+};
+use p_ir::p_sema::ty::PType;
+use p_ir::p_sema::{BinOp, CastKind, UnaryOp};
+use p_ir::{CoreProgram, IrFun, IrPure};
+use p_span::Span;
+use rustc_hash::FxHashMap;
+use smol_str::SmolStr;
+
+use crate::code::{
+    CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeConst, CodeEnum, CodeEvent, CodeField, CodeFun,
+    CodeGlobalParam, CodeInterface, CodeMachine, CodePlan, CodeState, ConstIdx, FuncId, Instr, Pc,
+    RecvCaseCode, Reg, StateActionCode, TypeIdx,
+};
+use crate::value::{EMPTY_STR_ID, StrId, StringInterner, Value};
+
+/// Compiles a desugared [`CoreProgram`] into an immutable, thread-safe [`Arc<Code>`].
+///
+/// All `ghost` declarations (fields, events, locals, sends, announces, and assignments to
+/// ghost variables) are stripped 100% from the emitted bytecode and machine field tables.
+pub fn compile_program(core: &CoreProgram) -> Result<Arc<Code>, Vec<Diagnostic>> {
+    let mut b = CodeBuilder::new(core);
+    b.build()?;
+    Ok(Arc::new(b.finish()))
+}
+
+struct CodeBuilder<'a> {
+    core: &'a CoreProgram,
+    strings: StringInterner,
+    consts: Vec<CodeConst>,
+    const_index: FxHashMap<CodeConst, ConstIdx>,
+    types: Vec<PType>,
+    type_index: FxHashMap<PType, TypeIdx>,
+
+    enums: Vec<CodeEnum>,
+    events: Vec<CodeEvent>,
+    event_id_map: FxHashMap<EventId, u32>,
+    interfaces: Vec<CodeInterface>,
+    global_params: Vec<CodeGlobalParam>,
+    global_param_slot: FxHashMap<VarId, u16>,
+    field_slot: FxHashMap<VarId, u16>,
+    pure_fn_map: FxHashMap<PureId, FuncId>,
+
+    machines: Vec<CodeMachine>,
+    funs: Vec<CodeFun>,
+    plans: Vec<CodePlan>,
+    unhashed: Vec<Vec<bool>>,
+    errors: Vec<Diagnostic>,
+}
+
+impl<'a> CodeBuilder<'a> {
+    fn new(core: &'a CoreProgram) -> Self {
+        Self {
+            core,
+            strings: StringInterner::new(),
+            consts: Vec::new(),
+            const_index: FxHashMap::default(),
+            types: Vec::new(),
+            type_index: FxHashMap::default(),
+            enums: Vec::new(),
+            events: Vec::new(),
+            event_id_map: FxHashMap::default(),
+            interfaces: Vec::new(),
+            global_params: Vec::new(),
+            global_param_slot: FxHashMap::default(),
+            field_slot: FxHashMap::default(),
+            pure_fn_map: FxHashMap::default(),
+            machines: Vec::new(),
+            funs: Vec::new(),
+            plans: Vec::new(),
+            unhashed: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    fn intern_str(&mut self, s: &str) -> StrId {
+        self.strings.intern(s)
+    }
+
+    fn intern_const(&mut self, c: CodeConst) -> ConstIdx {
+        if let Some(&idx) = self.const_index.get(&c) {
+            return idx;
+        }
+        let idx = self.consts.len() as ConstIdx;
+        self.consts.push(c);
+        self.const_index.insert(c, idx);
+        idx
+    }
+
+    fn intern_type(&mut self, ty: &PType) -> TypeIdx {
+        if let Some(&idx) = self.type_index.get(ty) {
+            return idx;
+        }
+        let idx = self.types.len() as TypeIdx;
+        self.types.push(ty.clone());
+        self.type_index.insert(ty.clone(), idx);
+        idx
+    }
+
+    fn map_event_id(&self, eid: EventId) -> Option<u32> {
+        self.event_id_map.get(&eid).copied()
+    }
+
+    fn build(&mut self) -> Result<(), Vec<Diagnostic>> {
+        self.build_enums();
+        self.build_events();
+        self.build_interfaces();
+        self.build_global_params();
+        self.build_machines_and_unhashed();
+        self.build_pure_map();
+        self.compile_all_funs();
+        self.compile_all_pures();
+        self.build_plans();
+
+        if self.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(std::mem::take(&mut self.errors))
+        }
+    }
+
+    fn build_enums(&mut self) {
+        self.enums.reserve(self.core.enums.len());
+        for e in &self.core.enums {
+            let elements: Vec<(SmolStr, i32)> = e
+                .elements
+                .iter()
+                .map(|(n, v)| (n.clone(), *v as i32))
+                .collect();
+            let default_value = elements.iter().map(|(_, v)| *v).min().unwrap_or(0);
+            self.enums.push(CodeEnum {
+                id: e.id.0,
+                name: e.name.clone(),
+                elements,
+                default_value,
+            });
+        }
+    }
+
+    fn build_events(&mut self) {
+        let null_ty = self.intern_type(&PType::Null);
+
+        if self.core.events.is_empty() {
+            self.events.push(CodeEvent {
+                id: CODE_EVENT_NULL,
+                name: SmolStr::new_static("null"),
+                is_builtin: true,
+                payload_ty: null_ty,
+            });
+            self.events.push(CodeEvent {
+                id: CODE_EVENT_HALT,
+                name: SmolStr::new_static("halt"),
+                is_builtin: true,
+                payload_ty: null_ty,
+            });
+            self.event_id_map.insert(EVENT_NULL, CODE_EVENT_NULL);
+            self.event_id_map.insert(EVENT_HALT, CODE_EVENT_HALT);
+            return;
+        }
+
+        // Strip all `is_ghost` events while preserving dense IDs (`0 = null`, `1 = halt`, `2..`).
+        for ev in &self.core.events {
+            if ev.is_ghost {
+                continue;
+            }
+            let code_id = self.events.len() as u32;
+            let payload_ty = self.intern_type(&ev.payload);
+            self.event_id_map.insert(ev.id, code_id);
+            self.events.push(CodeEvent {
+                id: code_id,
+                name: ev.name.clone(),
+                is_builtin: ev.is_builtin,
+                payload_ty,
+            });
+        }
+    }
+
+    fn build_interfaces(&mut self) {
+        self.interfaces.reserve(self.core.interfaces.len());
+        for iface in &self.core.interfaces {
+            let payload_ty = self.intern_type(&iface.payload);
+            let receives = iface
+                .receives
+                .iter()
+                .filter_map(|&eid| self.map_event_id(eid))
+                .collect();
+            self.interfaces.push(CodeInterface {
+                id: iface.id.0,
+                name: iface.name.clone(),
+                payload_ty,
+                receives,
+                implicit_machine: iface.implicit_machine.map(|m| m.0),
+            });
+        }
+    }
+
+    fn build_global_params(&mut self) {
+        for v in &self.core.vars {
+            if v.role != VarRole::GlobalParam {
+                continue;
+            }
+            let slot = self.global_params.len() as u16;
+            let ty_idx = self.intern_type(&v.ty);
+            let default_val = match &v.ty {
+                PType::Bool => CodeConst::Bool(false),
+                PType::Int => CodeConst::Int(0),
+                PType::Float => CodeConst::Float(Value::canonical_f64_bits(0.0)),
+                PType::String => CodeConst::Str(EMPTY_STR_ID),
+                PType::Enum(eid) => {
+                    let dv = self
+                        .enums
+                        .get(eid.0 as usize)
+                        .map(|e| e.default_value)
+                        .unwrap_or(0);
+                    CodeConst::Enum(eid.0, dv)
+                }
+                _ => CodeConst::Null,
+            };
+            self.global_param_slot.insert(v.id, slot);
+            self.global_params.push(CodeGlobalParam {
+                slot,
+                var_id: v.id.0,
+                name: v.name.clone(),
+                ty: ty_idx,
+                default_val,
+            });
+        }
+    }
+
+    fn build_machines_and_unhashed(&mut self) {
+        self.machines.reserve(self.core.machines.len());
+        self.unhashed.reserve(self.core.machines.len());
+
+        for m in &self.core.machines {
+            let payload_ty = self.intern_type(&m.payload);
+            let mut fields = Vec::new();
+            let mut mask = Vec::new();
+
+            // Strip `is_ghost` fields and project `core.unhashed` to non-ghost slots.
+            for (orig_slot, &vid) in m.fields.iter().enumerate() {
+                let var = &self.core.vars[vid.0 as usize];
+                if var.is_ghost {
+                    continue;
+                }
+                let dense_slot = fields.len() as u16;
+                let ty_idx = self.intern_type(&var.ty);
+                self.field_slot.insert(vid, dense_slot);
+                fields.push(CodeField {
+                    name: var.name.clone(),
+                    ty: ty_idx,
+                });
+                mask.push(self.core.unhashed.is_field_unhashed(m.id, orig_slot));
+            }
+
+            let mut states = Vec::with_capacity(m.states.len());
+            for s in &m.states {
+                let mut handlers = BTreeMap::new();
+                for (eid, action) in &s.handlers {
+                    // Strip handlers attached to ghost events.
+                    let Some(code_eid) = self.map_event_id(*eid) else {
+                        continue;
+                    };
+                    let act = match action {
+                        HirStateAction::Defer(_) => StateActionCode::Defer,
+                        HirStateAction::Ignore(_) => StateActionCode::Ignore,
+                        HirStateAction::Do { handler, .. } => {
+                            StateActionCode::Do { handler: handler.0 }
+                        }
+                        HirStateAction::Goto {
+                            target,
+                            transition_fn,
+                            ..
+                        } => StateActionCode::Goto {
+                            target: target.0,
+                            transition_fn: transition_fn.map(|f| f.0),
+                        },
+                    };
+                    handlers.insert(code_eid, act);
+                }
+
+                states.push(CodeState {
+                    id: s.id.0,
+                    name: s.name.clone(),
+                    is_start: s.is_start,
+                    temperature: s.temperature,
+                    entry: s.entry.map(|f| f.0),
+                    exit: s.exit.map(|f| f.0),
+                    handlers,
+                    span: s.span,
+                });
+            }
+
+            let observes: BTreeSet<u32> = m
+                .observes
+                .iter()
+                .filter_map(|&eid| self.map_event_id(eid))
+                .collect();
+            let receives: BTreeSet<u32> = m
+                .receives
+                .iter()
+                .filter_map(|&eid| self.map_event_id(eid))
+                .collect();
+
+            self.machines.push(CodeMachine {
+                id: m.id.0,
+                kind: m.kind,
+                name: m.name.clone(),
+                implicit_interface: m.implicit_interface.map(|i| i.0),
+                payload_ty,
+                fields,
+                states,
+                start_state: m.start_state.map(|s| s.0).unwrap_or(0),
+                observes,
+                receives,
+                span: m.span,
+            });
+            self.unhashed.push(mask);
+        }
+    }
+
+    fn build_pure_map(&mut self) {
+        let base = self.core.funs.len() as FuncId;
+        for (i, p) in self.core.pures.iter().enumerate() {
+            self.pure_fn_map.insert(p.id, base + i as FuncId);
+        }
+    }
+
+    fn compile_all_funs(&mut self) {
+        self.funs
+            .reserve(self.core.funs.len() + self.core.pures.len());
+        for f in &self.core.funs {
+            let compiled = self.compile_fun(f);
+            self.funs.push(compiled);
+        }
+    }
+
+    fn compile_all_pures(&mut self) {
+        let base = self.core.funs.len() as FuncId;
+        for (i, p) in self.core.pures.iter().enumerate() {
+            let fid = base + i as FuncId;
+            let compiled = self.compile_pure(p, fid);
+            self.funs.push(compiled);
+        }
+    }
+
+    fn compile_fun(&mut self, fun: &IrFun) -> CodeFun {
+        let ret_ty = self.intern_type(&fun.ret);
+
+        // Foreign functions and ReceiveHandlers (which are compiled inline into their enclosing
+        // function's `Instr::Receive` frame) emit minimal stubs preserving 1:1 `FunId -> FuncId`.
+        if fun.is_foreign {
+            return CodeFun {
+                id: fun.id.0,
+                name: fun.name.clone(),
+                owner: fun.owner.map(|m| m.0),
+                role: fun.role,
+                is_foreign: true,
+                num_params: fun.params.len() as u16,
+                num_regs: fun.params.len() as u16,
+                ret_ty,
+                instructions: Vec::new(),
+                spans: Vec::new(),
+                span: fun.span,
+            };
+        }
+
+        if fun.role == FunRole::ReceiveHandler {
+            return CodeFun {
+                id: fun.id.0,
+                name: fun.name.clone(),
+                owner: fun.owner.map(|m| m.0),
+                role: fun.role,
+                is_foreign: false,
+                num_params: fun.params.len() as u16,
+                num_regs: fun.params.len() as u16,
+                ret_ty,
+                instructions: vec![Instr::Return(None)],
+                spans: vec![fun.span],
+                span: fun.span,
+            };
+        }
+
+        let mut fc = FnCompiler::new(self, fun.span);
+        // Bind parameters to registers 0..num_params.
+        for &pvid in &fun.params {
+            if let Ok(r) = fc.alloc_reg(fun.span) {
+                fc.var_regs.insert(pvid, r);
+            }
+        }
+        let num_params = fun.params.len() as u16;
+
+        // Allocate optional named return variable (`fun foo() -> (res: int)`).
+        if let Some(rv) = fun.ret_var {
+            let rv_var = &fc.builder.core.vars[rv.0 as usize];
+            if !rv_var.is_ghost {
+                let rv_ty = rv_var.ty.clone();
+                let rv_span = rv_var.span;
+                if let Ok(r) = fc.alloc_reg(rv_span) {
+                    let ty_idx = fc.builder.intern_type(&rv_ty);
+                    fc.var_regs.insert(rv, r);
+                    fc.ret_var_reg = Some(r);
+                    fc.emit(Instr::LoadDefault(r, ty_idx), rv_span);
+                }
+            }
+        }
+
+        // Allocate and default-initialize all non-ghost local variables.
+        for &lvid in &fun.locals {
+            let lv = &fc.builder.core.vars[lvid.0 as usize];
+            if lv.is_ghost {
+                continue;
+            }
+            let lv_ty = lv.ty.clone();
+            let lv_span = lv.span;
+            if let Ok(r) = fc.alloc_reg(lv_span) {
+                let ty_idx = fc.builder.intern_type(&lv_ty);
+                fc.var_regs.insert(lvid, r);
+                fc.emit(Instr::LoadDefault(r, ty_idx), lv_span);
+            }
+        }
+
+        // Compile body statements.
+        for stmt in &fun.body {
+            let saved = fc.next_reg;
+            let _ = fc.compile_stmt(stmt);
+            fc.next_reg = saved;
+        }
+
+        // Guarantee every reachable path (including branches targeting `end_pc`) ends with a
+        // terminating instruction so every jump target is strictly `< instructions.len()`.
+        let end_pc = fc.current_pc();
+        let targeted_end = fc.instructions.iter().any(|instr| match instr {
+            Instr::Jump(t) | Instr::JumpIfFalse(_, t) | Instr::JumpIfTrue(_, t) => *t == end_pc,
+            _ => false,
+        });
+        let needs_epilogue = targeted_end
+            || !matches!(
+                fc.instructions.last(),
+                Some(Instr::Return(_) | Instr::Goto(_, _) | Instr::Raise(_, _))
+            );
+        if needs_epilogue {
+            if let Some(rv_reg) = fc.ret_var_reg {
+                fc.emit(Instr::Return(Some(rv_reg)), fun.span);
+            } else if !matches!(fun.ret, PType::Null | PType::Error) {
+                if let Ok(tmp) = fc.alloc_reg(fun.span) {
+                    fc.emit(Instr::LoadDefault(tmp, ret_ty), fun.span);
+                    fc.emit(Instr::Return(Some(tmp)), fun.span);
+                }
+            } else {
+                fc.emit(Instr::Return(None), fun.span);
+            }
+        }
+
+        let (instructions, spans, num_regs) = fc.finish();
+        debug_assert_eq!(instructions.len(), spans.len());
+
+        CodeFun {
+            id: fun.id.0,
+            name: fun.name.clone(),
+            owner: fun.owner.map(|m| m.0),
+            role: fun.role,
+            is_foreign: false,
+            num_params,
+            num_regs,
+            ret_ty,
+            instructions,
+            spans,
+            span: fun.span,
+        }
+    }
+
+    fn compile_pure(&mut self, pure: &IrPure, fid: FuncId) -> CodeFun {
+        let ret_ty = self.intern_type(&pure.ret);
+        let Some(body) = &pure.body else {
+            return CodeFun {
+                id: fid,
+                name: pure.name.clone(),
+                owner: None,
+                role: FunRole::Global,
+                is_foreign: true,
+                num_params: pure.params.len() as u16,
+                num_regs: pure.params.len() as u16,
+                ret_ty,
+                instructions: Vec::new(),
+                spans: Vec::new(),
+                span: pure.span,
+            };
+        };
+
+        // Spec-only `pure` functions (used solely inside `invariant`/`axiom` blocks) may use
+        // verification-only expressions (`forall`, `n.field`, `stateOf`, etc.). If lowering
+        // `body` fails for that reason, emit a `is_foreign: true` stub without failing compilation.
+        let err_mark = self.errors.len();
+        let mut fc = FnCompiler::new(self, pure.span);
+        for &pvid in &pure.params {
+            if let Ok(r) = fc.alloc_reg(pure.span) {
+                fc.var_regs.insert(pvid, r);
+            }
+        }
+        let num_params = pure.params.len() as u16;
+        match fc.compile_expr(body) {
+            Ok(res_reg) => {
+                fc.emit(Instr::Return(Some(res_reg)), body.span);
+                let (instructions, spans, num_regs) = fc.finish();
+                CodeFun {
+                    id: fid,
+                    name: pure.name.clone(),
+                    owner: None,
+                    role: FunRole::Global,
+                    is_foreign: false,
+                    num_params,
+                    num_regs,
+                    ret_ty,
+                    instructions,
+                    spans,
+                    span: pure.span,
+                }
+            }
+            Err(()) => {
+                self.errors.truncate(err_mark);
+                CodeFun {
+                    id: fid,
+                    name: pure.name.clone(),
+                    owner: None,
+                    role: FunRole::Global,
+                    is_foreign: true,
+                    num_params,
+                    num_regs: num_params,
+                    ret_ty,
+                    instructions: Vec::new(),
+                    spans: Vec::new(),
+                    span: pure.span,
+                }
+            }
+        }
+    }
+
+    fn build_plans(&mut self) {
+        self.plans.reserve(self.core.plans.len());
+        for p in &self.core.plans {
+            let interface_def = p.interface_def.iter().map(|(k, v)| (k.0, v.0)).collect();
+            let link_map = p
+                .link_map
+                .iter()
+                .map(|(creator, inner)| {
+                    (creator.0, inner.iter().map(|(k, v)| (k.0, v.0)).collect())
+                })
+                .collect();
+            let monitor_map = p
+                .monitor_map
+                .iter()
+                .map(|(mon, ifaces)| (mon.0, ifaces.iter().map(|i| i.0).collect()))
+                .collect();
+            let private_events = p
+                .private_events
+                .iter()
+                .filter_map(|&eid| self.map_event_id(eid))
+                .collect();
+            let private_interfaces = p.private_interfaces.iter().map(|i| i.0).collect();
+
+            let param_values: Vec<CodeConst> = self
+                .global_params
+                .iter()
+                .map(|gp| match p.param_values.get(&VarId(gp.var_id)) {
+                    Some(ConstVal::Bool(b)) => CodeConst::Bool(*b),
+                    Some(ConstVal::Int(i)) => CodeConst::Int(*i),
+                    None => gp.default_val,
+                })
+                .collect();
+
+            self.plans.push(CodePlan {
+                name: p.name.clone(),
+                base_test: p.base_test.clone(),
+                main: p.main.map(|m| m.0),
+                interface_def,
+                link_map,
+                monitor_map,
+                private_events,
+                private_interfaces,
+                param_values,
+                span: p.span,
+            });
+        }
+    }
+
+    fn finish(self) -> Code {
+        Code {
+            strings: self.strings.into_vec(),
+            consts: self.consts,
+            types: self.types,
+            foreign_types: self.core.foreign_types.clone(),
+            enums: self.enums,
+            events: self.events,
+            interfaces: self.interfaces,
+            global_params: self.global_params,
+            machines: self.machines,
+            funs: self.funs,
+            plans: self.plans,
+            unhashed: self.unhashed,
+        }
+    }
+}
+
+struct LoopContext {
+    break_jumps: Vec<Pc>,
+    continue_jumps: Vec<Pc>,
+}
+
+enum LValueStep<'a> {
+    TupleField(usize, Span),
+    Index(&'a HirExpr, Span),
+}
+
+enum EvalLValueStep {
+    TupleField(usize, Span),
+    Index(Reg, Span),
+}
+
+enum ContainerMutation {
+    SeqInsert { idx: Reg, val: Reg },
+    MapInsert { key: Reg, val: Reg },
+    SetAdd { val: Reg },
+    Remove { key: Reg },
+}
+
+struct FnCompiler<'a, 'b> {
+    builder: &'b mut CodeBuilder<'a>,
+    instructions: Vec<Instr>,
+    spans: Vec<Span>,
+    var_regs: FxHashMap<VarId, Reg>,
+    ret_var_reg: Option<Reg>,
+    next_reg: Reg,
+    max_reg: Reg,
+    loops: Vec<LoopContext>,
+    _fun_span: Span,
+}
+
+impl<'a, 'b> FnCompiler<'a, 'b> {
+    fn new(builder: &'b mut CodeBuilder<'a>, fun_span: Span) -> Self {
+        Self {
+            builder,
+            instructions: Vec::new(),
+            spans: Vec::new(),
+            var_regs: FxHashMap::default(),
+            ret_var_reg: None,
+            next_reg: 0,
+            max_reg: 0,
+            loops: Vec::new(),
+            _fun_span: fun_span,
+        }
+    }
+
+    fn finish(self) -> (Vec<Instr>, Vec<Span>, u16) {
+        (self.instructions, self.spans, self.max_reg)
+    }
+
+    #[inline]
+    fn current_pc(&self) -> Pc {
+        self.instructions.len() as Pc
+    }
+
+    #[inline]
+    fn emit(&mut self, instr: Instr, span: Span) -> Pc {
+        let pc = self.instructions.len() as Pc;
+        self.instructions.push(instr);
+        self.spans.push(span);
+        pc
+    }
+
+    fn patch_jump(&mut self, jump_pc: Pc, target: Pc) {
+        match &mut self.instructions[jump_pc as usize] {
+            Instr::Jump(t) | Instr::JumpIfFalse(_, t) | Instr::JumpIfTrue(_, t) => *t = target,
+            other => panic!("attempted to patch non-jump instruction: {other:?}"),
+        }
+    }
+
+    fn alloc_reg(&mut self, span: Span) -> Result<Reg, ()> {
+        let r = self.next_reg;
+        let Some(next) = r.checked_add(1) else {
+            self.builder.errors.push(
+                Diagnostic::error(
+                    span,
+                    "function exceeded maximum register limit (65535 registers)",
+                )
+                .with_code(codes::E_IR_LOWERING),
+            );
+            return Err(());
+        };
+        self.next_reg = next;
+        if self.next_reg > self.max_reg {
+            self.max_reg = self.next_reg;
+        }
+        Ok(r)
+    }
+
+    fn alloc_contig(&mut self, count: u16, span: Span) -> Result<Reg, ()> {
+        let base = self.next_reg;
+        let Some(next) = base.checked_add(count) else {
+            self.builder.errors.push(
+                Diagnostic::error(
+                    span,
+                    "function exceeded maximum register limit (65535 registers)",
+                )
+                .with_code(codes::E_IR_LOWERING),
+            );
+            return Err(());
+        };
+        self.next_reg = next;
+        if self.next_reg > self.max_reg {
+            self.max_reg = self.next_reg;
+        }
+        Ok(base)
+    }
+
+    fn is_ghost_var(&self, vid: VarId) -> bool {
+        self.builder
+            .core
+            .vars
+            .get(vid.0 as usize)
+            .is_some_and(|v| v.is_ghost)
+    }
+
+    fn is_ghost_event_expr(&self, expr: &HirExpr) -> bool {
+        matches!(expr.kind, HirExprKind::EventRef(eid) if self.builder.core.events.get(eid.0 as usize).is_some_and(|e| e.is_ghost))
+    }
+
+    fn load_var_to_fresh_reg(&mut self, vid: VarId, span: Span) -> Result<Reg, ()> {
+        let var = &self.builder.core.vars[vid.0 as usize];
+        match var.role {
+            VarRole::Field => {
+                let Some(&slot) = self.builder.field_slot.get(&vid) else {
+                    self.builder.errors.push(
+                        Diagnostic::error(
+                            span,
+                            format!("internal error: missing field slot for '{}'", var.name),
+                        )
+                        .with_code(codes::E_IR_LOWERING),
+                    );
+                    return Err(());
+                };
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadField(dst, slot), span);
+                Ok(dst)
+            }
+            VarRole::GlobalParam => {
+                let Some(&slot) = self.builder.global_param_slot.get(&vid) else {
+                    self.builder.errors.push(
+                        Diagnostic::error(
+                            span,
+                            format!(
+                                "internal error: missing global param slot for '{}'",
+                                var.name
+                            ),
+                        )
+                        .with_code(codes::E_IR_LOWERING),
+                    );
+                    return Err(());
+                };
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadParam(dst, slot), span);
+                Ok(dst)
+            }
+            VarRole::Param | VarRole::Local | VarRole::QuantBinder => {
+                let Some(&r) = self.var_regs.get(&vid) else {
+                    self.builder.errors.push(
+                        Diagnostic::error(
+                            span,
+                            format!("internal error: unbound local variable '{}'", var.name),
+                        )
+                        .with_code(codes::E_IR_LOWERING),
+                    );
+                    return Err(());
+                };
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Move(dst, r), span);
+                Ok(dst)
+            }
+        }
+    }
+
+    fn store_var(&mut self, vid: VarId, val_reg: Reg, span: Span) -> Result<(), ()> {
+        let var = &self.builder.core.vars[vid.0 as usize];
+        if var.is_ghost {
+            return Ok(());
+        }
+        match var.role {
+            VarRole::Field => {
+                let Some(&slot) = self.builder.field_slot.get(&vid) else {
+                    self.builder.errors.push(
+                        Diagnostic::error(
+                            span,
+                            format!("internal error: missing field slot for '{}'", var.name),
+                        )
+                        .with_code(codes::E_IR_LOWERING),
+                    );
+                    return Err(());
+                };
+                self.emit(Instr::StoreField(slot, val_reg), span);
+                Ok(())
+            }
+            VarRole::Param | VarRole::Local => {
+                let Some(&dst) = self.var_regs.get(&vid) else {
+                    self.builder.errors.push(
+                        Diagnostic::error(
+                            span,
+                            format!("internal error: unbound local variable '{}'", var.name),
+                        )
+                        .with_code(codes::E_IR_LOWERING),
+                    );
+                    return Err(());
+                };
+                if dst != val_reg {
+                    self.emit(Instr::Move(dst, val_reg), span);
+                }
+                Ok(())
+            }
+            VarRole::GlobalParam | VarRole::QuantBinder => {
+                self.builder.errors.push(
+                    Diagnostic::error(
+                        span,
+                        format!("cannot assign to immutable variable '{}'", var.name),
+                    )
+                    .with_code(codes::E_IR_LOWERING),
+                );
+                Err(())
+            }
+        }
+    }
+
+    /// Flattens an `HirLValue` into `(root_var, steps_from_root_to_leaf)`.
+    fn flatten_lvalue<'c>(
+        &mut self,
+        lv: &'c HirLValue,
+    ) -> Result<(VarId, Vec<LValueStep<'c>>), ()> {
+        let mut steps = Vec::new();
+        let mut cur = lv;
+        loop {
+            match &cur.kind {
+                HirLValueKind::Var(vid) => {
+                    steps.reverse();
+                    return Ok((*vid, steps));
+                }
+                HirLValueKind::NamedField(base, _, idx) | HirLValueKind::TupleIndex(base, idx) => {
+                    steps.push(LValueStep::TupleField(*idx, cur.span));
+                    cur = base;
+                }
+                HirLValueKind::Index(base, idx_expr) => {
+                    steps.push(LValueStep::Index(idx_expr, cur.span));
+                    cur = base;
+                }
+                HirLValueKind::Error => {
+                    self.builder.errors.push(
+                        Diagnostic::error(cur.span, "cannot compile invalid lvalue")
+                            .with_code(codes::E_IR_LOWERING),
+                    );
+                    return Err(());
+                }
+            }
+        }
+    }
+
+    fn eval_lvalue_steps(&mut self, steps: &[LValueStep<'_>]) -> Result<Vec<EvalLValueStep>, ()> {
+        let mut out = Vec::with_capacity(steps.len());
+        for s in steps {
+            match s {
+                LValueStep::TupleField(idx, sp) => out.push(EvalLValueStep::TupleField(*idx, *sp)),
+                LValueStep::Index(expr, sp) => {
+                    let r = self.compile_expr(expr)?;
+                    out.push(EvalLValueStep::Index(r, *sp));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn compile_stmt(&mut self, stmt: &HirStmt) -> Result<(), ()> {
+        match stmt {
+            HirStmt::Block(stmts, _) => {
+                for s in stmts {
+                    let saved = self.next_reg;
+                    self.compile_stmt(s)?;
+                    self.next_reg = saved;
+                }
+                Ok(())
+            }
+            HirStmt::Assert { cond, msg, span } => {
+                let c_reg = self.compile_expr(cond)?;
+                if let Some(msg_expr) = msg {
+                    // Short-circuit message evaluation (e.g. `format(...)`) when assertion passes!
+                    let j_ok = self.emit(Instr::JumpIfTrue(c_reg, 0), *span);
+                    let m_reg = self.compile_expr(msg_expr)?;
+                    self.emit(Instr::Assert(c_reg, Some(m_reg)), *span);
+                    let after = self.current_pc();
+                    self.patch_jump(j_ok, after);
+                } else {
+                    self.emit(Instr::Assert(c_reg, None), *span);
+                }
+                Ok(())
+            }
+            HirStmt::Assume { cond, msg, span } => {
+                // Skip deductive verification-only `assume` hints (e.g., `assume forall (m: M) :: ...`)
+                // while compiling all executable runtime `assume` statements normally.
+                if contains_verif_only_expr(cond) {
+                    return Ok(());
+                }
+                let c_reg = self.compile_expr(cond)?;
+                if let Some(msg_expr) = msg {
+                    let j_ok = self.emit(Instr::JumpIfTrue(c_reg, 0), *span);
+                    let m_reg = self.compile_expr(msg_expr)?;
+                    self.emit(Instr::Assume(c_reg, Some(m_reg)), *span);
+                    let after = self.current_pc();
+                    self.patch_jump(j_ok, after);
+                } else {
+                    self.emit(Instr::Assume(c_reg, None), *span);
+                }
+                Ok(())
+            }
+            HirStmt::Print { msg, span } => {
+                let m_reg = self.compile_expr(msg)?;
+                self.emit(Instr::Print(m_reg), *span);
+                Ok(())
+            }
+            HirStmt::Return { value, span } => {
+                if let Some(expr) = value {
+                    let v = self.compile_expr(expr)?;
+                    self.emit(Instr::Return(Some(v)), *span);
+                } else if let Some(rv) = self.ret_var_reg {
+                    self.emit(Instr::Return(Some(rv)), *span);
+                } else {
+                    self.emit(Instr::Return(None), *span);
+                }
+                Ok(())
+            }
+            HirStmt::Break(span) => {
+                if self.loops.is_empty() {
+                    self.builder.errors.push(
+                        Diagnostic::error(*span, "'break' outside of loop")
+                            .with_code(codes::E_INVALID_LOOP_CTRL),
+                    );
+                    return Err(());
+                }
+                let j = self.emit(Instr::Jump(0), *span);
+                self.loops.last_mut().unwrap().break_jumps.push(j);
+                Ok(())
+            }
+            HirStmt::Continue(span) => {
+                if self.loops.is_empty() {
+                    self.builder.errors.push(
+                        Diagnostic::error(*span, "'continue' outside of loop")
+                            .with_code(codes::E_INVALID_LOOP_CTRL),
+                    );
+                    return Err(());
+                }
+                let j = self.emit(Instr::Jump(0), *span);
+                self.loops.last_mut().unwrap().continue_jumps.push(j);
+                Ok(())
+            }
+            HirStmt::Assign { lhs, rhs, span } => {
+                let (root_vid, steps) = self.flatten_lvalue(lhs)?;
+                // 100% strip assignments to ghost variables/fields!
+                if self.is_ghost_var(root_vid) {
+                    return Ok(());
+                }
+                if steps.is_empty() {
+                    let val_reg = self.compile_expr(rhs)?;
+                    return self.store_var(root_vid, val_reg, *span);
+                }
+
+                // Nested CoW lvalue update (`a[i].b = v`):
+                // 1. Evaluate index expressions left-to-right, then `rhs`.
+                let eval_steps = self.eval_lvalue_steps(&steps)?;
+                let val_reg = self.compile_expr(rhs)?;
+
+                // 2. Load container chain `chain[0 .. eval_steps.len()]` (from root down to parent of leaf).
+                let depth = eval_steps.len();
+                let mut chain = Vec::with_capacity(depth);
+                chain.push(self.load_var_to_fresh_reg(root_vid, *span)?);
+                for step in &eval_steps[..depth - 1] {
+                    let parent = *chain.last().unwrap();
+                    let child = self.alloc_reg(*span)?;
+                    match step {
+                        EvalLValueStep::TupleField(idx, sp) => {
+                            self.emit(Instr::TupleGet(child, parent, *idx as u16), *sp);
+                        }
+                        EvalLValueStep::Index(idx_reg, sp) => {
+                            self.emit(Instr::IndexGet(child, parent, *idx_reg), *sp);
+                        }
+                    }
+                    chain.push(child);
+                }
+
+                // 3. Apply leaf update on `chain[depth - 1]`.
+                let leaf_container = chain[depth - 1];
+                match &eval_steps[depth - 1] {
+                    EvalLValueStep::TupleField(idx, sp) => {
+                        self.emit(Instr::TupleSet(leaf_container, *idx as u16, val_reg), *sp);
+                    }
+                    EvalLValueStep::Index(idx_reg, sp) => {
+                        self.emit(Instr::IndexSet(leaf_container, *idx_reg, val_reg), *sp);
+                    }
+                }
+
+                // 4. Write back updated child containers up to the root.
+                for d in (0..depth - 1).rev() {
+                    let parent = chain[d];
+                    let updated_child = chain[d + 1];
+                    match &eval_steps[d] {
+                        EvalLValueStep::TupleField(idx, sp) => {
+                            self.emit(Instr::TupleSet(parent, *idx as u16, updated_child), *sp);
+                        }
+                        EvalLValueStep::Index(idx_reg, sp) => {
+                            self.emit(Instr::IndexSet(parent, *idx_reg, updated_child), *sp);
+                        }
+                    }
+                }
+
+                // 5. Store updated root back to field/local.
+                self.store_var(root_vid, chain[0], *span)
+            }
+            HirStmt::Insert {
+                lhs,
+                index,
+                value,
+                span,
+            } => {
+                let (root_vid, steps) = self.flatten_lvalue(lhs)?;
+                if self.is_ghost_var(root_vid) {
+                    return Ok(());
+                }
+                let eval_steps = self.eval_lvalue_steps(&steps)?;
+                let idx_reg = self.compile_expr(index)?;
+                let val_reg = self.compile_expr(value)?;
+                let mutation = match &lhs.ty {
+                    PType::Map(_, _) => ContainerMutation::MapInsert {
+                        key: idx_reg,
+                        val: val_reg,
+                    },
+                    _ => ContainerMutation::SeqInsert {
+                        idx: idx_reg,
+                        val: val_reg,
+                    },
+                };
+                self.apply_container_mutation(root_vid, &eval_steps, mutation, *span)
+            }
+            HirStmt::Add { lhs, value, span } => {
+                let (root_vid, steps) = self.flatten_lvalue(lhs)?;
+                if self.is_ghost_var(root_vid) {
+                    return Ok(());
+                }
+                let eval_steps = self.eval_lvalue_steps(&steps)?;
+                let val_reg = self.compile_expr(value)?;
+                self.apply_container_mutation(
+                    root_vid,
+                    &eval_steps,
+                    ContainerMutation::SetAdd { val: val_reg },
+                    *span,
+                )
+            }
+            HirStmt::Remove { lhs, key, span } => {
+                let (root_vid, steps) = self.flatten_lvalue(lhs)?;
+                if self.is_ghost_var(root_vid) {
+                    return Ok(());
+                }
+                let eval_steps = self.eval_lvalue_steps(&steps)?;
+                let key_reg = self.compile_expr(key)?;
+                self.apply_container_mutation(
+                    root_vid,
+                    &eval_steps,
+                    ContainerMutation::Remove { key: key_reg },
+                    *span,
+                )
+            }
+            HirStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => {
+                let c_reg = self.compile_expr(cond)?;
+                let j_false = self.emit(Instr::JumpIfFalse(c_reg, 0), *span);
+
+                let saved = self.next_reg;
+                self.compile_stmt(then_branch)?;
+                self.next_reg = saved;
+
+                if let Some(eb) = else_branch {
+                    let j_end = self.emit(Instr::Jump(0), *span);
+                    let else_pc = self.current_pc();
+                    self.patch_jump(j_false, else_pc);
+
+                    let saved_e = self.next_reg;
+                    self.compile_stmt(eb)?;
+                    self.next_reg = saved_e;
+
+                    let end_pc = self.current_pc();
+                    self.patch_jump(j_end, end_pc);
+                } else {
+                    let end_pc = self.current_pc();
+                    self.patch_jump(j_false, end_pc);
+                }
+                Ok(())
+            }
+            HirStmt::While {
+                cond, body, span, ..
+            } => {
+                let header_pc = self.current_pc();
+                let saved_cond = self.next_reg;
+                let c_reg = self.compile_expr(cond)?;
+                let j_exit = self.emit(Instr::JumpIfFalse(c_reg, 0), *span);
+                self.next_reg = saved_cond;
+
+                self.loops.push(LoopContext {
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
+                let saved_body = self.next_reg;
+                self.compile_stmt(body)?;
+                self.next_reg = saved_body;
+                let ctx = self.loops.pop().unwrap();
+
+                self.emit(Instr::Jump(header_pc), *span);
+                let exit_pc = self.current_pc();
+
+                self.patch_jump(j_exit, exit_pc);
+                for cj in ctx.continue_jumps {
+                    self.patch_jump(cj, header_pc);
+                }
+                for bj in ctx.break_jumps {
+                    self.patch_jump(bj, exit_pc);
+                }
+                Ok(())
+            }
+            HirStmt::Foreach {
+                item,
+                collection,
+                body,
+                span,
+                ..
+            } => {
+                if self.is_ghost_var(*item) {
+                    return Ok(());
+                }
+
+                // Evaluate & snapshot collection into a dedicated persistent temp register.
+                let raw_coll = self.compile_expr(collection)?;
+                let iter_coll = self.alloc_reg(*span)?;
+                if matches!(collection.ty, PType::Map(_, _)) {
+                    self.emit(Instr::Keys(iter_coll, raw_coll), collection.span);
+                } else {
+                    self.emit(Instr::Move(iter_coll, raw_coll), collection.span);
+                }
+
+                let len_reg = self.alloc_reg(*span)?;
+                self.emit(Instr::Sizeof(len_reg, iter_coll), *span);
+
+                let idx_reg = self.alloc_reg(*span)?;
+                let c0 = self.builder.intern_const(CodeConst::Int(0));
+                self.emit(Instr::LoadConst(idx_reg, c0), *span);
+
+                let one_reg = self.alloc_reg(*span)?;
+                let c1 = self.builder.intern_const(CodeConst::Int(1));
+                self.emit(Instr::LoadConst(one_reg, c1), *span);
+
+                let cond_reg = self.alloc_reg(*span)?;
+                let elem_reg = self.alloc_reg(*span)?;
+
+                // Loop header
+                let header_pc = self.current_pc();
+                self.emit(Instr::Lt(cond_reg, idx_reg, len_reg), *span);
+                let j_exit = self.emit(Instr::JumpIfFalse(cond_reg, 0), *span);
+
+                // Fetch item = iter_coll[idx]
+                self.emit(Instr::IndexGet(elem_reg, iter_coll, idx_reg), *span);
+                self.store_var(*item, elem_reg, *span)?;
+
+                self.loops.push(LoopContext {
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
+                let saved_body = self.next_reg;
+                self.compile_stmt(body)?;
+                self.next_reg = saved_body;
+                let ctx = self.loops.pop().unwrap();
+
+                // Step (`continue` target increments `idx_reg` before jumping to header)
+                let step_pc = self.current_pc();
+                self.emit(Instr::Add(idx_reg, idx_reg, one_reg), *span);
+                self.emit(Instr::Jump(header_pc), *span);
+
+                let exit_pc = self.current_pc();
+                self.patch_jump(j_exit, exit_pc);
+                for cj in ctx.continue_jumps {
+                    self.patch_jump(cj, step_pc);
+                }
+                for bj in ctx.break_jumps {
+                    self.patch_jump(bj, exit_pc);
+                }
+                Ok(())
+            }
+            HirStmt::Ctor {
+                interface,
+                args,
+                span,
+            } => {
+                let payload = self.compile_payload(args, *span)?;
+                let dst = self.alloc_reg(*span)?;
+                self.emit(Instr::Create(dst, interface.0, payload), *span);
+                Ok(())
+            }
+            HirStmt::FunCall { fun, args, span } => {
+                let (base, count) = self.compile_args_contig(args, *span)?;
+                let dst = self.alloc_reg(*span)?;
+                self.emit(Instr::Call(dst, fun.0, base, count), *span);
+                Ok(())
+            }
+            HirStmt::Raise { event, args, span } => {
+                let ev_reg = self.compile_expr(event)?;
+                let payload = self.compile_payload(args, *span)?;
+                self.emit(Instr::Raise(ev_reg, payload), *span);
+                Ok(())
+            }
+            HirStmt::Send {
+                is_ghost,
+                target,
+                event,
+                args,
+                span,
+            } => {
+                // 100% strip ghost sends!
+                if *is_ghost || self.is_ghost_event_expr(event) {
+                    return Ok(());
+                }
+                let t_reg = self.compile_expr(target)?;
+                let ev_reg = self.compile_expr(event)?;
+                let payload = self.compile_payload(args, *span)?;
+                self.emit(Instr::Send(t_reg, ev_reg, payload), *span);
+                Ok(())
+            }
+            HirStmt::Announce {
+                is_ghost,
+                event,
+                args,
+                span,
+            } => {
+                // 100% strip ghost announces!
+                if *is_ghost || self.is_ghost_event_expr(event) {
+                    return Ok(());
+                }
+                let ev_reg = self.compile_expr(event)?;
+                let payload = self.compile_payload(args, *span)?;
+                self.emit(Instr::Announce(ev_reg, payload), *span);
+                Ok(())
+            }
+            HirStmt::Goto { target, args, span } => {
+                let payload = self.compile_payload(args, *span)?;
+                self.emit(Instr::Goto(target.0, payload), *span);
+                Ok(())
+            }
+            HirStmt::Receive { cases, span } => {
+                // Emit placeholder `Receive`; case bodies are compiled inline in the enclosing
+                // register frame so enclosing locals, `return`, `break`, and `continue` work directly.
+                let recv_pc = self.emit(Instr::Receive(Vec::new()), *span);
+                let mut compiled_cases = Vec::with_capacity(cases.len());
+                let mut end_jumps = Vec::with_capacity(cases.len());
+
+                for c in cases {
+                    let code_events: Vec<u32> = c
+                        .events
+                        .iter()
+                        .filter_map(|&eid| self.builder.map_event_id(eid))
+                        .collect();
+                    if code_events.is_empty() {
+                        continue;
+                    }
+
+                    let rfun_id: FunId = c.handler;
+                    let r_params = self.builder.core.funs[rfun_id.0 as usize].params.clone();
+                    let r_locals = self.builder.core.funs[rfun_id.0 as usize].locals.clone();
+                    let r_body = self.builder.core.funs[rfun_id.0 as usize].body.clone();
+                    let r_span = self.builder.core.funs[rfun_id.0 as usize].span;
+
+                    let case_saved = self.next_reg;
+                    let mut bound_vars = Vec::new();
+
+                    let payload_reg = if let Some(&pvid) = r_params.first() {
+                        let p_reg = self.alloc_reg(r_span)?;
+                        self.var_regs.insert(pvid, p_reg);
+                        bound_vars.push(pvid);
+                        Some(p_reg)
+                    } else {
+                        None
+                    };
+
+                    let target_pc = self.current_pc();
+
+                    // Initialize non-ghost case-local variables upon entering the case.
+                    for &lvid in &r_locals {
+                        let lv = &self.builder.core.vars[lvid.0 as usize];
+                        if lv.is_ghost {
+                            continue;
+                        }
+                        let lv_ty = lv.ty.clone();
+                        let lv_span = lv.span;
+                        let l_reg = self.alloc_reg(lv_span)?;
+                        let ty_idx = self.builder.intern_type(&lv_ty);
+                        self.var_regs.insert(lvid, l_reg);
+                        bound_vars.push(lvid);
+                        self.emit(Instr::LoadDefault(l_reg, ty_idx), lv_span);
+                    }
+
+                    for s in &r_body {
+                        let stmt_saved = self.next_reg;
+                        self.compile_stmt(s)?;
+                        self.next_reg = stmt_saved;
+                    }
+
+                    let j_end = self.emit(Instr::Jump(0), r_span);
+                    end_jumps.push(j_end);
+
+                    for vid in bound_vars {
+                        self.var_regs.remove(&vid);
+                    }
+                    self.next_reg = case_saved;
+
+                    compiled_cases.push(RecvCaseCode {
+                        events: code_events,
+                        payload_reg,
+                        target_pc,
+                    });
+                }
+
+                let after_pc = self.current_pc();
+                for j in end_jumps {
+                    self.patch_jump(j, after_pc);
+                }
+                self.instructions[recv_pc as usize] = Instr::Receive(compiled_cases);
+                Ok(())
+            }
+            HirStmt::Empty(_) => Ok(()),
+            HirStmt::Error(span) => {
+                self.builder.errors.push(
+                    Diagnostic::error(*span, "cannot compile error statement")
+                        .with_code(codes::E_IR_LOWERING),
+                );
+                Err(())
+            }
+        }
+    }
+
+    fn apply_container_mutation(
+        &mut self,
+        root_vid: VarId,
+        eval_steps: &[EvalLValueStep],
+        mutation: ContainerMutation,
+        span: Span,
+    ) -> Result<(), ()> {
+        // Fast path: direct mutation of a local/param container with no nesting.
+        let is_local = matches!(
+            self.builder.core.vars[root_vid.0 as usize].role,
+            VarRole::Local | VarRole::Param
+        );
+        if eval_steps.is_empty() && is_local {
+            let target = self.var_regs[&root_vid];
+            self.emit_container_mutation(target, mutation, span);
+            return Ok(());
+        }
+
+        // General nested CoW load -> mutate -> writeback -> store path.
+        let depth = eval_steps.len();
+        let mut chain = Vec::with_capacity(depth + 1);
+        chain.push(self.load_var_to_fresh_reg(root_vid, span)?);
+        for step in eval_steps {
+            let parent = *chain.last().unwrap();
+            let child = self.alloc_reg(span)?;
+            match step {
+                EvalLValueStep::TupleField(idx, sp) => {
+                    self.emit(Instr::TupleGet(child, parent, *idx as u16), *sp);
+                }
+                EvalLValueStep::Index(idx_reg, sp) => {
+                    self.emit(Instr::IndexGet(child, parent, *idx_reg), *sp);
+                }
+            }
+            chain.push(child);
+        }
+
+        self.emit_container_mutation(chain[depth], mutation, span);
+
+        for d in (0..depth).rev() {
+            let parent = chain[d];
+            let updated_child = chain[d + 1];
+            match &eval_steps[d] {
+                EvalLValueStep::TupleField(idx, sp) => {
+                    self.emit(Instr::TupleSet(parent, *idx as u16, updated_child), *sp);
+                }
+                EvalLValueStep::Index(idx_reg, sp) => {
+                    self.emit(Instr::IndexSet(parent, *idx_reg, updated_child), *sp);
+                }
+            }
+        }
+
+        self.store_var(root_vid, chain[0], span)
+    }
+
+    fn emit_container_mutation(&mut self, target: Reg, mutation: ContainerMutation, span: Span) {
+        match mutation {
+            ContainerMutation::SeqInsert { idx, val } => {
+                self.emit(Instr::SeqInsert(target, idx, val), span);
+            }
+            ContainerMutation::MapInsert { key, val } => {
+                self.emit(Instr::MapInsert(target, key, val), span);
+            }
+            ContainerMutation::SetAdd { val } => {
+                self.emit(Instr::SetAdd(target, val), span);
+            }
+            ContainerMutation::Remove { key } => {
+                self.emit(Instr::Remove(target, key), span);
+            }
+        }
+    }
+
+    /// Evaluates `args` into a contiguous register window `(base, count)`.
+    ///
+    /// If the evaluated registers are already strictly consecutive, emits zero extra `Move`s.
+    fn compile_args_contig(&mut self, args: &[HirExpr], span: Span) -> Result<(Reg, u16), ()> {
+        if args.is_empty() {
+            return Ok((0, 0));
+        }
+        if args.len() == 1 {
+            let r = self.compile_expr(&args[0])?;
+            return Ok((r, 1));
+        }
+        let mut regs = Vec::with_capacity(args.len());
+        for a in args {
+            regs.push(self.compile_expr(a)?);
+        }
+        let contiguous = regs.windows(2).all(|w| w[1] == w[0].wrapping_add(1));
+        if contiguous {
+            return Ok((regs[0], regs.len() as u16));
+        }
+        let base = self.alloc_contig(regs.len() as u16, span)?;
+        for (i, &src) in regs.iter().enumerate() {
+            self.emit(Instr::Move(base + i as u16, src), span);
+        }
+        Ok((base, regs.len() as u16))
+    }
+
+    /// Compiles event/ctor/goto payload arguments:
+    /// - 0 args -> `None`
+    /// - 1 arg  -> `Some(arg_reg)`
+    /// - >1 args -> packs into a positional `Tuple` via `MakeTuple` and returns `Some(tuple_reg)`
+    fn compile_payload(&mut self, args: &[HirExpr], span: Span) -> Result<Option<Reg>, ()> {
+        match args.len() {
+            0 => Ok(None),
+            1 => Ok(Some(self.compile_expr(&args[0])?)),
+            _ => {
+                let (base, count) = self.compile_args_contig(args, span)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::MakeTuple(dst, base, count), span);
+                Ok(Some(dst))
+            }
+        }
+    }
+
+    /// Compiles `expr` and returns a register holding its value (read-only: callers MUST NOT
+    /// mutate the returned register in-place because it may alias a local variable's register).
+    fn compile_expr(&mut self, expr: &HirExpr) -> Result<Reg, ()> {
+        let span = expr.span;
+        match &expr.kind {
+            HirExprKind::Var(vid) => {
+                let var = &self.builder.core.vars[vid.0 as usize];
+                if var.is_ghost {
+                    let dst = self.alloc_reg(span)?;
+                    let c = self.builder.intern_const(CodeConst::Null);
+                    self.emit(Instr::LoadConst(dst, c), span);
+                    return Ok(dst);
+                }
+                match var.role {
+                    VarRole::Param | VarRole::Local => {
+                        if let Some(&r) = self.var_regs.get(vid) {
+                            Ok(r)
+                        } else {
+                            self.builder.errors.push(
+                                Diagnostic::error(
+                                    span,
+                                    format!("internal error: unbound variable '{}'", var.name),
+                                )
+                                .with_code(codes::E_IR_LOWERING),
+                            );
+                            Err(())
+                        }
+                    }
+                    VarRole::Field | VarRole::GlobalParam | VarRole::QuantBinder => {
+                        self.load_var_to_fresh_reg(*vid, span)
+                    }
+                }
+            }
+            HirExprKind::EnumElem(eid, elem_id) => {
+                let val =
+                    self.builder.core.enums[eid.0 as usize].elements[elem_id.0 as usize].1 as i32;
+                let c = self.builder.intern_const(CodeConst::Enum(eid.0, val));
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadConst(dst, c), span);
+                Ok(dst)
+            }
+            HirExprKind::EventRef(eid) => {
+                let c = if *eid == EVENT_NULL {
+                    self.builder.intern_const(CodeConst::Null)
+                } else if let Some(code_eid) = self.builder.map_event_id(*eid) {
+                    self.builder.intern_const(CodeConst::Event(code_eid))
+                } else {
+                    self.builder.intern_const(CodeConst::Null)
+                };
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadConst(dst, c), span);
+                Ok(dst)
+            }
+            HirExprKind::Bool(b) => {
+                let c = self.builder.intern_const(CodeConst::Bool(*b));
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadConst(dst, c), span);
+                Ok(dst)
+            }
+            HirExprKind::Int(i) => {
+                let c = self.builder.intern_const(CodeConst::Int(*i));
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadConst(dst, c), span);
+                Ok(dst)
+            }
+            HirExprKind::Float(f) => {
+                let c = self
+                    .builder
+                    .intern_const(CodeConst::Float(Value::canonical_f64_bits(*f)));
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadConst(dst, c), span);
+                Ok(dst)
+            }
+            HirExprKind::Null => {
+                let c = self.builder.intern_const(CodeConst::Null);
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadConst(dst, c), span);
+                Ok(dst)
+            }
+            HirExprKind::String(s) => {
+                let sid = self.builder.intern_str(s);
+                let c = self.builder.intern_const(CodeConst::Str(sid));
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadConst(dst, c), span);
+                Ok(dst)
+            }
+            HirExprKind::Format { template, args } => {
+                let tmpl_id = self.builder.intern_str(template);
+                let (base, count) = self.compile_args_contig(args, span)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Format(dst, tmpl_id, base, count), span);
+                Ok(dst)
+            }
+            HirExprKind::This(_) => {
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadThis(dst), span);
+                Ok(dst)
+            }
+            HirExprKind::Nondet => {
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Nondet(dst, false), span);
+                Ok(dst)
+            }
+            HirExprKind::FairNondet => {
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Nondet(dst, true), span);
+                Ok(dst)
+            }
+            HirExprKind::Tuple(elems) => {
+                let (base, count) = self.compile_args_contig(elems, span)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::MakeTuple(dst, base, count), span);
+                Ok(dst)
+            }
+            HirExprKind::NamedTuple(fields) => {
+                // Named tuples compile directly to positional `Tuple` (field indices resolved by p-sema).
+                let exprs: Vec<HirExpr> = fields.iter().map(|(_, e)| e.clone()).collect();
+                let (base, count) = self.compile_args_contig(&exprs, span)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::MakeTuple(dst, base, count), span);
+                Ok(dst)
+            }
+            HirExprKind::FieldAccess { base, index, .. }
+            | HirExprKind::TupleAccess { base, index } => {
+                let b_reg = self.compile_expr(base)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::TupleGet(dst, b_reg, *index as u16), span);
+                Ok(dst)
+            }
+            HirExprKind::Index { base, index } => {
+                let b_reg = self.compile_expr(base)?;
+                let i_reg = self.compile_expr(index)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::IndexGet(dst, b_reg, i_reg), span);
+                Ok(dst)
+            }
+            HirExprKind::Keys(inner) => {
+                let m_reg = self.compile_expr(inner)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Keys(dst, m_reg), span);
+                Ok(dst)
+            }
+            HirExprKind::Values(inner) => {
+                let m_reg = self.compile_expr(inner)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Values(dst, m_reg), span);
+                Ok(dst)
+            }
+            HirExprKind::Sizeof(inner) => {
+                let c_reg = self.compile_expr(inner)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Sizeof(dst, c_reg), span);
+                Ok(dst)
+            }
+            HirExprKind::Default(ty) => {
+                let ty_idx = self.builder.intern_type(ty);
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::LoadDefault(dst, ty_idx), span);
+                Ok(dst)
+            }
+            HirExprKind::New { interface, args } => {
+                let payload = self.compile_payload(args, span)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Create(dst, interface.0, payload), span);
+                Ok(dst)
+            }
+            HirExprKind::Call { fun, args } => {
+                let (base, count) = self.compile_args_contig(args, span)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Call(dst, fun.0, base, count), span);
+                Ok(dst)
+            }
+            HirExprKind::PureCall { pure, args } => {
+                let Some(&func_id) = self.builder.pure_fn_map.get(pure) else {
+                    self.builder.errors.push(
+                        Diagnostic::error(span, "internal error: unresolved pure function")
+                            .with_code(codes::E_IR_LOWERING),
+                    );
+                    return Err(());
+                };
+                let (base, count) = self.compile_args_contig(args, span)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Call(dst, func_id, base, count), span);
+                Ok(dst)
+            }
+            HirExprKind::Unary { op, expr: inner } => {
+                let src = self.compile_expr(inner)?;
+                let dst = self.alloc_reg(span)?;
+                match op {
+                    UnaryOp::Neg => self.emit(Instr::Neg(dst, src), span),
+                    UnaryOp::Not => self.emit(Instr::Not(dst, src), span),
+                };
+                Ok(dst)
+            }
+            HirExprKind::Binary { op, lhs, rhs } => match op {
+                // Short-circuit `&&`
+                BinOp::And => {
+                    let dst = self.alloc_reg(span)?;
+                    let l_reg = self.compile_expr(lhs)?;
+                    self.emit(Instr::Move(dst, l_reg), span);
+                    let j_short = self.emit(Instr::JumpIfFalse(dst, 0), span);
+                    let r_reg = self.compile_expr(rhs)?;
+                    self.emit(Instr::Move(dst, r_reg), span);
+                    let after = self.current_pc();
+                    self.patch_jump(j_short, after);
+                    Ok(dst)
+                }
+                // Short-circuit `||`
+                BinOp::Or => {
+                    let dst = self.alloc_reg(span)?;
+                    let l_reg = self.compile_expr(lhs)?;
+                    self.emit(Instr::Move(dst, l_reg), span);
+                    let j_short = self.emit(Instr::JumpIfTrue(dst, 0), span);
+                    let r_reg = self.compile_expr(rhs)?;
+                    self.emit(Instr::Move(dst, r_reg), span);
+                    let after = self.current_pc();
+                    self.patch_jump(j_short, after);
+                    Ok(dst)
+                }
+                // Short-circuit `==>` (`!lhs || rhs`)
+                BinOp::Implies => {
+                    let dst = self.alloc_reg(span)?;
+                    let l_reg = self.compile_expr(lhs)?;
+                    self.emit(Instr::Not(dst, l_reg), span);
+                    let j_short = self.emit(Instr::JumpIfTrue(dst, 0), span);
+                    let r_reg = self.compile_expr(rhs)?;
+                    self.emit(Instr::Move(dst, r_reg), span);
+                    let after = self.current_pc();
+                    self.patch_jump(j_short, after);
+                    Ok(dst)
+                }
+                BinOp::Iff => {
+                    let l_reg = self.compile_expr(lhs)?;
+                    let r_reg = self.compile_expr(rhs)?;
+                    let dst = self.alloc_reg(span)?;
+                    self.emit(Instr::Eq(dst, l_reg, r_reg), span);
+                    Ok(dst)
+                }
+                BinOp::Precedes => {
+                    self.builder.errors.push(
+                        Diagnostic::error(
+                            span,
+                            "verification-only causal precedence operator '≺' cannot execute in p-vm",
+                        )
+                        .with_code(codes::E_IR_LOWERING),
+                    );
+                    Err(())
+                }
+                _ => {
+                    let l_reg = self.compile_expr(lhs)?;
+                    let r_reg = self.compile_expr(rhs)?;
+                    let dst = self.alloc_reg(span)?;
+                    let instr = match op {
+                        BinOp::Add => Instr::Add(dst, l_reg, r_reg),
+                        BinOp::Sub => Instr::Sub(dst, l_reg, r_reg),
+                        BinOp::Mul => Instr::Mul(dst, l_reg, r_reg),
+                        BinOp::Div => Instr::Div(dst, l_reg, r_reg),
+                        BinOp::Mod => Instr::Mod(dst, l_reg, r_reg),
+                        BinOp::Lt => Instr::Lt(dst, l_reg, r_reg),
+                        BinOp::Le => Instr::Le(dst, l_reg, r_reg),
+                        BinOp::Gt => Instr::Gt(dst, l_reg, r_reg),
+                        BinOp::Ge => Instr::Ge(dst, l_reg, r_reg),
+                        BinOp::Eq => Instr::Eq(dst, l_reg, r_reg),
+                        BinOp::Ne => Instr::Ne(dst, l_reg, r_reg),
+                        BinOp::In => Instr::In(dst, l_reg, r_reg),
+                        BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Iff | BinOp::Precedes => {
+                            unreachable!()
+                        }
+                    };
+                    self.emit(instr, span);
+                    Ok(dst)
+                }
+            },
+            HirExprKind::Cast {
+                expr: inner,
+                kind,
+                target,
+            } => {
+                let src = self.compile_expr(inner)?;
+                let ty_idx = self.builder.intern_type(target);
+                let dst = self.alloc_reg(span)?;
+                match kind {
+                    CastKind::As => self.emit(Instr::CastAs(dst, src, ty_idx), span),
+                    CastKind::To => self.emit(Instr::CoerceTo(dst, src, ty_idx), span),
+                };
+                Ok(dst)
+            }
+            HirExprKind::Choose(opt_arg) => {
+                let arg_reg = match opt_arg {
+                    Some(e) => Some(self.compile_expr(e)?),
+                    None => None,
+                };
+                let dst = self.alloc_reg(span)?;
+                self.emit(Instr::Choose(dst, arg_reg), span);
+                Ok(dst)
+            }
+            HirExprKind::SpecRef(_)
+            | HirExprKind::MachineFieldAccess { .. }
+            | HirExprKind::EventPayloadAccess { .. }
+            | HirExprKind::Is { .. }
+            | HirExprKind::Targets { .. }
+            | HirExprKind::Inflight(_)
+            | HirExprKind::Sent(_)
+            | HirExprKind::Received(_)
+            | HirExprKind::StateOf(_)
+            | HirExprKind::NewSends { .. }
+            | HirExprKind::Quant { .. } => {
+                self.builder.errors.push(
+                    Diagnostic::error(
+                        span,
+                        "verification-only expression cannot be compiled to executable p-vm bytecode",
+                    )
+                    .with_code(codes::E_IR_LOWERING),
+                );
+                Err(())
+            }
+            HirExprKind::Error => {
+                self.builder.errors.push(
+                    Diagnostic::error(span, "cannot compile error expression")
+                        .with_code(codes::E_IR_LOWERING),
+                );
+                Err(())
+            }
+        }
+    }
+}
+
+fn contains_verif_only_expr(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::SpecRef(_)
+        | HirExprKind::MachineFieldAccess { .. }
+        | HirExprKind::EventPayloadAccess { .. }
+        | HirExprKind::Is { .. }
+        | HirExprKind::Targets { .. }
+        | HirExprKind::Inflight(_)
+        | HirExprKind::Sent(_)
+        | HirExprKind::Received(_)
+        | HirExprKind::StateOf(_)
+        | HirExprKind::NewSends { .. }
+        | HirExprKind::Quant { .. } => true,
+        HirExprKind::Binary { op, lhs, rhs } => {
+            *op == BinOp::Precedes || contains_verif_only_expr(lhs) || contains_verif_only_expr(rhs)
+        }
+        HirExprKind::Unary { expr: inner, .. }
+        | HirExprKind::FieldAccess { base: inner, .. }
+        | HirExprKind::TupleAccess { base: inner, .. }
+        | HirExprKind::Keys(inner)
+        | HirExprKind::Values(inner)
+        | HirExprKind::Sizeof(inner)
+        | HirExprKind::Cast { expr: inner, .. } => contains_verif_only_expr(inner),
+        HirExprKind::Index { base, index } => {
+            contains_verif_only_expr(base) || contains_verif_only_expr(index)
+        }
+        HirExprKind::Tuple(es)
+        | HirExprKind::Format { args: es, .. }
+        | HirExprKind::New { args: es, .. }
+        | HirExprKind::Call { args: es, .. }
+        | HirExprKind::PureCall { args: es, .. } => es.iter().any(contains_verif_only_expr),
+        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| contains_verif_only_expr(e)),
+        HirExprKind::Choose(Some(e)) => contains_verif_only_expr(e),
+        HirExprKind::Var(_)
+        | HirExprKind::EnumElem(_, _)
+        | HirExprKind::EventRef(_)
+        | HirExprKind::Bool(_)
+        | HirExprKind::Int(_)
+        | HirExprKind::Float(_)
+        | HirExprKind::Null
+        | HirExprKind::String(_)
+        | HirExprKind::This(_)
+        | HirExprKind::Nondet
+        | HirExprKind::FairNondet
+        | HirExprKind::Default(_)
+        | HirExprKind::Choose(None)
+        | HirExprKind::Error => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    use p_ir::{LowerOptions, lower};
+    use p_span::SourceMap;
+
+    fn compile_p_sources(files: &[(&str, &str)]) -> Arc<Code> {
+        let mut sm = SourceMap::new();
+        let mut parsed_files = Vec::new();
+        for &(name, src) in files {
+            let fid = sm.add_file(name, src);
+            let parsed = p_syntax::parse(fid, src);
+            assert!(
+                parsed.errors.is_empty(),
+                "parse errors in {name}: {:?}",
+                parsed.errors
+            );
+            parsed_files.push(parsed.file);
+        }
+        let (prog, sdiag) = p_sema::analyze(&sm, &parsed_files, true);
+        assert!(
+            !sdiag.has_errors(),
+            "sema errors: {:?}",
+            sdiag
+                .diagnostics
+                .iter()
+                .map(|d| d.render_short(&sm))
+                .collect::<Vec<_>>()
+        );
+        let (core, irdiag) = lower(&prog, &LowerOptions::default());
+        assert!(!irdiag.has_errors(), "ir errors: {:?}", irdiag.diagnostics);
+        compile_program(&core).expect("compile_program should succeed")
+    }
+
+    fn collect_p_files(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(p) else {
+                return;
+            };
+            let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                if path.is_dir() {
+                    if !path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('.'))
+                    {
+                        walk(&path, out);
+                    }
+                } else if path.extension().and_then(|e| e.to_str()) == Some("p") {
+                    out.push(path);
+                }
+            }
+        }
+        walk(dir, &mut out);
+        out
+    }
+
+    fn compile_tutorial_dir(rel_dir: &str) -> Arc<Code> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let dir = root.join(rel_dir);
+        let paths = collect_p_files(&dir);
+        assert!(!paths.is_empty(), "no .p files found in {}", dir.display());
+        let owned: Vec<(String, String)> = paths
+            .iter()
+            .map(|p| {
+                (
+                    p.display().to_string(),
+                    std::fs::read_to_string(p).expect("read .p file"),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.as_str()))
+            .collect();
+        compile_p_sources(&refs)
+    }
+
+    #[test]
+    fn strips_ghost_fields_events_sends_and_projects_unhashed() {
+        let src = r#"
+event eReal: int;
+ghost event eGhostAudit: int;
+
+machine Worker {
+    var active: int;
+    ghost var gHistory: seq[int];
+    var writeOnly: int;
+    ghost var gCounter: int;
+
+    start state S {
+        entry {
+            active = 1;
+            writeOnly = 99;
+            gCounter = gCounter + 1;
+            gHistory += (0, 42);
+            assert active == 1;
+            send this, eReal, active;
+            ghost send this, eGhostAudit, gCounter;
+        }
+        on eReal do (x: int) {
+            assert x >= 0;
+        }
+    }
+}
+"#;
+        let code = compile_p_sources(&[("ghost.p", src)]);
+        // Only built-ins (null, halt) + eReal remain; eGhostAudit is completely stripped.
+        assert_eq!(code.events.len(), 3);
+        assert!(code.events.iter().all(|e| e.name != "eGhostAudit"));
+
+        let worker = code.machine_by_name("Worker").expect("Worker machine");
+        // Only non-ghost fields `active` (slot 0) and `writeOnly` (slot 1) remain!
+        assert_eq!(worker.fields.len(), 2);
+        assert_eq!(worker.fields[0].name, "active");
+        assert_eq!(worker.fields[1].name, "writeOnly");
+
+        // Unhashed mask projected cleanly to non-ghost slots: active=false, writeOnly=true.
+        assert!(!code.is_field_unhashed(worker.id, 0));
+        assert!(code.is_field_unhashed(worker.id, 1));
+
+        // Entry function should have exactly 1 `Send` (the non-ghost eReal send) and 0 ghost sends,
+        // and zero `SeqInsert` (since `gHistory += (0, 42)` was stripped!).
+        let entry_fid = worker.states[0].entry.expect("entry fun");
+        let entry = &code.funs[entry_fid as usize];
+        assert_eq!(entry.instructions.len(), entry.spans.len());
+        let send_count = entry
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Instr::Send(_, _, _)))
+            .count();
+        assert_eq!(send_count, 1);
+        assert!(
+            !entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::SeqInsert(_, _, _)))
+        );
+    }
+
+    #[test]
+    fn compiles_control_flow_loops_short_circuit_and_nested_lvalues() {
+        let src = r#"
+event ePing: int;
+event ePong: (id: int, ok: bool);
+
+machine Node {
+    var table: map[int, (items: seq[int], tags: set[int])];
+    var total: int;
+
+    fun process(limit: int): int {
+        var i: int;
+        var k: int;
+        var item: int;
+        var rec: (items: seq[int], tags: set[int]);
+        var ok: bool;
+
+        rec = default((items: seq[int], tags: set[int]));
+        table[0] = rec;
+        table[0].items += (0, 10);
+        table[0].items += (1, 20);
+        table[0].items[1] = 25;
+        table[0].tags += (7);
+        table[0].tags -= 7;
+
+        ok = (limit > 0) && (sizeof(table[0].items) == 2) || false;
+        assert ok, format("unexpected limit {0}", limit);
+
+        i = 0;
+        while (i < limit) {
+            i = i + 1;
+            if (i == 2) {
+                continue;
+            }
+            if (i == 5) {
+                break;
+            }
+            total = total + i;
+        }
+
+        foreach (k in table) {
+            foreach (item in table[k].items) {
+                if (item == 10) {
+                    continue;
+                }
+                total = total + item;
+            }
+        }
+        return total;
+    }
+
+    start state Init {
+        entry {
+            var res: int;
+            var picked: int;
+            res = process(6);
+            picked = choose(5);
+            if ($) {
+                send this, ePing, res + picked;
+            }
+            receive {
+                case ePing: (v: int) {
+                    res = v;
+                    goto Done, res;
+                }
+            }
+        }
+    }
+
+    state Done {
+        entry (finalVal: int) {
+            assert finalVal >= 0;
+        }
+    }
+}
+"#;
+        let code = compile_p_sources(&[("complex.p", src)]);
+        let node = code.machine_by_name("Node").unwrap();
+        assert_eq!(node.states.len(), 2);
+
+        // Verify all functions have valid jump targets & 1:1 instruction/span mapping.
+        for f in &code.funs {
+            assert_eq!(f.instructions.len(), f.spans.len());
+            for instr in &f.instructions {
+                match instr {
+                    Instr::Jump(pc) | Instr::JumpIfFalse(_, pc) | Instr::JumpIfTrue(_, pc) => {
+                        assert!(
+                            (*pc as usize) < f.instructions.len(),
+                            "invalid jump target {pc} in {} (len={})",
+                            f.name,
+                            f.instructions.len()
+                        );
+                    }
+                    Instr::Receive(cases) => {
+                        assert!(!cases.is_empty());
+                        for c in cases {
+                            assert!(
+                                (c.target_pc as usize) < f.instructions.len(),
+                                "invalid receive target {} in {}",
+                                c.target_pc,
+                                f.name
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Check `process` contains nested writeback instructions (`TupleSet`, `IndexSet`, `SeqInsert`, `SetAdd`, `Remove`, `Keys`).
+        let proc_fn = code
+            .funs
+            .iter()
+            .find(|f| f.name == "process")
+            .expect("process fn");
+        assert!(
+            proc_fn
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::TupleSet(_, _, _)))
+        );
+        assert!(
+            proc_fn
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::IndexSet(_, _, _)))
+        );
+        assert!(
+            proc_fn
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::SeqInsert(_, _, _)))
+        );
+        assert!(
+            proc_fn
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::SetAdd(_, _)))
+        );
+        assert!(
+            proc_fn
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Remove(_, _)))
+        );
+        assert!(
+            proc_fn
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Keys(_, _)))
+        );
+        assert!(
+            proc_fn
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Format(_, _, _, _)))
+        );
+
+        // Check `Init` entry contains `Choose`, `Nondet`, `Send`, `Receive`, and `Goto`.
+        let init_entry = &code.funs[node.states[0].entry.unwrap() as usize];
+        assert!(
+            init_entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Choose(_, Some(_))))
+        );
+        assert!(
+            init_entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Nondet(_, false)))
+        );
+        assert!(
+            init_entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Receive(_)))
+        );
+        assert!(
+            init_entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Goto(_, Some(_))))
+        );
+    }
+
+    #[test]
+    fn compiles_params_enums_casts_foreigns_and_monitors() {
+        let src = r#"
+type tExt;
+fun ForeignOp(x: tExt): int;
+enum Color { Red = 2, Blue = 0, Green = 1 }
+param N: int;
+event eNote: (int, Color);
+
+spec S observes eNote {
+    start state Watch {
+        on eNote do (p: (int, Color)) {
+            assert p.0 >= 0;
+        }
+    }
+}
+
+machine Main {
+    var ext: tExt;
+    start state S0 {
+        entry {
+            var a: any;
+            var n: int;
+            var c: Color;
+            var f: float;
+            c = default(Color);
+            n = (c to int) + N;
+            f = n to float;
+            a = n;
+            n = a as int;
+            announce eNote, n, c;
+            n = ForeignOp(ext);
+            assume n >= 0;
+            print format("n={0}, f={1}", n, f);
+            raise halt;
+        }
+    }
+}
+
+test param (N in [1, 3]) tc [main=Main]:
+    assert S in { Main };
+"#;
+        let code = compile_p_sources(&[("features.p", src)]);
+        // Enum default value is the minimum numeric value (`Blue = 0`), not the first declared (`Red = 2`).
+        assert_eq!(code.enums.len(), 1);
+        assert_eq!(code.enums[0].default_value, 0);
+        assert_eq!(
+            Value::default_for_type(&PType::Enum(p_ir::p_sema::EnumId(0)), &code),
+            Value::Enum(0, 0)
+        );
+
+        // Two parametric plans (`N = 1` and `N = 3`).
+        assert_eq!(code.global_params.len(), 1);
+        assert_eq!(code.plans.len(), 2);
+        assert_eq!(code.plans[0].param_values, vec![CodeConst::Int(1)]);
+        assert_eq!(code.plans[1].param_values, vec![CodeConst::Int(3)]);
+
+        // Foreign function stub preserved.
+        let foreign_fn = code
+            .funs
+            .iter()
+            .find(|f| f.name == "ForeignOp")
+            .expect("ForeignOp");
+        assert!(foreign_fn.is_foreign);
+
+        // Entry emits LoadParam, CoerceTo, CastAs, Announce, Assume, Print, Raise, and MakeTuple (2-arg announce).
+        let main = code.machine_by_name("Main").unwrap();
+        let entry = &code.funs[main.states[0].entry.unwrap() as usize];
+        assert!(
+            entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::LoadParam(_, 0)))
+        );
+        assert!(
+            entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::CoerceTo(_, _, _)))
+        );
+        assert!(
+            entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::CastAs(_, _, _)))
+        );
+        assert!(
+            entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Announce(_, Some(_))))
+        );
+        assert!(
+            entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Assume(_, _)))
+        );
+        assert!(
+            entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Print(_)))
+        );
+        assert!(
+            entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::Raise(_, None)))
+        );
+        assert!(
+            entry
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instr::MakeTuple(_, _, 2)))
+        );
+    }
+
+    #[test]
+    fn compiles_tutorial_client_server() {
+        let code = compile_tutorial_dir("Tutorial/1_ClientServer");
+        assert!(!code.machines.is_empty());
+        assert!(!code.plans.is_empty());
+        assert!(code.machine_by_name("BankServer").is_some());
+        assert!(code.machine_by_name("Client").is_some());
+        assert!(code.machine_by_name("Database").is_some());
+        for f in &code.funs {
+            assert_eq!(f.instructions.len(), f.spans.len());
+            for instr in &f.instructions {
+                if let Instr::Jump(pc) | Instr::JumpIfFalse(_, pc) | Instr::JumpIfTrue(_, pc) =
+                    instr
+                {
+                    assert!((*pc as usize) < f.instructions.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compiles_tutorial_raft() {
+        let code = compile_tutorial_dir("Tutorial/6_Raft");
+        assert!(!code.machines.is_empty());
+        assert!(!code.plans.is_empty());
+        for f in &code.funs {
+            assert_eq!(f.instructions.len(), f.spans.len());
+            for instr in &f.instructions {
+                if let Instr::Jump(pc) | Instr::JumpIfFalse(_, pc) | Instr::JumpIfTrue(_, pc) =
+                    instr
+                {
+                    assert!((*pc as usize) < f.instructions.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compiles_tutorial_verification_models() {
+        for dir in [
+            "Tutorial/Advanced/6_DistributedLock",
+            "Tutorial/Advanced/7_ShardedKV",
+            "Tutorial/Advanced/4_Paxos",
+        ] {
+            let code = compile_tutorial_dir(dir);
+            assert!(!code.machines.is_empty(), "{dir} should have machines");
+            for f in &code.funs {
+                assert_eq!(f.instructions.len(), f.spans.len());
+                for instr in &f.instructions {
+                    if let Instr::Jump(pc) | Instr::JumpIfFalse(_, pc) | Instr::JumpIfTrue(_, pc) =
+                        instr
+                    {
+                        assert!((*pc as usize) < f.instructions.len());
+                    }
+                }
+            }
+        }
+    }
+}

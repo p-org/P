@@ -11,6 +11,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use p_sema;
+
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_sema::hir::{
     self, ConstVal, EnumId, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,

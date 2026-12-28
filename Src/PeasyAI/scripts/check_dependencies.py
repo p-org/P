@@ -26,7 +26,6 @@ REQUIRED_BINARIES = [
 
 OPTIONAL_BINARIES = [
     "p",
-    "dotnet",
 ]
 
 

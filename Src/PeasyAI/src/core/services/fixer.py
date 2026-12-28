@@ -233,15 +233,18 @@ class FixerService(BaseService):
             return None
         
         try:
-            # Convert ParsedError to PCompilerError
+            # Convert ParsedError to PCompilerError using P 4.0 diagnostic code
+            err_type, err_category = PCompilerErrorParser.classify_code(error.code)
             p_error = PCompilerError(
                 file=Path(error.file_path).name,
                 line=error.line_number,
                 column=error.column_number,
-                error_type=ErrorCategory.UNKNOWN,
-                category=PCompilerErrorParser._categorize_error(error.message),
+                error_type=err_type,
+                category=err_category,
                 message=error.message,
                 raw_message=error.message,
+                code=error.code,
+                suggestion=error.suggestion,
             )
             
             # Try specialized fixer

@@ -1,0 +1,678 @@
+//! Integration and semantic-fidelity tests for `p-plean-emit`.
+
+use std::path::{Path, PathBuf};
+
+use p_ir::{CoreProgram, LowerOptions};
+use p_plean_emit::{EmitOptions, EmittedLean, emit_protocol_lean};
+use p_project::{LoadOptions, ProjectFs, load_project};
+use p_span::SourceMap;
+
+struct StdProjectFs;
+
+impl ProjectFs for StdProjectFs {
+    fn read_to_string(&self, path: &str) -> Result<String, String> {
+        std::fs::read_to_string(path).map_err(|e| e.to_string())
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        Path::new(path).exists()
+    }
+
+    fn is_dir(&self, path: &str) -> bool {
+        Path::new(path).is_dir()
+    }
+
+    fn read_dir(&self, dir: &str) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            out.push(entry.path().to_string_lossy().into_owned());
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn canonicalize(&self, path: &str) -> Result<String, String> {
+        std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn compile_source(name: &str, src: &str) -> (SourceMap, CoreProgram) {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(name, src);
+    let parsed = p_syntax::parse(fid, src);
+    assert!(
+        parsed.errors.is_empty(),
+        "parse errors for {name}: {:?}",
+        parsed.errors
+    );
+    let (prog, sdiag) = p_sema::analyze(&sm, &[parsed.file], true);
+    assert!(
+        !sdiag.has_errors(),
+        "sema errors for {name}: {:?}",
+        sdiag.diagnostics
+    );
+    let (core, irdiag) = p_ir::lower(
+        &prog,
+        &LowerOptions {
+            inline_machine_helpers: true,
+            continue_on_error: true,
+        },
+    );
+    assert!(
+        !irdiag.has_errors(),
+        "ir errors for {name}: {:?}",
+        irdiag.diagnostics
+    );
+    (sm, core)
+}
+
+fn compile_pproj(rel_pproj: &str) -> (String, SourceMap, CoreProgram) {
+    let full = repo_root().join(rel_pproj);
+    let full_str = full.to_string_lossy().into_owned();
+    let resolved = load_project(&StdProjectFs, &full_str, &LoadOptions::default())
+        .unwrap_or_else(|e| panic!("failed to load {rel_pproj}: {e:?}"));
+
+    let mut sm = SourceMap::new();
+    let mut files = Vec::with_capacity(resolved.p_files.len());
+    for pfile in &resolved.p_files {
+        let src = std::fs::read_to_string(pfile)
+            .unwrap_or_else(|e| panic!("failed to read {pfile}: {e}"));
+        let fid = sm.add_file(pfile.clone(), src.clone());
+        let parsed = p_syntax::parse(fid, &src);
+        assert!(
+            parsed.errors.is_empty(),
+            "parse errors in {pfile}: {:?}",
+            parsed.errors
+        );
+        files.push(parsed.file);
+    }
+
+    let (prog, sdiag) = p_sema::analyze(&sm, &files, true);
+    assert!(
+        !sdiag.has_errors(),
+        "sema errors in {rel_pproj}: {:?}",
+        sdiag.diagnostics
+    );
+    let (core, irdiag) = p_ir::lower(
+        &prog,
+        &LowerOptions {
+            inline_machine_helpers: true,
+            continue_on_error: true,
+        },
+    );
+    assert!(
+        !irdiag.has_errors(),
+        "ir errors in {rel_pproj}: {:?}",
+        irdiag.diagnostics
+    );
+    (resolved.name, sm, core)
+}
+
+fn assert_common_invariants(label: &str, emitted: &EmittedLean) {
+    let lean = &emitted.protocol_lean;
+    // Mandatory Contract 3 negative assertions: Protocol.lean MUST NEVER trigger materialisation/verification.
+    assert!(
+        !lean.contains("#gen_module"),
+        "{label}: Protocol.lean must NEVER contain #gen_module"
+    );
+    assert!(
+        !lean.contains("#pwf"),
+        "{label}: Protocol.lean must NEVER contain #pwf"
+    );
+    assert!(
+        !lean.contains("#pverify"),
+        "{label}: Protocol.lean must NEVER contain #pverify"
+    );
+    assert!(
+        !lean.contains("prove default"),
+        "{label}: redundant `prove default` must be omitted"
+    );
+    assert!(
+        !lean.contains("init-condition"),
+        "{label}: legacy `init-condition` must be lowered to `init-holds`"
+    );
+
+    assert!(
+        lean.contains("import PLean"),
+        "{label}: missing import PLean"
+    );
+    assert!(
+        lean.contains("open PLean Std.WP"),
+        "{label}: missing open PLean Std.WP"
+    );
+    assert!(
+        lean.contains(&format!("pmodule {}", emitted.module_name)),
+        "{label}: missing pmodule header"
+    );
+    assert!(lean.contains("system s"), "{label}: missing system s");
+    assert!(
+        lean.contains(&format!("end {}", emitted.module_name)),
+        "{label}: missing end <module>"
+    );
+
+    // Every recorded SpanMarker must point to an exact `-- @p-span` line.
+    let lines: Vec<&str> = lean.lines().collect();
+    assert!(
+        !emitted.span_markers.is_empty(),
+        "{label}: expected at least one -- @p-span marker"
+    );
+    for marker in &emitted.span_markers {
+        let idx = (marker.lean_line as usize)
+            .checked_sub(1)
+            .expect("lean_line must be 1-indexed");
+        let line_text = lines.get(idx).copied().unwrap_or("");
+        assert!(
+            line_text.trim_start().starts_with("-- @p-span "),
+            "{label}: span marker {:?} points to non-marker line {}: {:?}",
+            marker,
+            marker.lean_line,
+            line_text
+        );
+    }
+}
+
+#[test]
+fn emits_all_ten_tutorial_advanced_projects() {
+    let projects = [
+        (
+            "ChainReplication",
+            "Tutorial/Advanced/1_ChainReplicationVerification/ChainReplicationVerification.pproj",
+        ),
+        (
+            "TwoPhaseCommitKV",
+            "Tutorial/Advanced/2_TwoPhaseCommitVerification/KeyValue/TwoPhaseCommitVerification.pproj",
+        ),
+        (
+            "TwoPhaseCommitRounds",
+            "Tutorial/Advanced/2_TwoPhaseCommitVerification/Rounds/TwoPhaseCommitVerification.pproj",
+        ),
+        (
+            "TwoPhaseCommitSingle",
+            "Tutorial/Advanced/2_TwoPhaseCommitVerification/Single/TwoPhaseCommitVerification.pproj",
+        ),
+        (
+            "RingLeader",
+            "Tutorial/Advanced/3_RingLeaderVerification/RingLeaderVerification.pproj",
+        ),
+        ("Paxos", "Tutorial/Advanced/4_Paxos/PVerifiedPaxos.pproj"),
+        ("Consensus", "Tutorial/Advanced/5_Consensus/Consensus.pproj"),
+        (
+            "DistributedLock",
+            "Tutorial/Advanced/6_DistributedLock/DistributedLock.pproj",
+        ),
+        ("ShardedKV", "Tutorial/Advanced/7_ShardedKV/ShardedKV.pproj"),
+        (
+            "LockServer",
+            "Tutorial/Advanced/8_LockServer/LockServer.pproj",
+        ),
+    ];
+
+    for (mod_name, rel_pproj) in projects {
+        let (_proj_name, sm, core) = compile_pproj(rel_pproj);
+        let opts = EmitOptions {
+            module_name: mod_name.to_string(),
+            emit_span_markers: true,
+            auto_machine_kind_invariants: true,
+        };
+        let emitted = emit_protocol_lean(&sm, &core, &opts);
+        assert_common_invariants(rel_pproj, &emitted);
+
+        if let Ok(dump_dir) = std::env::var("PLEAN_EMIT_DUMP_DIR") {
+            let out_path = Path::new(&dump_dir).join(format!("{mod_name}.lean"));
+            std::fs::write(&out_path, &emitted.protocol_lean).expect("write dump lean");
+        }
+
+        // Determinism check: emitting twice produces byte-identical output & markers.
+        let emitted2 = emit_protocol_lean(&sm, &core, &opts);
+        assert_eq!(
+            emitted.protocol_lean, emitted2.protocol_lean,
+            "{rel_pproj}: non-deterministic Lean output"
+        );
+        assert_eq!(
+            emitted.span_markers, emitted2.span_markers,
+            "{rel_pproj}: non-deterministic span markers"
+        );
+    }
+}
+
+#[test]
+fn emits_plean_full_surface_fixture() {
+    let path =
+        repo_root().join("Tst/P4Tests/Verification/Correct/PLeanFullSurface/PLeanFullSurface.p");
+    let src = std::fs::read_to_string(&path).expect("read PLeanFullSurface.p");
+    let (sm, core) = compile_source(&path.to_string_lossy(), &src);
+    let opts = EmitOptions {
+        module_name: "PLeanFullSurface".to_string(),
+        emit_span_markers: true,
+        auto_machine_kind_invariants: true,
+    };
+    let emitted = emit_protocol_lean(&sm, &core, &opts);
+    assert_common_invariants("PLeanFullSurface.p", &emitted);
+
+    let lean = &emitted.protocol_lean;
+    // Ghost event, ghost field, and ghost send are lowered to standard PLean declarations.
+    assert!(lean.contains("event eGhostAudit : Int"));
+    assert!(lean.contains("var ghostSent : Int"));
+    assert!(lean.contains("send this.ref, eGhostAudit, count"));
+    assert!(!lean.contains("ghost event"));
+    assert!(!lean.contains("ghost var"));
+    assert!(!lean.contains("ghost send"));
+
+    // Option & Set types, default(option[int]) -> none.
+    assert!(lean.contains("event ePong : Option Int"));
+    assert!(lean.contains("var peers : PSet PLean.MachineRef"));
+    assert!(lean.contains("send p, ePong, none"));
+
+    // Loop verification clauses (`while` + `foreach` + `new_sends`).
+    assert!(lean.contains("invariant bound :"));
+    assert!(lean.contains("done_with"));
+    assert!(lean.contains("decreasing"));
+    assert!(lean.contains("new_sends e =>"));
+
+    // Named paxiom, init-holds, received, sent, precedes `≺`, stateOf, Proof.
+    assert!(lean.contains("paxiom positive_quorum :"));
+    assert!(lean.contains("init-holds ("));
+    assert!(lean.contains("received q s"));
+    assert!(lean.contains("sent p s"));
+    assert!(lean.contains("≺"));
+    assert!(lean.contains("stateOf n.ref s"));
+    assert!(lean.contains("prove helpers ;"));
+    assert!(lean.contains("prove safety using helpers ;"));
+}
+
+#[test]
+fn lowers_choose_int_bounds_safely() {
+    let src = r#"
+event ePick: int;
+machine Picker {
+    var chosen: int;
+    var items: set[int];
+    start state S {
+        on ePick do (n: int) {
+            var x: int;
+            chosen = choose(n);
+            x = choose(items);
+            if (choose()) {
+                chosen = chosen + 1;
+            }
+        }
+    }
+}
+"#;
+    let (sm, core) = compile_source("choose_test.p", src);
+    let emitted = emit_protocol_lean(
+        &sm,
+        &core,
+        &EmitOptions {
+            module_name: "ChooseTest".to_string(),
+            emit_span_markers: true,
+            auto_machine_kind_invariants: true,
+        },
+    );
+    assert_common_invariants("choose_test.p", &emitted);
+    let lean = &emitted.protocol_lean;
+
+    // P `choose(n)` is [0, n-1] exclusive -> `assert (n > 0)` + `let __choose_0 ← choose (n - 1)`.
+    assert!(
+        lean.contains("assert (n > 0)"),
+        "expected `assert (n > 0)` in:\n{lean}"
+    );
+    assert!(
+        lean.contains("let __choose_0 ← choose (n - 1)"),
+        "expected `let __choose_0 ← choose (n - 1)` in:\n{lean}"
+    );
+    assert!(
+        lean.contains("chosen = __choose_0"),
+        "expected field assignment `chosen = __choose_0` in:\n{lean}"
+    );
+    // Set choose lowers directly without `n - 1`.
+    assert!(
+        lean.contains("let __choose_1 ← choose (items)"),
+        "expected set choose in:\n{lean}"
+    );
+    // Zero-arg `choose()` lowers via `PLean.H.flip`.
+    assert!(
+        lean.contains("PLean.H.flip"),
+        "expected `PLean.H.flip` for choose() in:\n{lean}"
+    );
+}
+
+#[test]
+fn lowers_ghost_vars_events_and_sends_without_ghost_keyword() {
+    let src = r#"
+ghost event eShadow: (x: int);
+machine Worker {
+    var realCount: int;
+    ghost var shadowCount: int;
+    start state Run {
+        entry {
+            realCount = 1;
+            shadowCount = 2;
+            ghost send this, eShadow, (x = shadowCount,);
+        }
+        on eShadow do (p: (x: int)) {
+            shadowCount = p.x;
+        }
+    }
+}
+"#;
+    let (sm, core) = compile_source("ghost_test.p", src);
+    let emitted = emit_protocol_lean(&sm, &core, &EmitOptions::default());
+    assert_common_invariants("ghost_test.p", &emitted);
+    let lean = &emitted.protocol_lean;
+
+    assert!(lean.contains("event eShadow : t_eShadow"));
+    assert!(lean.contains("var shadowCount : Int"));
+    assert!(lean.contains("send this.ref, eShadow, (x = shadowCount)"));
+    assert!(!lean.contains("ghost "));
+}
+
+#[test]
+fn lowers_init_condition_and_machine_state_event_is() {
+    let src = r#"
+event ePing;
+machine Server {
+    var ready: bool;
+    start state Idle {
+        on ePing goto Active;
+    }
+    state Active {
+        ignore ePing;
+    }
+}
+
+init-condition forall (sv: Server) :: !sv.ready;
+
+Theorem props {
+    invariant ev_kind: forall (e: event, m: machine) :: e is ePing && e targets m ==> m is Server;
+    invariant st_kind: forall (sv: Server) :: sv is Active ==> sv.ready;
+}
+Proof {
+    prove props;
+    prove default;
+}
+"#;
+    let (sm, core) = compile_source("is_test.p", src);
+    let emitted = emit_protocol_lean(
+        &sm,
+        &core,
+        &EmitOptions {
+            module_name: "IsTest".to_string(),
+            emit_span_markers: true,
+            auto_machine_kind_invariants: true,
+        },
+    );
+    assert_common_invariants("is_test.p", &emitted);
+    let lean = &emitted.protocol_lean;
+
+    // `init-condition` -> `init-holds`
+    assert!(lean.contains("init-holds (∀ (sv : Server), (sv.ready = false))"));
+    // Event-kind `is` retained natively
+    assert!(lean.contains("(e is ePing)"));
+    // `(e targets m)` retained natively
+    assert!(lean.contains("(e targets m)"));
+    // Machine-kind `m is Server` -> `is_Server m s`
+    assert!(lean.contains("(is_Server m s)"));
+    // State-kind `sv is Active` -> `stateOf sv.ref s = some Server.Active_st`
+    assert!(lean.contains("(stateOf sv.ref s = some Server.Active_st)"));
+    // `prove default;` omitted, `prove props ;` preserved
+    assert!(lean.contains("prove props ;"));
+    assert!(!lean.contains("prove default"));
+}
+
+#[test]
+fn synthesizes_auto_machine_kind_invariants_and_avoids_duplicates() {
+    // 1. DistributedLock lacks `grant_to_node` -> auto-synthesized!
+    let (_name, sm, core) =
+        compile_pproj("Tutorial/Advanced/6_DistributedLock/DistributedLock.pproj");
+    let emitted_on = emit_protocol_lean(
+        &sm,
+        &core,
+        &EmitOptions {
+            module_name: "DistributedLock".to_string(),
+            emit_span_markers: true,
+            auto_machine_kind_invariants: true,
+        },
+    );
+    assert_common_invariants("DistributedLock", &emitted_on);
+    assert!(
+        emitted_on.protocol_lean.contains(
+            "invariant auto_kind_eGrant_node : ∀ e : eGrant, inflight e s → is_Node e.node s"
+        ),
+        "expected auto_kind_eGrant_node in:\n{}",
+        emitted_on.protocol_lean
+    );
+    assert!(
+        emitted_on.protocol_lean.contains(
+            "invariant auto_kind_eAccept_source : ∀ e : eAccept, inflight e s → is_Node e.source s"
+        ),
+        "expected auto_kind_eAccept_source in:\n{}",
+        emitted_on.protocol_lean
+    );
+
+    // Disabling `auto_machine_kind_invariants` suppresses synthesis.
+    let emitted_off = emit_protocol_lean(
+        &sm,
+        &core,
+        &EmitOptions {
+            module_name: "DistributedLock".to_string(),
+            emit_span_markers: true,
+            auto_machine_kind_invariants: false,
+        },
+    );
+    assert!(!emitted_off.protocol_lean.contains("auto_kind_"));
+
+    // 2. LockServer ALREADY defines `node_send_lock` (`e.sender is Node`) and `node_send_unlock`
+    //    -> must NOT duplicate them! Also check `s: Server` binder does not shadow `system s`.
+    let (_name2, sm2, core2) = compile_pproj("Tutorial/Advanced/8_LockServer/LockServer.pproj");
+    let emitted_ls = emit_protocol_lean(
+        &sm2,
+        &core2,
+        &EmitOptions {
+            module_name: "LockServer".to_string(),
+            emit_span_markers: true,
+            auto_machine_kind_invariants: true,
+        },
+    );
+    assert_common_invariants("LockServer", &emitted_ls);
+    assert!(
+        !emitted_ls.protocol_lean.contains("auto_kind_eLock_sender"),
+        "should not duplicate existing node_send_lock"
+    );
+    assert!(
+        !emitted_ls
+            .protocol_lean
+            .contains("auto_kind_eUnlock_sender"),
+        "should not duplicate existing node_send_unlock"
+    );
+    assert!(
+        emitted_ls.protocol_lean.contains("(s_ : Server)"),
+        "binder `s : Server` must be alpha-renamed to avoid shadowing `system s`:\n{}",
+        emitted_ls.protocol_lean
+    );
+}
+
+#[test]
+fn lowers_receive_pnew_container_eq_and_span_markers_deterministically() {
+    let src = r#"
+event eReq: (src: Client);
+event eResp: (ok: bool);
+
+machine Server {
+    var seen: set[machine];
+    var expected: set[machine];
+    start state Serve {
+        on eReq do (r: (src: Client)) {
+            seen += (r.src);
+            if (seen == expected) {
+                send r.src, eResp, (ok = true,);
+            }
+        }
+    }
+}
+
+machine Client {
+    var srv: Server;
+    start state Start {
+        entry {
+            srv = new Server();
+            send srv, eReq, (src = this,);
+            receive {
+                case eResp: (p: (ok: bool)) {
+                    assert p.ok;
+                }
+            }
+        }
+    }
+}
+"#;
+    let (sm, core) = compile_source("recv_pnew.p", src);
+    let opts = EmitOptions {
+        module_name: "RecvPnew".to_string(),
+        emit_span_markers: true,
+        auto_machine_kind_invariants: true,
+    };
+    let e1 = emit_protocol_lean(&sm, &core, &opts);
+    let e2 = emit_protocol_lean(&sm, &core, &opts);
+    assert_common_invariants("recv_pnew.p", &e1);
+    assert_eq!(e1.protocol_lean, e2.protocol_lean);
+    assert_eq!(e1.span_markers, e2.span_markers);
+
+    let lean = &e1.protocol_lean;
+    // Container equality in handler uses `==` (never `=`)
+    assert!(lean.contains("(seen == expected)"));
+    // `new Server()` -> `pnew Server`
+    assert!(lean.contains("pnew Server"));
+    // `receive` syntax
+    assert!(lean.contains("receive {"));
+    assert!(lean.contains("case eResp (p : t_eResp) => {"));
+    // Auto-synthesized machine-field kind invariant for `var srv: Server`
+    assert!(lean.contains("invariant auto_kind_Client_srv : ∀ m : Client, is_Server m.srv s"));
+
+    // Span markers disabled -> empty markers and no `-- @p-span` comments.
+    let e_no_span = emit_protocol_lean(
+        &sm,
+        &core,
+        &EmitOptions {
+            emit_span_markers: false,
+            ..opts
+        },
+    );
+    assert!(e_no_span.span_markers.is_empty());
+    assert!(!e_no_span.protocol_lean.contains("-- @p-span"));
+}
+
+#[test]
+fn lowers_defaults_enums_pures_and_axioms() {
+    let src = r#"
+enum Color { RED, BLUE }
+event eGo;
+
+pure is_valid(c: Color): bool;
+pure is_red(c: Color): bool = c == RED;
+axiom forall (c: Color) :: is_valid(c) ==> (c == RED || c == BLUE);
+
+machine Painter {
+    var s: set[int];
+    var m: map[int, string];
+    var q: seq[int];
+    var o: option[int];
+    var c: Color;
+    var ok: bool;
+    var count: int;
+
+    start state Init {
+        entry {
+            s = default(set[int]);
+            m = default(map[int, string]);
+            q = default(seq[int]);
+            o = default(option[int]);
+            c = default(Color);
+            ok = default(bool);
+            count = default(int);
+        }
+        on eGo do {
+            if (is_red(c)) {
+                count = count + 1;
+            }
+        }
+    }
+}
+"#;
+    let (sm, core) = compile_source("defaults_test.p", src);
+    let emitted = emit_protocol_lean(
+        &sm,
+        &core,
+        &EmitOptions {
+            module_name: "DefaultsTest".to_string(),
+            emit_span_markers: true,
+            auto_machine_kind_invariants: true,
+        },
+    );
+    assert_common_invariants("defaults_test.p", &emitted);
+    let lean = &emitted.protocol_lean;
+
+    assert!(lean.contains("enum Color { RED, BLUE }"));
+    assert!(lean.contains("function is_valid (c : Color) : Bool"));
+    assert!(lean.contains("function is_red (c : Color) : Bool = decide ((c = Color.RED))"));
+    assert!(lean.contains("paxiom axiom_0 :"));
+    assert!(lean.contains("s = PSet.empty"));
+    assert!(lean.contains("m = PMap.empty"));
+    assert!(lean.contains("q = []"));
+    assert!(lean.contains("o = none"));
+    assert!(lean.contains("c = Color.RED"));
+    assert!(lean.contains("ok = false"));
+    assert!(lean.contains("count = (0 : Int)"));
+}
+
+#[test]
+fn inlines_world_reading_pure_functions_in_sharded_kv() {
+    let (_name, sm, core) = compile_pproj("Tutorial/Advanced/7_ShardedKV/ShardedKV.pproj");
+    let emitted = emit_protocol_lean(
+        &sm,
+        &core,
+        &EmitOptions {
+            module_name: "ShardedKV".to_string(),
+            emit_span_markers: true,
+            auto_machine_kind_invariants: true,
+        },
+    );
+    assert_common_invariants("ShardedKV", &emitted);
+    let lean = &emitted.protocol_lean;
+
+    // World-reading `pure owns(n: Node, k: tKey): bool = k in n.kv;` must be inlined at call sites
+    // and NOT emitted as an opaque `(s : GW)`-taking `function owns`.
+    assert!(
+        !lean.contains("function owns"),
+        "world-reading pure `owns` should be inlined rather than emitted as opaque function:\n{lean}"
+    );
+    assert!(
+        lean.contains("(e1.key ∈ n.kv)"),
+        "expected inlined `e1.key ∈ n.kv` in:\n{lean}"
+    );
+    assert!(
+        lean.contains("(e.key ∈ ((s.machines e.source).fields.Node_kv))"),
+        "expected inlined MachineRef lookup for `e.source` in:\n{lean}"
+    );
+    assert!(
+        lean.contains("(((k ∈ n1.kv) ∧ (k ∈ n2.kv)) → (n1 = n2))"),
+        "expected inlined unique_owner body in:\n{lean}"
+    );
+    // Default field initialization synthesized since ShardedKV has no explicit `init-condition`.
+    assert!(
+        lean.contains("init-holds (∀ (m : Node), (m.kv = PMap.empty))"),
+        "expected default init-holds for Node.kv in:\n{lean}"
+    );
+}

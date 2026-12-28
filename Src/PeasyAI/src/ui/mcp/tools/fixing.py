@@ -472,16 +472,15 @@ If the auto-fix fails, returns requires_manual_fix=true with step-by-step guidan
             }
             return with_metadata("peasy-ai-fix-bug", payload)
 
-        # Collect traces from ALL BugFinding*/ directories (one per failing test).
-        # We pick the best trace to analyze — preferring the one whose error
-        # category is most actionable.
+        # Collect structured P 4.0 CheckReport JSON files (preferring JSON over legacy .txt).
         all_traces: List[Tuple[Path, str]] = []
         for bug_dir in bug_dirs:
-            for tf in bug_dir.glob("*_0_0.txt"):
-                try:
-                    all_traces.append((tf, tf.read_text()))
-                except Exception:
-                    pass
+            for pattern in ("*.report.json", "*.check.json", "*_0_0.txt"):
+                for tf in bug_dir.glob(pattern):
+                    try:
+                        all_traces.append((tf, tf.read_text()))
+                    except Exception:
+                        pass
 
         if not all_traces:
             payload = {
@@ -491,26 +490,22 @@ If the auto-fix fails, returns requires_manual_fix=true with step-by-step guidan
             }
             return with_metadata("peasy-ai-fix-bug", payload)
 
-        # Rank traces by error category actionability so we fix the most
-        # impactful bug first.  Order: unhandled_event > null_target >
-        # assertion_failure > deadlock > unknown.
-        import re as _trace_re
-        _PRIORITY = {"unhandled_event": 0, "null_target": 1, "assertion_failure": 2, "deadlock": 3}
+        # Rank reports by structured CheckerErrorCategory actionability.
+        from core.compilation import PCheckerErrorParser as _PriorityParser
+
+        _PRIORITY = {
+            "unhandled_event": 0,
+            "null_target": 1,
+            "assertion_failure": 2,
+            "deadlock": 3,
+            "liveness_violation": 4,
+            "queue_overflow": 5,
+        }
+        _priority_parser = _PriorityParser()
 
         def _trace_priority(content: str) -> int:
-            error_match = _trace_re.search(r'<ErrorLog>\s*(.+)', content)
-            if not error_match:
-                return 99
-            msg = error_match.group(1).lower()
-            if "cannot be handled" in msg or "unhandled" in msg:
-                return _PRIORITY["unhandled_event"]
-            if "null" in msg:
-                return _PRIORITY["null_target"]
-            if "assert" in msg:
-                return _PRIORITY["assertion_failure"]
-            if "deadlock" in msg:
-                return _PRIORITY["deadlock"]
-            return 99
+            err = _priority_parser.parse(content)
+            return _PRIORITY.get(err.category.value, 99)
 
         all_traces.sort(key=lambda t: _trace_priority(t[1]))
         latest_trace, trace_content = all_traces[0]

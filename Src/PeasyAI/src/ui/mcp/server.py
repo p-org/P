@@ -84,7 +84,7 @@ def get_services() -> Dict[str, Any]:
         if HAS_NEW_COMPILATION:
             env_info = ensure_environment()
             if env_info.is_valid:
-                logger.info(f"P environment: P={env_info.p_compiler_path}, dotnet={env_info.dotnet_path}")
+                logger.info(f"P 4.0 environment: P={env_info.p_compiler_path}")
             else:
                 logger.warning(f"P environment issues: {env_info.issues}")
         

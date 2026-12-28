@@ -22,7 +22,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
     let args: Vec<String> = args.into_iter().collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         host.write_stdout(&format!(
-            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  compile    Type-check and lower a P project to Core P IR\n",
+            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  compile    Type-check and lower a P project to Core P IR\n  export     Export read-only Protocol.lean (--lean) without clobbering companion proofs\n  verify     Run PLean deductive verification (--auto or 3-layer companion Verify.lean)\n",
             env!("CARGO_PKG_VERSION")
         ));
         return 0;

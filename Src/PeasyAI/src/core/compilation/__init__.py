@@ -10,6 +10,7 @@ from .error_parser import (
     ErrorType,
     ErrorCategory,
     CompilationResult,
+    parse_compile_report,
     parse_compilation_output,
 )
 
@@ -31,12 +32,15 @@ from .environment import (
 from .checker_error_parser import (
     CheckerErrorCategory,
     CheckerError,
+    CheckReport,
+    CoverageSummary,
     TraceAnalysis,
     PCheckerErrorParser,
     MachineState,
     EventInfo,
     SenderInfo,
     CascadingImpact,
+    parse_check_report,
 )
 
 from .checker_fixers import (
@@ -55,10 +59,11 @@ from .p_post_processor import (
 __all__ = [
     # Error parsing
     "PCompilerError",
-    "PCompilerErrorParser", 
+    "PCompilerErrorParser",
     "ErrorType",
     "ErrorCategory",
     "CompilationResult",
+    "parse_compile_report",
     "parse_compilation_output",
     # Error fixing
     "CodeFix",
@@ -74,12 +79,15 @@ __all__ = [
     # Checker error handling
     "CheckerErrorCategory",
     "CheckerError",
+    "CheckReport",
+    "CoverageSummary",
     "TraceAnalysis",
     "PCheckerErrorParser",
     "MachineState",
     "EventInfo",
     "SenderInfo",
     "CascadingImpact",
+    "parse_check_report",
     "CheckerFix",
     "FilePatch",
     "PCheckerErrorFixer",

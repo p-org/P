@@ -1,1 +1,438 @@
 //! Immutable `Arc<Code>` 3-address register bytecode definitions (Wave 2B `W2B-1`).
+//!
+//! `Code` is strictly `Send + Sync` so a single `Arc<Code>` can be shared across all
+//! parallel checker worker threads (`-j N`) with zero duplication.
+//!
+//! # Calling Convention
+//! - Registers are indexed `0 .. CodeFun::num_regs`.
+//! - Function arguments (including the single payload argument of `entry`, `on e do`,
+//!   and `on e goto` transition handlers when `num_params == 1`) are placed directly into
+//!   registers `0 .. CodeFun::num_params` of the callee frame before starting at `pc = 0`.
+//! - Non-ghost local variables occupy subsequent registers and are initialized to their
+//!   P defaults via `LoadDefault` in the function prologue.
+//! - `receive` case bodies are compiled inline into their enclosing function's frame so
+//!   enclosing locals, parameters, `return`, `break`, and `continue` require zero closures.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use p_ir::p_sema::hir::FunRole;
+use p_ir::p_sema::ty::PType;
+use p_ir::p_sema::{MachineKind, Temperature};
+use p_span::Span;
+use smol_str::SmolStr;
+
+use crate::value::{StrId, StringInterner, Value};
+
+/// Register index inside a function activation frame.
+pub type Reg = u16;
+/// Program counter (index into `CodeFun::instructions`).
+pub type Pc = u32;
+/// Compiled function identifier (index into `Code::funs`).
+pub type FuncId = u32;
+/// Constant pool index (index into `Code::consts`).
+pub type ConstIdx = u32;
+/// Type pool index (index into `Code::types`).
+pub type TypeIdx = u32;
+
+/// Dense runtime event ID for P's built-in `null` event (always index 0).
+pub const CODE_EVENT_NULL: u32 = 0;
+/// Dense runtime event ID for P's built-in `halt` event (always index 1).
+pub const CODE_EVENT_HALT: u32 = 1;
+
+/// Thread-safe (`Send + Sync`) scalar constant stored in `Code::consts` and `CodePlan::param_values`.
+///
+/// Converts in O(1) without heap allocation to a runtime [`Value`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum CodeConst {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Str(StrId),
+    Event(u32),
+    Enum(u32, i32),
+}
+
+impl CodeConst {
+    /// Materializes this constant as a 16-byte runtime [`Value`].
+    #[inline]
+    pub fn to_value(self) -> Value {
+        match self {
+            CodeConst::Null => Value::Null,
+            CodeConst::Bool(b) => Value::Bool(b),
+            CodeConst::Int(i) => Value::Int(i),
+            CodeConst::Float(bits) => Value::Float(bits),
+            CodeConst::Str(id) => Value::Str(id),
+            CodeConst::Event(id) => Value::Event(id),
+            CodeConst::Enum(eid, val) => Value::Enum(eid, val),
+        }
+    }
+}
+
+/// Single `case` arm of an [`Instr::Receive`] statement, compiled inline into its enclosing frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecvCaseCode {
+    /// Dense non-ghost event IDs matched by this `case` arm.
+    pub events: Vec<u32>,
+    /// Optional register in the enclosing frame that receives the event's payload `Value`.
+    pub payload_reg: Option<Reg>,
+    /// PC inside the enclosing `CodeFun` where this case body begins.
+    pub target_pc: Pc,
+}
+
+/// Orthogonal 3-address register ISA covering 100% of executable P semantics (`ghost` stripped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Instr {
+    // ---- Constants & moves ----
+    /// `regs[dst] = code.consts[idx].to_value()`
+    LoadConst(Reg, ConstIdx),
+    /// `regs[dst] = Value::default_for_type(&code.types[ty_idx], code)` (or foreign default).
+    LoadDefault(Reg, TypeIdx),
+    /// `regs[dst] = regs[src].clone()`
+    Move(Reg, Reg),
+    /// `regs[dst] = current_machine.fields[field_slot].clone()`
+    LoadField(Reg, u16),
+    /// `current_machine.fields[field_slot] = regs[src].clone()` (marks machine dirty)
+    StoreField(u16, Reg),
+    /// `regs[dst] = Value::Machine(current_machine_id)`
+    LoadThis(Reg),
+    /// `regs[dst] = active_plan.param_values[param_slot].to_value()` (global `param` constant)
+    LoadParam(Reg, u16),
+
+    // ---- Arithmetic & logic ----
+    /// `regs[dst] = -regs[src]` (`Int` or `Float`)
+    Neg(Reg, Reg),
+    /// `regs[dst] = !regs[src]` (`Bool`)
+    Not(Reg, Reg),
+    /// `regs[dst] = regs[lhs] + regs[rhs]` (`Int`, `Float`, or `Str` concatenation)
+    Add(Reg, Reg, Reg),
+    /// `regs[dst] = regs[lhs] - regs[rhs]` (`Int` or `Float`)
+    Sub(Reg, Reg, Reg),
+    /// `regs[dst] = regs[lhs] * regs[rhs]` (`Int` or `Float`)
+    Mul(Reg, Reg, Reg),
+    /// `regs[dst] = regs[lhs] / regs[rhs]` (`Int` or `Float`)
+    Div(Reg, Reg, Reg),
+    /// `regs[dst] = regs[lhs] % regs[rhs]` (`Int` or `Float`)
+    Mod(Reg, Reg, Reg),
+    /// `regs[dst] = regs[lhs] < regs[rhs]` (`Int`, `Float`, or `Str`)
+    Lt(Reg, Reg, Reg),
+    /// `regs[dst] = regs[lhs] <= regs[rhs]` (`Int`, `Float`, or `Str`)
+    Le(Reg, Reg, Reg),
+    /// `regs[dst] = regs[lhs] > regs[rhs]` (`Int`, `Float`, or `Str`)
+    Gt(Reg, Reg, Reg),
+    /// `regs[dst] = regs[lhs] >= regs[rhs]` (`Int`, `Float`, or `Str`)
+    Ge(Reg, Reg, Reg),
+    /// `regs[dst] = regs[lhs] == regs[rhs]`
+    Eq(Reg, Reg, Reg),
+    /// `regs[dst] = regs[lhs] != regs[rhs]`
+    Ne(Reg, Reg, Reg),
+    /// `regs[dst] = regs[elem] in regs[collection]` (`Seq`, `Set`, or `Map` key membership)
+    In(Reg, Reg, Reg),
+
+    // ---- Casts & coercions ----
+    /// `regs[dst] = regs[src] as code.types[ty_idx]` (runtime-checked P `as` cast)
+    CastAs(Reg, Reg, TypeIdx),
+    /// `regs[dst] = regs[src] to code.types[ty_idx]` (P `to` coercion: int/float/enum/permission)
+    CoerceTo(Reg, Reg, TypeIdx),
+
+    // ---- Tuples & CoW containers ----
+    /// `regs[dst] = Value::tuple(regs[args_base .. args_base + args_count])`
+    MakeTuple(Reg, u16, u16),
+    /// `regs[dst] = regs[tuple].tuple_get(field_idx)`
+    TupleGet(Reg, Reg, u16),
+    /// CoW in-place `regs[tuple].tuple_set(field_idx, regs[val])`
+    TupleSet(Reg, u16, Reg),
+    /// `regs[dst] = regs[coll][regs[idx]]` (`Seq`, `Set`, or `Map`)
+    IndexGet(Reg, Reg, Reg),
+    /// CoW in-place `regs[coll][regs[idx]] = regs[val]` (`Seq` set or `Map` insert/update)
+    IndexSet(Reg, Reg, Reg),
+    /// CoW in-place `regs[seq].seq_insert(regs[idx], regs[val])` (`seq += (idx, val)`)
+    SeqInsert(Reg, Reg, Reg),
+    /// CoW in-place `regs[set].set_add(regs[val])` (`set += val`)
+    SetAdd(Reg, Reg),
+    /// CoW in-place `regs[map].map_insert_new(regs[key], regs[val])` (`map += (key, val)`)
+    MapInsert(Reg, Reg, Reg),
+    /// CoW in-place `regs[coll].container_remove(regs[key_or_idx])` (`coll -= k`)
+    Remove(Reg, Reg),
+    /// `regs[dst] = regs[map].map_keys()`
+    Keys(Reg, Reg),
+    /// `regs[dst] = regs[map].map_values()`
+    Values(Reg, Reg),
+    /// `regs[dst] = Value::Int(regs[coll].container_len() as i64)`
+    Sizeof(Reg, Reg),
+    /// `regs[dst] = format(template_str_id, regs[args_base .. args_base + args_count])`
+    Format(Reg, StrId, u16, u16),
+
+    // ---- Control flow ----
+    /// Unconditional branch to `target_pc`.
+    Jump(Pc),
+    /// Branch to `target_pc` if `regs[cond] == Bool(false)`.
+    JumpIfFalse(Reg, Pc),
+    /// Branch to `target_pc` if `regs[cond] == Bool(true)`.
+    JumpIfTrue(Reg, Pc),
+    /// Invoke `func_id` with `regs[args_base .. args_base + args_count]`, storing result in `dst`.
+    Call(Reg, FuncId, u16, u16),
+    /// Return optional value from the active function frame.
+    Return(Option<Reg>),
+
+    // ---- P actor, monitor & nondet operations ----
+    /// `regs[dst] = new iface_id(payload?)` (resolved through active plan's `link_map` & `interface_def`)
+    Create(Reg, u32, Option<Reg>),
+    /// `send regs[target], regs[event], payload?`
+    Send(Reg, Reg, Option<Reg>),
+    /// `announce regs[event], payload?`
+    Announce(Reg, Option<Reg>),
+    /// `raise regs[event], payload?` (unwinds frame stack in current machine and dispatches locally)
+    Raise(Reg, Option<Reg>),
+    /// `goto state_id, payload?` (unwinds frame stack, runs current exit, enters `state_id`)
+    Goto(u32, Option<Reg>),
+    /// Suspends current machine waiting for any event in `cases`, then writes payload & jumps to `target_pc`.
+    Receive(Vec<RecvCaseCode>),
+    /// `regs[dst] = $` (`fair = false`) or `$$` (`fair = true`) nondeterministic boolean.
+    Nondet(Reg, bool),
+    /// `regs[dst] = choose()` (`None` -> bool) or `choose(regs[arg])` (`Int` `[0, n-1]`, `Seq`, `Set`, `Map`).
+    Choose(Reg, Option<Reg>),
+    /// Fails with `VmError::AssertionFailed` if `regs[cond] == Bool(false)` with optional message reg.
+    Assert(Reg, Option<Reg>),
+    /// Prunes current schedule (infeasible path) if `regs[cond] == Bool(false)` with optional message reg.
+    Assume(Reg, Option<Reg>),
+    /// Emits diagnostic text from `regs[msg]` (no-op on hot search path; captured during replay).
+    Print(Reg),
+}
+
+/// Compiled enum metadata (used for `default(Enum)` and value display formatting).
+#[derive(Clone, Debug)]
+pub struct CodeEnum {
+    pub id: u32,
+    pub name: SmolStr,
+    pub elements: Vec<(SmolStr, i32)>,
+    /// Minimum numeric element value (P's `default(Enum)` semantics).
+    pub default_value: i32,
+}
+
+impl CodeEnum {
+    /// Looks up the P identifier name for numeric enum value `val`.
+    pub fn element_name(&self, val: i32) -> Option<&str> {
+        self.elements
+            .iter()
+            .find(|(_, v)| *v == val)
+            .map(|(n, _)| n.as_str())
+    }
+
+    /// Returns `true` if `val` is a valid numeric value of this enum.
+    pub fn contains_value(&self, val: i32) -> bool {
+        self.elements.iter().any(|(_, v)| *v == val)
+    }
+}
+
+/// Compiled non-ghost event metadata (`0 = null`, `1 = halt`, `2.. = user events`).
+#[derive(Clone, Debug)]
+pub struct CodeEvent {
+    pub id: u32,
+    pub name: SmolStr,
+    pub is_builtin: bool,
+    pub payload_ty: TypeIdx,
+}
+
+/// Compiled interface metadata (for `Create` resolution and runtime permission casts).
+#[derive(Clone, Debug)]
+pub struct CodeInterface {
+    pub id: u32,
+    pub name: SmolStr,
+    pub payload_ty: TypeIdx,
+    /// Dense non-ghost event IDs receivable by this interface.
+    pub receives: BTreeSet<u32>,
+    pub implicit_machine: Option<u32>,
+}
+
+/// Compiled global `param` declaration metadata.
+#[derive(Clone, Debug)]
+pub struct CodeGlobalParam {
+    pub slot: u16,
+    pub var_id: u32,
+    pub name: SmolStr,
+    pub ty: TypeIdx,
+    pub default_val: CodeConst,
+}
+
+/// Compiled non-ghost machine field metadata.
+#[derive(Clone, Debug)]
+pub struct CodeField {
+    pub name: SmolStr,
+    pub ty: TypeIdx,
+}
+
+/// Compiled state event handler action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateActionCode {
+    Defer,
+    Ignore,
+    Do {
+        handler: FuncId,
+    },
+    Goto {
+        target: u32,
+        transition_fn: Option<FuncId>,
+    },
+}
+
+/// Compiled state metadata inside a [`CodeMachine`].
+#[derive(Clone, Debug)]
+pub struct CodeState {
+    pub id: u32,
+    pub name: SmolStr,
+    pub is_start: bool,
+    pub temperature: Temperature,
+    pub entry: Option<FuncId>,
+    pub exit: Option<FuncId>,
+    /// Handlers keyed by dense non-ghost event ID (`0 = null`, `1 = halt`).
+    pub handlers: BTreeMap<u32, StateActionCode>,
+    pub span: Span,
+}
+
+/// Compiled machine, spec monitor, or scenario monitor metadata.
+#[derive(Clone, Debug)]
+pub struct CodeMachine {
+    pub id: u32,
+    pub kind: MachineKind,
+    pub name: SmolStr,
+    pub implicit_interface: Option<u32>,
+    pub payload_ty: TypeIdx,
+    /// Non-ghost fields in declaration order (`is_ghost == true` completely stripped).
+    pub fields: Vec<CodeField>,
+    pub states: Vec<CodeState>,
+    pub start_state: u32,
+    /// Dense non-ghost event IDs observed by this spec/scenario monitor.
+    pub observes: BTreeSet<u32>,
+    /// Dense non-ghost event IDs receivable by this machine.
+    pub receives: BTreeSet<u32>,
+    pub span: Span,
+}
+
+impl CodeMachine {
+    /// Returns `true` if this machine is a `spec` or `scenario` monitor.
+    #[inline]
+    pub fn is_monitor(&self) -> bool {
+        matches!(self.kind, MachineKind::Spec | MachineKind::Scenario)
+    }
+}
+
+/// Compiled register-bytecode function (method, global function, pure function, or state handler).
+#[derive(Clone, Debug)]
+pub struct CodeFun {
+    pub id: FuncId,
+    pub name: SmolStr,
+    pub owner: Option<u32>,
+    pub role: FunRole,
+    pub is_foreign: bool,
+    pub num_params: u16,
+    pub num_regs: u16,
+    pub ret_ty: TypeIdx,
+    pub instructions: Vec<Instr>,
+    /// 1:1 with `instructions` for source-mapped traces, bug diagnostics, and structural coverage.
+    pub spans: Vec<Span>,
+    pub span: Span,
+}
+
+/// Concrete module-flattened execution plan for a single P test case (or parametric instance).
+#[derive(Clone, Debug)]
+pub struct CodePlan {
+    pub name: SmolStr,
+    pub base_test: Option<SmolStr>,
+    pub main: Option<u32>,
+    /// InterfaceId -> Implementing MachineId
+    pub interface_def: BTreeMap<u32, u32>,
+    /// Creator InterfaceId -> (Target InterfaceId -> Bound Target InterfaceId)
+    pub link_map: BTreeMap<u32, BTreeMap<u32, u32>>,
+    /// Spec/Scenario Monitor MachineId -> Monitored InterfaceIds
+    pub monitor_map: BTreeMap<u32, Vec<u32>>,
+    /// Dense non-ghost hidden event IDs
+    pub private_events: BTreeSet<u32>,
+    pub private_interfaces: BTreeSet<u32>,
+    /// Global `param` values indexed by `CodeGlobalParam::slot`.
+    pub param_values: Vec<CodeConst>,
+    pub span: Span,
+}
+
+/// Immutable compiled bytecode image shared as `Arc<Code>` across all VM workers.
+#[derive(Clone, Debug)]
+pub struct Code {
+    /// Interned compile-time string pool (`StrId(0)` is always `""`).
+    pub strings: Vec<SmolStr>,
+    /// Deduplicated thread-safe scalar constant pool.
+    pub consts: Vec<CodeConst>,
+    /// Deduplicated P type table referenced by `LoadDefault`, `CastAs`, `CoerceTo`.
+    pub types: Vec<PType>,
+    /// Foreign type names indexed by `ForeignTypeId.0`.
+    pub foreign_types: Vec<SmolStr>,
+    /// Compiled enum metadata indexed by `EnumId.0`.
+    pub enums: Vec<CodeEnum>,
+    /// Dense non-ghost events (`0 = null`, `1 = halt`, `2.. = non-ghost user events`).
+    pub events: Vec<CodeEvent>,
+    /// Compiled interface metadata indexed by `InterfaceId.0`.
+    pub interfaces: Vec<CodeInterface>,
+    /// Compiled global `param` declarations indexed by `slot`.
+    pub global_params: Vec<CodeGlobalParam>,
+    /// Compiled machines & monitors indexed by `MachineId.0`.
+    pub machines: Vec<CodeMachine>,
+    /// Compiled functions & handlers indexed by `FuncId`.
+    pub funs: Vec<CodeFun>,
+    /// Flattened executable system plans.
+    pub plans: Vec<CodePlan>,
+    /// Per-machine non-ghost field write-only/unhashed mask projected from `CoreProgram::unhashed`.
+    pub unhashed: Vec<Vec<bool>>,
+}
+
+impl Code {
+    /// Resolves a compile-time interned string ID.
+    #[inline]
+    pub fn resolve_str(&self, id: StrId) -> Option<&str> {
+        self.strings.get(id.0 as usize).map(SmolStr::as_str)
+    }
+
+    /// Creates a runtime dynamic [`StringInterner`] pre-seeded with `self.strings`.
+    #[inline]
+    pub fn make_interner(&self) -> StringInterner {
+        StringInterner::from_slice(&self.strings)
+    }
+
+    /// Materializes constant pool entry `idx` as a 16-byte runtime [`Value`].
+    #[inline]
+    pub fn const_value(&self, idx: ConstIdx) -> Value {
+        self.consts[idx as usize].to_value()
+    }
+
+    /// Returns the name of dense event `event_id` (or `"<unknown>"` if out of range).
+    #[inline]
+    pub fn event_name(&self, event_id: u32) -> &str {
+        self.events
+            .get(event_id as usize)
+            .map(|e| e.name.as_str())
+            .unwrap_or("<unknown>")
+    }
+
+    /// Looks up a machine definition by name.
+    pub fn machine_by_name(&self, name: &str) -> Option<&CodeMachine> {
+        self.machines.iter().find(|m| m.name == name)
+    }
+
+    /// Looks up a test plan (and its index) by exact plan name.
+    pub fn plan_by_name(&self, name: &str) -> Option<(usize, &CodePlan)> {
+        self.plans.iter().enumerate().find(|(_, p)| p.name == name)
+    }
+
+    /// Returns `true` if non-ghost `field_slot` of `machine_id` is write-only / safe to skip in hashing.
+    #[inline]
+    pub fn is_field_unhashed(&self, machine_id: u32, field_slot: usize) -> bool {
+        self.unhashed
+            .get(machine_id as usize)
+            .and_then(|v| v.get(field_slot))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<Code>;
+};

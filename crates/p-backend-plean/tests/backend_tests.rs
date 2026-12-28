@@ -1,0 +1,598 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use p_backend_plean::{
+    DEFAULT_TSTACK_KB, LEAN_TOOLCHAIN, PLeanBackendOptions, SpanIndex, build_plean_path,
+    build_verify_report, export_lean, export_project_to_lean, parse_lean_error_diagnostics,
+    parse_span_markers, prepare_workspace, verify_emitted_lean, verify_p_project,
+};
+use p_driver::verify::ObligationStatus;
+use p_driver::{CompileOptions, MemHost};
+use p_plean_emit::EmittedLean;
+
+const SCRATCH_ROOT: &str = "/home/antigravity/.gemini/jetski/scratch/plean_smoke";
+const PLEAN_ROOT: &str = "/home/antigravity/p-org/PLean";
+
+/// Serializes live `lake` invocations across test threads so two `lake build` processes
+/// never contend on the devbox or shared `PLean` build artifacts.
+static LAKE_MUTEX: Mutex<()> = Mutex::new(());
+
+fn fresh_scratch_dir(name: &str) -> PathBuf {
+    let dir = Path::new(SCRATCH_ROOT).join(name);
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    fs::create_dir_all(&dir).expect("create scratch test dir");
+    dir
+}
+
+fn sample_emitted(module_name: &str, body: &str) -> EmittedLean {
+    EmittedLean {
+        module_name: module_name.to_string(),
+        protocol_lean: body.to_string(),
+        span_markers: Vec::new(),
+        diagnostics: Vec::new(),
+    }
+}
+
+#[test]
+fn export_lean_preserves_three_layer_companion_files() {
+    let out_dir = fresh_scratch_dir("unit_non_clobber");
+    let steps_dir = out_dir.join("Steps");
+    fs::create_dir_all(&steps_dir).unwrap();
+
+    let spec_bytes = b"-- User-owned Layer 2 Spec.lean\nimport Protocol\n#gen_module Paxos\n";
+    let lemmas_bytes = b"-- User-owned Layer 2 Lemmas.lean\nimport Spec\n";
+    let step1_bytes = b"-- User-owned Layer 3 Steps/Step1.lean\nimport Lemmas\n";
+    let verify_bytes = b"-- User-owned Layer 3 Verify.lean\nimport Steps.Step1\n#pverify Paxos\n";
+
+    fs::write(out_dir.join("Spec.lean"), spec_bytes).unwrap();
+    fs::write(out_dir.join("Lemmas.lean"), lemmas_bytes).unwrap();
+    fs::write(steps_dir.join("Step1.lean"), step1_bytes).unwrap();
+    fs::write(out_dir.join("Verify.lean"), verify_bytes).unwrap();
+
+    let v1 = sample_emitted(
+        "Paxos",
+        "import PLean\nopen PLean Std.WP\npmodule Paxos\n  event eV1\nend Paxos\n",
+    );
+    let p1 = export_lean(&v1, &out_dir).expect("first export_lean");
+    assert_eq!(p1, out_dir.join("Protocol.lean"));
+    assert_eq!(fs::read_to_string(&p1).unwrap(), v1.protocol_lean);
+    assert!(!out_dir.join("AutoVerify.lean").exists());
+    assert!(!out_dir.join("lakefile.lean").exists());
+    assert!(!out_dir.join("lean-toolchain").exists());
+
+    // Re-export updated Protocol.lean and assert byte-for-byte preservation of all companion files.
+    let v2 = sample_emitted(
+        "Paxos",
+        "import PLean\nopen PLean Std.WP\npmodule Paxos\n  event eV2\nend Paxos\n",
+    );
+    let p2 = export_lean(&v2, &out_dir).expect("second export_lean");
+    assert_eq!(p2, p1);
+    assert_eq!(fs::read_to_string(&p2).unwrap(), v2.protocol_lean);
+    assert_eq!(fs::read(out_dir.join("Spec.lean")).unwrap(), spec_bytes);
+    assert_eq!(fs::read(out_dir.join("Lemmas.lean")).unwrap(), lemmas_bytes);
+    assert_eq!(fs::read(steps_dir.join("Step1.lean")).unwrap(), step1_bytes);
+    assert_eq!(fs::read(out_dir.join("Verify.lean")).unwrap(), verify_bytes);
+}
+
+#[test]
+fn prepare_workspace_auto_and_companion_modes() {
+    // 1. `--auto` mode
+    let auto_dir = fresh_scratch_dir("unit_prepare_auto");
+    let emitted = sample_emitted(
+        "LockServer",
+        "import PLean\nopen PLean Std.WP\npmodule LockServer\nend LockServer\n",
+    );
+    let auto_opts = PLeanBackendOptions {
+        plean_root: PathBuf::from(PLEAN_ROOT),
+        out_dir: auto_dir.clone(),
+        module_name: Some("LockServer".to_string()),
+        auto_verify: true,
+        jobs: 1,
+        tstack_kb: Some(DEFAULT_TSTACK_KB),
+        json: false,
+    };
+
+    let ws = prepare_workspace(&emitted, &auto_opts).expect("prepare auto workspace");
+    assert_eq!(ws.target_module, "AutoVerify");
+    assert_eq!(
+        fs::read_to_string(&ws.toolchain_path).unwrap().trim(),
+        LEAN_TOOLCHAIN
+    );
+    let lakefile = fs::read_to_string(&ws.lakefile_path).unwrap();
+    assert!(lakefile.contains("require PLean from"));
+    assert!(lakefile.contains("`pp.unicode.fun, true"));
+    assert!(lakefile.contains("`experimental.intrinsic, true"));
+    assert!(lakefile.contains("get_config? tstack"));
+    assert!(lakefile.contains("--tstack=262144"));
+    assert!(lakefile.contains("lean_lib Protocol where"));
+    assert!(lakefile.contains("lean_lib AutoVerify where"));
+
+    let auto_lean = fs::read_to_string(&ws.entry_file_path).unwrap();
+    assert!(auto_lean.contains("import Protocol"));
+    assert!(auto_lean.contains("#gen_module LockServer"));
+    assert!(auto_lean.contains("#pwf LockServer"));
+    assert!(auto_lean.contains("#pverify LockServer"));
+
+    // 2. Companion mode without Verify.lean must fail cleanly.
+    let comp_dir = fresh_scratch_dir("unit_prepare_companion");
+    let comp_opts = PLeanBackendOptions {
+        plean_root: PathBuf::from(PLEAN_ROOT),
+        out_dir: comp_dir.clone(),
+        module_name: Some("LockServer".to_string()),
+        auto_verify: false,
+        jobs: 1,
+        tstack_kb: None,
+        json: false,
+    };
+    let err = prepare_workspace(&emitted, &comp_opts).unwrap_err();
+    assert!(err.contains("Verify.lean"), "unexpected error: {err}");
+
+    // 3. Companion mode with user-owned Spec.lean, Steps/Step1.lean, and Verify.lean.
+    fs::create_dir_all(comp_dir.join("Steps")).unwrap();
+    let spec_bytes = b"import Protocol\n#gen_module LockServer\n";
+    let step_bytes = b"import Spec\n";
+    let verify_bytes = b"import Steps.Step1\n#pverify LockServer\n";
+    fs::write(comp_dir.join("Spec.lean"), spec_bytes).unwrap();
+    fs::write(comp_dir.join("Steps/Step1.lean"), step_bytes).unwrap();
+    fs::write(comp_dir.join("Verify.lean"), verify_bytes).unwrap();
+
+    let comp_ws = prepare_workspace(&emitted, &comp_opts).expect("prepare companion workspace");
+    assert_eq!(comp_ws.target_module, "Verify");
+    assert!(!comp_dir.join("AutoVerify.lean").exists());
+    let comp_lakefile = fs::read_to_string(&comp_ws.lakefile_path).unwrap();
+    assert!(comp_lakefile.contains("lean_lib Spec where"));
+    assert!(comp_lakefile.contains("lean_lib Steps where"));
+    assert!(comp_lakefile.contains("Glob.submodules `Steps"));
+    assert!(comp_lakefile.contains("lean_lib Verify where"));
+    assert!(comp_lakefile.contains("| none => #[]"));
+    // User-owned companion files must be byte-for-byte untouched.
+    assert_eq!(fs::read(comp_dir.join("Spec.lean")).unwrap(), spec_bytes);
+    assert_eq!(
+        fs::read(comp_dir.join("Steps/Step1.lean")).unwrap(),
+        step_bytes
+    );
+    assert_eq!(
+        fs::read(comp_dir.join("Verify.lean")).unwrap(),
+        verify_bytes
+    );
+}
+
+#[test]
+fn build_plean_path_pins_solver_bin_first() {
+    let plean = Path::new(PLEAN_ROOT);
+    let path = build_plean_path(plean, Some(OsStr::new("/usr/local/bin:/usr/bin")));
+    let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    assert!(!entries.is_empty());
+    let expected_first = fs::canonicalize(plean)
+        .unwrap_or_else(|_| plean.to_path_buf())
+        .join(".lake")
+        .join("build")
+        .join("bin");
+    assert_eq!(entries[0], expected_first);
+}
+
+#[test]
+fn parse_pverify_report_verdicts_crush_sorry_and_span_mapping() {
+    let protocol_lean = "\
+import PLean
+open PLean Std.WP
+
+pmodule CexT
+  system s
+  event ePing : Int
+  event ePong
+
+  -- @p-span PSrc/Pinger.p:10:1
+  machine Pinger {
+    -- @p-span PSrc/Pinger.p:12:3
+    start state Start {
+      -- @p-span PSrc/Pinger.p:14:5
+      entry {
+        send server, ePing, 1
+      }
+      -- @p-span PSrc/Pinger.p:18:5
+      ignore ePong
+    }
+  }
+
+  -- @p-span PSrc/Ponger.p:20:1
+  machine Ponger {
+    -- @p-span PSrc/Ponger.p:22:3
+    start state Serve {
+      -- @p-span PSrc/Ponger.p:25:5
+      on ePing (n : Int) {
+        assert n > 0
+      }
+    }
+  }
+
+  -- @p-span PSrc/Spec.p:30:1
+  init-holds ∀ p : Ponger, p.count = 0
+
+  -- @p-span PSrc/Spec.p:35:1
+  Lemma counts {
+    -- @p-span PSrc/Spec.p:37:5
+    invariant count_small : ∀ p : Ponger, p.count ≤ 1
+  }
+
+  -- @p-span PSrc/Spec.p:42:1
+  Theorem pinger {
+    -- @p-span PSrc/Spec.p:44:5
+    invariant sent_zero : ∀ q : Pinger, q.sent = 0
+  }
+end CexT
+";
+
+    let pverify_txt = "\
+#pverify CexT: 8 obligations, 4 proved (2 trusting the solver), 4 failed (1540 ms, 2 at a time)
+  proved by normalisation or a hypothesis: 1, by crush before SMT: 0, with an SMT solver: 1, by hand: 2
+  parts of the world a handler keeps, proved once for its frames: 2
+  ✓ Pinger.Start.ePong_handler.keeps_halted (30 ms) [smt 1]
+  ✗ (no frame) Ponger.Serve.ePing_handler.keeps_field_Ponger_count (15 ms): solver unknown
+  ✗ (inline) Ponger.Serve.ePing_handler.loop0_spec (18 ms): loop invariant failed
+  ✓ Pinger.Start.ePong_correct_counts (45 ms) [frame]
+  ✓ (trusted) Pinger.Start.entry_safe (88 ms) [smt 1]
+  ✓ (manual) base_pinger (12 ms)
+  ✓ (manual, trusted) Ponger.Serve.entry_correct_pinger (20 ms)
+  ✗ [counterexample] Ponger.Serve.ePing_correct_counts (150 ms)
+      invariant `count_small` can fail after Ponger #1, in state Serve, handles ePing.
+      Pre-state:
+        Ponger #1 Serve count = 1
+  ✗ [reconstruct-failed] base_counts: crush reconstruction failed
+  ✗ [unknown] Pinger.Start.entry_correct_pinger (20000 ms): solver timed out
+  ✗ [error] Pinger.Start.ePong_never: kernel rejected declaration
+  CexT.safe assumes: `sorry`, the solver's answers in the trusted obligations (`Crush.crushSorry`)
+--- Ponger.Serve.ePing_correct_counts
+full verbose error message should not be parsed as another obligation
+  ✓ FakeObligationInsideAppendix (1 ms) [norm]
+";
+
+    let lean_stderr = "\
+error: Protocol.lean:27:8: unknown identifier 'bad_var'
+error: AutoVerify.lean:5:0: #pverify CexT: 8 obligations, 4 proved (2 trusting the solver), 4 failed
+";
+
+    let report = build_verify_report(
+        "CexT",
+        true,
+        Some(pverify_txt),
+        lean_stderr,
+        protocol_lean,
+        false,
+        false,
+    );
+
+    assert_eq!(report.schema_version, 1);
+    assert!(!report.ok);
+    assert!(!report.leanchecker_ok);
+    assert_eq!(report.mode, "auto");
+    assert_eq!(report.assumptions.integer_semantics, "unbounded_Z");
+    assert_eq!(report.assumptions.transport, "fifo");
+
+    // 8 real obligations (all 3 asides skipped, appendix fake skipped).
+    assert_eq!(report.obligations.len(), 8);
+    assert_eq!(report.proved_count, 2);
+    assert_eq!(report.manual_count, 2);
+    assert_eq!(report.failed_count, 4);
+    assert_eq!(report.crush_sorry_count, 2);
+
+    // Check individual verdicts and `.p` span back-mappings.
+    let by_name = |name: &str| {
+        report
+            .obligations
+            .iter()
+            .find(|o| o.name == name)
+            .unwrap_or_else(|| panic!("missing obligation {name}"))
+    };
+
+    let ob_proved = by_name("Pinger.Start.ePong_correct_counts");
+    assert_eq!(ob_proved.status, ObligationStatus::Proved);
+    assert_eq!(ob_proved.source_file.as_deref(), Some("PSrc/Pinger.p"));
+    assert_eq!(ob_proved.source_line, Some(18));
+
+    let ob_trusted = by_name("Pinger.Start.entry_safe");
+    assert_eq!(ob_trusted.status, ObligationStatus::Proved);
+    assert!(
+        ob_trusted
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("Crush.crushSorry")
+    );
+    assert_eq!(ob_trusted.source_file.as_deref(), Some("PSrc/Pinger.p"));
+    assert_eq!(ob_trusted.source_line, Some(14));
+
+    let ob_manual = by_name("base_pinger");
+    assert_eq!(ob_manual.status, ObligationStatus::Manual);
+    assert_eq!(ob_manual.source_file.as_deref(), Some("PSrc/Spec.p"));
+    assert_eq!(ob_manual.source_line, Some(42));
+
+    let ob_manual_trusted = by_name("Ponger.Serve.entry_correct_pinger");
+    assert_eq!(ob_manual_trusted.status, ObligationStatus::Manual);
+    assert!(
+        ob_manual_trusted
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("Crush.crushSorry")
+    );
+    // Falls back to Ponger.Serve state span when no explicit entry marker exists.
+    assert_eq!(
+        ob_manual_trusted.source_file.as_deref(),
+        Some("PSrc/Ponger.p")
+    );
+    assert_eq!(ob_manual_trusted.source_line, Some(22));
+
+    let ob_cex = by_name("Ponger.Serve.ePing_correct_counts");
+    assert_eq!(ob_cex.status, ObligationStatus::Counterexample);
+    let cex_detail = ob_cex.detail.as_deref().unwrap();
+    assert!(cex_detail.contains("invariant `count_small` can fail"));
+    assert!(cex_detail.contains("Ponger #1 Serve count = 1"));
+    assert_eq!(ob_cex.source_file.as_deref(), Some("PSrc/Ponger.p"));
+    assert_eq!(ob_cex.source_line, Some(25));
+
+    let ob_rec = by_name("base_counts");
+    assert_eq!(ob_rec.status, ObligationStatus::ReconstructFailed);
+    assert_eq!(
+        ob_rec.detail.as_deref(),
+        Some("crush reconstruction failed")
+    );
+    assert_eq!(ob_rec.source_file.as_deref(), Some("PSrc/Spec.p"));
+    assert_eq!(ob_rec.source_line, Some(35));
+
+    let ob_unk = by_name("Pinger.Start.entry_correct_pinger");
+    assert_eq!(ob_unk.status, ObligationStatus::Unknown);
+    assert_eq!(ob_unk.detail.as_deref(), Some("solver timed out"));
+
+    let ob_err = by_name("Pinger.Start.ePong_never");
+    assert_eq!(ob_err.status, ObligationStatus::Error);
+    assert_eq!(
+        ob_err.detail.as_deref(),
+        Some("kernel rejected declaration")
+    );
+
+    // Verify Lean error on Protocol.lean:27 maps back to `-- @p-span PSrc/Ponger.p:25:5`.
+    let markers = parse_span_markers(protocol_lean);
+    assert_eq!(markers.len(), 12);
+    let span_index = SpanIndex::from_protocol_lean(protocol_lean);
+    let lean_diags = parse_lean_error_diagnostics(lean_stderr, &span_index);
+    assert_eq!(lean_diags.len(), 1);
+    assert_eq!(lean_diags[0].message, "unknown identifier 'bad_var'");
+    let sp = lean_diags[0].span.as_ref().unwrap();
+    assert_eq!(sp.file, "PSrc/Ponger.p");
+    assert_eq!(sp.line, 25);
+    assert_eq!(sp.col, 5);
+
+    // Verify JSON serialization carries all Contract 3 fields.
+    let json_val: serde_json::Value = serde_json::from_str(&report.to_json_pretty()).unwrap();
+    assert_eq!(json_val["schema_version"], 1);
+    assert_eq!(json_val["assumptions"]["integer_semantics"], "unbounded_Z");
+    assert_eq!(json_val["assumptions"]["transport"], "fifo");
+    assert_eq!(json_val["crush_sorry_count"], 2);
+}
+
+#[test]
+fn export_project_to_lean_cli_helper_preserves_companions() {
+    let out_dir = fresh_scratch_dir("unit_export_project");
+    let user_verify = b"-- user-owned Verify.lean\n";
+    fs::write(out_dir.join("Verify.lean"), user_verify).unwrap();
+
+    let mut host = MemHost::new();
+    host.add_file(
+        "/work/Main.p",
+        "event eHello;\nmachine Greeter {\n  start state Idle {\n    ignore eHello;\n  }\n}\n",
+    );
+
+    let compile_opts = CompileOptions {
+        pfiles: vec!["/work/Main.p".to_string()],
+        project_name: Some("GreeterSmoke".to_string()),
+        ..CompileOptions::default()
+    };
+    let backend_opts = PLeanBackendOptions {
+        plean_root: PathBuf::from(PLEAN_ROOT),
+        out_dir: out_dir.clone(),
+        module_name: None,
+        auto_verify: false,
+        jobs: 1,
+        tstack_kb: Some(DEFAULT_TSTACK_KB),
+        json: false,
+    };
+
+    let exported = export_project_to_lean(&host, &compile_opts, &backend_opts);
+    assert!(exported.ok, "diagnostics: {:?}", exported.diagnostics);
+    assert_eq!(exported.module_name, "GreeterSmoke");
+    let proto_path = exported.protocol_lean_path.expect("Protocol.lean path");
+    let proto_text = fs::read_to_string(&proto_path).unwrap();
+    assert!(proto_text.contains("pmodule GreeterSmoke"));
+    assert!(!proto_text.contains("#gen_module"));
+    assert_eq!(fs::read(out_dir.join("Verify.lean")).unwrap(), user_verify);
+}
+
+#[test]
+fn live_plean_auto_verify_and_leanchecker_smoke() {
+    let _guard = LAKE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let plean_root = Path::new(PLEAN_ROOT);
+    assert!(
+        plean_root.join(".lake/build/bin/z3").exists(),
+        "expected bundled PLean z3 binary at {}",
+        plean_root.display()
+    );
+
+    let out_dir = fresh_scratch_dir("auto_smoke");
+    let protocol_lean = "\
+-- Auto-generated test fixture (no #gen_module)
+import PLean
+
+open PLean Std.WP
+
+pmodule PingPongTrivial
+
+  event eHello
+
+  -- @p-span PSrc/Greeter.p:3:1
+  machine Greeter {
+    -- @p-span PSrc/Greeter.p:4:3
+    start state Idle {
+      -- @p-span PSrc/Greeter.p:5:5
+      ignore eHello
+    }
+  }
+
+  -- @p-span PSrc/Spec.p:10:1
+  Theorem trivial_safety {
+    -- @p-span PSrc/Spec.p:11:3
+    invariant always_true : True
+  }
+
+  Proof Safety {
+    prove trivial_safety ;
+  }
+
+end PingPongTrivial
+";
+
+    let emitted = sample_emitted("PingPongTrivial", protocol_lean);
+    let opts = PLeanBackendOptions {
+        plean_root: plean_root.to_path_buf(),
+        out_dir: out_dir.clone(),
+        module_name: Some("PingPongTrivial".to_string()),
+        auto_verify: true,
+        jobs: 1,
+        tstack_kb: Some(DEFAULT_TSTACK_KB),
+        json: true,
+    };
+
+    let report = verify_emitted_lean(&emitted, &opts);
+    assert!(
+        report.ok,
+        "expected live PLean verification to succeed, report:\n{}",
+        report.render_text()
+    );
+    assert!(report.leanchecker_ok, "leanchecker must pass");
+    assert_eq!(report.mode, "auto");
+    assert_eq!(report.module, "PingPongTrivial");
+    assert_eq!(report.failed_count, 0);
+    assert_eq!(report.proved_count, 8);
+    assert_eq!(report.manual_count, 0);
+    assert_eq!(report.crush_sorry_count, 0);
+    assert_eq!(report.assumptions.integer_semantics, "unbounded_Z");
+    assert_eq!(report.assumptions.transport, "fifo");
+
+    // Confirm `-- @p-span` back-mapping attached `.p` file/line to parsed obligations.
+    let base_ob = report
+        .obligations
+        .iter()
+        .find(|o| o.name == "base_trivial_safety")
+        .expect("base_trivial_safety obligation");
+    assert_eq!(base_ob.status, ObligationStatus::Proved);
+    assert_eq!(base_ob.source_file.as_deref(), Some("PSrc/Spec.p"));
+    assert_eq!(base_ob.source_line, Some(10));
+
+    let handler_ob = report
+        .obligations
+        .iter()
+        .find(|o| o.name == "Greeter.Idle.eHello_correct_trivial_safety")
+        .expect("eHello_correct_trivial_safety obligation");
+    assert_eq!(handler_ob.source_file.as_deref(), Some("PSrc/Greeter.p"));
+    assert_eq!(handler_ob.source_line, Some(5));
+}
+
+#[test]
+fn live_plean_companion_mode_preserves_user_proofs() {
+    let _guard = LAKE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let plean_root = Path::new(PLEAN_ROOT);
+    let out_dir = fresh_scratch_dir("companion_smoke");
+
+    let protocol_lean = "\
+import PLean
+open PLean Std.WP
+
+pmodule CompanionSmoke
+  event eHello
+  machine Greeter {
+    start state Idle {
+      ignore eHello
+    }
+  }
+  Theorem trivial_safety {
+    invariant always_true : True
+  }
+  Proof Safety {
+    prove trivial_safety ;
+  }
+end CompanionSmoke
+";
+
+    let spec_bytes = b"-- User-owned Spec.lean\nimport Protocol\n#gen_module CompanionSmoke\n#pwf CompanionSmoke\n";
+    let verify_bytes = b"-- User-owned Verify.lean\nimport Spec\n#pverify CompanionSmoke\n";
+
+    fs::write(out_dir.join("Spec.lean"), spec_bytes).unwrap();
+    fs::write(out_dir.join("Verify.lean"), verify_bytes).unwrap();
+
+    let emitted = sample_emitted("CompanionSmoke", protocol_lean);
+    let opts = PLeanBackendOptions {
+        plean_root: plean_root.to_path_buf(),
+        out_dir: out_dir.clone(),
+        module_name: Some("CompanionSmoke".to_string()),
+        auto_verify: false,
+        jobs: 1,
+        tstack_kb: Some(DEFAULT_TSTACK_KB),
+        json: false,
+    };
+
+    let report = verify_emitted_lean(&emitted, &opts);
+    assert!(
+        report.ok,
+        "expected companion verification to succeed, report:\n{}",
+        report.render_text()
+    );
+    assert!(report.leanchecker_ok);
+    assert_eq!(report.mode, "companion");
+    assert_eq!(report.failed_count, 0);
+    assert!(report.proved_count >= 1);
+
+    // User-owned companion files MUST remain byte-for-byte unchanged.
+    assert_eq!(fs::read(out_dir.join("Spec.lean")).unwrap(), spec_bytes);
+    assert_eq!(fs::read(out_dir.join("Verify.lean")).unwrap(), verify_bytes);
+}
+
+#[test]
+fn verify_p_project_propagates_compile_errors() {
+    let out_dir = fresh_scratch_dir("unit_verify_compile_err");
+    let mut host = MemHost::new();
+    host.add_file(
+        "/work/Bad.p",
+        "machine M {\n  start state S {\n    entry {\n      x = 1;\n    }\n  }\n}\n",
+    );
+
+    let compile_opts = CompileOptions {
+        pfiles: vec!["/work/Bad.p".to_string()],
+        project_name: Some("BadModel".to_string()),
+        ..CompileOptions::default()
+    };
+    let backend_opts = PLeanBackendOptions {
+        plean_root: PathBuf::from(PLEAN_ROOT),
+        out_dir,
+        module_name: None,
+        auto_verify: true,
+        jobs: 1,
+        tstack_kb: Some(DEFAULT_TSTACK_KB),
+        json: true,
+    };
+
+    let report = verify_p_project(&host, &compile_opts, &backend_opts);
+    assert!(!report.ok);
+    assert!(!report.leanchecker_ok);
+    assert_eq!(report.module, "BadModel");
+    assert_eq!(report.mode, "auto");
+    assert_eq!(report.assumptions.integer_semantics, "unbounded_Z");
+    assert_eq!(report.assumptions.transport, "fifo");
+    assert!(
+        !report.diagnostics.is_empty(),
+        "expected compile diagnostic in VerifyReport"
+    );
+}

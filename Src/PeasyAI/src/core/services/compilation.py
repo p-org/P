@@ -13,6 +13,8 @@ from typing import Dict, Any, Optional, List, Tuple
 from dataclasses import dataclass, field
 
 from .base import BaseService, ServiceResult, EventCallback, ResourceLoader
+from ..compilation.environment import EnvironmentDetector
+from ..compilation.error_parser import PCompilerErrorParser, parse_compilation_output
 from ..llm import LLMProvider
 
 logger = logging.getLogger(__name__)
@@ -24,6 +26,8 @@ class CompilationResult(ServiceResult):
     stdout: str = ""
     stderr: str = ""
     return_code: int = -1
+    diagnostics: List[Dict[str, Any]] = field(default_factory=list)
+    lints: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -33,6 +37,8 @@ class CheckerResult(ServiceResult):
     passed_tests: List[str] = field(default_factory=list)
     failed_tests: List[str] = field(default_factory=list)
     trace_logs: Dict[str, str] = field(default_factory=dict)
+    reports: Dict[str, Any] = field(default_factory=dict)
+    coverage: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -43,6 +49,9 @@ class ParsedError:
     column_number: int
     message: str
     error_type: str = "unknown"
+    code: Optional[str] = None
+    category: Optional[str] = None
+    suggestion: Optional[str] = None
 
 
 class CompilationService(BaseService):
@@ -50,9 +59,9 @@ class CompilationService(BaseService):
     Service for compiling P projects and running PChecker.
     
     Provides:
-    - Project compilation
-    - Error parsing
-    - PChecker execution
+    - Project compilation via P 4.0 ``p compile --json``
+    - Structured ``CompileReport`` v1 error parsing
+    - PChecker execution via P 4.0 ``p check --json``
     - Result analysis
     """
     
@@ -66,13 +75,13 @@ class CompilationService(BaseService):
     
     def compile(self, project_path: str) -> CompilationResult:
         """
-        Compile a P project.
+        Compile a P project using P 4.0 ``p compile --json``.
         
         Args:
             project_path: Path to the P project directory
             
         Returns:
-            CompilationResult with compilation output
+            CompilationResult with compilation output and structured diagnostics
         """
         self._status(f"Compiling P project at {project_path}...")
         
@@ -85,17 +94,28 @@ class CompilationService(BaseService):
                     return_code=-1,
                 )
             
-            # Run P compiler
+            p_bin = EnvironmentDetector._find_p_compiler() or "p"
+            env = EnvironmentDetector.get_environment_vars()
+
+            # Run P 4.0 compiler with structured JSON output
             result = subprocess.run(
-                ['p', 'compile'],
+                [p_bin, "compile", "--json"],
                 capture_output=True,
                 cwd=project_path,
+                env=env,
                 text=True,
                 timeout=300,  # 5 minute timeout
             )
             
-            # Check for success
-            success = "succeeded" in result.stdout.lower() or result.returncode == 0
+            parsed = parse_compilation_output(result.stdout or "")
+            if parsed.schema_version == 1:
+                success = parsed.success and result.returncode == 0
+                diagnostics = [e.to_dict() for e in parsed.errors]
+                lints = [l.to_dict() for l in parsed.lints]
+            else:
+                success = "succeeded" in result.stdout.lower() or result.returncode == 0
+                diagnostics = []
+                lints = []
             
             if success:
                 self._status("Compilation succeeded")
@@ -107,12 +127,14 @@ class CompilationService(BaseService):
                 stdout=result.stdout,
                 stderr=result.stderr,
                 return_code=result.returncode,
+                diagnostics=diagnostics,
+                lints=lints,
             )
             
         except FileNotFoundError:
             return CompilationResult(
                 success=False,
-                error="P compiler not found. Make sure 'p' is in your PATH.",
+                error="P 4.0 compiler not found. Make sure 'p' is in your PATH or set P_CLI_PATH.",
                 return_code=-1,
             )
         except subprocess.TimeoutExpired:
@@ -135,7 +157,7 @@ class CompilationService(BaseService):
         Parse the first error from compilation output.
         
         Args:
-            compilation_output: The stdout/stderr from compilation
+            compilation_output: The stdout/stderr (or JSON CompileReport v1) from compilation
             
         Returns:
             ParsedError if an error was found, None otherwise
@@ -145,21 +167,39 @@ class CompilationService(BaseService):
     
     def get_all_errors(self, compilation_output: str) -> List[ParsedError]:
         """
-        Parse all errors from compilation output.
+        Parse all diagnostics from compilation output (preferring P 4.0
+        ``CompileReport`` v1 JSON).
         
         Args:
-            compilation_output: The stdout/stderr from compilation
+            compilation_output: The stdout/stderr (or JSON CompileReport v1) from compilation
             
         Returns:
             List of ParsedError objects
         """
+        # 1. Preferred: P 4.0 CompileReport v1 JSON
+        json_report = PCompilerErrorParser._load_json_report(compilation_output)
+        if json_report is not None:
+            parsed = PCompilerErrorParser.parse_report(json_report)
+            return [
+                ParsedError(
+                    file_path=err.file,
+                    line_number=err.line,
+                    column_number=err.column,
+                    error_type=err.severity,
+                    message=err.message,
+                    code=err.code,
+                    category=err.category.value,
+                    suggestion=err.suggestion,
+                )
+                for err in parsed.errors
+            ]
+
+        # 2. Minimal text fallback for `file(line, col): error|warning: msg`
         import re
 
         errors: List[ParsedError] = []
-
-        # --- Pattern 1: Legacy C# style  file(line,col): error: message ---
-        legacy_pattern = r'([^(\n]+)\((\d+),\s*(\d+)\):\s*(error|warning):\s*(.+?)(?=\n[^\s]|\Z)'
-        for match in re.finditer(legacy_pattern, compilation_output, re.MULTILINE | re.DOTALL):
+        pattern = r'([^(\n]+)\((\d+),\s*(\d+)\):\s*(error|warning):\s*(.+?)(?=\n[^\s]|\Z)'
+        for match in re.finditer(pattern, compilation_output, re.MULTILINE | re.DOTALL):
             errors.append(
                 ParsedError(
                     file_path=match.group(1).strip(),
@@ -169,54 +209,7 @@ class CompilationService(BaseService):
                     message=match.group(5).strip(),
                 )
             )
-
-        # --- Pattern 2: [File.p] parse error: line X:Y message ---
-        parser_pattern = r'\[([^\]]+\.p)\]\s*(parse error|error):\s*line\s*(\d+):(\d+)\s*(.+)'
-        for match in re.finditer(parser_pattern, compilation_output, re.IGNORECASE | re.MULTILINE):
-            errors.append(
-                ParsedError(
-                    file_path=match.group(1).strip(),
-                    line_number=int(match.group(3)),
-                    column_number=int(match.group(4)),
-                    error_type=match.group(2).lower(),
-                    message=match.group(5).strip(),
-                )
-            )
-
-        # --- Pattern 3: [Error:] / [Parser Error:]  [filepath.p:line:col] message ---
-        # The P compiler sometimes emits a tag on one line and the location
-        # on the next, e.g.:
-        #   [Error:]
-        #   [generated_code/.../Client.p:29:24] got type: bool, expected: ProposedValue
-        bracket_pattern = (
-            r'\[(?:Error|Parser Error):\]\s*'
-            r'\[([^\]]+\.p):(\d+):(\d+)\]\s*(.+)'
-        )
-        for match in re.finditer(bracket_pattern, compilation_output, re.IGNORECASE | re.DOTALL):
-            errors.append(
-                ParsedError(
-                    file_path=match.group(1).strip(),
-                    line_number=int(match.group(2)),
-                    column_number=int(match.group(3)),
-                    error_type="error",
-                    message=match.group(4).strip(),
-                )
-            )
-
-        # Clean up error messages: strip P tool trailer
-        for err in errors:
-            err.message = re.sub(r'\s*~~\s*\[PTool\].*$', '', err.message, flags=re.DOTALL).strip()
-
-        # Deduplicate while preserving order.
-        deduped: List[ParsedError] = []
-        seen = set()
-        for err in errors:
-            key = (err.file_path, err.line_number, err.column_number, err.message)
-            if key not in seen:
-                seen.add(key)
-                deduped.append(err)
-
-        return deduped
+        return errors
     
     def run_checker(
         self,
@@ -282,6 +275,16 @@ class CompilationService(BaseService):
                 )
 
             all_passed = all(results.values())
+            reports = {
+                t: d
+                for t, d in trace_dicts.items()
+                if isinstance(d, dict) and d.get("schema_version") == 1
+            }
+            coverage = {
+                t: r["coverage"]
+                for t, r in reports.items()
+                if isinstance(r.get("coverage"), dict)
+            }
             
             if all_passed:
                 self._status(f"All {len(passed_tests)} tests passed")
@@ -294,6 +297,8 @@ class CompilationService(BaseService):
                 passed_tests=passed_tests,
                 failed_tests=failed_tests,
                 trace_logs=trace_logs,
+                reports=reports,
+                coverage=coverage,
             )
             
         except Exception as e:

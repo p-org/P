@@ -68,6 +68,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
                             "file": e.file,
                             "line": e.line,
                             "column": e.column,
+                            "code": e.code,
                             "category": e.category.value,
                             "message": e.message,
                             "suggestion": e.suggestion,
@@ -75,14 +76,16 @@ def register_compilation_tools(mcp, get_services, with_metadata):
                         for e in parsed.errors
                     ]
                     response["error_summary"] = f"Found {len(parsed.errors)} error(s)"
-                    if parsed.errors:
-                        first_error = parsed.errors[0]
-                        response["first_error"] = {
-                            "file": first_error.file,
-                            "line": first_error.line,
-                            "message": first_error.message,
-                            "suggestion": first_error.suggestion,
-                        }
+                    first_error = parsed.errors[0]
+                    response["first_error"] = {
+                        "file": first_error.file,
+                        "line": first_error.line,
+                        "code": first_error.code,
+                        "message": first_error.message,
+                        "suggestion": first_error.suggestion,
+                    }
+                if parsed.lints:
+                    response["lints"] = [l.to_dict() for l in parsed.lints]
             except Exception as e:
                 logger.debug(f"Error parsing compilation output: {e}")
 
@@ -117,6 +120,9 @@ def register_compilation_tools(mcp, get_services, with_metadata):
             "failed_tests": result.failed_tests,
             "error": result.error
         }
+        coverage = getattr(result, "coverage", None)
+        if coverage:
+            payload["coverage"] = coverage
         return with_metadata("peasy-ai-check", payload)
 
     return {"p_compile": p_compile, "p_check": p_check}

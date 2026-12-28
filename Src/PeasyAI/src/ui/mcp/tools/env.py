@@ -52,13 +52,10 @@ def register_env_tools(mcp, with_metadata):
                 issues.extend(env_info.issues or ["P environment is not valid"])
         else:
             p_path = shutil.which("p")
-            dotnet_path = shutil.which("dotnet")
             details["p_compiler_path"] = p_path
-            details["dotnet_path"] = dotnet_path
+            details["dotnet_path"] = None
             if not p_path:
-                issues.append("P compiler not found in PATH")
-            if not dotnet_path:
-                issues.append("dotnet not found in PATH")
+                issues.append("P 4.0 compiler not found in PATH")
 
         # ── Check LLM provider ─────────────────────────────────────────
         provider = None

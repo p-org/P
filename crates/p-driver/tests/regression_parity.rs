@@ -296,6 +296,20 @@ fn enforces_crate_dag_and_forbid_unsafe_invariants() {
                     );
                 }
             }
+            "p-plean-emit" | "p-rust-emit" => {
+                for forbidden in [
+                    "p-vm",
+                    "p-checker",
+                    "p-backend-plean",
+                    "p-observe-io",
+                    "p-lsp",
+                ] {
+                    assert!(
+                        !deps.contains(&forbidden),
+                        "pure {name} must not depend on '{forbidden}'"
+                    );
+                }
+            }
             "p-driver" => {
                 for forbidden in ["p-backend-plean", "p-observe-io", "p-lsp"] {
                     assert!(

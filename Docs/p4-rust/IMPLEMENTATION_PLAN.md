@@ -10,18 +10,19 @@ These decisions were analyzed, adversarially reviewed, Victory-Audited, and rati
 
 1. **Build Strategy**: **Full clean-room Rust rewrite** inside `p-org/P` on branch `p4-rust` (branched off `master` @ `05038c89`), taking architectural lessons from SnapPea without copying third-party code.
 2. **Legacy Code Disposition**: Legacy `.NET`/Java code (`Src/PCompiler`, `Src/PChecker`, `Src/PEx`, `Src/PObserve`, `P.sln`, `Directory.Build.props`, `Bld/`, `Tst/UnitTests`) is deleted on `p4-rust` (commit `67c3318`). All test corpora (`Tst/RegressionTests`, `Tst/CorrectLogs`, `Tst/PortfolioTests`, `Tst/ObserveFixtures`, `Tutorial/`, `eval/`, `Src/PeasyAI/`, `Docs/`) are preserved in-tree. `master` remains untouched as the `.NET` P 3.x baseline.
-3. **Target Code Generation**: **Retired.** P 4.0 does NOT generate C, C#, or Java source code.
+3. **Target Code Generation (Rust-Only Sans-I/O)**: **C, C#, and Java codegen are permanently retired.** Only **Rust-only Sans-I/O code generation (`p-rust-emit`)** is supported — lowering frozen `p-ir` into pure, runtime-free, `#![forbid(unsafe_code)]` Rust state machines (`fn step(&mut self, ev) -> Vec<Effect>`) for deterministic `implementation` modules and **compiled native Rust monitors** for `spec`/`scenario` machines. Conformance for all non-Rust backends (Go, Java, C++, Python, etc.) goes exclusively through the **massively parallel Rust `PObserve`** runtime monitoring framework (`p-observe-core` / `p-observe-io` / `p-emit`), where both the monitors (compiled Rust or `p-vm`) and the event-processing/sequencing/key-partitioning engine are 100% Rust.
 4. **Foreign Code Policy**: **Drop C#/Java foreign code; support Rust foreign code only** (primary path: library embedding via `ForeignType: Clone + Eq + Hash` + `ForeignRegistry` traits; secondary path: hardened `--allow-foreign` CLI runner in Phase 4).
 5. **Lean-Embedding vs. Rust-First**: **Rust-first core + external [`PLean`](../../../PLean) Lean 4 deductive backend** (`p-plean-emit` + `p-backend-plean`). Never port `PLean` into Rust, and never replace the Rust checker with Lean-embedding.
-6. **Checker Unification**:
+6. **Checker & Monitoring Unification**:
    - **Unify `PChecker` + `PEx`** onto **ONE** threadless, **receiver-FIFO** Rust register bytecode VM (`p-vm` + `p-checker`). Intentionally drop `PEx`'s legacy Java `SenderQueue` cross-receiver head-of-line blocking quirk.
-   - **Run `PObserve` on the same `p-vm`** (`p-observe-core` + `p-observe-io` + `p-emit`), JSONL / structured-event native first.
+   - **Parallel Rust `PObserve` (`p-observe-core` + `p-observe-io` + `p-emit`)**: Runs both interpreted (`p-vm`) and compiled native Rust (`p-rust-emit`) monitors over JSONL/OTel streams with parallel key-partitioned worker pools and windowed k-way sequencing — serving as the unified conformance engine for all non-Rust services as well as in-process Rust monitoring.
    - **Retire UCLID5 `PVerifier`** in favor of `p-backend-plean`.
 7. **Dead P 2.0 Syntax Retirement**: Retire unused `refines` refinement tests (0 uses across all 424 regression tests and 22 tutorials) and `float(base, exp)` (0 uses), emitting crisp deprecation diagnostics (`E0090`) if encountered.
 8. **Ecosystem Integration Priority Order**:
-   1. **Priority #1 — `PLean`** (`Phase 2A`, starts immediately after `Phase 1` `p-sema` + `p-ir` — zero VM dependency!)
+   1. **Priority #1 — `PLean`** (`Phase 2A`, starts immediately after `Phase 1b` `p-sema` + `p-ir` — zero VM dependency!)
    2. **Priority #2 — `PeasyAI`** (`Phase 2B`, parallel with `Phase 2A`, via versioned `--json`/NDJSON CLI + blocking lints + coverage + trace shrinking; PyO3 deferred indefinitely)
-   3. **Priority #3 — Language Server (`p-lsp`) & `p fmt`** (`Phase 4`, powered by `SemanticIndex` + `TriviaMap`)
+   3. **Phase 3 — Unified `PEx`/Actor DPOR + Sans-I/O Rust Codegen (`p-rust-emit`) + Parallel Rust `PObserve`**
+   4. **Priority #3 — Language Server (`p-lsp`) & `p fmt`** (`Phase 4`, powered by `SemanticIndex` + `TriviaMap`)
 
 ---
 
@@ -40,6 +41,8 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
         │                     optional machine-local fun inlining, shared Unhashed dead-field analysis)
         │                 ├── p-lint (pure static model-quality rules over AST + Core IR)
         │                 ├── p-plean-emit [Priority #1] (pure Core IR -> read-only Protocol.lean WITHOUT #gen_module)
+        │                 ├── p-rust-emit (pure Core IR -> runtime-free Sans-I/O Rust state machines &
+        │                 │                compiled native Rust spec/scenario monitors for in-process & PObserve)
         │                 └── p-vm (Arc<Code>, 3-address register bytecode, 16-byte Value [Rc<ForeignBox> + StrId],
         │                           receiver-FIFO cooperative Runtime, O(1) incremental per-machine u128 hashing,
         │                           canonical Box<[u8]> encoding, ForeignType/ForeignRegistry traits,
@@ -48,11 +51,13 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
         │                       │              Fest 4 timelines/scenarios + PEx DFS/128-bit/Exact/
         │                       │              Actor DPOR/Symmetry/Emerson-Lei/capped BFS + Auto + Mutation;
         │                       │              single canonical CheckReport + ExecutionTrace IR)
-        │                       └── p-observe-core (pure spec-monitor VM runner, sequencer, partitioner)
+        │                       └── p-observe-core (pure parallel Rust monitoring engine: key-partitioned
+        │                                           sharded dispatch, k-way merge/windowed sequencer,
+        │                                           supports both p-vm & compiled p-rust-emit monitors)
         ├── p-project (roxmltree: .pproj XML + Host-abstracted discovery — NO p-syntax dep!)
         └── p-driver (Host trait: NativeHost/MemHost/WASM, orchestration, versioned JSON/NDJSON + view renderers)
               ├── p-backend-plean [Priority #1] (OS lake runner, --auto AutoVerify.lean, 3-layer companion workflow)
-              ├── p-observe-io (JSONL/structured-event native CLI, stdin, optional TCP socket)
+              ├── p-observe-io (multi-threaded parallel JSONL/OTel ingestion, stdin, TCP/file streams)
               ├── p-emit (lightweight serde-only runtime event emitter)
               ├── p-cli (`p` binary — depends ONLY on p-driver + OS I/O adapters)
               └── p-lsp [Priority #3] (tower-lsp over SemanticIndex + comment-preserving p fmt over TriviaMap)
@@ -149,7 +154,7 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
 
 ---
 
-### Phase 3: Unified `PEx` + Actor DPOR + Fest + JSONL `p-observe` + Conformance
+### Phase 3: Unified `PEx` + Actor DPOR + Fest + Sans-I/O `p-rust-emit` + Parallel Rust `PObserve` + Conformance
 
 1. **Unified Explicit-State Engine on `p-vm`**:
    - 128-bit incremental default + optional `--exact-state` (`Box<[u8]>` keys, memory ceiling guard), `Prefix::clone_from` snapshot reuse, lock-sharded parallel `Split` cache.
@@ -158,8 +163,15 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
    - Bounded IDDFS / post-bug shrinking + optional memory-capped safety-only `--bfs` + **`Auto` hybrid handoff** (exhaustive -> adaptive multi-arm portfolio) + mutation testing + `expect-bug` controls.
    - **Mandatory CI Reduction Soundness Oracle**: `exhaustive(no_reductions) == exhaustive(dpor + symmetry + unhashed)` + `hash_incremental(s) == hash_full(s)` + `decode(encode(s)) == s` fuzz tests.
 2. **Fest Feedback & Scenario Coverage**: All 4 timeline representations (`Pairwise`, `KGram`, `Causal`, `Hybrid`), MinHash novelty corpus, `ScenarioComplianceObserver`, `ScenarioSteering`, `p merge-scenario-coverage`.
-3. **JSONL-First `PObserve` (`p-observe-core` + `p-observe-io` + `p-emit`)**: Structured JSONL/OpenTelemetry-native monitor replay on `p-vm`, k-way merge/windowed sequencer, key-partitioned parallel streams, live `--stdin`, optional TCP socket, thin `p-emit` crate; test-only Rust adapters validate all 279 files in `Tst/ObserveFixtures/`.
-4. **`p-vm` <-> `PLean.step` CI Differential Conformance Suite**: Step-by-step execution equivalence over shared verifiable-subset protocols on every commit.
+3. **Sans-I/O Rust Codegen (`p-rust-emit`, `p export --rust`)**:
+   - Pure `#![forbid(unsafe_code)]` emitter over frozen `p-ir` (zero dependency on `p-vm` or `p-checker`; C/C#/Java codegen permanently retired).
+   - **Deterministic `implementation` machines**: emits readable, runtime-free Sans-I/O Rust (`struct` per machine, `enum` per event/state, `fn step(&mut self, ev) -> Vec<Effect>`) with pluggable `Transport`/foreign traits ready for `tokio`, `turmoil`, or `no_std`.
+   - **Compiled Native Rust Monitors (`spec` / `scenario`)**: emits zero-overhead native Rust monitors implementing a common `p_observe_core::Monitor` trait for both in-process Rust service/test monitoring and high-throughput `PObserve` pipelines.
+4. **Massively Parallel Rust `PObserve` (`p-observe-core` + `p-observe-io` + `p-emit`)**:
+   - 100% Rust runtime monitoring & event-processing engine serving as the unified conformance bridge for all non-Rust backends (Go, Java, C++, Python, etc.) as well as Rust services.
+   - Supports **both** compiled native Rust monitors (`p-rust-emit`) and zero-compile interpreted monitors (`p-vm`) behind one `Monitor` trait.
+   - Multi-core parallel pipeline: lock-free / sharded key-partitioned worker pools, parallel JSONL/OpenTelemetry ingestion & parsing, k-way merge/windowed out-of-order event sequencer, live `--stdin`, optional TCP socket, and thin `serde`-only `p-emit` crate; test-only Rust adapters validate all **279** files in `Tst/ObserveFixtures/`.
+5. **`p-vm` <-> `PLean.step` CI Differential Conformance Suite**: Step-by-step execution equivalence over shared verifiable-subset protocols on every commit.
 
 ---
 

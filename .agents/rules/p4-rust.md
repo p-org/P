@@ -8,13 +8,13 @@ Read `Docs/p4-rust/PHASE_STATUS.md` and `Docs/p4-rust/IMPLEMENTATION_PLAN.md` be
 
 ## Non-Negotiable Architectural Invariants
 1. **Full clean-room Rust rewrite**: Write all Rust code cleanly inside `crates/` with zero third-party code copied from SnapPea or other P reimplementations.
-2. **Zero target codegen & Rust-only foreign code**: Never add C, C#, or Java code generators or C#/Java foreign-code support. Foreign types/functions are Rust-only (`ForeignType: Clone + Eq + Hash` + `ForeignRegistry`).
+2. **Rust-only codegen & foreign code (zero C/C#/Java)**: Permanently drop C, C#, and Java code generators and C#/Java foreign-code support. Only **Rust-only Sans-I/O codegen (`p-rust-emit`)** is permitted (generating runtime-free Rust state machines for deterministic `implementation` modules and compiled native Rust `spec`/`scenario` monitors). Non-Rust backend conformance runs exclusively through the **parallel Rust `PObserve`** runtime monitoring framework (`p-observe-core` / `p-observe-io` / `p-emit`). Foreign types/functions are Rust-only (`ForeignType: Clone + Eq + Hash` + `ForeignRegistry`).
 3. **Strict zero-I/O crate DAG**:
-   - `p-span` (0 deps) -> `p-diag` -> `p-syntax` -> `p-sema` -> `p-ir` -> `{p-plean-emit, p-vm -> p-checker, p-observe-core}`
+   - `p-span` (0 deps) -> `p-diag` -> `p-syntax` -> `p-sema` -> `p-ir` -> `{p-plean-emit, p-rust-emit, p-vm -> p-checker, p-observe-core}`
    - `p-project` depends ONLY on `p-span`, `p-diag`, `roxmltree` (never `p-syntax`).
    - `p-cli` depends ONLY on `p-driver` (+ OS I/O adapters).
    - Apply `#![forbid(unsafe_code)]` per pure crate (never workspace-wide).
-4. **Priority order**: **PLean** (Phase 2A) -> **PeasyAI** (Phase 2B) -> **LSP (`p-lsp`) & `p fmt`** (Phase 4).
+4. **Priority order**: **PLean** (Phase 2A) -> **PeasyAI + `p-vm`/BugFinding** (Phase 2B) -> **Unified `PEx` + `p-rust-emit` (Sans-I/O Rust & Compiled Monitors) + Parallel Rust `PObserve`** (Phase 3) -> **LSP (`p-lsp`) & `p fmt`** (Phase 4).
 5. **Verifier & `PLean` contract**:
    - `p-plean-emit` generates read-only `Protocol.lean` (`pmodule M ... end M`) **without `#gen_module M`** so companion proof files (`Spec.lean`, `Steps/*.lean`, `Verify.lean`) are never clobbered.
    - Respect the `choose(n)` `[0, n-1]` exclusive vs. `PLean` `[0, n]` inclusive divergence.

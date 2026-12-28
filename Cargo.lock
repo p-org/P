@@ -65,9 +65,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "p-backend-plean"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-driver",
+ "p-ir",
+ "p-plean-emit",
+ "p-span",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "p-checker"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-ir",
+ "p-lint",
+ "p-sema",
+ "p-span",
+ "p-syntax",
+ "p-vm",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "smol_str",
+]
+
+[[package]]
 name = "p-cli"
 version = "4.0.0-alpha.1"
 dependencies = [
+ "p-backend-plean",
  "p-driver",
 ]
 
@@ -83,12 +114,16 @@ dependencies = [
 name = "p-driver"
 version = "4.0.0-alpha.1"
 dependencies = [
+ "p-checker",
  "p-diag",
  "p-ir",
+ "p-lint",
+ "p-plean-emit",
  "p-project",
  "p-sema",
  "p-span",
  "p-syntax",
+ "p-vm",
  "serde",
  "serde_json",
 ]
@@ -102,6 +137,31 @@ dependencies = [
  "p-span",
  "p-syntax",
  "rustc-hash",
+ "smol_str",
+]
+
+[[package]]
+name = "p-lint"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-ir",
+ "p-sema",
+ "p-span",
+ "p-syntax",
+ "rustc-hash",
+]
+
+[[package]]
+name = "p-plean-emit"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-ir",
+ "p-project",
+ "p-sema",
+ "p-span",
+ "p-syntax",
  "smol_str",
 ]
 
@@ -135,6 +195,19 @@ version = "4.0.0-alpha.1"
 dependencies = [
  "p-diag",
  "p-span",
+ "smol_str",
+]
+
+[[package]]
+name = "p-vm"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-ir",
+ "p-sema",
+ "p-span",
+ "p-syntax",
+ "rustc-hash",
  "smol_str",
 ]
 

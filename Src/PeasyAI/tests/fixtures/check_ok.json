@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "ok": true,
+  "test_case": "tcSingleClient",
+  "mode": "bugfinding",
+  "schedules_explored": 100,
+  "bugs_found": 0,
+  "lints": [],
+  "bug": null,
+  "coverage": {
+    "statements_pct": 100.0,
+    "branches_pct": 100.0,
+    "uncovered_handlers": [],
+    "uncovered_states": []
+  },
+  "scenarios": null
+}

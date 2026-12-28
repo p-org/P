@@ -1,0 +1,18 @@
+[package]
+name = "p-lint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure static model-quality linter and W0101 verifiable-subset checker for P"
+
+[dependencies]
+p-span.workspace = true
+p-diag.workspace = true
+p-syntax.workspace = true
+p-ir.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+p-sema.workspace = true

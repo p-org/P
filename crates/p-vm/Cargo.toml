@@ -1,0 +1,19 @@
+[package]
+name = "p-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Threadless 3-address register bytecode VM, 16-byte Value, incremental u128 hash, and canonical codec for P"
+
+[dependencies]
+p-span.workspace = true
+p-diag.workspace = true
+p-ir.workspace = true
+rustc-hash.workspace = true
+smol_str.workspace = true
+
+[dev-dependencies]
+p-syntax.workspace = true
+p-sema.workspace = true

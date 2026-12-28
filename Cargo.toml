@@ -7,6 +7,11 @@ members = [
     "crates/p-project",
     "crates/p-sema",
     "crates/p-ir",
+    "crates/p-plean-emit",
+    "crates/p-backend-plean",
+    "crates/p-lint",
+    "crates/p-vm",
+    "crates/p-checker",
     "crates/p-driver",
     "crates/p-cli",
 ]
@@ -25,6 +30,11 @@ p-syntax = { path = "crates/p-syntax" }
 p-project = { path = "crates/p-project" }
 p-sema = { path = "crates/p-sema" }
 p-ir = { path = "crates/p-ir" }
+p-plean-emit = { path = "crates/p-plean-emit" }
+p-backend-plean = { path = "crates/p-backend-plean" }
+p-lint = { path = "crates/p-lint" }
+p-vm = { path = "crates/p-vm" }
+p-checker = { path = "crates/p-checker" }
 p-driver = { path = "crates/p-driver" }
 roxmltree = "0.21"
 rustc-hash = "2"

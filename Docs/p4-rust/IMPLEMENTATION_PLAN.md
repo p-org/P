@@ -116,19 +116,32 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
 ### Phase 2A (Priority #1): `p-backend-plean` (`p-plean-emit` + `p-backend-plean`)
 
 > **Starts immediately after Phase 1b — ZERO dependency on `p-vm` or `p-checker`! Runs in parallel with Phase 2B.**
+>
+> **`p-org/PLean` Integration Architecture**: `p-org/PLean` remains intact as the external Lean 4 deductive verification framework (never ported into Rust). Frozen `p-ir` (`CoreProgram`) drives all three downstream paths from a single `.p` source:
+> 1. `p compile` (instant multi-error check & `p-ir` lowering) ->
+> 2. `p check` (fast Rust `p-vm` BugFinding / `PEx` + Actor DPOR; strips `ghost`) ->
+> 3. `p verify` (deductive Lean 4 proof in `PLean` via `p-plean-emit` + `p-backend-plean`; lowers `ghost` to standard `PLean` `var`/`event`/`send`) ->
+> 4. `p export --rust` / `p observe` (Sans-I/O Rust core & massively parallel Rust `PObserve` conformance monitors; strips `ghost`).
 
 1. **`p-plean-emit` (Pure Core IR -> Lean 4 Emitter)**:
-   - Consumes flattened Core P IR (`p-ir`) so modules and machine-local helper functions are already resolved/inlined!
-   - Emits read-only **`Protocol.lean`** (`pmodule M ... end M`) **WITHOUT `#gen_module M`** so `PLean`'s native 3-layer companion proof split (`Protocol.lean` -> user-owned `Spec.lean` -> `Steps/*.lean` -> `Verify.lean`) never clobbers manual proofs.
+   - Consumes flattened Core P IR (`p-ir`) with optional machine-local helper inlining (preserving original `.p` spans) so modular P programs emit cleanly to `PLean` `pmodule`s.
+   - Emits read-only **`Protocol.lean`** (`pmodule M ... end M`) **WITHOUT `#gen_module M`** so `PLean`'s extensible `EnvExtension` supports the native 3-layer companion proof layout (matching `PLean/Examples/Raft.lean` & `PLean/Examples/Raft/`):
+     - **Layer 1 — `Protocol.lean` *(generated, read-only)***: machines, events, handlers, and invariants lowered from `.p`; re-running `p export --lean` touches *only* this file.
+     - **Layer 2 — `Spec.lean` / `Lemmas.lean` *(user-owned, never clobbered)***: imports `Protocol`, re-opens `pmodule M` for auxiliary Lean invariants/lemmas, and invokes `#gen_module M`.
+     - **Layer 3 — `Steps/*.lean` + `Verify.lean` *(user-owned, never clobbered)***: manual step lemmas for hard consensus obligations, ending with `#pverify M`.
+   - Emits machines, states, handlers, and `receive` statements in strictly deterministic source-span order so `PLean`'s positional `receive` obligation names (`<M>.<S>.recv<k>_<ev>` in `PLean/Commands/Obligations.lean`) remain stable across re-exports.
    - Applies all **6 Semantic Fidelity Contract lowerings**:
      - `choose(n)` lowered to `assert (n > 0); let x ← choose (n - 1)` (fixing `PLean` `[0, n]` inclusive vs. P `[0, n-1]` exclusive).
-     - Auto-synthesizes `MachineRef` kind invariants (`is_<Machine>`) from typed Core IR.
-     - Emits `ghost` fields/events/sends, `PLean` loop invariants (`done_with`/`decreasing`/`new_sends`), `≺`, `received`, `stateOf`, `option[T]`, named `paxiom`, and `-- @p-span file:line:col` markers.
+     - Auto-synthesizes `MachineRef` kind invariants (`is_<Machine>`) from typed Core IR (eliminating manual boilerplate like `grant_to_node` in `DistributedLock.lean`).
+     - Lowers `is_ghost: true` declarations/sends to standard `PLean` `var`/`event`/`send` (dropping `.p`'s `ghost` keyword while `p-vm`/`p-rust-emit` strip them completely).
+     - Lowers `init-condition` -> `init-holds`, machine/state `is` (`is_<Machine> m s` / `stateOf m s = some <Machine>.<State>_st`), `PLean` loop invariants (`done_with`/`decreasing`/`new_sends`), `≺`, `received`, `stateOf`, `option[T]`, named `paxiom`, and `-- @p-span file:line:col` markers.
 2. **`p-backend-plean` (OS `lake` Orchestrator)**:
-   - `p export --lean` (updates `Protocol.lean` only) and `p verify` (`--auto` generates `AutoVerify.lean` + runs `lake build` + `lake env leanchecker`; companion mode checks user's `Verify.lean`).
-   - Maps `#pverify` verdicts, z3 counterexamples, `crushSorry` counts, and $\mathbb{Z}$ assumptions into unified `--json`.
+   - **`p export --lean`**: updates `Protocol.lean` only (non-clobbering 3-layer companion mode).
+   - **`p verify --auto`**: generates `Protocol.lean`, `AutoVerify.lean` (`import Protocol`, `#gen_module M`, `#pwf M`, `#pverify M`), `lean-toolchain` (`leanprover/lean4:v4.36.0`), and standalone `lakefile.lean` (referencing `PLean`, enabling `experimental.intrinsic := true`, wiring `tstack`), pins `PLean/.lake/build/bin` (`z3`/`cvc5`) first on `PATH`, and runs bounded `PVERIFY_JOBS=1..2 lake build` + `lake env leanchecker`.
+   - **`p verify` (companion mode)**: builds user-owned `Verify.lean` + `lake env leanchecker`.
+   - Maps `.lake/pverify/<Mod>.txt` verdicts, z3 counterexamples, `crushSorry` counts, `.p` `-- @p-span` locations, and explicit $\mathbb{Z}$ / `fifo` assumptions into unified `--json`.
 
-**Phase 2A Exit Gate**: Automatic `p verify --auto` passes `#pverify` + `lake env leanchecker` on supported inductive `Tutorial/Advanced/` models (`DistributedLock`, `TwoPhaseCommit`, `ShardedKV`, `LockServer`); 3-layer companion workflow verified on `Paxos`.
+**Phase 2A Exit Gate**: Automatic `p verify --auto` passes `#pverify` + `lake env leanchecker` on supported inductive `Tutorial/Advanced/` models (`DistributedLock`, `TwoPhaseCommit`, `ShardedKV`, `LockServer`); 3-layer companion workflow verified on `Paxos` (zero clobbering of user-owned proof files).
 
 ---
 

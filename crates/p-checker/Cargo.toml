@@ -1,0 +1,23 @@
+[package]
+name = "p-checker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Unified P BugFinding, coverage, trace shrinking, explicit PEx/DPOR, and Fest checker"
+
+[dependencies]
+p-span.workspace = true
+p-diag.workspace = true
+p-ir.workspace = true
+p-lint.workspace = true
+p-vm.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true
+
+[dev-dependencies]
+p-syntax.workspace = true
+p-sema.workspace = true

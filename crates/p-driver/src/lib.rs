@@ -3,8 +3,11 @@
 //!
 //! Strictly pure & zero-I/O: all filesystem and console access flows through [`Host`].
 
+pub mod check;
 pub mod compile;
 pub mod host;
+pub mod report;
+pub mod verify;
 
 pub use crate::compile::{
     CompileOptions, CompileOutput, CompileReport, build_compile_report, compile,

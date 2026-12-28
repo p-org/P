@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "ok": false,
+  "test_case": "tcMultipleClients",
+  "mode": "bugfinding",
+  "schedules_explored": 42,
+  "bugs_found": 1,
+  "lints": [],
+  "bug": {
+    "category": "unhandled_event",
+    "message": "Machine Server(1) in state Wait received unhandled event eCancel",
+    "failing_machine": "Server(1)",
+    "state": "Wait",
+    "event": "eCancel",
+    "sender": "Client(2)",
+    "span": {
+      "file": "PSrc/Server.p",
+      "line": 44,
+      "col": 5,
+      "end_line": 44,
+      "end_col": 18
+    },
+    "shrunk_steps": 3,
+    "original_steps": 47,
+    "shrunk_trace_summary": [
+      {
+        "step": 0,
+        "kind": "create",
+        "machine": "Server(1)",
+        "state": "Wait"
+      },
+      {
+        "step": 1,
+        "kind": "send",
+        "machine": "Client(2)",
+        "event": "eCancel",
+        "target": "Server(1)"
+      },
+      {
+        "step": 2,
+        "kind": "error",
+        "machine": "Server(1)",
+        "state": "Wait",
+        "event": "eCancel",
+        "detail": "unhandled event eCancel"
+      }
+    ],
+    "full_trace_path": "PCheckerOutput/BugFinding/tcMultipleClients_0_0.trace.json"
+  },
+  "coverage": {
+    "statements_pct": 84.2,
+    "branches_pct": 71.0,
+    "uncovered_handlers": [
+      "Server::Timeout::eAbort"
+    ],
+    "uncovered_states": [
+      "Server::Recovery"
+    ]
+  },
+  "scenarios": null
+}

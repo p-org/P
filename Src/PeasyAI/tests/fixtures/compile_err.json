@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "ok": false,
+  "diagnostics": [
+    {
+      "severity": "error",
+      "code": "E0201",
+      "message": "type mismatch: expected 'int', found 'bool'",
+      "span": {
+        "file": "PSrc/Server.p",
+        "line": 12,
+        "col": 9,
+        "end_line": 12,
+        "end_col": 18
+      },
+      "labels": [
+        {
+          "style": "primary",
+          "file": "PSrc/Server.p",
+          "line": 12,
+          "col": 9,
+          "end_line": 12,
+          "end_col": 18
+        }
+      ]
+    },
+    {
+      "severity": "error",
+      "code": "E0102",
+      "message": "undefined identifier 'missingVar'",
+      "span": {
+        "file": "PSrc/Server.p",
+        "line": 15,
+        "col": 13,
+        "end_line": 15,
+        "end_col": 23
+      }
+    }
+  ]
+}

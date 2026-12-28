@@ -6,6 +6,7 @@ members = [
     "crates/p-syntax",
     "crates/p-project",
     "crates/p-sema",
+    "crates/p-ir",
     "crates/p-driver",
     "crates/p-cli",
 ]
@@ -23,6 +24,7 @@ p-diag = { path = "crates/p-diag" }
 p-syntax = { path = "crates/p-syntax" }
 p-project = { path = "crates/p-project" }
 p-sema = { path = "crates/p-sema" }
+p-ir = { path = "crates/p-ir" }
 p-driver = { path = "crates/p-driver" }
 roxmltree = "0.21"
 rustc-hash = "2"

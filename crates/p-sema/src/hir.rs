@@ -1,0 +1,668 @@
+//! Arena-indexed typed HIR for P 4.0.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use p_span::Span;
+use p_syntax::ast::{
+    BinOp, CastKind, InvariantGroupKind, MachineKind, QuantKind, TWise, Temperature, UnaryOp,
+};
+use rustc_hash::FxHashMap;
+use smol_str::SmolStr;
+
+use crate::index::SemanticIndex;
+use crate::ty::{PType, PermissionProvider, TypeArena};
+
+macro_rules! define_id {
+    ($name:ident) => {
+        #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+        pub struct $name(pub u32);
+    };
+}
+
+define_id!(TypeDefId);
+define_id!(ForeignTypeId);
+define_id!(EnumId);
+define_id!(EnumElemId);
+define_id!(EventId);
+define_id!(EventSetId);
+define_id!(InterfaceId);
+define_id!(MachineId);
+define_id!(StateId);
+define_id!(FunId);
+define_id!(PureId);
+define_id!(VarId);
+define_id!(ModuleId);
+define_id!(TestId);
+define_id!(ImplId);
+define_id!(InvariantId);
+define_id!(GroupId);
+define_id!(AxiomId);
+define_id!(InitId);
+define_id!(ProofId);
+
+/// Well-known built-in `null` and `halt` event IDs (always indices 0 and 1).
+pub const EVENT_NULL: EventId = EventId(0);
+pub const EVENT_HALT: EventId = EventId(1);
+
+/// Fully type-checked arena HIR produced by `p-sema::analyze`.
+#[derive(Debug, Default)]
+pub struct Program {
+    pub files: usize,
+    pub types: TypeArena,
+    pub index: SemanticIndex,
+
+    pub typedefs: Vec<HirTypeDef>,
+    pub foreign_types: Vec<HirForeignType>,
+    pub enums: Vec<HirEnum>,
+    pub events: Vec<HirEvent>,
+    pub event_sets: Vec<HirEventSet>,
+    pub interfaces: Vec<HirInterface>,
+    pub machines: Vec<HirMachine>,
+    pub funs: Vec<HirFun>,
+    pub pures: Vec<HirPure>,
+    pub vars: Vec<HirVar>,
+
+    pub modules: Vec<HirModuleDecl>,
+    pub tests: Vec<HirTestDecl>,
+    pub impls: Vec<HirImplDecl>,
+    pub global_params: Vec<VarId>,
+
+    pub verif: HirVerif,
+
+    // Global lookup tables (useful for downstream lowering and tests)
+    pub event_by_name: FxHashMap<SmolStr, EventId>,
+    pub machine_by_name: FxHashMap<SmolStr, MachineId>,
+    pub interface_by_name: FxHashMap<SmolStr, InterfaceId>,
+    pub enum_by_name: FxHashMap<SmolStr, EnumId>,
+    pub enum_elem_by_name: FxHashMap<SmolStr, (EnumId, EnumElemId)>,
+    pub typedef_by_name: FxHashMap<SmolStr, TypeDefId>,
+    pub foreign_type_by_name: FxHashMap<SmolStr, ForeignTypeId>,
+    pub event_set_by_name: FxHashMap<SmolStr, EventSetId>,
+    pub global_fun_by_name: FxHashMap<SmolStr, FunId>,
+    pub pure_by_name: FxHashMap<SmolStr, PureId>,
+    pub module_by_name: FxHashMap<SmolStr, ModuleId>,
+    pub test_by_name: FxHashMap<SmolStr, TestId>,
+    pub impl_by_name: FxHashMap<SmolStr, ImplId>,
+    pub global_param_by_name: FxHashMap<SmolStr, VarId>,
+}
+
+impl PermissionProvider for Program {
+    fn machine_receives(&self, id: MachineId) -> &BTreeSet<EventId> {
+        &self.machines[id.0 as usize].receives
+    }
+
+    fn interface_receives(&self, id: InterfaceId) -> &BTreeSet<EventId> {
+        &self.interfaces[id.0 as usize].receives
+    }
+
+    fn event_set_events(&self, id: EventSetId) -> &BTreeSet<EventId> {
+        &self.event_sets[id.0 as usize].events
+    }
+
+    fn type_name_for_display(&self, ty: &PType) -> String {
+        match ty {
+            PType::NamedMachine(id) => self.machines[id.0 as usize].name.to_string(),
+            PType::Interface(id) => self.interfaces[id.0 as usize].name.to_string(),
+            PType::EventSet(id) => self.event_sets[id.0 as usize].name.to_string(),
+            PType::Enum(id) => self.enums[id.0 as usize].name.to_string(),
+            PType::Foreign(id) => self.foreign_types[id.0 as usize].name.to_string(),
+            PType::EventInstance(id) => self.events[id.0 as usize].name.to_string(),
+            _ => format!("{ty:?}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HirTypeDef {
+    pub id: TypeDefId,
+    pub name: SmolStr,
+    pub ty: PType,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirForeignType {
+    pub id: ForeignTypeId,
+    pub name: SmolStr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirEnum {
+    pub id: EnumId,
+    pub name: SmolStr,
+    pub elements: Vec<HirEnumElem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirEnumElem {
+    pub id: EnumElemId,
+    pub name: SmolStr,
+    pub value: i64,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirEvent {
+    pub id: EventId,
+    pub name: SmolStr,
+    pub is_ghost: bool,
+    pub is_builtin: bool,
+    pub payload: PType,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirEventSet {
+    pub id: EventSetId,
+    pub name: SmolStr,
+    pub events: BTreeSet<EventId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirInterface {
+    pub id: InterfaceId,
+    pub name: SmolStr,
+    pub payload: PType,
+    pub receives: BTreeSet<EventId>,
+    pub implicit_machine: Option<MachineId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarRole {
+    Field,
+    Param,
+    Local,
+    GlobalParam,
+    QuantBinder,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirVar {
+    pub id: VarId,
+    pub name: SmolStr,
+    pub ty: PType,
+    pub is_ghost: bool,
+    pub role: VarRole,
+    pub owner_machine: Option<MachineId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirMachine {
+    pub id: MachineId,
+    pub kind: MachineKind,
+    pub name: SmolStr,
+    pub implicit_interface: Option<InterfaceId>,
+    pub payload: PType,
+    pub receives: BTreeSet<EventId>,
+    pub sends: BTreeSet<EventId>,
+    pub observes: BTreeSet<EventId>,
+    pub creates: BTreeSet<InterfaceId>,
+    pub has_explicit_receives: bool,
+    pub has_explicit_sends: bool,
+    pub vars: Vec<VarId>,
+    pub var_by_name: FxHashMap<SmolStr, VarId>,
+    pub funs: Vec<FunId>,
+    pub fun_by_name: FxHashMap<SmolStr, FunId>,
+    pub states: Vec<HirState>,
+    pub state_by_name: FxHashMap<SmolStr, StateId>,
+    pub start_state: Option<StateId>,
+    pub span: Span,
+}
+
+impl HirMachine {
+    pub fn is_monitor(&self) -> bool {
+        matches!(self.kind, MachineKind::Spec | MachineKind::Scenario)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HirState {
+    pub id: StateId,
+    pub name: SmolStr,
+    pub is_start: bool,
+    pub temperature: Temperature,
+    pub entry: Option<FunId>,
+    pub exit: Option<FunId>,
+    pub handlers: BTreeMap<EventId, HirStateAction>,
+    pub handler_order: Vec<EventId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum HirStateAction {
+    Defer(Span),
+    Ignore(Span),
+    Do {
+        handler: FunId,
+        span: Span,
+    },
+    Goto {
+        target: StateId,
+        transition_fn: Option<FunId>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunRole {
+    Method,
+    Global,
+    EntryHandler,
+    ExitHandler,
+    EventHandler,
+    TransitionFunction,
+    ReceiveHandler,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FunCapabilities {
+    pub can_change_state: bool,
+    pub can_raise: bool,
+    pub can_receive: bool,
+    pub can_send: bool,
+    pub can_create: bool,
+    pub is_nondet: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirFun {
+    pub id: FunId,
+    pub name: SmolStr,
+    pub owner: Option<MachineId>,
+    pub role: FunRole,
+    pub is_anon: bool,
+    pub is_foreign: bool,
+    pub params: Vec<VarId>,
+    pub ret: PType,
+    pub ret_var: Option<VarId>,
+    pub declared_creates: Option<InterfaceId>,
+    pub creates: BTreeSet<InterfaceId>,
+    pub locals: Vec<VarId>,
+    pub body: Vec<HirStmt>,
+    pub requires: Vec<HirExpr>,
+    pub ensures: Vec<HirExpr>,
+    pub caps: FunCapabilities,
+    pub callees: Vec<FunId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirPure {
+    pub id: PureId,
+    pub name: SmolStr,
+    pub params: Vec<VarId>,
+    pub ret: PType,
+    pub body: Option<HirExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirLoopInvariant {
+    pub name: Option<SmolStr>,
+    pub body: HirExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum HirStmt {
+    Block(Vec<HirStmt>, Span),
+    Assert {
+        cond: HirExpr,
+        msg: Option<HirExpr>,
+        span: Span,
+    },
+    Assume {
+        cond: HirExpr,
+        msg: Option<HirExpr>,
+        span: Span,
+    },
+    Print {
+        msg: HirExpr,
+        span: Span,
+    },
+    Return {
+        value: Option<HirExpr>,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
+    Assign {
+        lhs: HirLValue,
+        rhs: HirExpr,
+        span: Span,
+    },
+    Insert {
+        lhs: HirLValue,
+        index: HirExpr,
+        value: HirExpr,
+        span: Span,
+    },
+    Add {
+        lhs: HirLValue,
+        value: HirExpr,
+        span: Span,
+    },
+    Remove {
+        lhs: HirLValue,
+        key: HirExpr,
+        span: Span,
+    },
+    While {
+        cond: HirExpr,
+        invariants: Vec<HirLoopInvariant>,
+        done_with: Option<HirExpr>,
+        decreasing: Option<HirExpr>,
+        body: Box<HirStmt>,
+        span: Span,
+    },
+    Foreach {
+        item: VarId,
+        collection: HirExpr,
+        invariants: Vec<HirLoopInvariant>,
+        body: Box<HirStmt>,
+        span: Span,
+    },
+    If {
+        cond: HirExpr,
+        then_branch: Box<HirStmt>,
+        else_branch: Option<Box<HirStmt>>,
+        span: Span,
+    },
+    Ctor {
+        interface: InterfaceId,
+        args: Vec<HirExpr>,
+        span: Span,
+    },
+    FunCall {
+        fun: FunId,
+        args: Vec<HirExpr>,
+        span: Span,
+    },
+    Raise {
+        event: HirExpr,
+        args: Vec<HirExpr>,
+        span: Span,
+    },
+    Send {
+        is_ghost: bool,
+        target: HirExpr,
+        event: HirExpr,
+        args: Vec<HirExpr>,
+        span: Span,
+    },
+    Announce {
+        is_ghost: bool,
+        event: HirExpr,
+        args: Vec<HirExpr>,
+        span: Span,
+    },
+    Goto {
+        target: StateId,
+        args: Vec<HirExpr>,
+        span: Span,
+    },
+    Receive {
+        cases: Vec<HirRecvCase>,
+        span: Span,
+    },
+    Empty(Span),
+    Error(Span),
+}
+
+#[derive(Debug, Clone)]
+pub struct HirRecvCase {
+    pub events: Vec<EventId>,
+    pub handler: FunId,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirLValue {
+    pub kind: HirLValueKind,
+    pub ty: PType,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum HirLValueKind {
+    Var(VarId),
+    NamedField(Box<HirLValue>, SmolStr, usize),
+    TupleIndex(Box<HirLValue>, usize),
+    Index(Box<HirLValue>, Box<HirExpr>),
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirExpr {
+    pub kind: HirExprKind,
+    pub ty: PType,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum HirExprKind {
+    Var(VarId),
+    EnumElem(EnumId, EnumElemId),
+    EventRef(EventId),
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Null,
+    String(String),
+    Format {
+        template: String,
+        args: Vec<HirExpr>,
+    },
+    This(MachineId),
+    SpecRef(MachineId),
+    Nondet,
+    FairNondet,
+    Tuple(Vec<HirExpr>),
+    NamedTuple(Vec<(SmolStr, HirExpr)>),
+    FieldAccess {
+        base: Box<HirExpr>,
+        field: SmolStr,
+        index: usize,
+    },
+    MachineFieldAccess {
+        base: Box<HirExpr>,
+        machine: MachineId,
+        var: VarId,
+    },
+    EventPayloadAccess {
+        base: Box<HirExpr>,
+        field: SmolStr,
+    },
+    TupleAccess {
+        base: Box<HirExpr>,
+        index: usize,
+    },
+    Index {
+        base: Box<HirExpr>,
+        index: Box<HirExpr>,
+    },
+    Keys(Box<HirExpr>),
+    Values(Box<HirExpr>),
+    Sizeof(Box<HirExpr>),
+    Default(PType),
+    New {
+        interface: InterfaceId,
+        args: Vec<HirExpr>,
+    },
+    Call {
+        fun: FunId,
+        args: Vec<HirExpr>,
+    },
+    PureCall {
+        pure: PureId,
+        args: Vec<HirExpr>,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<HirExpr>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<HirExpr>,
+        rhs: Box<HirExpr>,
+    },
+    Cast {
+        expr: Box<HirExpr>,
+        kind: CastKind,
+        target: PType,
+    },
+    Choose(Option<Box<HirExpr>>),
+    // Verification / PLean expressions
+    Is {
+        expr: Box<HirExpr>,
+        target: IsTarget,
+    },
+    Targets {
+        expr: Box<HirExpr>,
+        target: Box<HirExpr>,
+    },
+    Inflight(Box<HirExpr>),
+    Sent(Box<HirExpr>),
+    Received(Box<HirExpr>),
+    StateOf(Box<HirExpr>),
+    NewSends {
+        binder: VarId,
+        body: Box<HirExpr>,
+    },
+    Quant {
+        kind: QuantKind,
+        diff: bool,
+        binders: Vec<VarId>,
+        body: Box<HirExpr>,
+    },
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub enum IsTarget {
+    Event(EventId),
+    Machine(MachineId),
+    State(MachineId, StateId),
+    Unresolved(SmolStr),
+}
+
+// ---- Module System HIR ----
+
+#[derive(Debug, Clone, Default)]
+pub struct ModuleInfo {
+    /// Interface -> Implementing Machine
+    pub interface_def: BTreeMap<InterfaceId, MachineId>,
+    /// Creator Interface -> (Target Interface -> Bound Target Interface)
+    pub link_map: BTreeMap<InterfaceId, BTreeMap<InterfaceId, InterfaceId>>,
+    /// Spec/Scenario Monitor -> Monitored Interfaces
+    pub monitor_map: BTreeMap<MachineId, Vec<InterfaceId>>,
+    pub private_events: BTreeSet<EventId>,
+    pub private_interfaces: BTreeSet<InterfaceId>,
+    pub sends: BTreeSet<EventId>,
+    pub receives: BTreeSet<EventId>,
+    pub creates: BTreeSet<InterfaceId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirModuleDecl {
+    pub id: ModuleId,
+    pub name: SmolStr,
+    pub info: Option<ModuleInfo>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConstVal {
+    Bool(bool),
+    Int(i64),
+}
+
+#[derive(Debug, Clone)]
+pub struct HirTestDecl {
+    pub id: TestId,
+    pub name: SmolStr,
+    pub main: Option<MachineId>,
+    pub info: Option<ModuleInfo>,
+    pub param_assignments: Vec<BTreeMap<VarId, ConstVal>>,
+    pub twise: Option<TWise>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirImplDecl {
+    pub id: ImplId,
+    pub name: SmolStr,
+    pub main: Option<MachineId>,
+    pub info: Option<ModuleInfo>,
+    pub span: Span,
+}
+
+// ---- Verification HIR ----
+
+#[derive(Debug, Clone, Default)]
+pub struct HirVerif {
+    pub invariants: Vec<HirInvariant>,
+    pub groups: Vec<HirInvariantGroup>,
+    pub axioms: Vec<HirAxiom>,
+    pub inits: Vec<HirInitCondition>,
+    pub proofs: Vec<HirProofBlock>,
+    /// Recorded for Wave 2B `p-lint` (exclusive owner of `W0101`).
+    pub verifiable_foreach_spans: Vec<Span>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirInvariant {
+    pub id: InvariantId,
+    pub name: SmolStr,
+    pub group: Option<GroupId>,
+    pub body: HirExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirInvariantGroup {
+    pub id: GroupId,
+    pub kind: InvariantGroupKind,
+    pub name: SmolStr,
+    pub invariants: Vec<InvariantId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirAxiom {
+    pub id: AxiomId,
+    pub name: Option<SmolStr>,
+    pub body: HirExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirInitCondition {
+    pub id: InitId,
+    pub body: HirExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirProofBlock {
+    pub id: ProofId,
+    pub name: Option<SmolStr>,
+    pub items: Vec<HirProofItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirProofItem {
+    pub targets: Vec<SmolStr>,
+    pub prove_all: bool,
+    pub prove_default: bool,
+    pub premises: Vec<SmolStr>,
+    pub premises_all: bool,
+    pub excludes: Vec<SmolStr>,
+    pub span: Span,
+}

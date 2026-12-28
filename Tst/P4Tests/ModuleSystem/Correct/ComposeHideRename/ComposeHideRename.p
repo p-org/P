@@ -6,6 +6,7 @@ event eInternal;
 
 interface IServer() receives eReq;
 interface IClient() receives eResp;
+interface IClientRenamed() receives eResp;
 
 machine ServerImpl receives eReq, eInternal; sends eResp, eInternal; {
   start state Ready {

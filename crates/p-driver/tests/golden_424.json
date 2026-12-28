@@ -1,0 +1,4258 @@
+{
+  "schema_version": 1,
+  "total": 424,
+  "cases": [
+    {
+      "test_dir": "Tst/RegressionTests/Combined/Correct/nullPayload",
+      "suite": "Combined",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Combined/Correct/nullPayload/nullPayload.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/Correct/variableType",
+      "suite": "Combined",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Combined/Correct/variableType/variableType.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureEnclosedFunCalls",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureEnclosedFunCalls/EnclosedFunCalls.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit1",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit1/ControlImpureInExit.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit2",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit2/ControlImpureInExit.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit3",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit3/ControlImpureInExit.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit4",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit4/ControlImpureInExit.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit5",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit5/ControlImpureInExit.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit6",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInExit6/ControlImpureInExit.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto1",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto1/ControlImpureErrorsGoto.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto2",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto2/ControlImpureErrorsGoto.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto3",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto3/ControlImpureErrorsGoto.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto4",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto4/ControlImpureErrorsGoto.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto5",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto5/ControlImpureErrorsGoto.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto6",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto6/ControlImpureErrorsGoto.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto7",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/ControlImpureInGoto7/ControlImpureErrorsGoto.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/DuplicateActions",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/DuplicateActions/Duplicates11.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/DuplicateStart",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/DuplicateStart/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/DuplicateTransitions",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/DuplicateTransitions/Duplicates-1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/Duplicates1",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/Duplicates1/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/Duplicates10",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/Duplicates10/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/Duplicates2",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/Duplicates2/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/Duplicates3",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/Duplicates3/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/Duplicates4",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/Duplicates4/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/Duplicates5",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/Duplicates5/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/Duplicates6",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/Duplicates6/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/Duplicates7",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/Duplicates7/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/Duplicates8",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/Duplicates8/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/Duplicates9",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/Duplicates9/Duplicates.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/FunctionNotDefined",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/FunctionNotDefined/ControlImpureInEntry.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/PopInExitFun",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/PopInExitFun/PopInExitFun.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Combined/StaticError/RaiseInExitFun",
+      "suite": "Combined",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Combined/StaticError/RaiseInExitFun/RaiseInExitFun.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/BugRepro",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/BugRepro/PingPongBugRepro.p",
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/BugRepro/Timer.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/BugRepro1",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/BugRepro1/FunctionParMutated.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/BugReproManyEvents",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/BugReproManyEvents/CMain.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/EntryNamedFunction",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/EntryNamedFunction/EntryNamedFunction.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/EntryNamedFunction1",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/EntryNamedFunction1/EntryNamedFunction1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/Monitors",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/Monitors/Monitors.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/MoreThan32Events",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/MoreThan32Events/CMain.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/ParamTest",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/ParamTest/ParamTest.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/PingPong",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/PingPong/PingPong.p",
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/PingPong/PrtDistHelp.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/ScenarioCoverageBasic",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/ScenarioCoverageBasic/ScenarioCoverageBasic.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/StaticFunctions",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/StaticFunctions/staticfunctions.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/TransitionFunction",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/TransitionFunction/transitionFunction.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/bug1",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/bug1/bug1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/bug3",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/bug3/bug3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/bug4",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/bug4/bug4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/functionAny",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/functionAny/functionAny.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/monitorobserves",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/monitorobserves/observes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/recursivefunctioncalls",
+      "suite": "Feature1SMLevelDecls",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/Correct/recursivefunctioncalls/recursivefunctioncalls.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/AlonBug",
+      "suite": "Feature1SMLevelDecls",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/AlonBug/AlonBug.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/EntryNamedFunction",
+      "suite": "Feature1SMLevelDecls",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/EntryNamedFunction/EntryNamedFunction.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/MaxInstances",
+      "suite": "Feature1SMLevelDecls",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/MaxInstances/MaxInstances.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/ParamTest2",
+      "suite": "Feature1SMLevelDecls",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/ParamTest2/ParamTest2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/StaticFunctionInMonitor",
+      "suite": "Feature1SMLevelDecls",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/StaticFunctionInMonitor/StaticFunctionInMonitor.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/StaticFunctions1",
+      "suite": "Feature1SMLevelDecls",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/StaticFunctions1/staticfunctions1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/StaticFunctions2",
+      "suite": "Feature1SMLevelDecls",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/StaticFunctions2/staticfunctions2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/bug2",
+      "suite": "Feature1SMLevelDecls",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/bug2/bug2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/ActionAndTransitionSameEvent",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/ActionAndTransitionSameEvent/TransDecl_DoDecl.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/AnonFuns",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/AnonFuns/anonFunction.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/AssignBadLhs",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/AssignBadLhs/function.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/CreateSpecMachine",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/CreateSpecMachine/monitors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/DeferIgnoreSameEvent",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/DeferIgnoreSameEvent/DeferIgnore1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/DeferredNullEvent",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/DeferredNullEvent/DeferredNullEvent.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EntryNamedFunction1",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EntryNamedFunction1/EntryNamedFunction1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EntryNamedFunction2",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EntryNamedFunction2/EntryNamedFunction2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EntryNamedFunction3",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EntryNamedFunction3/EntryNamedFunction3.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EntryReturnsValue",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EntryReturnsValue/function.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EventDeferredDoSameState",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EventDeferredDoSameState/EventDeferredDoSameState.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EventDeferredHandledSameState",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EventDeferredHandledSameState/EventDeferredHandledSameState.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EventDeferredTransDoSameState",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/EventDeferredTransDoSameState/EventDeferredTransDoSameState.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/FunctionMissingArgs",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/FunctionMissingArgs/function.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/FunctionMissingReturn",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/FunctionMissingReturn/function.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/FunctionReturnsNothingInAssignment",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/FunctionReturnsNothingInAssignment/function.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/FunctionReturnsWrongType",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/FunctionReturnsWrongType/function.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/HasEntryArgs",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/HasEntryArgs/entryExit_2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/HasExitArgs",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/HasExitArgs/entryExit_2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/IgnoredNullEvent",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/IgnoredNullEvent/IgnoredNullEvent.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/LexerError1",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/LexerError1/LexerError1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/LexerError2",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/LexerError2/LexerError2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/MachineNoStartState",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/MachineNoStartState/purity.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NoDeferInSpecMachine",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NoDeferInSpecMachine/monitors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NoSendInSpecMachine",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NoSendInSpecMachine/monitors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NonExistentDoFun",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NonExistentDoFun/nonExistDo.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NonExistentEntryFun",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NonExistentEntryFun/entryExit_2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NonExistentExitFun",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NonExistentExitFun/entryExit_2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NonExistentGotoFun",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NonExistentGotoFun/nonExistGoto.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NullEventDecl",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/NullEventDecl/NullEventDecl.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/ParamTest3",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/ParamTest3/ParamTest3.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/ParamTest4",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/ParamTest4/ParamTest4.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/Partial",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/Partial/Partial.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/RaiseSendBadValueSpecMachine",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/RaiseSendBadValueSpecMachine/monitors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/RaiseSendNullSpecMachine",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/RaiseSendNullSpecMachine/monitors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/RaisedNullEvent",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/RaisedNullEvent/RaisedNullEvent.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/SendInMonitor",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/SendInMonitor/SendInMonitor.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/SentNullEvent",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/SentNullEvent/SentNullEvent.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/SideEffectsInMonitor",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/SideEffectsInMonitor/SideEffectsInMonitor.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/StartMachineNullParam",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/StartMachineNullParam/StartMachineNullParam.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/StaticFunctionInMonitor",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/StaticFunctionInMonitor/StaticFunctionInMonitor.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/TransitionOnNullInSpecMachine",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/TransitionOnNullInSpecMachine/monitors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/UndefinedStateInTransition",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/UndefinedStateInTransition/TransDecl_DoDecl.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/functionAnyAnon",
+      "suite": "Feature1SMLevelDecls",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/functionAnyAnon/functionAnyAnon.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/NondetFun",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/NondetFun/NondetFun.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/SEM_ONeMachine_34",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/SEM_ONeMachine_34/payloadActionsFuns.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/SEM_OneMachine_33",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/SEM_OneMachine_33/seqtuple.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/SEM_OneMachine_35",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/SEM_OneMachine_35/bubblesort.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/assertExample",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/assertExample/assertExample.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/foreach",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/foreach/foreach1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/foreach1",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/foreach1/foreach1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/foreach2",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/foreach2/foreach2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/foreach3",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/foreach3/foreach3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/foreach4",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/foreach4/foreach4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/goto1",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/goto1/goto1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/goto2",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/goto2/goto2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/goto3",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/goto3/goto3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/goto4",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/goto4/goto4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/linear2",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/linear2/linear2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/newMachine1",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/newMachine1/newMachine1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/pingPongReceive4",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/pingPongReceive4/pingPongReceive4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/pingPongReceive5",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/pingPongReceive5/pingPongReceive5.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/raise1",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/raise1/raise1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/raise2",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/raise2/raise2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/raise3",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/raise3/raise3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/receive1",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/receive1/receive1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/receive11",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/receive11/receive11.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/receive111",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/receive111/receive1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/receive13",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/receive13/receive13.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/receive14",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/receive14/receiveInExit1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/receive15",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/receive15/receiveInExit2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/receive16",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/receive16/receiveInExit3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/receive18",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/receive18/receive18.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/Correct/receive19",
+      "suite": "Feature2Stmts",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/Correct/receive19/receive19.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/GotoStmt1",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/GotoStmt1/gotoStmt1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/GotoStmt2",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/GotoStmt2/gotoStmt2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/NondetFun",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/NondetFun/NondetFun.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/break1",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/break1/break1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/continue1",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/continue1/continue1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/foreach",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/foreach/foreach1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/foreach2",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/foreach2/foreach2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/foreach3",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/foreach3/foreach3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/foreach4",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/foreach4/foreach4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/goto2",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/goto2/goto2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/goto3",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/goto3/goto3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/goto4",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/goto4/goto4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/newMachine1",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/newMachine1/newMachine1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/pingPongReceive4",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/pingPongReceive4/pingPongReceive4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/pingPongReceive5",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/pingPongReceive5/pingPongReceive5.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/raise1",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/raise1/raise1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/raise2",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/raise2/raise2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/raise3",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/raise3/raise3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive10",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive10/receive10.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive11",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive11/receive11.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive11_1",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive11_1/receive11_1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive12",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive12/receive12.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive17",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive17/receive17.p",
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive17/temp.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive2",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive2/receive2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive3",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive3/receive3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive4",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive4/receive4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive6",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive6/receive6.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive7",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive7/receive7.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive8",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive8/receive8.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/DynamicError/receive9",
+      "suite": "Feature2Stmts",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/DynamicError/receive9/receive9.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/LinearBugRepro1",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/LinearBugRepro1/LinearBugRepro1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/TransactionType",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/TransactionType/bug.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/breakOutsideLoop",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/breakOutsideLoop/breakOutsideLoop.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/continueOutsideLoop",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/continueOutsideLoop/continueOutsideLoop.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/entryExit",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/entryExit/entryExit.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/eventExprSendRaise",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/eventExprSendRaise/EventExprSendRaise.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/foreach1",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/foreach1/foreach1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/foreach2",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/foreach2/foreach2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/foreach3",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/foreach3/foreach3.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/goto1",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/goto1/goto1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/goto2",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/goto2/goto2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/goto3",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/goto3/goto3.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/linear",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/linear/linear.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/linear3",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/linear3/linear3.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/linear4",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/linear4/linear4.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/lvalues",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/lvalues/lvalues.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/newMachine1",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/newMachine1/newMachine1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/newMachine2",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/newMachine2/newMachine2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/newMachine3",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/newMachine3/newMachine3.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/nmdType",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/nmdType/nmdType.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/raise1",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/raise1/raise1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/raise2",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/raise2/raise2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/sends",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/sends/sends.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature2Stmts/StaticError/staticFunReturnType",
+      "suite": "Feature2Stmts",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature2Stmts/StaticError/staticFunReturnType/test.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/ExprOperatorsAsserts",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/ExprOperatorsAsserts/ExprOperatorsAsserts.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/MemoryLeakRepro",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/MemoryLeakRepro/nonDetFunctionInExpr2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/ModExpr1",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/ModExpr1/modexpr1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/NestedFun",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/NestedFun/NestedFun.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/NonDetFunctionInExpr",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/NonDetFunctionInExpr/nonDetFunctionInExpr.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/ShortCircuitEval",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/ShortCircuitEval/ShortCircuitEval.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/SingleNamedTuple1",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/SingleNamedTuple1/singlenamedtuple.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/SingleNamedTuple2",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/SingleNamedTuple2/singlenamedtuple.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/assertMessage",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/assertMessage/assertMessage.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/assertMessage2",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/assertMessage2/assertMessage2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/cast1",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/cast1/cast1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/cast2",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/cast2/cast2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/cast3",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/cast3/cast3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/chooseExpr1",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/chooseExpr1/choose1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/chooseExpr2",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/chooseExpr2/choose2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/events1",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/events1/events1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/float1",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/float1/float1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/float2",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/float2/float2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/float3",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/float3/float3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/Correct/issue511",
+      "suite": "Feature3Exprs",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/Correct/issue511/issue511.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/DynamicError/FuncInExpr",
+      "suite": "Feature3Exprs",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/DynamicError/FuncInExpr/FuncInExpr.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/DynamicError/InOperator",
+      "suite": "Feature3Exprs",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/DynamicError/InOperator/InOperator.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/DynamicError/ModExpr1",
+      "suite": "Feature3Exprs",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/DynamicError/ModExpr1/modexpr1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/DynamicError/chooseExpr2",
+      "suite": "Feature3Exprs",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/DynamicError/chooseExpr2/choose2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/DynamicError/tooManyChoicesInt",
+      "suite": "Feature3Exprs",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/DynamicError/tooManyChoicesInt/tooManyChoicesInt.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/DynamicError/tooManyChoicesMap",
+      "suite": "Feature3Exprs",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/DynamicError/tooManyChoicesMap/tooManyChoicesMap.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/DynamicError/tooManyChoicesSeq",
+      "suite": "Feature3Exprs",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/DynamicError/tooManyChoicesSeq/tooManyChoicesSeq.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/DynamicError/tooManyChoicesSet",
+      "suite": "Feature3Exprs",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/DynamicError/tooManyChoicesSet/tooManyChoicesSet.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/CtorArgErrors",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/CtorArgErrors/CtorArgErrors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/ExprsOperators",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/ExprsOperators/ExprOperators.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/ForeachBodyErrors",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/ForeachBodyErrors/ForeachBodyErrors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/FunCallArgErrors",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/FunCallArgErrors/FunCallArgErrors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/GotoRecoveryErrors",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/GotoRecoveryErrors/GotoRecoveryErrors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/InOperator",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/InOperator/InOperator.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/IntLiteralOutOfRange",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/IntLiteralOutOfRange/IntLiteralOutOfRange.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/MachineFieldAccess",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/MachineFieldAccess/MachineFieldAccess.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/MachineFieldAccessInExpr",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/MachineFieldAccessInExpr/MachineFieldAccessInExpr.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/MachineFieldAccessNested",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/MachineFieldAccessNested/MachineFieldAccessNested.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/ModExpr1",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/ModExpr1/modexpr1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/MultiFunctionPerMachine",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/MultiFunctionPerMachine/MultiFunctionPerMachine.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/MultiMachineErrors",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/MultiMachineErrors/MultiMachineErrors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/MultipleErrors",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/MultipleErrors/MultipleErrors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/NestedExprErrors",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/NestedExprErrors/NestedExprErrors.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/SpecReceiveBodyError",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/SpecReceiveBodyError/SpecReceiveBodyError.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/TupleIndexOutOfRange",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/TupleIndexOutOfRange/TupleIndexOutOfRange.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/choose3",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/choose3/choose3.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/fields",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/fields/fields.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature3Exprs/StaticError/tooManyChoices",
+      "suite": "Feature3Exprs",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature3Exprs/StaticError/tooManyChoices/tooManyChoices.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/CastInExprsAsserts",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/CastInExprsAsserts/CastInExprsAsserts.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/EnumType",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/EnumType/enumType.p",
+        "Tst/RegressionTests/Feature4DataTypes/Correct/EnumType/includedEnums.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/ForeignTypes",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/ForeignTypes/foreigntypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/ReturnIssue",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/ReturnIssue/returnIssue.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/SetImpl0",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/SetImpl0/SetImpl0.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/SetImpl2",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/SetImpl2/SetImpl2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/SetImpl3",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/SetImpl3/SetImpl3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/anyTypeNullValue",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/anyTypeNullValue/anyTypeNullValue.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/enum1",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/enum1/enum1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/enum2",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/enum2/enum2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/enum3",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/enum3/enum3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/enum4",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/enum4/enum4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/float1",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/float1/float1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/float4",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/float4/float4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/nestedTypedef",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/nestedTypedef/nestedTypedef.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/nonAtomicDataTypes",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/nonAtomicDataTypes/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/nonAtomicDataTypes12",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/nonAtomicDataTypes12/StackOverflowException.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/nonAtomicDataTypes13",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/nonAtomicDataTypes13/SeqAssgnToAny.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/nonAtomicDataTypes16",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/nonAtomicDataTypes16/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/nonAtomicDataTypesAllAsserts",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/nonAtomicDataTypesAllAsserts/nonAtomicDataTypesAllAsserts.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/seq1",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/seq1/seq1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/string0",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/string0/string0.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/stringcomp",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/stringcomp/stringcomp.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/typedef",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/typedef/typedef.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/typedef2",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/typedef2/equality.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/Correct/typedef3",
+      "suite": "Feature4DataTypes",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/Correct/typedef3/typedef3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs1",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs1/CastInExprsDynError.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs2",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs2/CastInExprsDynError.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs3",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs3/CastInExprsDynError.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs4",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs4/CastInExprsDynError.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs5",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs5/CastInExprsdynError.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs6",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/CastInExprs6/CastInExprsDynError.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/EnumType1",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/EnumType1/enumType.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/ForeignTypes",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/ForeignTypes/foreigntypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/SetImpl1",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/SetImpl1/SetImpl1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/anyType",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/anyType/anyType.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/anyType1",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/anyType1/anyType1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/anyType2",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/anyType2/anyType2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/anyType3",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/anyType3/anyType3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/enum1",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/enum1/enum1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes1",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes1/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes10",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes10/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes11",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes11/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes14",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes14/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes15",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes15/nonADT.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes2",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes2/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes3",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes3/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes4",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes4/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes5",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes5/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes6",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes6/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes7",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes7/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes8",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes8/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes9",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/nonAtomicDataTypes9/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/seq1",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/seq1/seq1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/string1",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/string1/string1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/typedef1",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/typedef1/typedef.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/DynamicError/typedef2",
+      "suite": "Feature4DataTypes",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/typedef2/Timer.p",
+        "Tst/RegressionTests/Feature4DataTypes/DynamicError/typedef2/typedef2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/CastInExprs",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/CastInExprs/CastInExprs.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/EnumType",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/EnumType/enumType.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/EventSets_1",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/EventSets_1/EventSets_1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/EventSets_2",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/EventSets_2/EventSets_2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/EventSets_3",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/EventSets_3/EventSets_3.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/EventSets_4",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/EventSets_4/EventSets_4.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/EventSets_5",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/EventSets_5/EventSets_5.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/MachineNames_1",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/MachineNames_1/MachineNames_1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/SetAccess",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/SetAccess/SetImpl1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/SetImpl2",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/SetImpl2/SetImpl2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/enum1",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/enum1/enum1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/float4",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/float4/float4.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/function_Typos",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/function_Typos/function_Typos.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/namedDuplicateField",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/namedDuplicateField/namedtype.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/namedDuplicateField2",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/namedDuplicateField2/namedtype.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/namedTuple1",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/namedTuple1/namedTuple1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/namedTuple2",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/namedTuple2/namedTuple2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/nonAtomicDataTypes",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/nonAtomicDataTypes/nonAtomicDataTypes.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/nullComparison",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/nullComparison/nullType.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/nullTypeAssign",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/nullTypeAssign/nullType.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/payloadActions",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/payloadActions/payloadActions.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/payloadActionsFuns",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/payloadActionsFuns/payloadActionsFuns.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/payloadEntry",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/payloadEntry/payloadEntry.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/payloadEntry_1",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/payloadEntry_1/payloadEntry_1.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/payloadTransitions",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/payloadTransitions/payloadTransitions.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/payloads",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/payloads/payloads.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/string2",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/string2/string2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/typedef",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/typedef/typedef.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature4DataTypes/StaticError/typedef2",
+      "suite": "Feature4DataTypes",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Feature4DataTypes/StaticError/typedef2/typedef2.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature5ModuleSystem/Correct/Elevator",
+      "suite": "Feature5ModuleSystem",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/Elevator/Elevator.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature5ModuleSystem/Correct/ElevatorMod",
+      "suite": "Feature5ModuleSystem",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/ElevatorMod/Elevator.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature5ModuleSystem/Correct/InterfaceTest",
+      "suite": "Feature5ModuleSystem",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/InterfaceTest/interface1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature5ModuleSystem/Correct/OSR",
+      "suite": "Feature5ModuleSystem",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/OSR/Headers.p",
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/OSR/Link.p",
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/OSR/OS.p",
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/OSR/OSRDriver.p",
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/OSR/User.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Feature5ModuleSystem/Correct/PingPongDingDongMod",
+      "suite": "Feature5ModuleSystem",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/PingPongDingDongMod/Header.p",
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/PingPongDingDongMod/Link.p",
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/PingPongDingDongMod/Ping.p",
+        "Tst/RegressionTests/Feature5ModuleSystem/Correct/PingPongDingDongMod/Pong.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/BoundedAsync",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/BoundedAsync/boundedasync.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/German",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/German/German.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/PingPong",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/PingPong/PingPong.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/PingPongDefer",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/PingPongDefer/PingPongDefer.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/PingPongDingDong",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/PingPongDingDong/PingPongDingDong.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/PingPongMonitor",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/PingPongMonitor/PingPongMonitor.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/PingPongNonDet",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/PingPongNonDet/PingPongNonDet.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_18",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_18/UnhandledEventDeferred.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_19",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_19/UnhandledEventIgnored.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_2",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_2/RaiseSendInEntry.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_31",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_31/RaisedHalt.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_4",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_4/SendInExitNotExecuted.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_7",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_OneMachine_7/SendInExitUnhandledHalt.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_1",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_1/EventSentAfterSentHalt.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_14",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_14/NewMonitor_v.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_3",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_3/EventSentAfterSentHaltHandled.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_5",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_5/RaisedHalt.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_7",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_7/RaisedHalt_bugFound.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_8",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/SEM_TwoMachines_8/HaltTrigger4Do.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/TestMapSet",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/TestMapSet/TestMapSet.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/TokenRing",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/TokenRing/TokenRing.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/openwsn1",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/openwsn1/openwsn1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/pingPongExp",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/pingPongExp/pingPongExp.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/pingPongForeach",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/pingPongForeach/pingPongForeach.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/pingPongNew",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/pingPongNew/pingPongNew.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/pingPongOld",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/pingPongOld/pingPongOld.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/pingPongReceive1",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/pingPongReceive1/pingPongReceive1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/pingPongReceive2",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/pingPongReceive2/pingPongReceive2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/pingPongReceive3",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/pingPongReceive3/pingPongReceive3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/pingPongReceive4",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/pingPongReceive4/pingPongReceive4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/pingPongTuple",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/pingPongTuple/pingPongTuple.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/Correct/two-phase-commit",
+      "suite": "Integration",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Integration/Correct/two-phase-commit/two-phase-commit.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/Actions_1",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/Actions_1/Actions_1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/Actions_3",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/Actions_3/Actions_3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/Actions_5",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/Actions_5/Actions_5.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/Actions_6",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/Actions_6/Actions_6.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/Multi_Paxos_3",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/Multi_Paxos_3/Multi_Paxos_3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/Multi_Paxos_4",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/Multi_Paxos_4/Multi_Paxos_4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/PingPongWithCall",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/PingPongWithCall/PingPongWithCall.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_1",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_1/SendRaiseInEntry.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_10",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_10/Push.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_11",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_11/PushImplicitPopWithSend.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_12",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_12/PushExplicitPop.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_13",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_13/PushTransInheritance.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_14",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_14/GotoTransInheritance.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_15",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_15/ImplicitPopExit.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_16",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_16/ExplicitPopExit.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_20",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_20/BugReproIdenticalTerms.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_21",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_21/BugReproIdenticalTerms_workaround.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_25",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_25/NewInExit.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_28",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_28/DeferIgnore2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_3",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_3/SendInEntry.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_32",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_32/RaisedHaltHandled.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_36",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_36/NullEventHandler1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_37",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_37/NullEventHandler2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_38",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_38/NullHandlerInheritedByPushTr.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_39",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_39/TopNullHandlerOverridesInherited.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_40",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_40/lvalues_runtimeError.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_41",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_41/NullHandlerInLoop.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_42",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_42/NullTriggerPayload.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_5",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_5/SendInExitUnhandledEvent.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_6",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_6/SendInExitHandledEvent.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_8",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_8/GotoToItself.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_9",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_9/PushItself.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_10",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_10/NonConstantEventExpr1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_12",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_12/NonConstantEventExprMonitor1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_15",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_15/MonitorInvocationEventExprPayload.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_16",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_16/NonConstantEventExpr2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_17",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_17/EventExprSemantics.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_18",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_18/EventExprSemantics1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_19",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_19/EventExprSemantics2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_2",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_2/EventSentAfterSentHalt_v.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_4",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_4/EventSentAfterSentHaltHandled_v.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_6",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_6/RaisedHaltHandled.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_9",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/SEM_TwoMachines_9/NonConstantEventExpr.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/DynamicError/two-phase-commit_1",
+      "suite": "Integration",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Integration/DynamicError/two-phase-commit_1/two-phase-commit_1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Integration/StaticError/TokenRing_Typos",
+      "suite": "Integration",
+      "category": "StaticError",
+      "files": [
+        "Tst/RegressionTests/Integration/StaticError/TokenRing_Typos/TokenRing_Typos.p"
+      ],
+      "expected_ok": false,
+      "dotnet_exit_code": 1
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/Correct/Liveness_1",
+      "suite": "Liveness",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Liveness/Correct/Liveness_1/Liveness_1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/Correct/Liveness_1_falsePass",
+      "suite": "Liveness",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Liveness/Correct/Liveness_1_falsePass/Liveness_1_falsePass.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/Correct/Liveness_FAIRNONDET",
+      "suite": "Liveness",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Liveness/Correct/Liveness_FAIRNONDET/Liveness_FAIRNONDET.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/Correct/Liveness_FAIRNONDET2",
+      "suite": "Liveness",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Liveness/Correct/Liveness_FAIRNONDET2/Liveness_FAIRNONDET.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/Correct/WarmState_1",
+      "suite": "Liveness",
+      "category": "Correct",
+      "files": [
+        "Tst/RegressionTests/Liveness/Correct/WarmState_1/Liveness_2_WarmState.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/InfiniteLoopInAtomicBlock",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/InfiniteLoopInAtomicBlock/InfiniteLoopInAtomicBlock.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_10",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_10/Liveness_10.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_1_WarmState",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_1_WarmState/Liveness_1_WarmState.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_2",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_2/Liveness_2.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_2_LoopMachineAdded",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_2_LoopMachineAdded/Liveness_2_LoopMachineAdded.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_2_bugFound",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_2_bugFound/Liveness_2_bugFound.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_3",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_3/Liveness_3.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_4",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_4/Liveness_4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_5",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_5/Server.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_5_deadlock",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_5_deadlock/Server.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_6",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_6/Server1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_6_deadlock",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_6_deadlock/Server1.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_7",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_7/Liveness_4.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_9",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_9/Liveness_9.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_NONDET",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_NONDET/Liveness_NONDET.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    },
+    {
+      "test_dir": "Tst/RegressionTests/Liveness/DynamicError/Liveness_NONDET2",
+      "suite": "Liveness",
+      "category": "DynamicError",
+      "files": [
+        "Tst/RegressionTests/Liveness/DynamicError/Liveness_NONDET2/Liveness_NONDET.p"
+      ],
+      "expected_ok": true,
+      "dotnet_exit_code": 0
+    }
+  ]
+}

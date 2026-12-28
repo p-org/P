@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Multi-label diagnostics, rustc-style snippet rendering, and structured JSON output.
 
+pub mod codes;
+
 use p_span::{SourceMap, Span};
 use serde::Serialize;
 
@@ -375,5 +377,32 @@ fn sort_key(d: &Diagnostic, sm: &SourceMap) -> (String, u32, u32) {
     match d.primary_span().and_then(|s| sm.location(s)) {
         Some(loc) => (loc.file, loc.line, loc.col),
         None => ("\u{ffff}".to_string(), 0, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_mode_aborts_immediately_on_first_error() {
+        let mut bag = DiagnosticBag::new(false);
+        assert!(!bag.continue_on_error);
+        assert!(!bag.has_errors());
+        let res = bag.report(Diagnostic::bare_error("boom").with_code(codes::E_TYPE_MISMATCH));
+        assert_eq!(res, Err(StrictAbort));
+        assert!(bag.has_errors());
+        assert_eq!(bag.error_count(), 1);
+    }
+
+    #[test]
+    fn collecting_mode_appends_in_order() {
+        let mut bag = DiagnosticBag::new(true);
+        assert!(bag.continue_on_error);
+        assert_eq!(bag.report(Diagnostic::bare_error("first")), Ok(()));
+        assert_eq!(bag.report(Diagnostic::bare_error("second")), Ok(()));
+        assert_eq!(bag.error_count(), 2);
+        assert_eq!(bag.diagnostics[0].message, "first");
+        assert_eq!(bag.diagnostics[1].message, "second");
     }
 }

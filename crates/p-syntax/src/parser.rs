@@ -107,8 +107,12 @@ impl<'a> Parser<'a> {
     }
 
     fn error(&mut self, span: Span, msg: impl Into<String>) {
+        self.error_with_code(span, p_diag::codes::E_SYNTAX, msg);
+    }
+
+    fn error_with_code(&mut self, span: Span, code: &'static str, msg: impl Into<String>) {
         self.errors
-            .push(Diagnostic::error(span, msg).with_code("E0010"));
+            .push(Diagnostic::error(span, msg).with_code(code));
     }
 
     fn expect(&mut self, kind: TokenKind) -> Result<Token, ()> {
@@ -116,8 +120,14 @@ impl<'a> Parser<'a> {
             Ok(self.bump())
         } else {
             let tok = self.peek();
-            self.error(
+            let code = match kind {
+                TokenKind::Semi => p_diag::codes::E_MISSING_SEMICOLON,
+                TokenKind::RBrace => p_diag::codes::E_UNBALANCED_BRACES,
+                _ => p_diag::codes::E_SYNTAX,
+            };
+            self.error_with_code(
                 tok.span,
+                code,
                 format!(
                     "expected {}, found {}",
                     kind.describe(),
@@ -1237,6 +1247,15 @@ impl<'a> Parser<'a> {
                     Err(())
                 }
             }
+            Var => {
+                let tok = self.peek();
+                self.error_with_code(
+                    tok.span,
+                    p_diag::codes::E_VAR_DECL_ORDER,
+                    "variable declarations must appear at the beginning of a function or handler body",
+                );
+                Err(())
+            }
             _ => {
                 let tok = self.peek();
                 self.error(
@@ -1316,7 +1335,14 @@ impl<'a> Parser<'a> {
             if self.eat(TokenKind::Dot).is_some() {
                 if self.at(TokenKind::IntLit) {
                     let tok = self.bump();
-                    let idx = self.slice(tok.span).parse::<u32>().unwrap_or(0);
+                    let raw = self.slice(tok.span);
+                    let idx = match raw.parse::<i32>() {
+                        Ok(v) if v >= 0 => v as u32,
+                        _ => {
+                            self.error(tok.span, format!("tuple index '{raw}' out of range"));
+                            u32::MAX
+                        }
+                    };
                     let span = lv.span().merge(tok.span);
                     lv = LValue::TupleIndex(Box::new(lv), idx, span);
                 } else {
@@ -1453,7 +1479,17 @@ impl<'a> Parser<'a> {
                         self.bump();
                         if self.at(TokenKind::IntLit) {
                             let tok = self.bump();
-                            let idx = self.slice(tok.span).parse::<u32>().unwrap_or(0);
+                            let raw = self.slice(tok.span);
+                            let idx = match raw.parse::<i32>() {
+                                Ok(v) if v >= 0 => v as u32,
+                                _ => {
+                                    self.error(
+                                        tok.span,
+                                        format!("tuple index '{raw}' out of range"),
+                                    );
+                                    u32::MAX
+                                }
+                            };
                             let span = lhs.span().merge(tok.span);
                             lhs = Expr::TupleAccess {
                                 base: Box::new(lhs),
@@ -1494,19 +1530,22 @@ impl<'a> Parser<'a> {
                         };
                         continue;
                     }
-                    TokenKind::Targets => {
-                        self.bump();
-                        let target = self.parse_expr_bp(101)?;
-                        let span = lhs.span().merge(target.span());
-                        lhs = Expr::Targets {
-                            expr: Box::new(lhs),
-                            target: Box::new(target),
-                            span,
-                        };
-                        continue;
-                    }
                     _ => {}
                 }
+            }
+
+            // Verification `targets` operator binds looser than postfix `.` / `[...]` so
+            // `e2 targets e1.acceptor` parses as `e2 targets (e1.acceptor)`.
+            if min_bp <= 45 && self.at(TokenKind::Targets) {
+                self.bump();
+                let target = self.parse_expr_bp(46)?;
+                let span = lhs.span().merge(target.span());
+                lhs = Expr::Targets {
+                    expr: Box::new(lhs),
+                    target: Box::new(target),
+                    span,
+                };
+                continue;
             }
 
             // Cast operators (`as`, `to`) sit between `+`/`-` (bp 60) and `<`/`>`/`in` (bp 40)

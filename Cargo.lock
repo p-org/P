@@ -84,12 +84,25 @@ name = "p-driver"
 version = "4.0.0-alpha.1"
 dependencies = [
  "p-diag",
+ "p-ir",
  "p-project",
  "p-sema",
  "p-span",
  "p-syntax",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "p-ir"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-sema",
+ "p-span",
+ "p-syntax",
+ "rustc-hash",
+ "smol_str",
 ]
 
 [[package]]

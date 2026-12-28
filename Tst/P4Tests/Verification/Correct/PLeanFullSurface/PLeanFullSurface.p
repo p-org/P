@@ -14,6 +14,7 @@ machine Node {
   start state Idle {
     on ePing do (replyTo: Node) {
       var i: int;
+      var p: Node;
       i = 0;
       while (i < 2)
         invariant bound: i >= 0 && i <= 2;

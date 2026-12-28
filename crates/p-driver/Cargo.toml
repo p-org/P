@@ -13,5 +13,6 @@ p-diag.workspace = true
 p-syntax.workspace = true
 p-project.workspace = true
 p-sema.workspace = true
+p-ir.workspace = true
 serde.workspace = true
 serde_json.workspace = true

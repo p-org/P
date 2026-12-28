@@ -1,0 +1,3110 @@
+//! Pass 2: Machine validation, expression & statement type checking, control-flow analysis,
+//! capability propagation, and `SemanticIndex` population.
+
+use std::collections::BTreeSet;
+
+use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
+use p_span::Span;
+use p_syntax::ast::{self, BinOp, CastKind, Expr, Ident, LValue, ProgramFile, Stmt, UnaryOp};
+use rustc_hash::{FxHashMap, FxHashSet};
+use smol_str::SmolStr;
+
+use crate::env::{AstIndex, alloc_var, lookup_fun_body, resolve_event_ref, resolve_type_expr};
+use crate::hir::{
+    EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,
+    HirLValueKind, HirLoopInvariant, HirRecvCase, HirStateAction, HirStmt, InterfaceId, MachineId,
+    Program, StateId, VarId, VarRole,
+};
+use crate::index::SymbolRef;
+use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
+
+/// Runs Pass 2A: per-machine structural validation (`start` state, handler arity, payload matching,
+/// static/foreign handler prohibition).
+pub fn validate_machines(prog: &mut Program, diag: &mut DiagnosticBag) -> Result<(), StrictAbort> {
+    let machine_count = prog.machines.len();
+    for m_idx in 0..machine_count {
+        let mid = MachineId(m_idx as u32);
+        validate_single_machine(mid, prog, diag)?;
+    }
+    Ok(())
+}
+
+fn validate_single_machine(
+    mid: MachineId,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let m_name = prog.machines[mid.0 as usize].name.clone();
+    let m_span = prog.machines[mid.0 as usize].span;
+    let is_monitor = prog.machines[mid.0 as usize].is_monitor();
+    let implicit_iface = prog.machines[mid.0 as usize].implicit_interface;
+
+    // 1. Find exactly one `start` state.
+    let mut start_states: Vec<(StateId, Span)> = Vec::new();
+    for st in &prog.machines[mid.0 as usize].states {
+        if st.is_start {
+            start_states.push((st.id, st.span));
+        }
+    }
+    let start_sid = if start_states.is_empty() {
+        diag.report(
+            Diagnostic::error(
+                m_span,
+                format!("machine '{m_name}' does not have a start state"),
+            )
+            .with_code(codes::E_MISSING_START_STATE),
+        )?;
+        None
+    } else {
+        if start_states.len() > 1 {
+            for &(_, sp) in &start_states[1..] {
+                diag.report(
+                    Diagnostic::error(sp, format!("machine '{m_name}' has multiple start states"))
+                        .with_code(codes::E_MULTIPLE_START_STATES)
+                        .with_secondary(start_states[0].1, "first start state declared here"),
+                )?;
+            }
+        }
+        Some(start_states[0].0)
+    };
+    prog.machines[mid.0 as usize].start_state = start_sid;
+
+    // 2. Initialize machine & implicit interface payload type from start state's entry handler.
+    if let Some(sid) = start_sid {
+        let entry_fid = prog.machines[mid.0 as usize].states[sid.0 as usize].entry;
+        let payload = if let Some(fid) = entry_fid {
+            let params = &prog.funs[fid.0 as usize].params;
+            if params.len() == 1 {
+                prog.vars[params[0].0 as usize].ty.clone()
+            } else {
+                PType::Null
+            }
+        } else {
+            PType::Null
+        };
+        prog.machines[mid.0 as usize].payload = payload.clone();
+        if let Some(iid) = implicit_iface {
+            prog.interfaces[iid.0 as usize].payload = payload;
+        }
+    }
+
+    // 3. Validate handlers & transitions in every state.
+    let state_count = prog.machines[mid.0 as usize].states.len();
+    for s_idx in 0..state_count {
+        let st_span = prog.machines[mid.0 as usize].states[s_idx].span;
+        let entry = prog.machines[mid.0 as usize].states[s_idx].entry;
+        let exit = prog.machines[mid.0 as usize].states[s_idx].exit;
+
+        if let Some(fid) = entry {
+            check_handler_not_static_or_foreign(fid, st_span, prog, diag)?;
+            let param_count = prog.funs[fid.0 as usize].params.len();
+            if param_count > 1 {
+                diag.report(
+                    Diagnostic::error(
+                        st_span,
+                        format!("entry handler cannot have {param_count} parameters (at most 1)"),
+                    )
+                    .with_code(codes::E_INVALID_HANDLER_SIG),
+                )?;
+            }
+        }
+        if let Some(fid) = exit {
+            check_handler_not_static_or_foreign(fid, st_span, prog, diag)?;
+            let param_count = prog.funs[fid.0 as usize].params.len();
+            if param_count > 0 {
+                diag.report(
+                    Diagnostic::error(
+                        st_span,
+                        format!("exit handler cannot take parameters (found {param_count})"),
+                    )
+                    .with_code(codes::E_INVALID_HANDLER_SIG),
+                )?;
+            }
+        }
+
+        // Snapshot handlers to avoid borrow conflict with `prog`.
+        let handlers: Vec<(EventId, HirStateAction)> = prog.machines[mid.0 as usize].states[s_idx]
+            .handlers
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+
+        for (ev_id, action) in handlers {
+            if is_monitor && !prog.machines[mid.0 as usize].observes.contains(&ev_id) {
+                let ev_name = prog.events[ev_id.0 as usize].name.clone();
+                let sp = action_span(&action);
+                diag.warn(Diagnostic::warning(
+                    sp,
+                    format!(
+                        "spec '{m_name}' handles event '{ev_name}' which is not in its observes set"
+                    ),
+                ));
+            }
+            let ev_payload = prog.events[ev_id.0 as usize].payload.clone();
+            match action {
+                HirStateAction::Do { handler, span } => {
+                    check_handler_not_static_or_foreign(handler, span, prog, diag)?;
+                    validate_event_handler_sig(handler, &ev_payload, span, prog, diag)?;
+                }
+                HirStateAction::Goto {
+                    target,
+                    transition_fn,
+                    span,
+                } => {
+                    if let Some(tfid) = transition_fn {
+                        check_handler_not_static_or_foreign(tfid, span, prog, diag)?;
+                        validate_event_handler_sig(tfid, &ev_payload, span, prog, diag)?;
+                    }
+                    let target_entry =
+                        prog.machines[mid.0 as usize].states[target.0 as usize].entry;
+                    if let Some(efid) = target_entry {
+                        validate_event_handler_sig(efid, &ev_payload, span, prog, diag)?;
+                    }
+                }
+                HirStateAction::Defer(_) | HirStateAction::Ignore(_) => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn action_span(a: &HirStateAction) -> Span {
+    match a {
+        HirStateAction::Defer(s)
+        | HirStateAction::Ignore(s)
+        | HirStateAction::Do { span: s, .. }
+        | HirStateAction::Goto { span: s, .. } => *s,
+    }
+}
+
+fn check_handler_not_static_or_foreign(
+    fid: FunId,
+    span: Span,
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let f = &prog.funs[fid.0 as usize];
+    if f.owner.is_none() || f.is_foreign {
+        diag.report(
+            Diagnostic::error(
+                span,
+                format!(
+                    "static or foreign function '{}' cannot be used as a state handler",
+                    f.name
+                ),
+            )
+            .with_code(codes::E_INVALID_HANDLER_SIG),
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_event_handler_sig(
+    fid: FunId,
+    ev_payload: &PType,
+    span: Span,
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let params = &prog.funs[fid.0 as usize].params;
+    if params.is_empty() {
+        return Ok(());
+    }
+    if params.len() > 1 {
+        diag.report(
+            Diagnostic::error(
+                span,
+                format!(
+                    "event handler cannot have {} parameters (at most 1)",
+                    params.len()
+                ),
+            )
+            .with_code(codes::E_INVALID_HANDLER_SIG),
+        )?;
+        return Ok(());
+    }
+    let param_ty = &prog.vars[params[0].0 as usize].ty;
+    if is_assignable_from(param_ty, ev_payload, prog) {
+        return Ok(());
+    }
+    if let PType::Tuple(elems) = ev_payload
+        && elems.len() == 1
+        && is_assignable_from(param_ty, &elems[0], prog)
+    {
+        return Ok(());
+    }
+    diag.report(
+        Diagnostic::error(
+            span,
+            format!(
+                "type mismatch: handler expects '{}', but event payload has type '{}'",
+                format_type(param_ty, prog),
+                format_type(ev_payload, prog)
+            ),
+        )
+        .with_code(codes::E_TYPE_MISMATCH),
+    )?;
+    Ok(())
+}
+
+/// Runs Pass 2B: type-checks all function and anonymous handler bodies, checks return paths and
+/// loop control flow, then propagates capabilities & `creates` sets when bodies are error-free.
+pub fn check_function_bodies(
+    files: &[ProgramFile],
+    ast_index: &AstIndex,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let fun_count = prog.funs.len();
+    for f_idx in 0..fun_count {
+        let fid = FunId(f_idx as u32);
+        let Some(&ast_ref) = ast_index.fun_ast.get(&fid) else {
+            continue;
+        };
+        let Some(body) = lookup_fun_body(files, ast_ref) else {
+            continue; // Foreign / abstract function
+        };
+        check_single_fun_body(fid, body, prog, diag)?;
+    }
+    Ok(())
+}
+
+/// Runs Pass 2C: call-graph capability propagation, capability restrictions, and `creates` inference.
+/// Only runs if no earlier errors were collected (matches P 3.0+ gathering->analysis boundary).
+pub fn check_capabilities_and_creates(
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let n = prog.funs.len();
+    // Build reverse call graph (callee -> callers).
+    let mut callers: Vec<Vec<FunId>> = vec![Vec::new(); n];
+    for f in &prog.funs {
+        for &callee in &f.callees {
+            callers[callee.0 as usize].push(f.id);
+        }
+    }
+
+    // Fixed-point propagation of boolean capabilities and `creates` sets.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f_idx in 0..n {
+            let caps = prog.funs[f_idx].caps.clone();
+            let creates_snapshot: Vec<InterfaceId> =
+                prog.funs[f_idx].creates.iter().copied().collect();
+            for &caller_id in &callers[f_idx] {
+                let c = &mut prog.funs[caller_id.0 as usize];
+                if caps.can_change_state && !c.caps.can_change_state {
+                    c.caps.can_change_state = true;
+                    changed = true;
+                }
+                if caps.can_raise && !c.caps.can_raise {
+                    c.caps.can_raise = true;
+                    changed = true;
+                }
+                if caps.can_receive && !c.caps.can_receive {
+                    c.caps.can_receive = true;
+                    changed = true;
+                }
+                if caps.can_send && !c.caps.can_send {
+                    c.caps.can_send = true;
+                    changed = true;
+                }
+                if caps.can_create && !c.caps.can_create {
+                    c.caps.can_create = true;
+                    changed = true;
+                }
+                if caps.is_nondet && !c.caps.is_nondet {
+                    c.caps.is_nondet = true;
+                    changed = true;
+                }
+                for &iid in &creates_snapshot {
+                    if c.creates.insert(iid) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Enforce capability rules.
+    for f_idx in 0..n {
+        let f = &prog.funs[f_idx];
+        let owner_is_monitor = f
+            .owner
+            .is_some_and(|mid| prog.machines[mid.0 as usize].is_monitor());
+        let has_impure_op =
+            f.caps.is_nondet || f.caps.can_create || f.caps.can_send || f.caps.can_receive;
+
+        if owner_is_monitor && has_impure_op {
+            diag.report(
+                Diagnostic::error(
+                    f.span,
+                    format!(
+                        "function '{}' in spec/scenario monitor performs illegal impure or nondeterministic operation",
+                        f.name
+                    ),
+                )
+                .with_code(codes::E_SPEC_PURITY),
+            )?;
+        }
+
+        if f.owner.is_none() && has_impure_op {
+            for &caller_id in &callers[f_idx] {
+                let caller = &prog.funs[caller_id.0 as usize];
+                if caller
+                    .owner
+                    .is_some_and(|mid| prog.machines[mid.0 as usize].is_monitor())
+                {
+                    diag.report(
+                        Diagnostic::error(
+                            caller.span,
+                            format!(
+                                "spec/scenario monitor cannot call impure or nondeterministic global function '{}'",
+                                f.name
+                            ),
+                        )
+                        .with_code(codes::E_SPEC_PURITY),
+                    )?;
+                }
+            }
+        }
+
+        if (f.caps.can_change_state || f.caps.can_raise)
+            && matches!(f.role, FunRole::ExitHandler | FunRole::TransitionFunction)
+        {
+            diag.report(
+                Diagnostic::error(
+                    f.span,
+                    format!(
+                        "function '{}' cannot change state or raise events inside an exit handler or transition function",
+                        f.name
+                    ),
+                )
+                .with_code(codes::E_FUN_CAPABILITY),
+            )?;
+        }
+    }
+
+    // Propagate inferred `creates` sets onto owning machines.
+    for f_idx in 0..n {
+        if let Some(mid) = prog.funs[f_idx].owner {
+            let creates: Vec<InterfaceId> = prog.funs[f_idx].creates.iter().copied().collect();
+            prog.machines[mid.0 as usize].creates.extend(creates);
+        }
+    }
+
+    Ok(())
+}
+
+fn check_single_fun_body(
+    fid: FunId,
+    body: &ast::FunBody,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let owner = prog.funs[fid.0 as usize].owner;
+    let mut locals_map: FxHashMap<SmolStr, VarId> = FxHashMap::default();
+
+    // Seed parameters into local scope.
+    let params = prog.funs[fid.0 as usize].params.clone();
+    for vid in params {
+        let name = prog.vars[vid.0 as usize].name.clone();
+        locals_map.insert(name, vid);
+    }
+    if let Some(rv) = prog.funs[fid.0 as usize].ret_var {
+        let name = prog.vars[rv.0 as usize].name.clone();
+        locals_map.insert(name, rv);
+    }
+
+    // Declare local variables.
+    let mut local_ids = Vec::new();
+    for vd in &body.vars {
+        let ty = resolve_type_expr(&vd.ty, prog, diag)?;
+        for name in &vd.names {
+            if let Some(&prev) = locals_map.get(&name.name) {
+                let prev_span = prog.vars[prev.0 as usize].span;
+                diag.report(
+                    Diagnostic::error(
+                        name.span,
+                        format!("duplicate local variable '{}'", name.as_str()),
+                    )
+                    .with_code(codes::E_DUP_DECL)
+                    .with_secondary(prev_span, "previous declaration here"),
+                )?;
+                continue;
+            }
+            let vid = alloc_var(
+                prog,
+                name.name.clone(),
+                ty.clone(),
+                vd.is_ghost,
+                VarRole::Local,
+                owner,
+                name.span,
+            );
+            locals_map.insert(name.name.clone(), vid);
+            local_ids.push(vid);
+        }
+    }
+    prog.funs[fid.0 as usize].locals = local_ids;
+
+    // Check statements.
+    let mut ctx = BodyChecker {
+        fid,
+        owner,
+        locals: locals_map,
+        loop_depth: 0,
+        verif_mode: false,
+        quant_binders: Vec::new(),
+        prog,
+        diag,
+    };
+
+    let mut hir_stmts = Vec::with_capacity(body.stmts.len());
+    for stmt in &body.stmts {
+        hir_stmts.push(ctx.check_stmt(stmt)?);
+    }
+
+    let ret_ty = ctx.prog.funs[fid.0 as usize].ret.clone();
+    let fun_span = ctx.prog.funs[fid.0 as usize].span;
+    let fun_name = ctx.prog.funs[fid.0 as usize].name.clone();
+    let is_foreign = ctx.prog.funs[fid.0 as usize].is_foreign;
+
+    if !is_foreign
+        && !ret_ty.is_error()
+        && !is_same_type(&ret_ty, &PType::Null, ctx.prog)
+        && !surely_returns_slice(&hir_stmts, &ctx.prog.funs)
+    {
+        ctx.diag.report(
+            Diagnostic::error(
+                fun_span,
+                format!("not all code paths in function '{fun_name}' return a value"),
+            )
+            .with_code(codes::E_INVALID_RETURN),
+        )?;
+    }
+
+    ctx.prog.funs[fid.0 as usize].body = hir_stmts;
+    Ok(())
+}
+
+/// Shared expression & statement checker (also reused by `verif.rs` with `verif_mode = true`).
+pub struct BodyChecker<'a> {
+    pub fid: FunId,
+    pub owner: Option<MachineId>,
+    pub locals: FxHashMap<SmolStr, VarId>,
+    pub loop_depth: u32,
+    pub verif_mode: bool,
+    pub quant_binders: Vec<FxHashMap<SmolStr, VarId>>,
+    pub prog: &'a mut Program,
+    pub diag: &'a mut DiagnosticBag,
+}
+
+impl<'a> BodyChecker<'a> {
+    fn owner_is_monitor(&self) -> bool {
+        self.owner
+            .is_some_and(|mid| self.prog.machines[mid.0 as usize].is_monitor())
+    }
+
+    fn record_expr_type(&mut self, span: Span, ty: &PType) {
+        if !ty.is_error() {
+            let tid = self.prog.types.intern(ty.clone());
+            self.prog.index.record_type(span, tid);
+        }
+    }
+
+    fn check_assignable(
+        &mut self,
+        expected: &PType,
+        actual: &PType,
+        span: Span,
+    ) -> Result<bool, StrictAbort> {
+        if expected.is_error() || actual.is_error() {
+            return Ok(true);
+        }
+        if is_assignable_from(expected, actual, self.prog) {
+            return Ok(true);
+        }
+        let exp_s = format_type(expected, self.prog);
+        let act_s = format_type(actual, self.prog);
+        self.diag.report(
+            Diagnostic::error(
+                span,
+                format!("type mismatch: expected '{exp_s}', found '{act_s}'"),
+            )
+            .with_code(codes::E_TYPE_MISMATCH),
+        )?;
+        Ok(false)
+    }
+
+    fn validate_payload_types(
+        &mut self,
+        payload_ty: &PType,
+        args: &[HirExpr],
+        span: Span,
+    ) -> Result<(), StrictAbort> {
+        if payload_ty.is_error() {
+            return Ok(());
+        }
+        if args.is_empty() {
+            if !is_same_type(payload_ty, &PType::Null, self.prog) {
+                self.check_assignable(payload_ty, &PType::Null, span)?;
+            }
+        } else if args.len() == 1 {
+            self.check_assignable(payload_ty, &args[0].ty, args[0].span)?;
+        } else if let PType::Tuple(elems) = payload_ty.clone() {
+            if elems.len() != args.len() {
+                self.diag.report(
+                    Diagnostic::error(
+                        span,
+                        format!(
+                            "incorrect argument count: expected {}, found {}",
+                            elems.len(),
+                            args.len()
+                        ),
+                    )
+                    .with_code(codes::E_ARITY_MISMATCH),
+                )?;
+                return Ok(());
+            }
+            for (exp, arg) in elems.iter().zip(args.iter()) {
+                self.check_assignable(exp, &arg.ty, arg.span)?;
+            }
+        } else {
+            self.diag.report(
+                Diagnostic::error(
+                    span,
+                    format!("incorrect argument count: expected 1, found {}", args.len()),
+                )
+                .with_code(codes::E_ARITY_MISMATCH),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn lookup_var(&mut self, ident: &Ident) -> Option<VarId> {
+        for frame in self.quant_binders.iter().rev() {
+            if let Some(&vid) = frame.get(&ident.name) {
+                self.prog.index.record_ref(SymbolRef::Var(vid), ident.span);
+                return Some(vid);
+            }
+        }
+        if let Some(&vid) = self.locals.get(&ident.name) {
+            self.prog.index.record_ref(SymbolRef::Var(vid), ident.span);
+            return Some(vid);
+        }
+        if let Some(mid) = self.owner
+            && let Some(&vid) = self.prog.machines[mid.0 as usize]
+                .var_by_name
+                .get(&ident.name)
+        {
+            self.prog.index.record_ref(SymbolRef::Var(vid), ident.span);
+            return Some(vid);
+        }
+        if let Some(&vid) = self.prog.global_param_by_name.get(&ident.name) {
+            self.prog.index.record_ref(SymbolRef::Var(vid), ident.span);
+            return Some(vid);
+        }
+        None
+    }
+
+    fn lookup_fun(&mut self, ident: &Ident) -> Option<FunId> {
+        if let Some(mid) = self.owner
+            && let Some(&fid) = self.prog.machines[mid.0 as usize]
+                .fun_by_name
+                .get(&ident.name)
+        {
+            self.prog.index.record_ref(SymbolRef::Fun(fid), ident.span);
+            return Some(fid);
+        }
+        if let Some(&fid) = self.prog.global_fun_by_name.get(&ident.name) {
+            self.prog.index.record_ref(SymbolRef::Fun(fid), ident.span);
+            return Some(fid);
+        }
+        None
+    }
+
+    fn record_callee(&mut self, callee: FunId) {
+        if !self.verif_mode {
+            let f = &mut self.prog.funs[self.fid.0 as usize];
+            if !f.callees.contains(&callee) {
+                f.callees.push(callee);
+            }
+        }
+    }
+
+    pub fn check_stmt(&mut self, stmt: &Stmt) -> Result<HirStmt, StrictAbort> {
+        match stmt {
+            Stmt::Block(stmts, sp) => {
+                let mut out = Vec::with_capacity(stmts.len());
+                for s in stmts {
+                    out.push(self.check_stmt(s)?);
+                }
+                Ok(HirStmt::Block(out, *sp))
+            }
+            Stmt::Assert { cond, msg, span } => {
+                let c = self.check_expr(cond)?;
+                self.check_assignable(&PType::Bool, &c.ty, c.span)?;
+                let m = match msg {
+                    Some(me) => {
+                        let hm = self.check_expr(me)?;
+                        self.check_assignable(&PType::String, &hm.ty, hm.span)?;
+                        Some(hm)
+                    }
+                    None => None,
+                };
+                Ok(HirStmt::Assert {
+                    cond: c,
+                    msg: m,
+                    span: *span,
+                })
+            }
+            Stmt::Assume { cond, msg, span } => {
+                let c = self.check_expr(cond)?;
+                self.check_assignable(&PType::Bool, &c.ty, c.span)?;
+                let m = match msg {
+                    Some(me) => {
+                        let hm = self.check_expr(me)?;
+                        self.check_assignable(&PType::String, &hm.ty, hm.span)?;
+                        Some(hm)
+                    }
+                    None => None,
+                };
+                Ok(HirStmt::Assume {
+                    cond: c,
+                    msg: m,
+                    span: *span,
+                })
+            }
+            Stmt::Print { msg, span } => {
+                let hm = self.check_expr(msg)?;
+                self.check_assignable(&PType::String, &hm.ty, hm.span)?;
+                Ok(HirStmt::Print {
+                    msg: hm,
+                    span: *span,
+                })
+            }
+            Stmt::Return { value, span } => {
+                let ret_ty = self.prog.funs[self.fid.0 as usize].ret.clone();
+                let hv = match value {
+                    Some(e) => {
+                        let he = self.check_expr(e)?;
+                        if is_same_type(&ret_ty, &PType::Null, self.prog) && !ret_ty.is_error() {
+                            self.diag.report(
+                                Diagnostic::error(*span, "void function cannot return a value")
+                                    .with_code(codes::E_INVALID_RETURN),
+                            )?;
+                        } else {
+                            self.check_assignable(&ret_ty, &he.ty, he.span)?;
+                        }
+                        Some(he)
+                    }
+                    None => {
+                        if !ret_ty.is_error() && !is_same_type(&ret_ty, &PType::Null, self.prog) {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "missing return value (expected '{}')",
+                                        format_type(&ret_ty, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_INVALID_RETURN),
+                            )?;
+                        }
+                        None
+                    }
+                };
+                Ok(HirStmt::Return {
+                    value: hv,
+                    span: *span,
+                })
+            }
+            Stmt::Break(sp) => {
+                if self.loop_depth == 0 {
+                    self.diag.report(
+                        Diagnostic::error(*sp, "'break' statement outside of loop")
+                            .with_code(codes::E_INVALID_LOOP_CTRL),
+                    )?;
+                }
+                Ok(HirStmt::Break(*sp))
+            }
+            Stmt::Continue(sp) => {
+                if self.loop_depth == 0 {
+                    self.diag.report(
+                        Diagnostic::error(*sp, "'continue' statement outside of loop")
+                            .with_code(codes::E_INVALID_LOOP_CTRL),
+                    )?;
+                }
+                Ok(HirStmt::Continue(*sp))
+            }
+            Stmt::Assign { lhs, rhs, span } => {
+                let hl = self.check_lvalue(lhs)?;
+                let hr = self.check_expr(rhs)?;
+                self.check_assignable(&hl.ty, &hr.ty, *span)?;
+                Ok(HirStmt::Assign {
+                    lhs: hl,
+                    rhs: hr,
+                    span: *span,
+                })
+            }
+            Stmt::Insert {
+                lhs,
+                index,
+                value,
+                span,
+            } => {
+                let hl = self.check_lvalue(lhs)?;
+                let hi = self.check_expr(index)?;
+                let hv = self.check_expr(value)?;
+                match hl.ty.clone() {
+                    PType::Seq(elem) => {
+                        self.check_assignable(&PType::Int, &hi.ty, hi.span)?;
+                        self.check_assignable(&elem, &hv.ty, hv.span)?;
+                    }
+                    PType::Map(k, v) => {
+                        self.check_assignable(&k, &hi.ty, hi.span)?;
+                        self.check_assignable(&v, &hv.ty, hv.span)?;
+                    }
+                    PType::Error => {}
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "insert '+=(index, value)' requires seq or map, found '{}'",
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_INVALID_COLLECTION_OP),
+                        )?;
+                    }
+                }
+                Ok(HirStmt::Insert {
+                    lhs: hl,
+                    index: hi,
+                    value: hv,
+                    span: *span,
+                })
+            }
+            Stmt::Add { lhs, value, span } => {
+                let hl = self.check_lvalue(lhs)?;
+                let hv = self.check_expr(value)?;
+                match hl.ty.clone() {
+                    PType::Set(elem) => {
+                        self.check_assignable(&elem, &hv.ty, hv.span)?;
+                    }
+                    PType::Error => {}
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "add '+=(value)' requires set, found '{}'",
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_INVALID_COLLECTION_OP),
+                        )?;
+                    }
+                }
+                Ok(HirStmt::Add {
+                    lhs: hl,
+                    value: hv,
+                    span: *span,
+                })
+            }
+            Stmt::Remove { lhs, key, span } => {
+                let hl = self.check_lvalue(lhs)?;
+                let hk = self.check_expr(key)?;
+                match hl.ty.clone() {
+                    PType::Seq(_) => {
+                        self.check_assignable(&PType::Int, &hk.ty, hk.span)?;
+                    }
+                    PType::Set(elem) => {
+                        self.check_assignable(&elem, &hk.ty, hk.span)?;
+                    }
+                    PType::Map(k, _) => {
+                        self.check_assignable(&k, &hk.ty, hk.span)?;
+                    }
+                    PType::Error => {}
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "remove '-=' requires seq, set, or map, found '{}'",
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_INVALID_COLLECTION_OP),
+                        )?;
+                    }
+                }
+                Ok(HirStmt::Remove {
+                    lhs: hl,
+                    key: hk,
+                    span: *span,
+                })
+            }
+            Stmt::While {
+                cond,
+                invariants,
+                done_with,
+                decreasing,
+                body,
+                span,
+            } => {
+                let hc = self.check_expr(cond)?;
+                self.check_assignable(&PType::Bool, &hc.ty, hc.span)?;
+                let mut hinvs = Vec::with_capacity(invariants.len());
+                let prev_vm = self.verif_mode;
+                self.verif_mode = true;
+                for inv in invariants {
+                    let ib = self.check_expr(&inv.body)?;
+                    self.check_assignable(&PType::Bool, &ib.ty, ib.span)?;
+                    hinvs.push(HirLoopInvariant {
+                        name: inv.name.as_ref().map(|i| i.name.clone()),
+                        body: ib,
+                        span: inv.span,
+                    });
+                }
+                let hdone = match done_with {
+                    Some(e) => {
+                        let he = self.check_expr(e)?;
+                        self.check_assignable(&PType::Bool, &he.ty, he.span)?;
+                        Some(he)
+                    }
+                    None => None,
+                };
+                let hdec = match decreasing {
+                    Some(e) => {
+                        let he = self.check_expr(e)?;
+                        self.check_assignable(&PType::Int, &he.ty, he.span)?;
+                        Some(he)
+                    }
+                    None => None,
+                };
+                self.verif_mode = prev_vm;
+
+                self.loop_depth += 1;
+                let hb = self.check_stmt(body)?;
+                self.loop_depth -= 1;
+                Ok(HirStmt::While {
+                    cond: hc,
+                    invariants: hinvs,
+                    done_with: hdone,
+                    decreasing: hdec,
+                    body: Box::new(hb),
+                    span: *span,
+                })
+            }
+            Stmt::Foreach {
+                item,
+                collection,
+                invariants,
+                body,
+                span,
+            } => {
+                let item_vid = match self.lookup_var(item) {
+                    Some(vid) => {
+                        if self.prog.vars[vid.0 as usize].role == VarRole::GlobalParam {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    item.span,
+                                    format!(
+                                        "foreach iterator '{}' cannot be a global param",
+                                        item.as_str()
+                                    ),
+                                )
+                                .with_code(codes::E_FOREACH_ITERATOR),
+                            )?;
+                        }
+                        Some(vid)
+                    }
+                    None => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                item.span,
+                                format!("undefined variable '{}'", item.as_str()),
+                            )
+                            .with_code(codes::E_UNDEF_VAR),
+                        )?;
+                        None
+                    }
+                };
+                let hcoll = self.check_expr(collection)?;
+                let elem_ty = match &hcoll.ty {
+                    PType::Seq(t) | PType::Set(t) => Some((**t).clone()),
+                    PType::Map(k, _) => Some((**k).clone()),
+                    PType::Error => None,
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                hcoll.span,
+                                format!(
+                                    "foreach requires a seq, set, or map, found '{}'",
+                                    format_type(other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_FOREACH_ITERATOR),
+                        )?;
+                        None
+                    }
+                };
+                if let (Some(vid), Some(ety)) = (item_vid, elem_ty) {
+                    let item_ty = self.prog.vars[vid.0 as usize].ty.clone();
+                    self.check_assignable(&item_ty, &ety, item.span)?;
+                }
+
+                // Record foreach with loop invariants for Wave 2B `p-lint` (W0101).
+                if !invariants.is_empty() {
+                    self.prog.verif.verifiable_foreach_spans.push(*span);
+                }
+
+                let mut hinvs = Vec::with_capacity(invariants.len());
+                let prev_vm = self.verif_mode;
+                self.verif_mode = true;
+                for inv in invariants {
+                    let ib = self.check_expr(&inv.body)?;
+                    self.check_assignable(&PType::Bool, &ib.ty, ib.span)?;
+                    hinvs.push(HirLoopInvariant {
+                        name: inv.name.as_ref().map(|i| i.name.clone()),
+                        body: ib,
+                        span: inv.span,
+                    });
+                }
+                self.verif_mode = prev_vm;
+
+                // Always visit the foreach body so body-internal errors surface in collecting mode!
+                self.loop_depth += 1;
+                let hb = self.check_stmt(body)?;
+                self.loop_depth -= 1;
+
+                match item_vid {
+                    Some(vid) => Ok(HirStmt::Foreach {
+                        item: vid,
+                        collection: hcoll,
+                        invariants: hinvs,
+                        body: Box::new(hb),
+                        span: *span,
+                    }),
+                    None => Ok(HirStmt::Error(*span)),
+                }
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => {
+                let hc = self.check_expr(cond)?;
+                self.check_assignable(&PType::Bool, &hc.ty, hc.span)?;
+                let ht = self.check_stmt(then_branch)?;
+                let he = match else_branch {
+                    Some(eb) => Some(Box::new(self.check_stmt(eb)?)),
+                    None => None,
+                };
+                Ok(HirStmt::If {
+                    cond: hc,
+                    then_branch: Box::new(ht),
+                    else_branch: he,
+                    span: *span,
+                })
+            }
+            Stmt::Ctor {
+                interface,
+                args,
+                span,
+            } => {
+                // Always visit args BEFORE looking up interface!
+                let mut hargs = Vec::with_capacity(args.len());
+                for a in args {
+                    hargs.push(self.check_expr(a)?);
+                }
+                if self.owner_is_monitor() {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "cannot create machines with 'new' inside a spec/scenario monitor",
+                        )
+                        .with_code(codes::E_SPEC_PURITY),
+                    )?;
+                }
+                let Some(&iid) = self.prog.interface_by_name.get(&interface.name) else {
+                    self.diag.report(
+                        Diagnostic::error(
+                            interface.span,
+                            format!("undefined interface or machine '{}'", interface.as_str()),
+                        )
+                        .with_code(codes::E_UNDEF_INTERFACE),
+                    )?;
+                    return Ok(HirStmt::Error(*span));
+                };
+                self.prog
+                    .index
+                    .record_ref(SymbolRef::Interface(iid), interface.span);
+                let payload = self.prog.interfaces[iid.0 as usize].payload.clone();
+                self.validate_payload_types(&payload, &hargs, *span)?;
+                self.prog.funs[self.fid.0 as usize].caps.can_create = true;
+                self.prog.funs[self.fid.0 as usize].creates.insert(iid);
+                Ok(HirStmt::Ctor {
+                    interface: iid,
+                    args: hargs,
+                    span: *span,
+                })
+            }
+            Stmt::FunCall { name, args, span } => {
+                // Always visit args BEFORE looking up function!
+                let mut hargs = Vec::with_capacity(args.len());
+                for a in args {
+                    hargs.push(self.check_expr(a)?);
+                }
+                let Some(callee) = self.lookup_fun(name) else {
+                    self.diag.report(
+                        Diagnostic::error(
+                            name.span,
+                            format!("undefined function '{}'", name.as_str()),
+                        )
+                        .with_code(codes::E_UNDEF_FUN),
+                    )?;
+                    return Ok(HirStmt::Error(*span));
+                };
+                self.record_callee(callee);
+                self.check_call_args(callee, &hargs, *span)?;
+                Ok(HirStmt::FunCall {
+                    fun: callee,
+                    args: hargs,
+                    span: *span,
+                })
+            }
+            Stmt::Raise { event, args, span } => {
+                let hev = self.check_expr(event)?;
+                if !hev.ty.is_error() {
+                    if is_null_event_expr(&hev) {
+                        self.diag.report(
+                            Diagnostic::error(hev.span, "cannot raise 'null' event")
+                                .with_code(codes::E_TYPE_MISMATCH),
+                        )?;
+                    } else {
+                        self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
+                    }
+                }
+                let mut hargs = Vec::with_capacity(args.len());
+                for a in args {
+                    hargs.push(self.check_expr(a)?);
+                }
+                if let HirExprKind::EventRef(eid) = hev.kind {
+                    let payload = self.prog.events[eid.0 as usize].payload.clone();
+                    self.validate_payload_types(&payload, &hargs, *span)?;
+                }
+                self.prog.funs[self.fid.0 as usize].caps.can_raise = true;
+                Ok(HirStmt::Raise {
+                    event: hev,
+                    args: hargs,
+                    span: *span,
+                })
+            }
+            Stmt::Send {
+                is_ghost,
+                target,
+                event,
+                args,
+                span,
+            } => {
+                if self.owner_is_monitor() {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "'send' is not allowed inside a spec/scenario monitor",
+                        )
+                        .with_code(codes::E_SPEC_PURITY),
+                    )?;
+                    let _ = self.check_expr(target)?;
+                    let _ = self.check_expr(event)?;
+                    for a in args {
+                        let _ = self.check_expr(a)?;
+                    }
+                    return Ok(HirStmt::Error(*span));
+                }
+                let ht = self.check_expr(target)?;
+                if !ht.ty.is_error() {
+                    if matches!(ht.kind, HirExprKind::Null) {
+                        self.diag.report(
+                            Diagnostic::error(ht.span, "cannot send to literal 'null' target")
+                                .with_code(codes::E_NULL_TARGET),
+                        )?;
+                    } else {
+                        self.check_assignable(&PType::Machine, &ht.ty, ht.span)?;
+                    }
+                }
+                let hev = self.check_expr(event)?;
+                if !hev.ty.is_error() {
+                    if is_null_event_expr(&hev) {
+                        self.diag.report(
+                            Diagnostic::error(hev.span, "cannot send 'null' event")
+                                .with_code(codes::E_TYPE_MISMATCH),
+                        )?;
+                    } else {
+                        self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
+                    }
+                }
+                let mut hargs = Vec::with_capacity(args.len());
+                for a in args {
+                    hargs.push(self.check_expr(a)?);
+                }
+                if let HirExprKind::EventRef(eid) = hev.kind {
+                    let payload = self.prog.events[eid.0 as usize].payload.clone();
+                    self.validate_payload_types(&payload, &hargs, *span)?;
+
+                    // Check target permission allows this event (unless target is generic `machine`
+                    // or event is `halt`).
+                    if eid != EVENT_HALT
+                        && ht.ty.is_permission()
+                        && let Some(perms) = allowed_permissions(&ht.ty, self.prog)
+                        && !perms.contains(&eid)
+                    {
+                        let ev_name = self.prog.events[eid.0 as usize].name.clone();
+                        let t_name = format_type(&ht.ty, self.prog);
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "event '{ev_name}' is not in the receivable set of target type '{t_name}'"
+                                ),
+                            )
+                            .with_code(codes::E_UNDECLARED_SEND),
+                        )?;
+                    }
+
+                    // Check explicit machine `sends` set.
+                    if eid != EVENT_HALT
+                        && let Some(mid) = self.owner
+                        && self.prog.machines[mid.0 as usize].has_explicit_sends
+                        && !self.prog.machines[mid.0 as usize].sends.contains(&eid)
+                    {
+                        let ev_name = self.prog.events[eid.0 as usize].name.clone();
+                        let m_name = self.prog.machines[mid.0 as usize].name.clone();
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "machine '{m_name}' sends event '{ev_name}' which is not in its sends list"
+                                ),
+                            )
+                            .with_code(codes::E_UNDECLARED_SEND),
+                        )?;
+                    }
+                }
+                self.prog.funs[self.fid.0 as usize].caps.can_send = true;
+                Ok(HirStmt::Send {
+                    is_ghost: *is_ghost,
+                    target: ht,
+                    event: hev,
+                    args: hargs,
+                    span: *span,
+                })
+            }
+            Stmt::Announce {
+                is_ghost,
+                event,
+                args,
+                span,
+            } => {
+                if self.owner_is_monitor() {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "'announce' is not allowed inside a spec/scenario monitor",
+                        )
+                        .with_code(codes::E_SPEC_PURITY),
+                    )?;
+                    let _ = self.check_expr(event)?;
+                    for a in args {
+                        let _ = self.check_expr(a)?;
+                    }
+                    return Ok(HirStmt::Error(*span));
+                }
+                let hev = self.check_expr(event)?;
+                if !hev.ty.is_error() {
+                    if is_null_event_expr(&hev)
+                        || matches!(hev.kind, HirExprKind::EventRef(EVENT_HALT))
+                    {
+                        self.diag.report(
+                            Diagnostic::error(hev.span, "cannot announce 'null' or 'halt' event")
+                                .with_code(codes::E_TYPE_MISMATCH),
+                        )?;
+                    } else {
+                        self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
+                    }
+                }
+                let mut hargs = Vec::with_capacity(args.len());
+                for a in args {
+                    hargs.push(self.check_expr(a)?);
+                }
+                if let HirExprKind::EventRef(eid) = hev.kind {
+                    let payload = self.prog.events[eid.0 as usize].payload.clone();
+                    self.validate_payload_types(&payload, &hargs, *span)?;
+                }
+                self.prog.funs[self.fid.0 as usize].caps.can_send = true;
+                Ok(HirStmt::Announce {
+                    is_ghost: *is_ghost,
+                    event: hev,
+                    args: hargs,
+                    span: *span,
+                })
+            }
+            Stmt::Goto { target, args, span } => {
+                let Some(mid) = self.owner else {
+                    self.diag.report(
+                        Diagnostic::error(*span, "'goto' is not allowed inside a global function")
+                            .with_code(codes::E_FUN_CAPABILITY),
+                    )?;
+                    for a in args {
+                        let _ = self.check_expr(a)?;
+                    }
+                    return Ok(HirStmt::Error(*span));
+                };
+                let state_opt = self.prog.machines[mid.0 as usize]
+                    .state_by_name
+                    .get(&target.name)
+                    .copied();
+                let Some(sid) = state_opt else {
+                    self.diag.report(
+                        Diagnostic::error(
+                            target.span,
+                            format!("undefined target state '{}'", target.as_str()),
+                        )
+                        .with_code(codes::E_UNDEF_STATE),
+                    )?;
+                    // Recovery rule (GotoRecoveryErrors): visit args AFTER reporting missing state!
+                    for a in args {
+                        let _ = self.check_expr(a)?;
+                    }
+                    return Ok(HirStmt::Error(*span));
+                };
+                self.prog
+                    .index
+                    .record_ref(SymbolRef::State(mid, sid), target.span);
+
+                let mut hargs = Vec::with_capacity(args.len());
+                for a in args {
+                    hargs.push(self.check_expr(a)?);
+                }
+
+                let entry_fid = self.prog.machines[mid.0 as usize].states[sid.0 as usize].entry;
+                let entry_params: Vec<PType> = match entry_fid {
+                    Some(efid) => self.prog.funs[efid.0 as usize]
+                        .params
+                        .iter()
+                        .map(|v| self.prog.vars[v.0 as usize].ty.clone())
+                        .collect(),
+                    None => Vec::new(),
+                };
+                if entry_params.is_empty() {
+                    if !hargs.is_empty() {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "incorrect argument count for goto '{}': expected 0, found {}",
+                                    target.as_str(),
+                                    hargs.len()
+                                ),
+                            )
+                            .with_code(codes::E_ARITY_MISMATCH),
+                        )?;
+                    }
+                } else if entry_params.len() == 1 {
+                    self.validate_payload_types(&entry_params[0], &hargs, *span)?;
+                }
+
+                self.prog.funs[self.fid.0 as usize].caps.can_change_state = true;
+                Ok(HirStmt::Goto {
+                    target: sid,
+                    args: hargs,
+                    span: *span,
+                })
+            }
+            Stmt::Receive { cases, span } => {
+                let is_mon = self.owner_is_monitor();
+                if is_mon {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "'receive' is not allowed inside a spec/scenario monitor",
+                        )
+                        .with_code(codes::E_SPEC_PURITY),
+                    )?;
+                }
+
+                let mut seen_events: FxHashSet<EventId> = FxHashSet::default();
+                let mut hcases = Vec::with_capacity(cases.len());
+
+                for c in cases {
+                    let mut case_events = Vec::new();
+                    for er in &c.events {
+                        if let Some(eid) = resolve_event_ref(er, self.prog, true, self.diag)? {
+                            if !seen_events.insert(eid) {
+                                let ev_name = self.prog.events[eid.0 as usize].name.clone();
+                                self.diag.report(
+                                    Diagnostic::error(
+                                        er.span(),
+                                        format!("duplicate event '{ev_name}' in receive statement"),
+                                    )
+                                    .with_code(codes::E_DUP_HANDLER),
+                                )?;
+                            } else {
+                                case_events.push(eid);
+                            }
+                        }
+                    }
+
+                    // Allocate an anonymous receive handler function and check its body.
+                    let rfid = FunId(self.prog.funs.len() as u32);
+                    let mut r_params = Vec::new();
+                    let mut child_locals = self.locals.clone();
+                    if let Some(p) = &c.handler.param {
+                        let pty = resolve_type_expr(&p.ty, self.prog, self.diag)?;
+                        let vid = alloc_var(
+                            self.prog,
+                            p.name.name.clone(),
+                            pty.clone(),
+                            false,
+                            VarRole::Param,
+                            self.owner,
+                            p.name.span,
+                        );
+                        r_params.push(vid);
+                        child_locals.insert(p.name.name.clone(), vid);
+                        // Validate parameter against each case event's payload.
+                        for &eid in &case_events {
+                            let ev_payload = self.prog.events[eid.0 as usize].payload.clone();
+                            if !is_assignable_from(&pty, &ev_payload, self.prog) {
+                                let ok_single = matches!(&ev_payload, PType::Tuple(es) if es.len() == 1 && is_assignable_from(&pty, &es[0], self.prog));
+                                if !ok_single {
+                                    self.check_assignable(&pty, &ev_payload, c.span)?;
+                                }
+                            }
+                        }
+                    }
+
+                    // Declare receive-handler locals.
+                    let mut r_locals = Vec::new();
+                    let mut local_names: FxHashSet<SmolStr> = FxHashSet::default();
+                    if let Some(p) = &c.handler.param {
+                        local_names.insert(p.name.name.clone());
+                    }
+                    for vd in &c.handler.body.vars {
+                        let ty = resolve_type_expr(&vd.ty, self.prog, self.diag)?;
+                        for name in &vd.names {
+                            if !local_names.insert(name.name.clone()) {
+                                self.diag.report(
+                                    Diagnostic::error(
+                                        name.span,
+                                        format!("duplicate local variable '{}'", name.as_str()),
+                                    )
+                                    .with_code(codes::E_DUP_DECL),
+                                )?;
+                                continue;
+                            }
+                            let vid = alloc_var(
+                                self.prog,
+                                name.name.clone(),
+                                ty.clone(),
+                                vd.is_ghost,
+                                VarRole::Local,
+                                self.owner,
+                                name.span,
+                            );
+                            child_locals.insert(name.name.clone(), vid);
+                            r_locals.push(vid);
+                        }
+                    }
+
+                    let parent_ret = self.prog.funs[self.fid.0 as usize].ret.clone();
+                    self.prog.funs.push(HirFun {
+                        id: rfid,
+                        name: SmolStr::new(format!("__recv_{}", rfid.0)),
+                        owner: self.owner,
+                        role: FunRole::ReceiveHandler,
+                        is_anon: true,
+                        is_foreign: false,
+                        params: r_params,
+                        ret: parent_ret,
+                        ret_var: None,
+                        declared_creates: None,
+                        creates: BTreeSet::new(),
+                        locals: r_locals,
+                        body: Vec::new(),
+                        requires: Vec::new(),
+                        ensures: Vec::new(),
+                        caps: Default::default(),
+                        callees: Vec::new(),
+                        span: c.handler.span,
+                    });
+                    if let Some(mid) = self.owner {
+                        self.prog.machines[mid.0 as usize].funs.push(rfid);
+                    }
+                    self.record_callee(rfid);
+
+                    let mut sub = BodyChecker {
+                        fid: rfid,
+                        owner: self.owner,
+                        locals: child_locals,
+                        loop_depth: self.loop_depth,
+                        verif_mode: self.verif_mode,
+                        quant_binders: self.quant_binders.clone(),
+                        prog: self.prog,
+                        diag: self.diag,
+                    };
+                    let mut r_stmts = Vec::with_capacity(c.handler.body.stmts.len());
+                    for s in &c.handler.body.stmts {
+                        r_stmts.push(sub.check_stmt(s)?);
+                    }
+                    sub.prog.funs[rfid.0 as usize].body = r_stmts;
+
+                    hcases.push(HirRecvCase {
+                        events: case_events,
+                        handler: rfid,
+                        span: c.span,
+                    });
+                }
+
+                self.prog.funs[self.fid.0 as usize].caps.can_receive = true;
+                Ok(HirStmt::Receive {
+                    cases: hcases,
+                    span: *span,
+                })
+            }
+            Stmt::Empty(sp) => Ok(HirStmt::Empty(*sp)),
+            Stmt::Error(sp) => Ok(HirStmt::Error(*sp)),
+        }
+    }
+
+    fn check_lvalue(&mut self, lv: &LValue) -> Result<HirLValue, StrictAbort> {
+        match lv {
+            LValue::Var(ident) => match self.lookup_var(ident) {
+                Some(vid) => {
+                    let var = &self.prog.vars[vid.0 as usize];
+                    let ty = var.ty.clone();
+                    if var.role == VarRole::GlobalParam {
+                        self.diag.report(
+                            Diagnostic::error(
+                                ident.span,
+                                format!("cannot assign to global param '{}'", ident.as_str()),
+                            )
+                            .with_code(codes::E_INVALID_LVALUE),
+                        )?;
+                    }
+                    self.record_expr_type(ident.span, &ty);
+                    Ok(HirLValue {
+                        kind: HirLValueKind::Var(vid),
+                        ty,
+                        span: ident.span,
+                    })
+                }
+                None => {
+                    self.diag.report(
+                        Diagnostic::error(
+                            ident.span,
+                            format!("undefined variable '{}'", ident.as_str()),
+                        )
+                        .with_code(codes::E_UNDEF_VAR),
+                    )?;
+                    Ok(HirLValue {
+                        kind: HirLValueKind::Error,
+                        ty: PType::Error,
+                        span: ident.span,
+                    })
+                }
+            },
+            LValue::NamedField(base, field, span) => {
+                let hb = self.check_lvalue(base)?;
+                match hb.ty.clone() {
+                    PType::NamedTuple(fields) => {
+                        if let Some((idx, (_, fty))) = fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (n, _))| n == &field.name)
+                        {
+                            let ty = fty.clone();
+                            self.record_expr_type(*span, &ty);
+                            Ok(HirLValue {
+                                kind: HirLValueKind::NamedField(
+                                    Box::new(hb),
+                                    field.name.clone(),
+                                    idx,
+                                ),
+                                ty,
+                                span: *span,
+                            })
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    field.span,
+                                    format!("unknown field '{}' on named tuple", field.as_str()),
+                                )
+                                .with_code(codes::E_INVALID_FIELD),
+                            )?;
+                            Ok(HirLValue {
+                                kind: HirLValueKind::Error,
+                                ty: PType::Error,
+                                span: *span,
+                            })
+                        }
+                    }
+                    PType::Error => Ok(HirLValue {
+                        kind: HirLValueKind::Error,
+                        ty: PType::Error,
+                        span: *span,
+                    }),
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                field.span,
+                                format!(
+                                    "cannot access field '{}' on non-named-tuple type '{}'",
+                                    field.as_str(),
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_INVALID_FIELD),
+                        )?;
+                        Ok(HirLValue {
+                            kind: HirLValueKind::Error,
+                            ty: PType::Error,
+                            span: *span,
+                        })
+                    }
+                }
+            }
+            LValue::TupleIndex(base, idx, span) => {
+                let hb = self.check_lvalue(base)?;
+                match hb.ty.clone() {
+                    PType::Tuple(elems) => {
+                        let i = *idx as usize;
+                        if i < elems.len() {
+                            let ty = elems[i].clone();
+                            self.record_expr_type(*span, &ty);
+                            Ok(HirLValue {
+                                kind: HirLValueKind::TupleIndex(Box::new(hb), i),
+                                ty,
+                                span: *span,
+                            })
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "tuple index {i} out of bounds for tuple of length {}",
+                                        elems.len()
+                                    ),
+                                )
+                                .with_code(codes::E_INVALID_INDEX),
+                            )?;
+                            Ok(HirLValue {
+                                kind: HirLValueKind::Error,
+                                ty: PType::Error,
+                                span: *span,
+                            })
+                        }
+                    }
+                    PType::Error => Ok(HirLValue {
+                        kind: HirLValueKind::Error,
+                        ty: PType::Error,
+                        span: *span,
+                    }),
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "cannot index tuple field on non-tuple type '{}'",
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_INVALID_INDEX),
+                        )?;
+                        Ok(HirLValue {
+                            kind: HirLValueKind::Error,
+                            ty: PType::Error,
+                            span: *span,
+                        })
+                    }
+                }
+            }
+            LValue::Index(base, index, span) => {
+                let hb = self.check_lvalue(base)?;
+                let hi = self.check_expr(index)?;
+                match hb.ty.clone() {
+                    PType::Seq(elem) => {
+                        self.check_assignable(&PType::Int, &hi.ty, hi.span)?;
+                        let ty = (*elem).clone();
+                        self.record_expr_type(*span, &ty);
+                        Ok(HirLValue {
+                            kind: HirLValueKind::Index(Box::new(hb), Box::new(hi)),
+                            ty,
+                            span: *span,
+                        })
+                    }
+                    PType::Map(k, v) => {
+                        self.check_assignable(&k, &hi.ty, hi.span)?;
+                        let ty = (*v).clone();
+                        self.record_expr_type(*span, &ty);
+                        Ok(HirLValue {
+                            kind: HirLValueKind::Index(Box::new(hb), Box::new(hi)),
+                            ty,
+                            span: *span,
+                        })
+                    }
+                    PType::Error => Ok(HirLValue {
+                        kind: HirLValueKind::Error,
+                        ty: PType::Error,
+                        span: *span,
+                    }),
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "cannot assign through index on type '{}'",
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_INVALID_INDEX),
+                        )?;
+                        Ok(HirLValue {
+                            kind: HirLValueKind::Error,
+                            ty: PType::Error,
+                            span: *span,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn check_expr(&mut self, expr: &Expr) -> Result<HirExpr, StrictAbort> {
+        let res = self.check_expr_inner(expr)?;
+        self.record_expr_type(res.span, &res.ty);
+        Ok(res)
+    }
+
+    fn check_expr_inner(&mut self, expr: &Expr) -> Result<HirExpr, StrictAbort> {
+        match expr {
+            Expr::Ident(ident) => {
+                if let Some(vid) = self.lookup_var(ident) {
+                    let ty = self.prog.vars[vid.0 as usize].ty.clone();
+                    return Ok(HirExpr {
+                        kind: HirExprKind::Var(vid),
+                        ty,
+                        span: ident.span,
+                    });
+                }
+                if let Some(&(eid, elem_id)) = self.prog.enum_elem_by_name.get(&ident.name) {
+                    self.prog
+                        .index
+                        .record_ref(SymbolRef::EnumElem(eid, elem_id), ident.span);
+                    return Ok(HirExpr {
+                        kind: HirExprKind::EnumElem(eid, elem_id),
+                        ty: PType::Enum(eid),
+                        span: ident.span,
+                    });
+                }
+                if let Some(&evid) = self.prog.event_by_name.get(&ident.name) {
+                    self.prog
+                        .index
+                        .record_ref(SymbolRef::Event(evid), ident.span);
+                    return Ok(HirExpr {
+                        kind: HirExprKind::EventRef(evid),
+                        ty: PType::Event,
+                        span: ident.span,
+                    });
+                }
+                if self.verif_mode
+                    && let Some(&mid) = self.prog.machine_by_name.get(&ident.name)
+                {
+                    self.prog
+                        .index
+                        .record_ref(SymbolRef::Machine(mid), ident.span);
+                    return Ok(HirExpr {
+                        kind: HirExprKind::SpecRef(mid),
+                        ty: PType::NamedMachine(mid),
+                        span: ident.span,
+                    });
+                }
+                self.diag.report(
+                    Diagnostic::error(
+                        ident.span,
+                        format!("undefined identifier '{}'", ident.as_str()),
+                    )
+                    .with_code(codes::E_UNDEF_VAR),
+                )?;
+                Ok(err_expr(ident.span))
+            }
+            Expr::Bool(b, sp) => Ok(HirExpr {
+                kind: HirExprKind::Bool(*b),
+                ty: PType::Bool,
+                span: *sp,
+            }),
+            Expr::Int(i, sp) => {
+                if *i < i32::MIN as i64 || *i > i32::MAX as i64 {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            format!("integer literal '{i}' is out of 32-bit signed range"),
+                        )
+                        .with_code(codes::E_TYPE_MISMATCH),
+                    )?;
+                    return Ok(err_expr(*sp));
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Int(*i),
+                    ty: PType::Int,
+                    span: *sp,
+                })
+            }
+            Expr::Float(f, sp) => Ok(HirExpr {
+                kind: HirExprKind::Float(*f),
+                ty: PType::Float,
+                span: *sp,
+            }),
+            Expr::Null(sp) => Ok(HirExpr {
+                kind: HirExprKind::Null,
+                ty: PType::Null,
+                span: *sp,
+            }),
+            Expr::String(s, sp) => Ok(HirExpr {
+                kind: HirExprKind::String(s.clone()),
+                ty: PType::String,
+                span: *sp,
+            }),
+            Expr::Format {
+                template,
+                args,
+                span,
+            } => {
+                let mut hargs = Vec::with_capacity(args.len());
+                for a in args {
+                    hargs.push(self.check_expr(a)?);
+                }
+                match format_num_args(template) {
+                    None => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!("malformed format string '{template}'"),
+                            )
+                            .with_code(codes::E_INVALID_FORMAT),
+                        )?;
+                    }
+                    Some(needed) if needed != hargs.len() => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "format string expects {needed} argument(s), found {}",
+                                    hargs.len()
+                                ),
+                            )
+                            .with_code(codes::E_INVALID_FORMAT),
+                        )?;
+                    }
+                    _ => {}
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Format {
+                        template: template.clone(),
+                        args: hargs,
+                    },
+                    ty: PType::String,
+                    span: *span,
+                })
+            }
+            Expr::This(sp) => {
+                if let Some(mid) = self.owner {
+                    if self.prog.machines[mid.0 as usize].is_monitor() {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *sp,
+                                "'this' is not allowed inside a spec/scenario monitor",
+                            )
+                            .with_code(codes::E_SPEC_PURITY),
+                        )?;
+                        return Ok(err_expr(*sp));
+                    }
+                    Ok(HirExpr {
+                        kind: HirExprKind::This(mid),
+                        ty: PType::NamedMachine(mid),
+                        span: *sp,
+                    })
+                } else {
+                    self.diag.report(
+                        Diagnostic::error(*sp, "'this' is not allowed inside a global function")
+                            .with_code(codes::E_FUN_CAPABILITY),
+                    )?;
+                    Ok(err_expr(*sp))
+                }
+            }
+            Expr::Halt(sp) => Ok(HirExpr {
+                kind: HirExprKind::EventRef(EVENT_HALT),
+                ty: PType::Event,
+                span: *sp,
+            }),
+            Expr::Nondet(sp) => {
+                if self.owner_is_monitor() {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            "nondeterministic '$' is not allowed in a spec/scenario monitor",
+                        )
+                        .with_code(codes::E_SPEC_PURITY),
+                    )?;
+                }
+                if !self.verif_mode {
+                    self.prog.funs[self.fid.0 as usize].caps.is_nondet = true;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Nondet,
+                    ty: PType::Bool,
+                    span: *sp,
+                })
+            }
+            Expr::FairNondet(sp) => {
+                if self.owner_is_monitor() {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            "nondeterministic '$$' is not allowed in a spec/scenario monitor",
+                        )
+                        .with_code(codes::E_SPEC_PURITY),
+                    )?;
+                }
+                if !self.verif_mode {
+                    self.prog.funs[self.fid.0 as usize].caps.is_nondet = true;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::FairNondet,
+                    ty: PType::Bool,
+                    span: *sp,
+                })
+            }
+            Expr::Tuple(elems, sp) => {
+                let mut helems = Vec::with_capacity(elems.len());
+                let mut types = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let he = self.check_expr(e)?;
+                    types.push(he.ty.clone());
+                    helems.push(he);
+                }
+                let ty = if types.iter().any(PType::is_error) {
+                    PType::Error
+                } else {
+                    PType::Tuple(types)
+                };
+                Ok(HirExpr {
+                    kind: HirExprKind::Tuple(helems),
+                    ty,
+                    span: *sp,
+                })
+            }
+            Expr::NamedTuple(fields, sp) => {
+                let mut hfields = Vec::with_capacity(fields.len());
+                let mut ftypes = Vec::with_capacity(fields.len());
+                let mut seen = FxHashSet::default();
+                let mut has_err = false;
+                for (name, e) in fields {
+                    if !seen.insert(name.name.clone()) {
+                        self.diag.report(
+                            Diagnostic::error(
+                                name.span,
+                                format!(
+                                    "duplicate field '{}' in named tuple literal",
+                                    name.as_str()
+                                ),
+                            )
+                            .with_code(codes::E_DUP_DECL),
+                        )?;
+                        has_err = true;
+                    }
+                    let he = self.check_expr(e)?;
+                    if he.ty.is_error() {
+                        has_err = true;
+                    }
+                    ftypes.push((name.name.clone(), he.ty.clone()));
+                    hfields.push((name.name.clone(), he));
+                }
+                let ty = if has_err {
+                    PType::Error
+                } else {
+                    PType::NamedTuple(ftypes)
+                };
+                Ok(HirExpr {
+                    kind: HirExprKind::NamedTuple(hfields),
+                    ty,
+                    span: *sp,
+                })
+            }
+            Expr::FieldAccess { base, field, span } => {
+                let hb = self.check_expr(base)?;
+                match hb.ty.clone() {
+                    PType::NamedTuple(fields) => {
+                        if let Some((idx, (_, fty))) = fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (n, _))| n == &field.name)
+                        {
+                            Ok(HirExpr {
+                                kind: HirExprKind::FieldAccess {
+                                    base: Box::new(hb),
+                                    field: field.name.clone(),
+                                    index: idx,
+                                },
+                                ty: fty.clone(),
+                                span: *span,
+                            })
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    field.span,
+                                    format!("unknown field '{}' on named tuple", field.as_str()),
+                                )
+                                .with_code(codes::E_INVALID_FIELD),
+                            )?;
+                            Ok(err_expr(*span))
+                        }
+                    }
+                    // Verification-mode machine field access: `n.count`
+                    PType::NamedMachine(mid) if self.verif_mode => {
+                        if let Some(&vid) = self.prog.machines[mid.0 as usize]
+                            .var_by_name
+                            .get(&field.name)
+                        {
+                            self.prog.index.record_ref(SymbolRef::Var(vid), field.span);
+                            let vty = self.prog.vars[vid.0 as usize].ty.clone();
+                            Ok(HirExpr {
+                                kind: HirExprKind::MachineFieldAccess {
+                                    base: Box::new(hb),
+                                    machine: mid,
+                                    var: vid,
+                                },
+                                ty: vty,
+                                span: *span,
+                            })
+                        } else {
+                            let m_name = self.prog.machines[mid.0 as usize].name.clone();
+                            self.diag.report(
+                                Diagnostic::error(
+                                    field.span,
+                                    format!(
+                                        "unknown field '{}' on machine '{m_name}'",
+                                        field.as_str()
+                                    ),
+                                )
+                                .with_code(codes::E_INVALID_FIELD),
+                            )?;
+                            Ok(err_expr(*span))
+                        }
+                    }
+                    // Verification-mode event payload field access: `e.field` or `e.payload`
+                    PType::EventInstance(evid) if self.verif_mode => {
+                        let payload = self.prog.events[evid.0 as usize].payload.clone();
+                        if field.as_str() == "payload" {
+                            return Ok(HirExpr {
+                                kind: HirExprKind::EventPayloadAccess {
+                                    base: Box::new(hb),
+                                    field: field.name.clone(),
+                                },
+                                ty: payload,
+                                span: *span,
+                            });
+                        }
+                        if let PType::NamedTuple(fields) = payload
+                            && let Some((_, fty)) = fields.iter().find(|(n, _)| n == &field.name)
+                        {
+                            return Ok(HirExpr {
+                                kind: HirExprKind::EventPayloadAccess {
+                                    base: Box::new(hb),
+                                    field: field.name.clone(),
+                                },
+                                ty: fty.clone(),
+                                span: *span,
+                            });
+                        }
+                        self.diag.report(
+                            Diagnostic::error(
+                                field.span,
+                                format!("unknown payload field '{}' on event", field.as_str()),
+                            )
+                            .with_code(codes::E_INVALID_FIELD),
+                        )?;
+                        Ok(err_expr(*span))
+                    }
+                    // Generic `event` in verification mode (e.g., `new_sends e => e.field`)
+                    PType::Event if self.verif_mode => Ok(HirExpr {
+                        kind: HirExprKind::EventPayloadAccess {
+                            base: Box::new(hb),
+                            field: field.name.clone(),
+                        },
+                        ty: PType::Any,
+                        span: *span,
+                    }),
+                    PType::Error => Ok(err_expr(*span)),
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                field.span,
+                                format!(
+                                    "cannot access field '{}' on type '{}'",
+                                    field.as_str(),
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_INVALID_FIELD),
+                        )?;
+                        Ok(err_expr(*span))
+                    }
+                }
+            }
+            Expr::TupleAccess { base, index, span } => {
+                let hb = self.check_expr(base)?;
+                match hb.ty.clone() {
+                    PType::Tuple(elems) => {
+                        let i = *index as usize;
+                        if i < elems.len() {
+                            Ok(HirExpr {
+                                kind: HirExprKind::TupleAccess {
+                                    base: Box::new(hb),
+                                    index: i,
+                                },
+                                ty: elems[i].clone(),
+                                span: *span,
+                            })
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "tuple index {i} out of bounds for tuple of length {}",
+                                        elems.len()
+                                    ),
+                                )
+                                .with_code(codes::E_INVALID_INDEX),
+                            )?;
+                            Ok(err_expr(*span))
+                        }
+                    }
+                    PType::Error => Ok(err_expr(*span)),
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "cannot access tuple index on non-tuple type '{}'",
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_INVALID_INDEX),
+                        )?;
+                        Ok(err_expr(*span))
+                    }
+                }
+            }
+            Expr::Index { base, index, span } => {
+                let hb = self.check_expr(base)?;
+                let hi = self.check_expr(index)?;
+                match hb.ty.clone() {
+                    PType::Seq(elem) => {
+                        self.check_assignable(&PType::Int, &hi.ty, hi.span)?;
+                        Ok(HirExpr {
+                            kind: HirExprKind::Index {
+                                base: Box::new(hb),
+                                index: Box::new(hi),
+                            },
+                            ty: (*elem).clone(),
+                            span: *span,
+                        })
+                    }
+                    PType::Set(elem) => {
+                        self.check_assignable(&PType::Int, &hi.ty, hi.span)?;
+                        Ok(HirExpr {
+                            kind: HirExprKind::Index {
+                                base: Box::new(hb),
+                                index: Box::new(hi),
+                            },
+                            ty: (*elem).clone(),
+                            span: *span,
+                        })
+                    }
+                    PType::Map(k, v) => {
+                        self.check_assignable(&k, &hi.ty, hi.span)?;
+                        Ok(HirExpr {
+                            kind: HirExprKind::Index {
+                                base: Box::new(hb),
+                                index: Box::new(hi),
+                            },
+                            ty: (*v).clone(),
+                            span: *span,
+                        })
+                    }
+                    PType::Error => Ok(err_expr(*span)),
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "cannot index into type '{}'",
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_INVALID_INDEX),
+                        )?;
+                        Ok(err_expr(*span))
+                    }
+                }
+            }
+            Expr::Keys(inner, sp) => {
+                let hi = self.check_expr(inner)?;
+                match hi.ty.clone() {
+                    PType::Map(k, _) => Ok(HirExpr {
+                        kind: HirExprKind::Keys(Box::new(hi)),
+                        ty: PType::Seq(k),
+                        span: *sp,
+                    }),
+                    PType::Error => Ok(err_expr(*sp)),
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *sp,
+                                format!(
+                                    "'keys' requires a map, found '{}'",
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_TYPE_MISMATCH),
+                        )?;
+                        Ok(err_expr(*sp))
+                    }
+                }
+            }
+            Expr::Values(inner, sp) => {
+                let hi = self.check_expr(inner)?;
+                match hi.ty.clone() {
+                    PType::Map(_, v) => Ok(HirExpr {
+                        kind: HirExprKind::Values(Box::new(hi)),
+                        ty: PType::Seq(v),
+                        span: *sp,
+                    }),
+                    PType::Error => Ok(err_expr(*sp)),
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *sp,
+                                format!(
+                                    "'values' requires a map, found '{}'",
+                                    format_type(&other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_TYPE_MISMATCH),
+                        )?;
+                        Ok(err_expr(*sp))
+                    }
+                }
+            }
+            Expr::Sizeof(inner, sp) => {
+                let hi = self.check_expr(inner)?;
+                if !hi.ty.is_error() && !hi.ty.is_container() {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            format!(
+                                "'sizeof' requires seq, set, or map, found '{}'",
+                                format_type(&hi.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_TYPE_MISMATCH),
+                    )?;
+                    return Ok(err_expr(*sp));
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Sizeof(Box::new(hi)),
+                    ty: PType::Int,
+                    span: *sp,
+                })
+            }
+            Expr::Default(texpr, sp) => {
+                let ty = resolve_type_expr(texpr, self.prog, self.diag)?;
+                Ok(HirExpr {
+                    kind: HirExprKind::Default(ty.clone()),
+                    ty,
+                    span: *sp,
+                })
+            }
+            Expr::New {
+                interface,
+                args,
+                span,
+            } => {
+                // CtorArgErrors rule: ALWAYS visit args BEFORE interface lookup!
+                let mut hargs = Vec::with_capacity(args.len());
+                for a in args {
+                    hargs.push(self.check_expr(a)?);
+                }
+                if self.owner_is_monitor() {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "cannot create machines with 'new' inside a spec/scenario monitor",
+                        )
+                        .with_code(codes::E_SPEC_PURITY),
+                    )?;
+                }
+                let Some(&iid) = self.prog.interface_by_name.get(&interface.name) else {
+                    self.diag.report(
+                        Diagnostic::error(
+                            interface.span,
+                            format!("undefined interface or machine '{}'", interface.as_str()),
+                        )
+                        .with_code(codes::E_UNDEF_INTERFACE),
+                    )?;
+                    return Ok(err_expr(*span));
+                };
+                self.prog
+                    .index
+                    .record_ref(SymbolRef::Interface(iid), interface.span);
+                let payload = self.prog.interfaces[iid.0 as usize].payload.clone();
+                self.validate_payload_types(&payload, &hargs, *span)?;
+                if !self.verif_mode {
+                    self.prog.funs[self.fid.0 as usize].caps.can_create = true;
+                    self.prog.funs[self.fid.0 as usize].creates.insert(iid);
+                }
+                let ty = match self.prog.interfaces[iid.0 as usize].implicit_machine {
+                    Some(mid) => PType::NamedMachine(mid),
+                    None => PType::Interface(iid),
+                };
+                Ok(HirExpr {
+                    kind: HirExprKind::New {
+                        interface: iid,
+                        args: hargs,
+                    },
+                    ty,
+                    span: *span,
+                })
+            }
+            Expr::Call { name, args, span } => {
+                // FunCallArgErrors rule: ALWAYS visit args BEFORE lookup!
+                let mut hargs = Vec::with_capacity(args.len());
+                for a in args {
+                    hargs.push(self.check_expr(a)?);
+                }
+                if let Some(&pid) = self.prog.pure_by_name.get(&name.name) {
+                    self.prog.index.record_ref(SymbolRef::Pure(pid), name.span);
+                    let params = self.prog.pures[pid.0 as usize].params.clone();
+                    let ret = self.prog.pures[pid.0 as usize].ret.clone();
+                    if params.len() != hargs.len() {
+                        self.diag.report(
+                            Diagnostic::error(
+                                *span,
+                                format!(
+                                    "incorrect argument count for pure function '{}': expected {}, found {}",
+                                    name.as_str(),
+                                    params.len(),
+                                    hargs.len()
+                                ),
+                            )
+                            .with_code(codes::E_ARITY_MISMATCH),
+                        )?;
+                    } else {
+                        for (&pvid, arg) in params.iter().zip(hargs.iter()) {
+                            let pty = self.prog.vars[pvid.0 as usize].ty.clone();
+                            self.check_assignable(&pty, &arg.ty, arg.span)?;
+                        }
+                    }
+                    return Ok(HirExpr {
+                        kind: HirExprKind::PureCall {
+                            pure: pid,
+                            args: hargs,
+                        },
+                        ty: ret,
+                        span: *span,
+                    });
+                }
+                let Some(callee) = self.lookup_fun(name) else {
+                    self.diag.report(
+                        Diagnostic::error(
+                            name.span,
+                            format!("undefined function '{}'", name.as_str()),
+                        )
+                        .with_code(codes::E_UNDEF_FUN),
+                    )?;
+                    return Ok(err_expr(*span));
+                };
+                self.record_callee(callee);
+                self.check_call_args(callee, &hargs, *span)?;
+                let ret = self.prog.funs[callee.0 as usize].ret.clone();
+                Ok(HirExpr {
+                    kind: HirExprKind::Call {
+                        fun: callee,
+                        args: hargs,
+                    },
+                    ty: ret,
+                    span: *span,
+                })
+            }
+            Expr::Unary { op, expr, span } => {
+                let he = self.check_expr(expr)?;
+                if he.ty.is_error() {
+                    return Ok(err_expr(*span));
+                }
+                let ty = match op {
+                    UnaryOp::Neg => {
+                        if he.ty.is_numeric() {
+                            he.ty.clone()
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "unary '-' requires int or float, found '{}'",
+                                        format_type(&he.ty, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_TYPE_MISMATCH),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                    }
+                    UnaryOp::Not => {
+                        if !is_same_type(&he.ty, &PType::Bool, self.prog) {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "unary '!' requires bool, found '{}'",
+                                        format_type(&he.ty, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_TYPE_MISMATCH),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                        PType::Bool
+                    }
+                };
+                Ok(HirExpr {
+                    kind: HirExprKind::Unary {
+                        op: *op,
+                        expr: Box::new(he),
+                    },
+                    ty,
+                    span: *span,
+                })
+            }
+            Expr::Binary { op, lhs, rhs, span } => {
+                let hl = self.check_expr(lhs)?;
+                let hr = self.check_expr(rhs)?;
+                // NestedExprErrors combiner rule: if either operand is ErrorType, suppress cascade!
+                if hl.ty.is_error() || hr.ty.is_error() {
+                    return Ok(err_expr(*span));
+                }
+                let ty = match op {
+                    BinOp::Add => {
+                        if hl.ty == PType::Int && hr.ty == PType::Int {
+                            PType::Int
+                        } else if hl.ty == PType::Float && hr.ty == PType::Float {
+                            PType::Float
+                        } else if hl.ty == PType::String && hr.ty == PType::String {
+                            PType::String
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "incompatible operand types '{}' and '{}' for '+'",
+                                        format_type(&hl.ty, self.prog),
+                                        format_type(&hr.ty, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_TYPE_MISMATCH),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                    }
+                    BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        if hl.ty == PType::Int && hr.ty == PType::Int {
+                            PType::Int
+                        } else if hl.ty == PType::Float && hr.ty == PType::Float {
+                            PType::Float
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "incompatible operand types '{}' and '{}' for arithmetic operator",
+                                        format_type(&hl.ty, self.prog),
+                                        format_type(&hr.ty, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_TYPE_MISMATCH),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                    }
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        if (hl.ty == PType::Int && hr.ty == PType::Int)
+                            || (hl.ty == PType::Float && hr.ty == PType::Float)
+                            || (hl.ty == PType::String && hr.ty == PType::String)
+                        {
+                            PType::Bool
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "incompatible operand types '{}' and '{}' for relational operator",
+                                        format_type(&hl.ty, self.prog),
+                                        format_type(&hr.ty, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_TYPE_MISMATCH),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                    }
+                    BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Iff => {
+                        if hl.ty == PType::Bool && hr.ty == PType::Bool {
+                            PType::Bool
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "logical operator requires bool operands, found '{}' and '{}'",
+                                        format_type(&hl.ty, self.prog),
+                                        format_type(&hr.ty, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_TYPE_MISMATCH),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                    }
+                    BinOp::Eq | BinOp::Ne => {
+                        if is_assignable_from(&hl.ty, &hr.ty, self.prog)
+                            || is_assignable_from(&hr.ty, &hl.ty, self.prog)
+                        {
+                            PType::Bool
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "incomparable types '{}' and '{}'",
+                                        format_type(&hl.ty, self.prog),
+                                        format_type(&hr.ty, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_TYPE_MISMATCH),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                    }
+                    BinOp::In => {
+                        let expected_elem = match &hr.ty {
+                            PType::Seq(t) | PType::Set(t) => Some((**t).clone()),
+                            PType::Map(k, _) => Some((**k).clone()),
+                            _ => None,
+                        };
+                        match expected_elem {
+                            Some(elem_ty) => {
+                                if !is_assignable_from(&elem_ty, &hl.ty, self.prog)
+                                    && !is_assignable_from(&hl.ty, &elem_ty, self.prog)
+                                {
+                                    self.diag.report(
+                                        Diagnostic::error(
+                                            *span,
+                                            format!(
+                                                "incompatible element type '{}' for 'in' on '{}'",
+                                                format_type(&hl.ty, self.prog),
+                                                format_type(&hr.ty, self.prog)
+                                            ),
+                                        )
+                                        .with_code(codes::E_TYPE_MISMATCH),
+                                    )?;
+                                    return Ok(err_expr(*span));
+                                }
+                                PType::Bool
+                            }
+                            None => {
+                                self.diag.report(
+                                    Diagnostic::error(
+                                        *span,
+                                        format!(
+                                            "'in' requires seq, set, or map on right-hand side, found '{}'",
+                                            format_type(&hr.ty, self.prog)
+                                        ),
+                                    )
+                                    .with_code(codes::E_TYPE_MISMATCH),
+                                )?;
+                                return Ok(err_expr(*span));
+                            }
+                        }
+                    }
+                    BinOp::Precedes => {
+                        // Causal precedence `≺` / `<~` requires event instances!
+                        let lhs_ok = matches!(hl.ty, PType::Event | PType::EventInstance(_));
+                        let rhs_ok = matches!(hr.ty, PType::Event | PType::EventInstance(_));
+                        if !lhs_ok || !rhs_ok {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "causal precedence '≺' requires event instances, found '{}' and '{}'",
+                                        format_type(&hl.ty, self.prog),
+                                        format_type(&hr.ty, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_VERIF_TYPE),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                        PType::Bool
+                    }
+                };
+                Ok(HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: *op,
+                        lhs: Box::new(hl),
+                        rhs: Box::new(hr),
+                    },
+                    ty,
+                    span: *span,
+                })
+            }
+            Expr::Cast {
+                expr,
+                kind,
+                ty: texpr,
+                span,
+            } => {
+                let he = self.check_expr(expr)?;
+                let target = resolve_type_expr(texpr, self.prog, self.diag)?;
+                if he.ty.is_error() || target.is_error() {
+                    return Ok(err_expr(*span));
+                }
+                match kind {
+                    CastKind::As => {
+                        if !is_assignable_from(&target, &he.ty, self.prog)
+                            && !is_assignable_from(&he.ty, &target, self.prog)
+                        {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "cannot cast '{}' as '{}'",
+                                        format_type(&he.ty, self.prog),
+                                        format_type(&target, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_INVALID_CAST),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                    }
+                    CastKind::To => {
+                        let valid_target = target.is_permission()
+                            || matches!(target, PType::Int | PType::Float | PType::Enum(_));
+                        if !valid_target {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "illegal target type '{}' in 'to' coercion",
+                                        format_type(&target, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_INVALID_CAST),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                        let ok = match (&he.ty, &target) {
+                            (PType::Int, PType::Int | PType::Float | PType::Enum(_)) => true,
+                            (PType::Float, PType::Float | PType::Int) => true,
+                            (PType::Enum(a), PType::Enum(b)) if a == b => true,
+                            (PType::Enum(_), PType::Int) => true,
+                            (PType::Machine, t) if t.is_permission() => true,
+                            (s, t) if s.is_permission() && t.is_permission() => {
+                                let sp = allowed_permissions(s, self.prog);
+                                let tp = allowed_permissions(t, self.prog);
+                                match (sp, tp) {
+                                    (Some(s_set), Some(t_set)) => t_set.is_subset(&s_set),
+                                    _ => false,
+                                }
+                            }
+                            (s, t) if is_same_type(s, t, self.prog) => true,
+                            _ => false,
+                        };
+                        if !ok {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "cannot coerce '{}' to '{}'",
+                                        format_type(&he.ty, self.prog),
+                                        format_type(&target, self.prog)
+                                    ),
+                                )
+                                .with_code(codes::E_INVALID_CAST),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
+                    }
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Cast {
+                        expr: Box::new(he),
+                        kind: *kind,
+                        target: target.clone(),
+                    },
+                    ty: target,
+                    span: *span,
+                })
+            }
+            Expr::Choose { arg, span } => {
+                if self.owner_is_monitor() {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "'choose' is not allowed inside a spec/scenario monitor",
+                        )
+                        .with_code(codes::E_SPEC_PURITY),
+                    )?;
+                }
+                if !self.verif_mode {
+                    self.prog.funs[self.fid.0 as usize].caps.is_nondet = true;
+                }
+                match arg {
+                    None => Ok(HirExpr {
+                        kind: HirExprKind::Choose(None),
+                        ty: PType::Bool,
+                        span: *span,
+                    }),
+                    Some(sub) => {
+                        let hs = self.check_expr(sub)?;
+                        if hs.ty.is_error() {
+                            return Ok(err_expr(*span));
+                        }
+                        let ty = match &hs.ty {
+                            PType::Seq(t) | PType::Set(t) => (**t).clone(),
+                            PType::Map(k, _) => (**k).clone(),
+                            PType::Int => {
+                                if let HirExprKind::Int(v) = hs.kind
+                                    && v > 10000
+                                {
+                                    self.diag.report(
+                                        Diagnostic::error(
+                                            *span,
+                                            format!(
+                                                "choose({v}) integer bound exceeds maximum 10000"
+                                            ),
+                                        )
+                                        .with_code(codes::E_INVALID_CHOOSE),
+                                    )?;
+                                    return Ok(err_expr(*span));
+                                }
+                                PType::Int
+                            }
+                            other => {
+                                self.diag.report(
+                                    Diagnostic::error(
+                                        *span,
+                                        format!(
+                                            "'choose' argument must be int, seq, set, or map, found '{}'",
+                                            format_type(other, self.prog)
+                                        ),
+                                    )
+                                    .with_code(codes::E_INVALID_CHOOSE),
+                                )?;
+                                return Ok(err_expr(*span));
+                            }
+                        };
+                        Ok(HirExpr {
+                            kind: HirExprKind::Choose(Some(Box::new(hs))),
+                            ty,
+                            span: *span,
+                        })
+                    }
+                }
+            }
+            // ---- Verification / PLean expressions ----
+            Expr::Is { expr, kind, span } => {
+                let he = self.check_expr(expr)?;
+                let target = if let Some(&evid) = self.prog.event_by_name.get(&kind.name) {
+                    self.prog
+                        .index
+                        .record_ref(SymbolRef::Event(evid), kind.span);
+                    crate::hir::IsTarget::Event(evid)
+                } else if let Some(&mid) = self.prog.machine_by_name.get(&kind.name) {
+                    self.prog
+                        .index
+                        .record_ref(SymbolRef::Machine(mid), kind.span);
+                    crate::hir::IsTarget::Machine(mid)
+                } else if let PType::NamedMachine(mid) = he.ty
+                    && let Some(&sid) = self.prog.machines[mid.0 as usize]
+                        .state_by_name
+                        .get(&kind.name)
+                {
+                    self.prog
+                        .index
+                        .record_ref(SymbolRef::State(mid, sid), kind.span);
+                    crate::hir::IsTarget::State(mid, sid)
+                } else {
+                    // Check if any machine has a state with this name (e.g. when receiver is `MachineRef`).
+                    let mut found = None;
+                    for m in &self.prog.machines {
+                        if let Some(&sid) = m.state_by_name.get(&kind.name) {
+                            found = Some((m.id, sid));
+                            break;
+                        }
+                    }
+                    match found {
+                        Some((mid, sid)) => crate::hir::IsTarget::State(mid, sid),
+                        None => crate::hir::IsTarget::Unresolved(kind.name.clone()),
+                    }
+                };
+                Ok(HirExpr {
+                    kind: HirExprKind::Is {
+                        expr: Box::new(he),
+                        target,
+                    },
+                    ty: PType::Bool,
+                    span: *span,
+                })
+            }
+            Expr::Targets { expr, target, span } => {
+                let he = self.check_expr(expr)?;
+                let ht = self.check_expr(target)?;
+                if !he.ty.is_error() && !matches!(he.ty, PType::Event | PType::EventInstance(_)) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            he.span,
+                            format!(
+                                "'targets' left operand must be an event, found '{}'",
+                                format_type(&he.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                }
+                if !ht.ty.is_error() && !is_assignable_from(&PType::Machine, &ht.ty, self.prog) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            ht.span,
+                            format!(
+                                "'targets' right operand must be a machine, found '{}'",
+                                format_type(&ht.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Targets {
+                        expr: Box::new(he),
+                        target: Box::new(ht),
+                    },
+                    ty: PType::Bool,
+                    span: *span,
+                })
+            }
+            Expr::Inflight(inner, sp) => {
+                let hi = self.check_expr(inner)?;
+                if !hi.ty.is_error() && !matches!(hi.ty, PType::Event | PType::EventInstance(_)) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            hi.span,
+                            format!(
+                                "'inflight' requires an event instance, found '{}'",
+                                format_type(&hi.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Inflight(Box::new(hi)),
+                    ty: PType::Bool,
+                    span: *sp,
+                })
+            }
+            Expr::Sent(inner, sp) => {
+                let hi = self.check_expr(inner)?;
+                if !hi.ty.is_error() && !matches!(hi.ty, PType::Event | PType::EventInstance(_)) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            hi.span,
+                            format!(
+                                "'sent' requires an event instance, found '{}'",
+                                format_type(&hi.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Sent(Box::new(hi)),
+                    ty: PType::Bool,
+                    span: *sp,
+                })
+            }
+            Expr::Received(inner, sp) => {
+                let hi = self.check_expr(inner)?;
+                if !hi.ty.is_error() && !matches!(hi.ty, PType::Event | PType::EventInstance(_)) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            hi.span,
+                            format!(
+                                "'received' requires an event instance, found '{}'",
+                                format_type(&hi.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Received(Box::new(hi)),
+                    ty: PType::Bool,
+                    span: *sp,
+                })
+            }
+            Expr::StateOf(inner, sp) => {
+                let hi = self.check_expr(inner)?;
+                if !hi.ty.is_error() && !is_assignable_from(&PType::Machine, &hi.ty, self.prog) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            hi.span,
+                            format!(
+                                "'stateOf' requires a machine reference, found '{}'",
+                                format_type(&hi.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::StateOf(Box::new(hi)),
+                    ty: PType::Int,
+                    span: *sp,
+                })
+            }
+            Expr::NewSends { binder, body, span } => {
+                let vid = alloc_var(
+                    self.prog,
+                    binder.name.clone(),
+                    PType::Event,
+                    false,
+                    VarRole::QuantBinder,
+                    None,
+                    binder.span,
+                );
+                let mut frame = FxHashMap::default();
+                frame.insert(binder.name.clone(), vid);
+                self.quant_binders.push(frame);
+                let hb = self.check_expr(body)?;
+                self.quant_binders.pop();
+                if !hb.ty.is_error() && !is_same_type(&hb.ty, &PType::Bool, self.prog) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            hb.span,
+                            format!(
+                                "'new_sends' body must be bool, found '{}'",
+                                format_type(&hb.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::NewSends {
+                        binder: vid,
+                        body: Box::new(hb),
+                    },
+                    ty: PType::Bool,
+                    span: *span,
+                })
+            }
+            Expr::Quant {
+                kind,
+                diff,
+                binders,
+                body,
+                span,
+            } => {
+                let mut frame = FxHashMap::default();
+                let mut b_ids = Vec::with_capacity(binders.len());
+                for b in binders {
+                    let bty = resolve_type_expr(&b.ty, self.prog, self.diag)?;
+                    let vid = alloc_var(
+                        self.prog,
+                        b.name.name.clone(),
+                        bty,
+                        false,
+                        VarRole::QuantBinder,
+                        None,
+                        b.name.span,
+                    );
+                    frame.insert(b.name.name.clone(), vid);
+                    b_ids.push(vid);
+                }
+                self.quant_binders.push(frame);
+                let prev_vm = self.verif_mode;
+                self.verif_mode = true;
+                let hb = self.check_expr(body)?;
+                self.verif_mode = prev_vm;
+                self.quant_binders.pop();
+                if !hb.ty.is_error() && !is_same_type(&hb.ty, &PType::Bool, self.prog) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            hb.span,
+                            format!(
+                                "quantifier body must have type 'bool', found '{}'",
+                                format_type(&hb.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Quant {
+                        kind: *kind,
+                        diff: *diff,
+                        binders: b_ids,
+                        body: Box::new(hb),
+                    },
+                    ty: PType::Bool,
+                    span: *span,
+                })
+            }
+            Expr::Error(sp) => Ok(err_expr(*sp)),
+        }
+    }
+
+    fn check_call_args(
+        &mut self,
+        callee: FunId,
+        args: &[HirExpr],
+        span: Span,
+    ) -> Result<(), StrictAbort> {
+        let params = self.prog.funs[callee.0 as usize].params.clone();
+        if params.len() != args.len() {
+            self.diag.report(
+                Diagnostic::error(
+                    span,
+                    format!(
+                        "incorrect argument count for '{}': expected {}, found {}",
+                        self.prog.funs[callee.0 as usize].name,
+                        params.len(),
+                        args.len()
+                    ),
+                )
+                .with_code(codes::E_ARITY_MISMATCH),
+            )?;
+            return Ok(());
+        }
+        for (&pvid, arg) in params.iter().zip(args.iter()) {
+            let pty = self.prog.vars[pvid.0 as usize].ty.clone();
+            self.check_assignable(&pty, &arg.ty, arg.span)?;
+        }
+        Ok(())
+    }
+}
+
+fn err_expr(span: Span) -> HirExpr {
+    HirExpr {
+        kind: HirExprKind::Error,
+        ty: PType::Error,
+        span,
+    }
+}
+
+fn is_null_event_expr(e: &HirExpr) -> bool {
+    matches!(
+        e.kind,
+        HirExprKind::Null | HirExprKind::EventRef(EVENT_NULL)
+    )
+}
+
+fn surely_returns_slice(stmts: &[HirStmt], funs: &[HirFun]) -> bool {
+    stmts.iter().any(|s| surely_returns(s, funs))
+}
+
+fn surely_returns(stmt: &HirStmt, funs: &[HirFun]) -> bool {
+    match stmt {
+        HirStmt::Block(stmts, _) => surely_returns_slice(stmts, funs),
+        HirStmt::If {
+            then_branch,
+            else_branch: Some(eb),
+            ..
+        } => surely_returns(then_branch, funs) && surely_returns(eb, funs),
+        HirStmt::Return { .. } | HirStmt::Goto { .. } | HirStmt::Raise { .. } => true,
+        HirStmt::Assert { cond, .. } | HirStmt::Assume { cond, .. } => {
+            matches!(cond.kind, HirExprKind::Bool(false))
+        }
+        HirStmt::Receive { cases, .. } => {
+            !cases.is_empty()
+                && cases
+                    .iter()
+                    .all(|c| surely_returns_slice(&funs[c.handler.0 as usize].body, funs))
+        }
+        _ => false,
+    }
+}
+
+/// Exact port of P's `PrintStmtNumArgs` placeholder validator.
+/// Returns `None` on malformed `{`/`}` syntax, or `Some(max_arg_index + 1)` (0 if no placeholders).
+pub fn format_num_args(message: &str) -> Option<usize> {
+    let bytes = message.as_bytes();
+    let mut max = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+            if bytes[i] == b'{' {
+                i += 1;
+                continue;
+            }
+            let mut cur = 0usize;
+            let mut saw_digit = false;
+            while i < bytes.len() && bytes[i] != b'}' {
+                if !bytes[i].is_ascii_digit() {
+                    return None;
+                }
+                saw_digit = true;
+                cur = cur
+                    .checked_mul(10)?
+                    .checked_add((bytes[i] - b'0') as usize)?;
+                i += 1;
+            }
+            if !saw_digit || i >= bytes.len() {
+                return None;
+            }
+            max = max.max(cur + 1);
+            i += 1;
+        } else if bytes[i] == b'}' {
+            i += 1;
+            if i >= bytes.len() || bytes[i] != b'}' {
+                return None;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    Some(max)
+}

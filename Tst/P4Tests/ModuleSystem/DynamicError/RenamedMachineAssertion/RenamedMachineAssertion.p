@@ -3,7 +3,7 @@
 event ePing: int;
 interface IWorker() receives ePing;
 
-machine Worker receives ePing; {
+machine Worker receives ePing; sends; {
   start state S {
     on ePing do (x: int) {
       assert x > 0, "expected positive payload";

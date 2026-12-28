@@ -94,20 +94,37 @@ fn all_pinned_multi_error_fixtures_exist() {
 }
 
 #[test]
-#[ignore = "Phase 1b: enable once p-sema type checker is implemented"]
 fn pinned_strict_and_collecting_error_counts() {
     let root = repo_root();
     for case in PINNED_CASES {
         let path = root.join(case.rel_path);
         let src = std::fs::read_to_string(&path).expect("read fixture");
         let mut sm = p_span::SourceMap::new();
-        let fid = sm.add_file(case.rel_path, src);
-        let _ = (
-            fid,
+        let fid = sm.add_file(case.rel_path, src.clone());
+        let parsed = p_syntax::parse(fid, &src);
+        assert!(
+            parsed.errors.is_empty(),
+            "unexpected parse errors in '{}': {:?}",
             case.name,
-            case.expected_strict,
-            case.expected_collecting,
+            parsed.errors
         );
-        todo!("wire p_syntax::parse + p_sema::analyze in Phase 1b");
+
+        let (_, strict_diag) = p_sema::analyze(&sm, std::slice::from_ref(&parsed.file), false);
+        assert_eq!(
+            strict_diag.error_count(),
+            case.expected_strict,
+            "strict error count mismatch for '{}': {:?}",
+            case.name,
+            strict_diag.diagnostics
+        );
+
+        let (_, collect_diag) = p_sema::analyze(&sm, std::slice::from_ref(&parsed.file), true);
+        assert_eq!(
+            collect_diag.error_count(),
+            case.expected_collecting,
+            "collecting error count mismatch for '{}': {:?}",
+            case.name,
+            collect_diag.diagnostics
+        );
     }
 }

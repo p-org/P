@@ -1,76 +1,53 @@
 #![forbid(unsafe_code)]
 //! Host-abstracted command driver and versioned JSON output for P 4.0.
+//!
+//! Strictly pure & zero-I/O: all filesystem and console access flows through [`Host`].
 
-use p_diag::{Diagnostic, JsonDiagnostic};
-use p_project::ProjectManifest;
-use p_sema::Program;
-use p_span::SourceMap;
-use serde::Serialize;
+pub mod compile;
+pub mod host;
+
+pub use crate::compile::{
+    CompileOptions, CompileOutput, CompileReport, build_compile_report, compile,
+    compile_report_json, run_compile_cmd,
+};
+pub use crate::host::{Host, HostProjectFs, MemHost};
 
 pub const JSON_SCHEMA_VERSION: u32 = 1;
 
-/// Abstraction over console, filesystem, and environment so core commands run in native,
-/// in-memory test, LSP, and `wasm32` hosts unchanged.
-pub trait Host {
-    fn read_to_string(&self, path: &str) -> Result<String, String>;
-    fn write_stdout(&mut self, text: &str);
-    fn write_stderr(&mut self, text: &str);
-}
-
-#[derive(Debug, Serialize)]
-pub struct CompileReport {
-    pub schema_version: u32,
-    pub ok: bool,
-    pub diagnostics: Vec<JsonDiagnostic>,
-}
-
-/// Renders diagnostics into a versioned JSON report.
-pub fn build_compile_report(sm: &SourceMap, diagnostics: &[Diagnostic]) -> CompileReport {
-    let ok = diagnostics
-        .iter()
-        .all(|d| d.severity != p_diag::Severity::Error);
-    CompileReport {
-        schema_version: JSON_SCHEMA_VERSION,
-        ok,
-        diagnostics: diagnostics.iter().map(|d| d.to_json(sm)).collect(),
-    }
-}
-
-/// Serializes a [`CompileReport`] to JSON.
-pub fn compile_report_json(sm: &SourceMap, diagnostics: &[Diagnostic]) -> String {
-    serde_json::to_string_pretty(&build_compile_report(sm, diagnostics))
-        .expect("CompileReport serialization cannot fail")
-}
-
-/// Placeholder pipeline hook linking `p-project` and `p-sema` (expanded in Phase 1).
-pub fn analyze_manifest(
-    sm: &SourceMap,
-    _manifest: &ProjectManifest,
-    continue_on_error: bool,
-) -> (Program, p_diag::DiagnosticBag) {
-    p_sema::analyze(sm, &[], continue_on_error)
-}
-
-/// Entrypoint invoked by `p-cli` (Phase 1 CLI commands will expand here).
-pub fn run_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
+/// Pure CLI dispatcher invoked by `p-cli` (and directly testable with [`MemHost`]).
+pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> i32 {
     let args: Vec<String> = args.into_iter().collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!(
-            "p {} (Rust P 4.0 clean-room rewrite — Phase 0)",
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        host.write_stdout(&format!(
+            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  compile    Type-check and lower a P project to Core P IR\n",
             env!("CARGO_PKG_VERSION")
-        );
+        ));
         return 0;
     }
-    println!(
-        "p {} — P 4.0 Rust toolchain (Phase 0 scaffold; see Docs/p4-rust/IMPLEMENTATION_PLAN.md)",
-        env!("CARGO_PKG_VERSION")
-    );
-    0
+    if args[0] == "--version" || args[0] == "-V" {
+        host.write_stdout(&format!(
+            "p {} (Rust P 4.0 clean-room rewrite)\n",
+            env!("CARGO_PKG_VERSION")
+        ));
+        return 0;
+    }
+
+    match args[0].as_str() {
+        "compile" => run_compile_cmd(&args[1..], host),
+        other => {
+            host.write_stderr(&format!(
+                "error: unknown command '{other}' (run `p --help` for available commands)\n"
+            ));
+            2
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p_diag::Diagnostic;
+    use p_span::SourceMap;
 
     #[test]
     fn renders_versioned_json_compile_report() {
@@ -86,5 +63,40 @@ mod tests {
         assert_eq!(val["diagnostics"][0]["code"], "E0101");
         assert_eq!(val["diagnostics"][0]["span"]["line"], 1);
         assert_eq!(val["diagnostics"][0]["span"]["col"], 7);
+    }
+
+    #[test]
+    fn cli_compile_in_memory_text_and_json() {
+        let mut host = MemHost::new();
+        host.add_file(
+            "/work/Main.p",
+            "machine Main { start state S { entry {} } }",
+        );
+
+        let rc = run_cli(
+            vec![
+                "compile".to_string(),
+                "-pf".to_string(),
+                "/work/Main.p".to_string(),
+            ],
+            &mut host,
+        );
+        assert_eq!(rc, 0, "stderr: {}", host.stderr);
+        assert!(host.stdout.contains("Compilation succeeded"));
+
+        host.stdout.clear();
+        let rc_json = run_cli(
+            vec![
+                "compile".to_string(),
+                "--json".to_string(),
+                "-pf".to_string(),
+                "/work/Main.p".to_string(),
+            ],
+            &mut host,
+        );
+        assert_eq!(rc_json, 0);
+        let val: serde_json::Value = serde_json::from_str(&host.stdout).unwrap();
+        assert_eq!(val["schema_version"], 1);
+        assert_eq!(val["ok"], true);
     }
 }

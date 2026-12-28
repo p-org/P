@@ -43,6 +43,7 @@ internal class POSScheduler: IScheduler
         {
             ResetPriorities(next, enabledOperations);
         }
+        enabledOperations.Clear();
         return true;
     }
 

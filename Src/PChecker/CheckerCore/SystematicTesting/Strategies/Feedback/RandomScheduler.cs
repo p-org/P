@@ -26,13 +26,10 @@ internal class RandomScheduler : IScheduler
             return false;
         }
 
-        if (enabledOperations.Count == 1)
-        {
-            next = enabledOperations[0];
-            return true;
-        }
-        var idx = _randomValueGenerator.Next(enabledOperations.Count);
-        next = enabledOperations[idx];
+        next = enabledOperations.Count == 1
+            ? enabledOperations[0]
+            : enabledOperations[_randomValueGenerator.Next(enabledOperations.Count)];
+        enabledOperations.Clear();
         return true;
     }
 

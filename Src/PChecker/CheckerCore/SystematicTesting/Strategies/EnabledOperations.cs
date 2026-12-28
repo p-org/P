@@ -10,7 +10,11 @@ namespace PChecker.SystematicTesting.Strategies
     {
         /// <summary>
         /// Fills the buffer with the enabled operations. Strategies run this on every scheduling
-        /// step, so they reuse one buffer instead of allocating a filtered list each time.
+        /// step, so they reuse one buffer instead of allocating a filtered list each time. They
+        /// clear it once they have picked the next operation: a strategy outlives the schedule,
+        /// and the feedback strategy keeps the schedulers of the schedules it saves, so a buffer
+        /// left full would keep the operations, and through them the state machines and runtime,
+        /// of a finished schedule alive.
         /// </summary>
         internal static List<AsyncOperation> Collect(IEnumerable<AsyncOperation> ops, List<AsyncOperation> buffer)
         {

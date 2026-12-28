@@ -46,12 +46,14 @@ namespace PChecker.SystematicTesting.Strategies.Probabilistic
                 if (!ShouldCurrentMachineChange() && current.Status is AsyncOperationStatus.Enabled)
                 {
                     next = current;
+                    enabledOperations.Clear();
                     return true;
                 }
             }
 
             var idx = RandomValueGenerator.Next(enabledOperations.Count);
             next = enabledOperations[idx];
+            enabledOperations.Clear();
 
             return true;
         }

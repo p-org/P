@@ -88,6 +88,7 @@ namespace PChecker.SystematicTesting.Strategies.Probabilistic
             }
 
             next = GetPrioritizedOperation(enabledOperations, current);
+            enabledOperations.Clear();
 
             return true;
         }

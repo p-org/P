@@ -53,6 +53,7 @@ namespace PChecker.SystematicTesting.Strategies.Probabilistic
 
             var idx = RandomValueGenerator.Next(enabledOperations.Count);
             next = enabledOperations[idx];
+            enabledOperations.Clear();
 
             ScheduledSteps++;
 

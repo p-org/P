@@ -82,6 +82,7 @@ namespace PChecker.SystematicTesting.Strategies.Probabilistic
             }
 
             var highestEnabledOp = GetPrioritizedOperation(enabledOperations, current);
+            enabledOperations.Clear();
             if (next is null)
             {
                 next = highestEnabledOp;

@@ -371,6 +371,10 @@ impl Value {
         let Value::Set(rc) = self else {
             return Err(VmError::InvalidOperation("expected set".into()));
         };
+        if rc.last().is_none_or(|last| *last < val) {
+            Rc::make_mut(rc).push(val);
+            return Ok(());
+        }
         if let Err(pos) = find_in_sorted_set(rc, &val) {
             Rc::make_mut(rc).insert(pos, val);
         }
@@ -428,6 +432,10 @@ impl Value {
         let Value::Map(rc) = self else {
             return Err(VmError::InvalidOperation("expected map".into()));
         };
+        if rc.last().is_none_or(|(last_k, _)| *last_k < key) {
+            Rc::make_mut(rc).push((key, val));
+            return Ok(());
+        }
         match find_in_sorted_map(rc, &key) {
             Ok(pos) => Rc::make_mut(rc)[pos].1 = val,
             Err(pos) => Rc::make_mut(rc).insert(pos, (key, val)),
@@ -440,6 +448,10 @@ impl Value {
         let Value::Map(rc) = self else {
             return Err(VmError::InvalidOperation("expected map".into()));
         };
+        if rc.last().is_none_or(|(last_k, _)| *last_k < key) {
+            Rc::make_mut(rc).push((key, val));
+            return Ok(());
+        }
         match find_in_sorted_map(rc, &key) {
             Ok(_) => Err(VmError::InvalidOperation(
                 "duplicate key inserted into map".into(),

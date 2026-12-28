@@ -348,12 +348,19 @@ fn hash_machine_instance(code: &Code, strings: &StringInterner, m: &MachineInsta
             cont,
             dst,
             choices,
+            fair,
         } => {
             h.write_u8_val(3);
             feed_frames(&mut h, frames, strings);
             feed_cont(&mut h, cont, strings);
             h.write_u16_val(*dst);
+            h.write_u8_val(u8::from(*fair));
             feed_choose_domain(&mut h, choices, strings);
+        }
+        MachineStage::Yielded { frames, cont } => {
+            h.write_u8_val(4);
+            feed_frames(&mut h, frames, strings);
+            feed_cont(&mut h, cont, strings);
         }
     }
 

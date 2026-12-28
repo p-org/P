@@ -9,11 +9,16 @@ pub mod host;
 pub mod report;
 pub mod verify;
 
+pub use crate::check::{CheckCliOptions, parse_check_args, run_check_cmd};
 pub use crate::compile::{
     CompileOptions, CompileOutput, CompileReport, build_compile_report, compile,
     compile_report_json, run_compile_cmd,
 };
 pub use crate::host::{Host, HostProjectFs, MemHost};
+pub use crate::report::{
+    LegacyCheckArtifacts, render_check_json, render_check_text, render_legacy_outputs,
+    render_mermaid_sequence, render_ndjson_final, render_ndjson_progress,
+};
 
 pub const JSON_SCHEMA_VERSION: u32 = 1;
 
@@ -22,7 +27,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
     let args: Vec<String> = args.into_iter().collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         host.write_stdout(&format!(
-            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  compile    Type-check and lower a P project to Core P IR\n  export     Export read-only Protocol.lean (--lean) without clobbering companion proofs\n  verify     Run PLean deductive verification (--auto or 3-layer companion Verify.lean)\n",
+            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  compile    Type-check and lower a P project to Core P IR\n  check      Run BugFinding model checking, trace shrinking, and coverage\n  export     Export read-only Protocol.lean (--lean) without clobbering companion proofs\n  verify     Run PLean deductive verification (--auto or 3-layer companion Verify.lean)\n",
             env!("CARGO_PKG_VERSION")
         ));
         return 0;
@@ -37,6 +42,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
 
     match args[0].as_str() {
         "compile" => run_compile_cmd(&args[1..], host),
+        "check" => run_check_cmd(&args[1..], host),
         other => {
             host.write_stderr(&format!(
                 "error: unknown command '{other}' (run `p --help` for available commands)\n"

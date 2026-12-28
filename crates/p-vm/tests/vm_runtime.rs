@@ -350,13 +350,14 @@ machine Main {
         vec![Value::Int(0), Value::Int(1), Value::Int(2), Value::Int(3)]
     );
 
-    // 2. choose(0) returns InvalidOperation.
+    // 2. choose(0) evaluates to 0 (matching `Feature3Exprs/Correct/chooseExpr1`),
+    // while negative or > 10_000 bounds return InvalidOperation.
     let src_zero = r#"
 machine Main {
+    var out: int;
     start state S {
         entry {
-            var x: int;
-            x = choose(0);
+            out = choose(0);
         }
     }
 }
@@ -364,7 +365,48 @@ machine Main {
     let code0 = compile_p_sources(&[("choose0.p", src_zero)]);
     let mut rt_z = Runtime::new(code0, 0, Arc::new(ForeignRegistry::new())).unwrap();
     let act = rt_z.enabled_actions()[0];
-    assert!(matches!(rt_z.step(act), Err(VmError::InvalidOperation(_))));
+    rt_z.step(act).expect("choose(0) should succeed");
+    assert_eq!(rt_z.machines()[0].fields[0], Value::Int(0));
+
+    let src_neg = r#"
+machine Main {
+    start state S {
+        entry {
+            var n: int;
+            var x: int;
+            n = -1;
+            x = choose(n);
+        }
+    }
+}
+"#;
+    let code_neg = compile_p_sources(&[("choose_neg.p", src_neg)]);
+    let mut rt_neg = Runtime::new(code_neg, 0, Arc::new(ForeignRegistry::new())).unwrap();
+    let act = rt_neg.enabled_actions()[0];
+    assert!(matches!(
+        rt_neg.step(act),
+        Err(VmError::InvalidOperation(_))
+    ));
+
+    let src_big = r#"
+machine Main {
+    start state S {
+        entry {
+            var n: int;
+            var x: int;
+            n = 10001;
+            x = choose(n);
+        }
+    }
+}
+"#;
+    let code_big = compile_p_sources(&[("choose_big.p", src_big)]);
+    let mut rt_big = Runtime::new(code_big, 0, Arc::new(ForeignRegistry::new())).unwrap();
+    let act = rt_big.enabled_actions()[0];
+    assert!(matches!(
+        rt_big.step(act),
+        Err(VmError::InvalidOperation(_))
+    ));
 
     // 3. choose(empty_seq) returns InvalidOperation.
     let src_empty = r#"

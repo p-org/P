@@ -1,1 +1,530 @@
-//! Pure `p check` driver module (Wave 2B `W2B-4`).
+//! Pure `p check` command driver wired over [`Host`], `p-vm`, `p-checker`, and the 4 pure report views.
+
+use std::sync::Arc;
+
+use p_checker::{
+    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport,
+    CoverageSummary, ProgressEvent, Strategy,
+};
+use p_diag::Severity;
+use p_vm::ForeignRegistry;
+use p_vm::compile::compile_program;
+use serde::Serialize;
+
+use crate::compile::{CompileOptions, compile};
+use crate::host::Host;
+use crate::report::{
+    render_check_json, render_check_text, render_legacy_outputs, render_mermaid_sequence,
+    render_ndjson_final, render_ndjson_progress,
+};
+
+/// Parsed CLI options for `p check`.
+#[derive(Debug, Clone)]
+pub struct CheckCliOptions {
+    pub compile: CompileOptions,
+    pub list_tests: bool,
+    pub test_case: Option<String>,
+    pub mode: String,
+    pub config: CheckConfig,
+    pub json: bool,
+    pub ndjson: bool,
+    pub mermaid: bool,
+    pub legacy_output: bool,
+    pub out_dir: Option<String>,
+}
+
+impl Default for CheckCliOptions {
+    fn default() -> Self {
+        Self {
+            compile: CompileOptions::default(),
+            list_tests: false,
+            test_case: None,
+            mode: "bugfinding".to_string(),
+            config: CheckConfig::default(),
+            json: false,
+            ndjson: false,
+            mermaid: false,
+            legacy_output: false,
+            out_dir: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ListTestsJson {
+    schema_version: u32,
+    tests: Vec<String>,
+}
+
+/// Parses CLI arguments for `p check`. Returns `Ok(None)` when `-h`/`--help` was requested.
+pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, String> {
+    let mut opts = CheckCliOptions::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--pproj" | "-pp" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--pproj requires a path argument".to_string())?;
+                opts.compile.pproj = Some(val.clone());
+                i += 2;
+            }
+            "--pfiles" | "-pf" => {
+                i += 1;
+                while i < args.len() && !args[i].starts_with('-') {
+                    opts.compile.pfiles.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            "--list-tests" => {
+                opts.list_tests = true;
+                i += 1;
+            }
+            "-tc" | "--testcase" | "--test-case" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "-tc/--testcase requires a test case name".to_string())?;
+                opts.test_case = Some(val.clone());
+                i += 2;
+            }
+            "-s" | "--schedules" | "-i" | "--iterations" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "-s/--schedules requires a positive integer".to_string())?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --schedules value '{val}'"))?;
+                if n == 0 {
+                    return Err("--schedules must be at least 1".to_string());
+                }
+                opts.config.schedules = n;
+                i += 2;
+            }
+            "--max-steps" | "-ms" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-steps requires a positive integer".to_string())?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --max-steps value '{val}'"))?;
+                if n == 0 {
+                    return Err("--max-steps must be at least 1".to_string());
+                }
+                opts.config.max_steps = n;
+                i += 2;
+            }
+            "--seed" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--seed requires an unsigned 64-bit integer".to_string())?;
+                let seed: u64 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --seed value '{val}'"))?;
+                opts.config.seed = seed;
+                i += 2;
+            }
+            "-j" | "--jobs" | "--parallel" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "-j/--jobs requires a positive integer".to_string())?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --jobs value '{val}'"))?;
+                opts.config.workers = n.max(1);
+                i += 2;
+            }
+            "--strategy" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--strategy requires a strategy name".to_string())?;
+                opts.config.strategy = Strategy::parse(val)?;
+                i += 2;
+            }
+            "--mode" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--mode requires a mode name".to_string())?;
+                let lower = val.to_ascii_lowercase();
+                if lower != "bugfinding" {
+                    return Err(format!(
+                        "unsupported --mode '{val}' (supported: bugfinding)"
+                    ));
+                }
+                opts.mode = lower;
+                i += 2;
+            }
+            "--timeout" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--timeout requires a duration in seconds".to_string())?;
+                let secs: f64 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --timeout value '{val}'"))?;
+                if secs < 0.0 || secs.is_nan() {
+                    return Err("--timeout must be non-negative".to_string());
+                }
+                opts.config.timeout_ms = Some((secs * 1000.0).round() as u64);
+                i += 2;
+            }
+            "--max-queue-size" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-queue-size requires a positive integer".to_string())?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --max-queue-size value '{val}'"))?;
+                opts.config.max_queue_size = Some(n);
+                i += 2;
+            }
+            "--liveness-threshold" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "--liveness-threshold requires a positive integer".to_string()
+                })?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --liveness-threshold value '{val}'"))?;
+                opts.config.liveness_temperature_threshold = Some(n.max(1));
+                i += 2;
+            }
+            "--json" => {
+                opts.json = true;
+                i += 1;
+            }
+            "--ndjson" => {
+                opts.ndjson = true;
+                i += 1;
+            }
+            "--mermaid" => {
+                opts.mermaid = true;
+                i += 1;
+            }
+            "--legacy-output" => {
+                opts.legacy_output = true;
+                i += 1;
+            }
+            "-o" | "--outdir" | "--out-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "-o/--outdir requires a directory path".to_string())?;
+                opts.out_dir = Some(val.clone());
+                i += 2;
+            }
+            "--strict-lints" => {
+                opts.config.fail_on_blocking_lints = true;
+                i += 1;
+            }
+            "--no-shrink" => {
+                opts.config.shrink_bug_trace = false;
+                i += 1;
+            }
+            "--ignore-foreign-files" => {
+                opts.compile.ignore_foreign_files = true;
+                i += 1;
+            }
+            other if other.ends_with(".pproj") => {
+                opts.compile.pproj = Some(other.to_string());
+                i += 1;
+            }
+            other if other.ends_with(".p") => {
+                opts.compile.pfiles.push(other.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(format!("unrecognized option '{other}'"));
+            }
+        }
+    }
+
+    Ok(Some(opts))
+}
+
+const CHECK_HELP: &str = "\
+Usage: p check [OPTIONS] [PROJECT.pproj | FILE.p...]
+
+Options:
+  --pproj, -pp <path>            Path to .pproj project file
+  --pfiles, -pf <files...>       Explicit list of .p source files
+  --list-tests                   List all compiled test cases and exit
+  -tc, --testcase <name>         Test case name to check
+  -s, --schedules, -i <N>        Number of schedules to explore (default: 100)
+  --max-steps, -ms <N>           Maximum steps per schedule (default: 10000)
+  --seed <u64>                   Deterministic base seed (default: 0)
+  -j, --jobs, --parallel <N>     Number of parallel worker threads (default: 1)
+  --strategy <name>              random | pct[:d] | fairpct[:d] | pos | probabilistic[:p]
+  --mode <name>                  Checking mode (default: bugfinding)
+  --timeout <secs>               Maximum checking duration in seconds
+  --max-queue-size <N>           Bound per-machine inbox queue length
+  --liveness-threshold <N>       Consecutive hot-state steps before liveness violation
+  --json                         Emit Contract 2 CheckReport v1 JSON
+  --ndjson                       Stream NDJSON progress lines followed by final result
+  --mermaid                      Emit Mermaid sequenceDiagram for counterexample trace
+  --legacy-output                Write legacy <tc>_0_0.txt, .trace.json, and .coverage.txt
+  -o, --outdir <dir>             Output directory for --legacy-output (default: PCheckerOutput/BugFinding)
+  --strict-lints                 Fail when blocking static lints (L0100+) are present
+  --no-shrink                    Disable post-bug counterexample trace shrinking
+  --ignore-foreign-files         Ignore non-P foreign files listed in .pproj
+  -h, --help                     Show this help text
+";
+
+/// Runs `p check` purely over `host`, returning exit code `0` (pass), `1` (bug/compile error),
+/// or `2` (CLI usage error).
+pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
+    let opts = match parse_check_args(args) {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            host.write_stdout(CHECK_HELP);
+            return 0;
+        }
+        Err(msg) => {
+            host.write_stderr(&format!("error: {msg}\n"));
+            return 2;
+        }
+    };
+
+    // 1. Compile P project -> Core P IR.
+    let compiled = compile(host, &opts.compile);
+    if !compiled.ok || compiled.core_ir.is_none() {
+        emit_compile_failure(host, &opts, &compiled.source_map, &compiled.diagnostics);
+        return 1;
+    }
+    let core = compiled.core_ir.as_ref().unwrap();
+
+    // 2. Compile Core P IR -> immutable bytecode `Arc<Code>`.
+    let code = match compile_program(core) {
+        Ok(c) => c,
+        Err(diags) => {
+            emit_compile_failure(host, &opts, &compiled.source_map, &diags);
+            return 1;
+        }
+    };
+
+    // 3. Handle `--list-tests`.
+    if opts.list_tests {
+        let names: Vec<String> = code.plans.iter().map(|p| p.name.to_string()).collect();
+        if opts.json {
+            let payload = ListTestsJson {
+                schema_version: CHECK_SCHEMA_VERSION,
+                tests: names,
+            };
+            let json =
+                serde_json::to_string_pretty(&payload).expect("ListTestsJson serialization failed");
+            host.write_stdout(&format!("{json}\n"));
+        } else {
+            for name in names {
+                host.write_stdout(&format!("{name}\n"));
+            }
+        }
+        return 0;
+    }
+
+    // 4. Select plan(s) to check.
+    let selected_indices = match select_plans(&code, opts.test_case.as_deref(), &opts) {
+        Ok(indices) => indices,
+        Err(msg) => {
+            if opts.json || opts.ndjson {
+                let mut report = CheckReport {
+                    schema_version: CHECK_SCHEMA_VERSION,
+                    ok: false,
+                    test_case: opts.test_case.clone().unwrap_or_default(),
+                    mode: opts.mode.clone(),
+                    schedules_explored: 0,
+                    bugs_found: 0,
+                    lints: vec![
+                        p_diag::Diagnostic::bare_error(msg.clone()).to_json(&compiled.source_map),
+                    ],
+                    bug: None,
+                    coverage: CoverageSummary::default(),
+                    scenarios: None,
+                };
+                report.ok = false;
+                if opts.ndjson {
+                    host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
+                } else {
+                    host.write_stdout(&format!("{}\n", render_check_json(&report)));
+                }
+            } else {
+                host.write_stderr(&format!("error: {msg}\n"));
+            }
+            return 1;
+        }
+    };
+
+    // 5. Run BugFindingEngine on each selected plan.
+    let registry = Arc::new(ForeignRegistry::new());
+    let mut all_ok = true;
+
+    for plan_idx in selected_indices {
+        let mut outcome: CheckOutcome = if opts.ndjson {
+            let mut progress_cb = |ev: ProgressEvent| {
+                host.write_stdout(&format!("{}\n", render_ndjson_progress(&ev)));
+            };
+            BugFindingEngine::check_with_context(
+                Arc::clone(&code),
+                plan_idx,
+                Arc::clone(&registry),
+                Some(core),
+                Some(&compiled.source_map),
+                &opts.config,
+                Some(&mut progress_cb),
+            )
+        } else {
+            BugFindingEngine::check_with_context(
+                Arc::clone(&code),
+                plan_idx,
+                Arc::clone(&registry),
+                Some(core),
+                Some(&compiled.source_map),
+                &opts.config,
+                None,
+            )
+        };
+
+        // 6. Optional `--legacy-output` artifact emission via `host.write_file`.
+        if opts.legacy_output {
+            let out_dir = opts
+                .out_dir
+                .as_deref()
+                .unwrap_or("PCheckerOutput/BugFinding");
+            let safe_tc = sanitize_filename(&outcome.report.test_case);
+            let txt_path = format!("{out_dir}/{safe_tc}_0_0.txt");
+            let trace_json_path = format!("{out_dir}/{safe_tc}_0_0.trace.json");
+            let cov_path = format!("{out_dir}/{safe_tc}.coverage.txt");
+
+            if let Some(ref mut bug) = outcome.report.bug {
+                bug.full_trace_path = Some(trace_json_path.clone());
+            }
+
+            let legacy = render_legacy_outputs(&outcome.report, outcome.trace.as_ref());
+            if let Err(e) = host.write_file(&txt_path, &legacy.txt) {
+                host.write_stderr(&format!("error: failed to write '{txt_path}': {e}\n"));
+                return 1;
+            }
+            if let Err(e) = host.write_file(&trace_json_path, &legacy.trace_json) {
+                host.write_stderr(&format!(
+                    "error: failed to write '{trace_json_path}': {e}\n"
+                ));
+                return 1;
+            }
+            if let Err(e) = host.write_file(&cov_path, &legacy.coverage_txt) {
+                host.write_stderr(&format!("error: failed to write '{cov_path}': {e}\n"));
+                return 1;
+            }
+        }
+
+        // 7. Render selected primary view to stdout.
+        if opts.ndjson {
+            host.write_stdout(&format!("{}\n", render_ndjson_final(&outcome.report)));
+        } else if opts.json {
+            host.write_stdout(&format!("{}\n", render_check_json(&outcome.report)));
+        } else if opts.mermaid {
+            if let Some(ref trace) = outcome.trace {
+                host.write_stdout(&render_mermaid_sequence(trace));
+            } else {
+                host.write_stdout(&format!(
+                    "sequenceDiagram\n    Note over System: {} passed ({} schedules, 0 bugs)\n",
+                    outcome.report.test_case, outcome.report.schedules_explored
+                ));
+            }
+        } else {
+            host.write_stdout(&render_check_text(&outcome.report, outcome.trace.as_ref()));
+        }
+
+        if !outcome.report.ok {
+            all_ok = false;
+        }
+    }
+
+    if all_ok { 0 } else { 1 }
+}
+
+fn select_plans(
+    code: &p_vm::code::Code,
+    requested: Option<&str>,
+    opts: &CheckCliOptions,
+) -> Result<Vec<usize>, String> {
+    if code.plans.is_empty() {
+        return Err("no test cases or runnable Main machine found in project".to_string());
+    }
+
+    if let Some(name) = requested {
+        if let Some((idx, _)) = code.plan_by_name(name) {
+            return Ok(vec![idx]);
+        }
+        // Also support parametric base test names (e.g. `tcParameterizedMultipleClients`).
+        let param_matches: Vec<usize> = code
+            .plans
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.base_test.as_deref() == Some(name))
+            .map(|(idx, _)| idx)
+            .collect();
+        if !param_matches.is_empty() {
+            if opts.json || opts.mermaid {
+                return Ok(vec![param_matches[0]]);
+            }
+            return Ok(param_matches);
+        }
+        let available: Vec<&str> = code.plans.iter().map(|p| p.name.as_str()).collect();
+        return Err(format!(
+            "test case '{name}' not found (available: {})",
+            available.join(", ")
+        ));
+    }
+
+    if code.plans.len() == 1 || opts.json || opts.mermaid {
+        Ok(vec![0])
+    } else {
+        Ok((0..code.plans.len()).collect())
+    }
+}
+
+fn emit_compile_failure(
+    host: &mut dyn Host,
+    opts: &CheckCliOptions,
+    sm: &p_span::SourceMap,
+    diagnostics: &[p_diag::Diagnostic],
+) {
+    if opts.json || opts.ndjson {
+        let json_diags = diagnostics.iter().map(|d| d.to_json(sm)).collect();
+        let report = CheckReport {
+            schema_version: CHECK_SCHEMA_VERSION,
+            ok: false,
+            test_case: opts.test_case.clone().unwrap_or_default(),
+            mode: opts.mode.clone(),
+            schedules_explored: 0,
+            bugs_found: 0,
+            lints: json_diags,
+            bug: None,
+            coverage: CoverageSummary::default(),
+            scenarios: None,
+        };
+        if opts.ndjson {
+            host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
+        } else {
+            host.write_stdout(&format!("{}\n", render_check_json(&report)));
+        }
+    } else {
+        for d in diagnostics {
+            if d.severity == Severity::Error || d.severity == Severity::Warning {
+                host.write_stderr(&d.render_pretty(sm));
+            }
+        }
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "test".to_string()
+    } else {
+        out
+    }
+}

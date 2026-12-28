@@ -12,6 +12,7 @@ pub trait Host {
     fn is_dir(&self, path: &str) -> bool;
     fn read_dir(&self, dir: &str) -> Result<Vec<String>, String>;
     fn canonicalize(&self, path: &str) -> Result<String, String>;
+    fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String>;
     fn write_stdout(&mut self, text: &str);
     fn write_stderr(&mut self, text: &str);
 }
@@ -115,6 +116,11 @@ impl Host for MemHost {
 
     fn canonicalize(&self, path: &str) -> Result<String, String> {
         Ok(normalize_path(path))
+    }
+
+    fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String> {
+        self.add_file(path, contents);
+        Ok(())
     }
 
     fn write_stdout(&mut self, text: &str) {

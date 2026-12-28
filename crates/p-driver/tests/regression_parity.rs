@@ -40,6 +40,16 @@ impl Host for FsHost {
             .map_err(|e| e.to_string())
     }
 
+    fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String> {
+        let p = Path::new(path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, contents).map_err(|e| e.to_string())
+    }
+
     fn write_stdout(&mut self, _text: &str) {}
     fn write_stderr(&mut self, _text: &str) {}
 }

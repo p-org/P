@@ -41,12 +41,26 @@ impl Host for NativeHost {
             .map_err(|e| e.to_string())
     }
 
+    fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String> {
+        let p = Path::new(path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, contents).map_err(|e| e.to_string())
+    }
+
     fn write_stdout(&mut self, text: &str) {
-        let _ = std::io::stdout().write_all(text.as_bytes());
+        let mut out = std::io::stdout();
+        let _ = out.write_all(text.as_bytes());
+        let _ = out.flush();
     }
 
     fn write_stderr(&mut self, text: &str) {
-        let _ = std::io::stderr().write_all(text.as_bytes());
+        let mut err = std::io::stderr();
+        let _ = err.write_all(text.as_bytes());
+        let _ = err.flush();
     }
 }
 

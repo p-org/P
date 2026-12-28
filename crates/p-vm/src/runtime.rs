@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use p_ir::p_sema::Temperature;
 use p_ir::p_sema::ty::PType;
+use p_ir::p_sema::{MachineKind, Temperature};
 
 use crate::VmStepper;
 use crate::code::{
@@ -23,6 +23,9 @@ use crate::value::{StringInterner, Value};
 
 /// Default single-step bytecode instruction budget guarding against infinite loops inside a handler.
 pub const DEFAULT_MAX_INSTRUCTIONS_PER_STEP: usize = 1_000_000;
+
+/// Maximum P `choose(...)` domain size matching PChecker semantics.
+pub const MAX_CHOICES: usize = 10_000;
 
 /// Maximum nested function call depth within a single machine or monitor activation.
 const MAX_CALL_DEPTH: usize = 1024;
@@ -139,6 +142,12 @@ pub enum MachineStage {
         cont: TransitionCont,
         dst: Reg,
         choices: ChooseDomain,
+        fair: bool,
+    },
+    /// Yielded mid-handler (e.g. after sending to a machine with `on null` handlers).
+    Yielded {
+        frames: Vec<CallFrame>,
+        cont: TransitionCont,
     },
 }
 
@@ -188,6 +197,11 @@ enum StepOutcome {
         cont: TransitionCont,
         dst: Reg,
         choices: ChooseDomain,
+        fair: bool,
+    },
+    SuspendYield {
+        frames: Vec<CallFrame>,
+        cont: TransitionCont,
     },
 }
 
@@ -408,16 +422,60 @@ impl Runtime {
         })
     }
 
-    /// Returns `true` if any monitor is currently in a `hot` state.
+    /// Returns `true` if any `spec` monitor is currently in a `hot` state.
+    /// (`scenario` coverage monitors are exempt from liveness failures.)
     pub fn has_hot_monitor(&self) -> bool {
         self.is_accepting_or_hot().any_hot
     }
 
+    /// Returns `true` if `actor` is currently suspended on a fair `$$` choice.
+    pub fn is_waiting_fair_choose(&self, actor: MachineInstanceId) -> bool {
+        let Some(idx) = self.actor_index(actor) else {
+            return false;
+        };
+        matches!(
+            self.machines[idx].stage,
+            MachineStage::WaitingChoose { fair: true, .. }
+        )
+    }
+
+    /// Returns `true` if `actor` is suspended on an unfair boolean `$` / `choose()` choice
+    /// (excluding fair `$$` and integer/collection `choose(x)`).
+    pub fn is_waiting_unfair_bool_nondet(&self, actor: MachineInstanceId) -> bool {
+        let Some(idx) = self.actor_index(actor) else {
+            return false;
+        };
+        matches!(
+            self.machines[idx].stage,
+            MachineStage::WaitingChoose {
+                choices: ChooseDomain::Bool,
+                fair: false,
+                ..
+            }
+        )
+    }
+
+    /// Returns the `(monitor_id, current_temperature)` pairs for all `spec` monitors
+    /// (excluding `scenario` coverage monitors).
+    pub fn spec_monitor_temperatures(&self) -> Vec<(MachineInstanceId, Temperature)> {
+        self.monitors
+            .iter()
+            .filter_map(|mon| {
+                let mdef = &self.code.machines[mon.machine_id as usize];
+                if mdef.kind == MachineKind::Scenario {
+                    return None;
+                }
+                let temp = mdef.states[mon.state as usize].temperature;
+                Some((mon.id, temp))
+            })
+            .collect()
+    }
+
     /// Returns `true` when no action is enabled yet at least one live actor is blocked
-    /// in `receive` or stranded with deferred-only events in its queue.
+    /// in `receive`. (Deferred-only events in an `Idle` machine at quiescence are valid P
+    /// termination, matching `Integration/Correct/SEM_OneMachine_18`.)
     pub fn is_deadlocked(&self) -> bool {
-        self.enabled_actions().is_empty()
-            && (self.has_blocked_receives() || self.has_deferred_events())
+        self.enabled_actions().is_empty() && self.has_blocked_receives()
     }
 
     pub fn attach_trace(&mut self, recorder: TraceRecorder) {
@@ -630,7 +688,9 @@ impl Runtime {
                 &mut budget,
             )? {
                 StepOutcome::Done => {}
-                StepOutcome::SuspendReceive { .. } | StepOutcome::SuspendChoose { .. } => {
+                StepOutcome::SuspendReceive { .. }
+                | StepOutcome::SuspendChoose { .. }
+                | StepOutcome::SuspendYield { .. } => {
                     return Err(VmError::InvalidOperation(
                         "monitor cannot suspend on receive or choose".into(),
                     ));
@@ -641,6 +701,20 @@ impl Runtime {
     }
 
     // ---- Enabled-action queries ----
+
+    fn machine_has_null_handler(&self, machine_id: u32) -> bool {
+        self.code
+            .machines
+            .get(machine_id as usize)
+            .is_some_and(|mdef| {
+                mdef.states.iter().any(|st| {
+                    matches!(
+                        st.handlers.get(&CODE_EVENT_NULL),
+                        Some(StateActionCode::Do { .. } | StateActionCode::Goto { .. })
+                    )
+                })
+            })
+    }
 
     fn find_next_dequeue_index(&self, m: &MachineInstance) -> Option<usize> {
         let state_def = &self.code.machines[m.machine_id as usize].states[m.state as usize];
@@ -663,15 +737,20 @@ impl Runtime {
         )
     }
 
-    fn find_matching_receive_index(
+    /// Scans `queue` FIFO for either a matching `receive` case or an incoming `halt` event
+    /// (which terminates a machine waiting in `receive` unless explicitly handled).
+    fn find_receive_match_or_halt(
         queue: &VecDeque<QueuedEvent>,
         cases: &[RecvCaseCode],
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, Option<usize>)> {
         for (q_idx, qe) in queue.iter().enumerate() {
             for (c_idx, case) in cases.iter().enumerate() {
                 if case.events.contains(&qe.event_id) {
-                    return Some((q_idx, c_idx));
+                    return Some((q_idx, Some(c_idx)));
                 }
+            }
+            if qe.event_id == CODE_EVENT_HALT {
+                return Some((q_idx, None));
             }
         }
         None
@@ -1006,7 +1085,9 @@ impl Runtime {
                     budget,
                 )? {
                     StepOutcome::Done => {}
-                    StepOutcome::SuspendReceive { .. } | StepOutcome::SuspendChoose { .. } => {
+                    StepOutcome::SuspendReceive { .. }
+                    | StepOutcome::SuspendChoose { .. }
+                    | StepOutcome::SuspendYield { .. } => {
                         return Err(VmError::InvalidOperation(
                             "monitor cannot suspend on receive or choose".into(),
                         ));
@@ -1581,6 +1662,7 @@ impl Runtime {
                         });
 
                         // In P, sending to a halted machine is a silent no-op (NOT an error).
+                        let mut yield_for_null_target = false;
                         if !self.machines[target_idx].halted {
                             if let Some(limit) = self.config.max_queue_size {
                                 if self.machines[target_idx].queue.len() >= limit {
@@ -1593,6 +1675,15 @@ impl Runtime {
                                 sender: Some(sender_id),
                             });
                             self.mark_machine_dirty(target_idx);
+                            if target_idx != actor_idx
+                                && self
+                                    .machine_has_null_handler(self.machines[target_idx].machine_id)
+                            {
+                                yield_for_null_target = true;
+                            }
+                        }
+                        if yield_for_null_target {
+                            return Ok(StepOutcome::SuspendYield { frames, cont });
                         }
                     }
                     Instr::Announce(ev_reg, opt_payload) => {
@@ -1766,7 +1857,7 @@ impl Runtime {
                             cases,
                         });
                     }
-                    Instr::Nondet(dst, _fair) => {
+                    Instr::Nondet(dst, fair) => {
                         if !matches!(owner, ExecOwner::Actor(_)) {
                             return Err(VmError::InvalidOperation(
                                 "monitor cannot execute nondeterministic '$'".into(),
@@ -1777,6 +1868,7 @@ impl Runtime {
                             cont,
                             dst,
                             choices: ChooseDomain::Bool,
+                            fair,
                         });
                     }
                     Instr::Choose(dst, opt_arg) => {
@@ -1788,10 +1880,20 @@ impl Runtime {
                         let choices = match opt_arg {
                             None => ChooseDomain::Bool,
                             Some(arg_reg) => match &frame.regs[arg_reg as usize] {
+                                Value::Int(0) => {
+                                    // In P runtime semantics (`chooseExpr1`), `choose(0)` evaluates to `0`.
+                                    frame.regs[dst as usize] = Value::Int(0);
+                                    continue;
+                                }
                                 Value::Int(n) => {
-                                    if *n <= 0 {
+                                    if *n < 0 {
                                         return Err(VmError::InvalidOperation(format!(
-                                            "choose({n}) requires a strictly positive integer bound"
+                                            "choose({n}) requires a non-negative integer bound"
+                                        )));
+                                    }
+                                    if (*n as usize) > MAX_CHOICES {
+                                        return Err(VmError::InvalidOperation(format!(
+                                            "choose({n}) exceeds maximum allowed choices ({MAX_CHOICES})"
                                         )));
                                     }
                                     ChooseDomain::Int(*n as usize)
@@ -1802,6 +1904,12 @@ impl Runtime {
                                             "choose on empty collection".into(),
                                         ));
                                     }
+                                    if rc.len() > MAX_CHOICES {
+                                        return Err(VmError::InvalidOperation(format!(
+                                            "choose on collection of size {} exceeds maximum allowed choices ({MAX_CHOICES})",
+                                            rc.len()
+                                        )));
+                                    }
                                     ChooseDomain::Values(rc.as_ref().clone())
                                 }
                                 Value::Map(rc) => {
@@ -1809,6 +1917,12 @@ impl Runtime {
                                         return Err(VmError::InvalidOperation(
                                             "choose on empty map".into(),
                                         ));
+                                    }
+                                    if rc.len() > MAX_CHOICES {
+                                        return Err(VmError::InvalidOperation(format!(
+                                            "choose on map of size {} exceeds maximum allowed choices ({MAX_CHOICES})",
+                                            rc.len()
+                                        )));
                                     }
                                     ChooseDomain::Values(
                                         rc.iter().map(|(k, _)| k.clone()).collect(),
@@ -1827,6 +1941,7 @@ impl Runtime {
                             cont,
                             dst,
                             choices,
+                            fair: false,
                         });
                     }
                     Instr::Assert(cond_reg, opt_msg) => {
@@ -2106,6 +2221,7 @@ impl Runtime {
                     cont,
                     dst,
                     choices,
+                    fair: _,
                 } = stage
                 else {
                     self.machines[actor_idx].stage = stage;
@@ -2248,46 +2364,82 @@ impl Runtime {
                         cont,
                         cases,
                     } => {
-                        if let Some((q_idx, c_idx)) = Self::find_matching_receive_index(
+                        if let Some((q_idx, opt_c_idx)) = Self::find_receive_match_or_halt(
                             &self.machines[actor_idx].queue,
                             &cases,
                         ) {
                             let qe = self.machines[actor_idx].queue.remove(q_idx).unwrap();
-                            let matched = &cases[c_idx];
-                            if let Some(ref mut trace) = self.trace {
-                                let mid = self.machines[actor_idx].machine_id;
-                                let mdef = &self.code.machines[mid as usize];
-                                let payload_str =
-                                    qe.payload.format_display(&self.strings, &self.code);
-                                trace.record(
-                                    self.step_count,
-                                    TraceEventKind::ReceiveEvent {
-                                        machine_name: mdef.name.to_string(),
-                                        machine_id: actor,
-                                        sender: qe.sender,
-                                        event_name: self.code.event_name(qe.event_id).to_string(),
-                                        payload: payload_str,
-                                    },
-                                    None,
-                                );
-                            }
-                            if let Some(top) = frames.last_mut() {
-                                if let Some(p_reg) = matched.payload_reg {
-                                    top.regs[p_reg as usize] = qe.payload;
+                            match opt_c_idx {
+                                None => {
+                                    // Incoming `halt` event ahead of any matching `receive` case halts the machine.
+                                    self.machines[actor_idx].halted = true;
+                                    self.machines[actor_idx].stage = MachineStage::Idle;
+                                    self.mark_machine_dirty(actor_idx);
+                                    if let Some(ref mut trace) = self.trace {
+                                        let mid = self.machines[actor_idx].machine_id;
+                                        let mdef = &self.code.machines[mid as usize];
+                                        trace.record(
+                                            self.step_count,
+                                            TraceEventKind::Halt {
+                                                machine_name: mdef.name.to_string(),
+                                                machine_id: actor,
+                                            },
+                                            None,
+                                        );
+                                    }
+                                    (
+                                        actor,
+                                        actor_idx,
+                                        ActionKind::Deliver {
+                                            sender: qe.sender,
+                                            receiver: actor,
+                                            event_id: qe.event_id,
+                                        },
+                                        Vec::new(),
+                                        TransitionCont::None,
+                                    )
                                 }
-                                top.pc = matched.target_pc;
+                                Some(c_idx) => {
+                                    let matched = &cases[c_idx];
+                                    if let Some(ref mut trace) = self.trace {
+                                        let mid = self.machines[actor_idx].machine_id;
+                                        let mdef = &self.code.machines[mid as usize];
+                                        let payload_str =
+                                            qe.payload.format_display(&self.strings, &self.code);
+                                        trace.record(
+                                            self.step_count,
+                                            TraceEventKind::ReceiveEvent {
+                                                machine_name: mdef.name.to_string(),
+                                                machine_id: actor,
+                                                sender: qe.sender,
+                                                event_name: self
+                                                    .code
+                                                    .event_name(qe.event_id)
+                                                    .to_string(),
+                                                payload: payload_str,
+                                            },
+                                            None,
+                                        );
+                                    }
+                                    if let Some(top) = frames.last_mut() {
+                                        if let Some(p_reg) = matched.payload_reg {
+                                            top.regs[p_reg as usize] = qe.payload;
+                                        }
+                                        top.pc = matched.target_pc;
+                                    }
+                                    (
+                                        actor,
+                                        actor_idx,
+                                        ActionKind::Deliver {
+                                            sender: qe.sender,
+                                            receiver: actor,
+                                            event_id: qe.event_id,
+                                        },
+                                        frames,
+                                        cont,
+                                    )
+                                }
                             }
-                            (
-                                actor,
-                                actor_idx,
-                                ActionKind::Deliver {
-                                    sender: qe.sender,
-                                    receiver: actor,
-                                    event_id: qe.event_id,
-                                },
-                                frames,
-                                cont,
-                            )
                         } else if let Some(c_idx) = Self::find_null_receive_case(&cases) {
                             let matched = &cases[c_idx];
                             if let Some(top) = frames.last_mut() {
@@ -2314,17 +2466,22 @@ impl Runtime {
                         cont,
                         dst,
                         choices,
+                        fair,
                     } => {
                         self.machines[actor_idx].stage = MachineStage::WaitingChoose {
                             frames,
                             cont,
                             dst,
                             choices,
+                            fair,
                         };
                         return Err(VmError::InvalidOperation(format!(
                             "actor {} requires StepAction::Choose, not RunActor",
                             actor.0
                         )));
+                    }
+                    MachineStage::Yielded { frames, cont } => {
+                        (actor, actor_idx, ActionKind::Control, frames, cont)
                     }
                 }
             }
@@ -2358,13 +2515,18 @@ impl Runtime {
                     cont,
                     dst,
                     choices,
+                    fair,
                 } => {
                     self.machines[actor_idx].stage = MachineStage::WaitingChoose {
                         frames,
                         cont,
                         dst,
                         choices,
+                        fair,
                     };
+                }
+                StepOutcome::SuspendYield { frames, cont } => {
+                    self.machines[actor_idx].stage = MachineStage::Yielded { frames, cont };
                 }
             }
             self.mark_machine_dirty(actor_idx);
@@ -2387,7 +2549,7 @@ impl VmStepper for Runtime {
                 continue;
             }
             match &m.stage {
-                MachineStage::PendingEntry { .. } => {
+                MachineStage::PendingEntry { .. } | MachineStage::Yielded { .. } => {
                     actions.push(StepAction::RunActor(m.id));
                 }
                 MachineStage::Idle => {
@@ -2396,7 +2558,7 @@ impl VmStepper for Runtime {
                     }
                 }
                 MachineStage::WaitingReceive { cases, .. } => {
-                    if Self::find_matching_receive_index(&m.queue, cases).is_some()
+                    if Self::find_receive_match_or_halt(&m.queue, cases).is_some()
                         || Self::find_null_receive_case(cases).is_some()
                     {
                         actions.push(StepAction::RunActor(m.id));
@@ -2438,8 +2600,12 @@ impl VmStepper for Runtime {
         let mut any_hot = false;
         let mut all_cold = true;
         for mon in &self.monitors {
-            let temp =
-                self.code.machines[mon.machine_id as usize].states[mon.state as usize].temperature;
+            let mdef = &self.code.machines[mon.machine_id as usize];
+            // Coverage (`scenario`) monitors are exempt from liveness failures.
+            if mdef.kind == MachineKind::Scenario {
+                continue;
+            }
+            let temp = mdef.states[mon.state as usize].temperature;
             match temp {
                 Temperature::Hot => {
                     any_hot = true;

@@ -623,12 +623,19 @@ pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
                 cont,
                 dst,
                 choices,
+                fair,
             } => {
                 enc.write_u8(3);
                 enc.write_frames(frames);
                 enc.write_cont(cont);
                 enc.write_u16(*dst);
+                enc.write_u8(u8::from(*fair));
                 enc.write_choose_domain(choices);
+            }
+            MachineStage::Yielded { frames, cont } => {
+                enc.write_u8(4);
+                enc.write_frames(frames);
+                enc.write_cont(cont);
             }
         }
     }
@@ -767,13 +774,20 @@ pub fn decode_canonical_with(
                 let frames = dec.read_frames(&code, &registry, foreign_decoder)?;
                 let cont = dec.read_cont(&registry, foreign_decoder)?;
                 let dst = dec.read_u16()?;
+                let fair = dec.read_u8()? != 0;
                 let choices = dec.read_choose_domain(&registry, foreign_decoder)?;
                 MachineStage::WaitingChoose {
                     frames,
                     cont,
                     dst,
                     choices,
+                    fair,
                 }
+            }
+            4 => {
+                let frames = dec.read_frames(&code, &registry, foreign_decoder)?;
+                let cont = dec.read_cont(&registry, foreign_decoder)?;
+                MachineStage::Yielded { frames, cont }
             }
             t => return Err(format!("invalid MachineStage tag {t}")),
         };

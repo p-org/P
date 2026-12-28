@@ -396,7 +396,25 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
         }
     }
 
-    // If no explicit `test` declarations exist, synthesize a default closed plan from all machines.
+    // If no explicit `test` declarations exist, lower `implementation` declarations first so
+    // module bindings (`link_map` / `interface_def`) are preserved for `p check`.
+    if plans.is_empty() {
+        for imp in &prog.impls {
+            let Some(info) = &imp.info else {
+                continue;
+            };
+            plans.push(plan_from_module_info(
+                imp.name.clone(),
+                None,
+                imp.main,
+                info,
+                BTreeMap::new(),
+                imp.span,
+            ));
+        }
+    }
+
+    // If neither `test` nor `implementation` declarations exist, synthesize a default closed plan.
     if plans.is_empty() && !prog.machines.is_empty() {
         let mut info = ModuleInfo::default();
         let mut main = prog.machine_by_name.get("Main").copied();

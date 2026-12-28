@@ -2,8 +2,10 @@ P 3.0 Changes
 
 === PChecker cooperative scheduler (#1002) ===
 - PChecker runs the state machines of a schedule cooperatively on one thread
-  (it used to run each on its own controlled task). P programs do not change,
-  but C# code that uses the checker directly, and foreign code, may have to:
+  (it used to run each on its own controlled task). P programs need no
+  changes, but some now behave differently, because values they shared by
+  mistake are now copied (see "PChecker value copies" below). C# code that
+  uses the checker directly, and foreign code, may have to change:
 - Re-run `p compile` for every project. Generated code is stamped with
   `[assembly: GeneratedCodeVersion(...)]`, and `p check` refuses a
   `PGenerated` dll from another version of P (or one without the stamp) with
@@ -36,7 +38,10 @@ P 3.0 Changes
   calling them. `PNonStandardReturnException` and `NonStandardReturn` are
   kept as `[Obsolete]` and never thrown.
   `ControlledRuntime.SendEvent(StateMachineId, Event)` is `[Obsolete]`: use
-  `StateMachine.SendEvent`.
+  `StateMachine.SendEvent`. Like it, the send is now performed when the
+  foreign function returns.
+- `StateMachineId.Name` and `StateMachineId.Value` are now properties (they
+  were fields): code compiled against them must be recompiled.
 - The C# test method cannot be suspended. Only its first create (while no
   state machine is enabled yet) takes the scheduling point of a P `new`; the
   machines it creates start running after it returns, so the test method no
@@ -62,10 +67,6 @@ P 3.0 Changes
 - Schedules run on a dedicated thread with a 256 MB stack, not on a thread
   pool thread (1.5 MB on macOS runs low after a few hundred levels of recursion
   in P or foreign code). Only the pages used are committed.
-- Reaching the scheduling steps bound right after a handler ends no longer
-  reports a hot-state liveness bug at the end of the program. Master reported
-  one there, although the bound, not the end of the program, stopped the run.
-  The same seed can now report a different result and exit code.
 - Misuse of the runtime is an internal error (exit code 2), not a bug in the
   P program: a scheduling point taken from a thread other than the scheduler's
   (e.g. after .NET resumes an operation on the thread pool, which happens when
@@ -90,13 +91,45 @@ P 3.0 Changes
   - When .NET resumes a continuation on the thread pool during deep recursion,
     that thread can keep running P or foreign code of the dead runtime until
     its next runtime call fails; the error is still reported.
-  - `ControlledRuntime.CreateStateMachine` (not the foreign `StateMachine`
-    one) called from a C# handler is deferred until the handler's action
-    returns, so an action that creates a machine and then awaits its reply
-    waits on a machine that has not been created yet. Use
-    `StateMachine.CreateStateMachineAsync` from handlers.
+  - In a hand-written C# state machine, `StateMachine.SendEvent`,
+    `StateMachine.CreateInterface`, the protected
+    `StateMachine.CreateStateMachine` and `ControlledRuntime.CreateStateMachine`
+    called from an action (outside a foreign call) are performed only when
+    the action returns. An action that sends and then awaits
+    `ReceiveEventAsync` reports a deadlock; one that calls `SendEvent` and
+    then awaits `SendEventAsync` delivers the second event first; and one
+    that creates a machine and then awaits its reply waits on a machine that
+    has not been created yet. Use `SendEventAsync`, `CreateInterfaceAsync`
+    and `CreateStateMachineAsync` in C# actions.
+  - Foreign code that keeps running after `RaiseEvent` or
+    `RaiseGotoStateEvent<S>()` is not detected: its later sends and creates
+    are performed, and a second raise is reported as a bug in the P program
+    ("RaiseEvent transition ... was not processed"). On master the raise
+    unwound the foreign function.
+  - `ControlledRuntime.Monitor<T>` and the protected `StateMachine.Monitor<T>`
+    called from foreign code are not deferred: monitors observe the event
+    right away, before the sends that the foreign code requested earlier in
+    the same call. Use `Announce`, which is deferred in order with the sends.
   - The version check compares a hand-bumped `Current` in
     `GeneratedCodeVersionAttribute`; nothing ties a codegen change to bumping it.
+
+=== PChecker value copies ===
+- Master shared some values between variables, elements and payloads, so
+  these programs now behave differently (each now follows P's value
+  semantics):
+  - A function that changes a parameter passed as an element (`f(s[0])`) no
+    longer changes the caller's element, and changing the result of
+    `return s[0]` no longer changes `s`.
+  - Changing the result of `choose(s)`, or a `foreach` item (a local or a
+    field, during or after the loop), no longer changes the collection.
+  - Changing a variable after using it as a map key or set element, or
+    changing a key taken from a map with `choose`, no longer fails with
+    `PFrozenMutationException` or a duplicate-key `ArgumentException`.
+  - In `raise e, payload`, the event expression is evaluated once (master
+    evaluated a function call there twice).
+  - Foreign code that changes an argument in place no longer changes the
+    collection element that P code passed (`F(s[0])`), nor a payload that P
+    code sent earlier from the same variable.
 
 === PChecker runtime values used by foreign code ===
 - `PTuple.fieldValues` and `PNamedTuple.fieldValues` are now
@@ -130,7 +163,13 @@ P 3.0 Changes
   `StateMachine.CreateInterface` called from foreign code are therefore
   checked right away but performed when the foreign function returns to P
   code, each at the scheduling point of a P `send` or `new`, in order. The
-  checker explores the same interleavings as before. Monitors observe these
+  foreign function therefore runs as one step: no other machine runs between
+  its sends and creates (on master each was a scheduling point inside the
+  foreign function). State that foreign code shares between machines outside
+  of P, such as a static field, is no longer changed by another machine while
+  a foreign function runs, so bugs that need such an interleaving are no
+  longer found, and the checker can report orders of foreign side effects
+  that master could not produce. Monitors observe these
   sends (and events announced while the foreign function runs) at that time,
   with a copy of the payload taken when the foreign code sent or announced
   it, so changing the payload afterwards changes neither what monitors nor
@@ -162,9 +201,9 @@ P 3.0 Changes
   does not change what the target or monitors receive.
 - A value that foreign code returns is copied when P code stores it, as a
   value a P function returns is. (Master did not copy it.)
-- Full lowering (PEx and PObserve) changes, with no change in P semantics:
-  call arguments that read an element are copied; choose results, announce
-  payloads and formatted print arguments are copied or inlined. The generated
+- Full lowering (PEx and PObserve) changes: call arguments that read an
+  element are copied; choose results, announce payloads and formatted print
+  arguments are copied or inlined. The generated
   PEx and PObserve code differs from master's for the same program.
 - Map keys are copies: a new key stored by a map indexer is a frozen copy, and
   so are the elements `PSet.UnionWith` adds. Foreign code that changes a key

@@ -11,6 +11,11 @@
     <StartupObject />
     <LangVersion>latest</LangVersion>
     <OutputPath>./</OutputPath>
+    <!-- OutputPath is inside the project folder, so by default every earlier build output
+         (net8.0/**) becomes a None item. MSBuild then resolves PCheckerCore from a stale
+         net8.0/PCheckerCore.dll (left by an older P in a copied or cached PGenerated folder)
+         before the HintPath below. -->
+    <EnableDefaultNoneItems>false</EnableDefaultNoneItems>
   </PropertyGroup>
 -foreign-include-
   <ItemGroup>

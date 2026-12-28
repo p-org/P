@@ -13,43 +13,37 @@ namespace PChecker.Runtime.Values
     {
         private readonly ISet<IPValue> set = new HashSet<IPValue>();
 
-        private int hashCode;
-        private bool isDirty;
+        // The hash of a frozen set, computed on first use (see GetHashCode).
+        private int? frozenHashCode;
         private bool isFrozen;
 
         public PSet()
         {
-            hashCode = ComputeHashCode();
         }
 
         public PSet(ISet<IPValue> set)
         {
             this.set = set;
-            hashCode = ComputeHashCode();
         }
 
-        private bool IsDirty
+        private void ThrowIfFrozen()
         {
-            get => isDirty;
-            set
-            {
-                if (value && isFrozen) throw new PFrozenMutationException();
-
-                isDirty = value;
-            }
+            if (isFrozen) throw new PFrozenMutationException();
         }
 
+        /// <summary>
+        /// A set that is not frozen can change, so its hash is computed on every call: a cached hash
+        /// would go stale, and a set or map would then miss an element or key equal to it. A frozen
+        /// set (a set element or map key, or part of one) cannot change, so it computes its hash once.
+        /// </summary>
         public override int GetHashCode()
         {
-            if (!IsDirty)
+            if (!isFrozen)
             {
-                return hashCode;
+                return ComputeHashCode();
             }
 
-            hashCode = ComputeHashCode();
-            IsDirty = false;
-
-            return hashCode;
+            return frozenHashCode ??= ComputeHashCode();
         }
 
         public IEnumerator<IPValue> GetEnumerator()
@@ -64,14 +58,14 @@ namespace PChecker.Runtime.Values
 
         public bool Add(IPValue item)
         {
-            IsDirty = true;
+            ThrowIfFrozen();
             return set.Add(MutabilityHelper.FrozenCopy(item));
         }
 
         public void Clear()
         {
+            ThrowIfFrozen();
             set.Clear();
-            IsDirty = true;
         }
 
         public bool Contains(IPValue item)
@@ -81,9 +75,8 @@ namespace PChecker.Runtime.Values
 
         public bool Remove(IPValue item)
         {
-            var removed = set.Remove(item);
-            IsDirty = true;
-            return removed;
+            ThrowIfFrozen();
+            return set.Remove(item);
         }
 
         public int Count => set.Count;
@@ -165,23 +158,27 @@ namespace PChecker.Runtime.Values
         }
         public void UnionWith(IEnumerable<IPValue> other)
         {
-            IsDirty = true;
+            ThrowIfFrozen();
             set.UnionWith(other.Select(MutabilityHelper.FrozenCopy));
         }
 
         public void IntersectWith(IEnumerable<IPValue> other)
         {
+            ThrowIfFrozen();
             set.IntersectWith(other);
         }
 
         public void ExceptWith(IEnumerable<IPValue> other)
         {
+            ThrowIfFrozen();
             set.ExceptWith(other);
         }
 
         public void SymmetricExceptWith(IEnumerable<IPValue> other)
         {
-            set.SymmetricExceptWith(other);
+            ThrowIfFrozen();
+            // Elements of other that the set lacks are added: store frozen copies, as Add does.
+            set.SymmetricExceptWith(other.Select(MutabilityHelper.FrozenCopy));
         }
 
         public bool IsSubsetOf(IEnumerable<IPValue> other)
@@ -216,7 +213,7 @@ namespace PChecker.Runtime.Values
 
         void ICollection<IPValue>.Add(IPValue item)
         {
-            set.Add(item);
+            Add(item);
         }
 
         public void CopyTo(IPValue[] array, int arrayIndex)

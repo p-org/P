@@ -115,6 +115,14 @@ P 3.0 Changes
   which keep the array.
 - `PMachineValue.Permissions` is now a `ReadOnlyCollection<string>` (it was
   a `List<string>`), because copies of a machine reference share it.
+- `PSeq`, `PSet` and `PMap` cache their hash only once frozen. One that is not
+  frozen hashes its current contents, so a sequence changed through its
+  indexer or inside one of its elements (on master its cached hash went stale)
+  is found under its new value in sets and maps. Every change to a frozen one
+  fails with `PFrozenMutationException` before it changes anything, including
+  a set's `IntersectWith`, `ExceptWith` and `SymmetricExceptWith`. A set's
+  `SymmetricExceptWith` and `ICollection<IPValue>.Add` store frozen copies of
+  the elements they add, as `Add` does.
 
 === PChecker foreign sends and creates ===
 - PChecker runs state machines cooperatively on one thread, and foreign code

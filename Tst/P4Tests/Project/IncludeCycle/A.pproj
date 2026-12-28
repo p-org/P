@@ -1,0 +1,7 @@
+<Project>
+  <ProjectName>CycleA</ProjectName>
+  <InputFiles>
+    <PFile>./M.p</PFile>
+  </InputFiles>
+  <IncludeProject>./B.pproj</IncludeProject>
+</Project>

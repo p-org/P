@@ -122,3 +122,35 @@ fn parses_all_non_static_error_regression_tests_without_errors() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn parses_all_p4_gap_closing_fixtures_without_errors() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_p_files(&root.join("Tst/P4Tests"), &mut files);
+    assert!(
+        files.len() >= 14,
+        "expected >= 14 P4Tests .p fixtures, found {}",
+        files.len()
+    );
+
+    let mut failures = Vec::new();
+    for path in &files {
+        let rel = path.strip_prefix(&root).unwrap().display().to_string();
+        let src = std::fs::read_to_string(path).expect("read P4Tests .p");
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file(&rel, &src);
+        let out = p_syntax::parse(fid, &src);
+        if !out.errors.is_empty() {
+            let rendered: Vec<String> = out.errors.iter().map(|d| d.render_short(&sm)).collect();
+            failures.push(format!("{rel}:\n  {}", rendered.join("\n  ")));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "P4Tests parse failures ({} of {} files):\n{}",
+        failures.len(),
+        files.len(),
+        failures.join("\n")
+    );
+}

@@ -1,0 +1,7 @@
+<Project>
+  <ProjectName>Child</ProjectName>
+  <InputFiles>
+    <PFile>./Child.p</PFile>
+  </InputFiles>
+  <IncludeProject>../Shared/Shared.pproj</IncludeProject>
+</Project>

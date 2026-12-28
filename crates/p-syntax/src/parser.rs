@@ -9,7 +9,7 @@ use crate::ast::*;
 use crate::lexer::lex;
 use crate::token::{Token, TokenKind, TriviaMap};
 
-const MAX_DEPTH: usize = 128;
+const MAX_DEPTH: usize = 64;
 
 pub struct ParseOutput {
     pub file: ProgramFile,
@@ -151,7 +151,10 @@ impl<'a> Parser<'a> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             let sp = self.peek().span;
-            self.error(sp, "nesting is too deep (maximum depth 128)");
+            self.error(
+                sp,
+                format!("nesting is too deep (maximum depth {MAX_DEPTH})"),
+            );
             self.depth -= 1;
             Err(())
         } else {

@@ -116,4 +116,51 @@ test t1 [main=M]: {M} refines {M};
         assert_eq!(did_you_mean("Serevr", cands), Some("Server"));
         assert_eq!(did_you_mean("completelyDifferent", cands), None);
     }
+
+    #[test]
+    fn enforces_max_nesting_depth_without_stack_overflow() {
+        let mut sm = SourceMap::new();
+        let open = "(".repeat(160);
+        let close = ")".repeat(160);
+        let src = format!(
+            "machine M {{ start state S {{ entry {{ var x: int; x = {open}1{close}; }} }} }}"
+        );
+        let fid = sm.add_file("deep.p", &src);
+        let out = parse(fid, &src);
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.message.contains("nesting is too deep")),
+            "expected nesting depth diagnostic, got: {:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn recovers_to_parse_sibling_decls_after_syntax_error() {
+        let mut sm = SourceMap::new();
+        let src = r#"
+event eGood1;
+event ;
+event eGood2: int;
+machine M {
+  start state S {
+    entry {
+      var x: int;
+      x = ;
+      x = 42;
+    }
+  }
+}
+"#;
+        let fid = sm.add_file("recover.p", src);
+        let out = parse(fid, src);
+        assert!(
+            out.errors.len() >= 2,
+            "expected >= 2 syntax errors, got: {:?}",
+            out.errors
+        );
+        // Should still have parsed eGood1, Error, eGood2, and machine M.
+        assert_eq!(out.file.decls.len(), 4);
+    }
 }

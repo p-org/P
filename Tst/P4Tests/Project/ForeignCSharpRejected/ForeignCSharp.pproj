@@ -1,0 +1,7 @@
+<Project>
+  <ProjectName>ForeignCSharpRejected</ProjectName>
+  <InputFiles>
+    <PFile>./Main.p</PFile>
+    <InputFileName>./LegacyHelper.cs</InputFileName>
+  </InputFiles>
+</Project>

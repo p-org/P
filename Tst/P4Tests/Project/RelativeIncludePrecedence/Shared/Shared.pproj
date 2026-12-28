@@ -1,0 +1,6 @@
+<Project>
+  <ProjectName>Shared</ProjectName>
+  <InputFiles>
+    <PFile>./Shared.p</PFile>
+  </InputFiles>
+</Project>

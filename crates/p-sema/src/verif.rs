@@ -11,8 +11,9 @@ use crate::env::AstIndex;
 use crate::hir::{
     AxiomId, FunId, GroupId, HirAxiom, HirExpr, HirExprKind, HirInitCondition, HirInvariant,
     HirInvariantGroup, HirLValue, HirLValueKind, HirProofBlock, HirProofItem, HirStmt, InitId,
-    InvariantId, Program, ProofId, PureId,
+    InvariantId, MachineId, Program, ProofId, PureId,
 };
+use crate::index::SymbolRef;
 use crate::ty::{PType, format_type, is_assignable_from, is_same_type};
 
 /// Runs Pass 4: type-checks verification declarations and enforces `ghost` isolation.
@@ -39,7 +40,7 @@ pub fn check_verification_and_ghosts(
             locals.insert(prog.vars[vid.0 as usize].name.clone(), vid);
         }
         let ret = prog.pures[idx].ret.clone();
-        let hbody = check_verif_expr(body_expr, locals, prog, diag)?;
+        let hbody = check_verif_expr(body_expr, FunId(0), None, locals, prog, diag)?;
         if !ret.is_error() && !hbody.ty.is_error() && !is_assignable_from(&ret, &hbody.ty, prog) {
             diag.report(
                 Diagnostic::error(
@@ -66,6 +67,8 @@ pub fn check_verification_and_ghosts(
         let hb = check_bool_verif_expr(&inv.body, "invariant", prog, diag)?;
         let id = InvariantId(prog.verif.invariants.len() as u32);
         known_verif_names.insert(inv.name.name.clone());
+        prog.index
+            .record_def(SymbolRef::Invariant(id), inv.name.span);
         prog.verif.invariants.push(HirInvariant {
             id,
             name: inv.name.name.clone(),
@@ -82,6 +85,7 @@ pub fn check_verification_and_ghosts(
         };
         let gid = GroupId(prog.verif.groups.len() as u32);
         known_verif_names.insert(grp.name.name.clone());
+        prog.index.record_def(SymbolRef::Group(gid), grp.name.span);
         let mut member_ids = Vec::with_capacity(grp.invariants.len());
         for inv in &grp.invariants {
             let hb = check_bool_verif_expr(&inv.body, "invariant", prog, diag)?;
@@ -92,6 +96,13 @@ pub fn check_verification_and_ghosts(
                 grp.name.as_str(),
                 inv.name.as_str()
             )));
+            known_verif_names.insert(SmolStr::new(format!(
+                "{}.{}",
+                grp.name.as_str(),
+                inv.name.as_str()
+            )));
+            prog.index
+                .record_def(SymbolRef::Invariant(iid), inv.name.span);
             prog.verif.invariants.push(HirInvariant {
                 id: iid,
                 name: inv.name.name.clone(),
@@ -175,6 +186,7 @@ pub fn check_verification_and_ghosts(
         if reqs.is_empty() && enss.is_empty() {
             continue;
         }
+        let owner = prog.funs[f_idx].owner;
         let mut locals = FxHashMap::default();
         for &vid in &prog.funs[f_idx].params {
             locals.insert(prog.vars[vid.0 as usize].name.clone(), vid);
@@ -184,9 +196,11 @@ pub fn check_verification_and_ghosts(
         }
         let mut hreqs = Vec::with_capacity(reqs.len());
         for r in reqs {
-            hreqs.push(check_bool_verif_expr_with_locals(
+            hreqs.push(check_bool_verif_expr_with_owner(
                 r,
                 "requires",
+                fid,
+                owner,
                 locals.clone(),
                 prog,
                 diag,
@@ -194,9 +208,11 @@ pub fn check_verification_and_ghosts(
         }
         let mut henss = Vec::with_capacity(enss.len());
         for e in enss {
-            henss.push(check_bool_verif_expr_with_locals(
+            henss.push(check_bool_verif_expr_with_owner(
                 e,
                 "ensures",
+                fid,
+                owner,
                 locals.clone(),
                 prog,
                 diag,
@@ -206,7 +222,7 @@ pub fn check_verification_and_ghosts(
         prog.funs[f_idx].ensures = henss;
     }
 
-    // 7. Record `Proof` blocks.
+    // 7. Record and validate `Proof` blocks.
     for &(file_idx, decl_idx) in &ast_index.proof_asts {
         let TopDecl::ProofBlock(pb) = &files[file_idx].decls[decl_idx] else {
             continue;
@@ -218,7 +234,7 @@ pub fn check_verification_and_ghosts(
                 ProofTarget::All => (Vec::new(), true, false),
                 ProofTarget::Default => (Vec::new(), false, true),
                 ProofTarget::Exprs(exprs) => (
-                    exprs.iter().filter_map(extract_proof_name).collect(),
+                    validate_proof_exprs(exprs, "target", &known_verif_names, diag)?,
                     false,
                     false,
                 ),
@@ -226,15 +242,17 @@ pub fn check_verification_and_ghosts(
             let (premises, premises_all) = match &item.premises {
                 None => (Vec::new(), false),
                 Some(ProofPremises::All) => (Vec::new(), true),
-                Some(ProofPremises::Exprs(exprs)) => {
-                    (exprs.iter().filter_map(extract_proof_name).collect(), false)
-                }
+                Some(ProofPremises::Exprs(exprs)) => (
+                    validate_proof_exprs(exprs, "premise", &known_verif_names, diag)?,
+                    false,
+                ),
             };
-            let excludes: Vec<SmolStr> = item
-                .excludes
-                .iter()
-                .filter_map(extract_proof_name)
-                .collect();
+            let excludes = validate_proof_exprs(
+                &item.excludes,
+                "excluded invariant",
+                &known_verif_names,
+                diag,
+            )?;
             items.push(HirProofItem {
                 targets,
                 prove_all,
@@ -255,7 +273,7 @@ pub fn check_verification_and_ghosts(
 
     // 8. Enforce `ghost` isolation across all function bodies:
     //    Concrete code (conditions, assignments to non-ghost lvalues, concrete sends/announces/raises/calls)
-    //    must NEVER read a `ghost` variable or send a `ghost` event without `ghost send`!
+    //    must NEVER read a `ghost` variable or send/announce/raise a `ghost` event!
     for f_idx in 0..prog.funs.len() {
         let body = prog.funs[f_idx].body.clone();
         for stmt in &body {
@@ -266,15 +284,51 @@ pub fn check_verification_and_ghosts(
     Ok(())
 }
 
+fn validate_proof_exprs(
+    exprs: &[Expr],
+    role: &str,
+    known_verif_names: &FxHashSet<SmolStr>,
+    diag: &mut DiagnosticBag,
+) -> Result<Vec<SmolStr>, StrictAbort> {
+    let mut out = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        if let Some(name) = extract_proof_name(e) {
+            if !known_verif_names.contains(&name) {
+                diag.report(crate::with_did_you_mean(
+                    Diagnostic::error(
+                        e.span(),
+                        format!(
+                            "undefined proof {role} '{}' (no matching invariant, group, or axiom)",
+                            name.as_str()
+                        ),
+                    )
+                    .with_code(codes::E_PROOF_ERROR),
+                    name.as_str(),
+                    known_verif_names.iter().map(SmolStr::as_str),
+                ))?;
+            }
+            out.push(name);
+        } else {
+            diag.report(
+                Diagnostic::error(e.span(), format!("invalid proof {role} expression"))
+                    .with_code(codes::E_PROOF_ERROR),
+            )?;
+        }
+    }
+    Ok(out)
+}
+
 fn check_verif_expr(
     expr: &Expr,
+    fid: FunId,
+    owner: Option<MachineId>,
     locals: FxHashMap<SmolStr, crate::hir::VarId>,
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<HirExpr, StrictAbort> {
     let mut checker = BodyChecker {
-        fid: FunId(0),
-        owner: None,
+        fid,
+        owner,
         locals,
         loop_depth: 0,
         verif_mode: true,
@@ -291,17 +345,19 @@ fn check_bool_verif_expr(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<HirExpr, StrictAbort> {
-    check_bool_verif_expr_with_locals(expr, kind, FxHashMap::default(), prog, diag)
+    check_bool_verif_expr_with_owner(expr, kind, FunId(0), None, FxHashMap::default(), prog, diag)
 }
 
-fn check_bool_verif_expr_with_locals(
+fn check_bool_verif_expr_with_owner(
     expr: &Expr,
     kind: &str,
+    fid: FunId,
+    owner: Option<MachineId>,
     locals: FxHashMap<SmolStr, crate::hir::VarId>,
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<HirExpr, StrictAbort> {
-    let hb = check_verif_expr(expr, locals, prog, diag)?;
+    let hb = check_verif_expr(expr, fid, owner, locals, prog, diag)?;
     if !hb.ty.is_error() && !is_same_type(&hb.ty, &PType::Bool, prog) {
         diag.report(
             Diagnostic::error(
@@ -359,17 +415,20 @@ fn check_ghost_isolation_stmt(
             lhs, index, value, ..
         } => {
             if !lvalue_is_ghost(lhs, prog) {
+                forbid_ghost_reads_lvalue_indices(lhs, prog, diag)?;
                 forbid_ghost_reads(index, "concrete insert", prog, diag)?;
                 forbid_ghost_reads(value, "concrete insert", prog, diag)?;
             }
         }
         HirStmt::Add { lhs, value, .. } => {
             if !lvalue_is_ghost(lhs, prog) {
+                forbid_ghost_reads_lvalue_indices(lhs, prog, diag)?;
                 forbid_ghost_reads(value, "concrete add", prog, diag)?;
             }
         }
         HirStmt::Remove { lhs, key, .. } => {
             if !lvalue_is_ghost(lhs, prog) {
+                forbid_ghost_reads_lvalue_indices(lhs, prog, diag)?;
                 forbid_ghost_reads(key, "concrete remove", prog, diag)?;
             }
         }
@@ -451,8 +510,20 @@ fn check_ghost_isolation_stmt(
                 }
             }
         }
-        HirStmt::Raise { event, args, .. } => {
+        HirStmt::Raise { event, args, span } => {
             forbid_ghost_reads(event, "raise event", prog, diag)?;
+            if let HirExprKind::EventRef(eid) = event.kind
+                && prog.events[eid.0 as usize].is_ghost
+            {
+                let ev_name = &prog.events[eid.0 as usize].name;
+                diag.report(
+                    Diagnostic::error(
+                        *span,
+                        format!("ghost event '{ev_name}' cannot be raised in concrete code"),
+                    )
+                    .with_code(codes::E_GHOST_ISOLATION),
+                )?;
+            }
             for a in args {
                 forbid_ghost_reads(a, "raise payload", prog, diag)?;
             }

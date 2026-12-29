@@ -480,6 +480,7 @@ fn emit_machine(
                                             *eid,
                                             &ev_meta.variant_name,
                                             ev_meta.is_unit,
+                                            ev_meta.is_boxed,
                                             act,
                                         );
                                     }
@@ -647,6 +648,7 @@ fn emit_handler_arm(
     eid: EventId,
     variant_name: &str,
     is_unit: bool,
+    is_boxed: bool,
     act: &HirStateAction,
 ) {
     match act {
@@ -688,7 +690,8 @@ fn emit_handler_arm(
             };
             w.block(&format!("{pat} =>"), |w| {
                 let call = if !is_unit && takes_param {
-                    format!("self.{hmname}(_payload, effects)?")
+                    let arg = if is_boxed { "*_payload" } else { "_payload" };
+                    format!("self.{hmname}({arg}, effects)?")
                 } else if takes_param {
                     let pty = &core.vars[hfun.params[0].0 as usize].ty;
                     let def = reg.default_expr(pty, true);
@@ -726,6 +729,11 @@ fn emit_handler_arm(
         } => {
             let target_name = &reg.state_names[&(m.id, *target)];
             let target_entry_ty = state_entry_param_type(core, m.id, *target);
+            let ev_payload_ty = reg.event_meta(eid).map(|em| &em.payload);
+            let pass_payload = match (&target_entry_ty, is_unit, ev_payload_ty) {
+                (Some(ety), false, Some(ep)) => &normalize_type(ety) == ep,
+                _ => false,
+            };
             if let Some(tf_id) = transition_fn
                 && let Some(tfun) = core.funs.get(tf_id.0 as usize)
             {
@@ -735,17 +743,25 @@ fn emit_handler_arm(
                         .vars
                         .get(tfun.params[0].0 as usize)
                         .is_some_and(|v| !v.is_ghost);
+                let bind_payload = !is_unit && (takes_param || pass_payload);
                 let pat = if is_unit {
                     format!("Event::{variant_name}")
-                } else if takes_param {
+                } else if bind_payload {
                     format!("Event::{variant_name}(_payload)")
                 } else {
                     format!("Event::{variant_name}(_)")
                 };
                 w.block(&format!("{pat} =>"), |w| {
+                    if bind_payload && is_boxed {
+                        w.writeln("let _payload = *_payload;");
+                    }
                     w.writeln("self.run_exit(effects)?;");
                     let call = if !is_unit && takes_param {
-                        format!("self.{tfname}(_payload, effects)?")
+                        if pass_payload {
+                            format!("self.{tfname}(_payload.clone(), effects)?")
+                        } else {
+                            format!("self.{tfname}(_payload, effects)?")
+                        }
                     } else if takes_param {
                         let pty = &core.vars[tfun.params[0].0 as usize].ty;
                         let def = reg.default_expr(pty, true);
@@ -754,8 +770,12 @@ fn emit_handler_arm(
                         format!("self.{tfname}(effects)?")
                     };
                     let enter_target = if let Some(pty) = &target_entry_ty {
-                        let def = reg.default_expr(pty, true);
-                        format!("{goto_enum}::{target_name}({def})")
+                        if pass_payload {
+                            format!("{goto_enum}::{target_name}(_payload)")
+                        } else {
+                            let def = reg.default_expr(pty, true);
+                            format!("{goto_enum}::{target_name}({def})")
+                        }
                     } else {
                         format!("{goto_enum}::{target_name}")
                     };
@@ -779,11 +799,6 @@ fn emit_handler_arm(
                     }
                 });
             } else {
-                let ev_payload_ty = reg.event_meta(eid).map(|em| &em.payload);
-                let pass_payload = match (&target_entry_ty, is_unit, ev_payload_ty) {
-                    (Some(ety), false, Some(ep)) => &normalize_type(ety) == ep,
-                    _ => false,
-                };
                 let pat = if is_unit {
                     format!("Event::{variant_name}")
                 } else if pass_payload {
@@ -793,7 +808,8 @@ fn emit_handler_arm(
                 };
                 let goto_expr = if let Some(ety) = &target_entry_ty {
                     if pass_payload {
-                        format!("{goto_enum}::{target_name}(_payload)")
+                        let arg = if is_boxed { "*_payload" } else { "_payload" };
+                        format!("{goto_enum}::{target_name}({arg})")
                     } else {
                         let def = reg.default_expr(ety, true);
                         format!("{goto_enum}::{target_name}({def})")

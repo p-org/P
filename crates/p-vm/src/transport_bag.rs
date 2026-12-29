@@ -319,14 +319,10 @@ impl Hasher128 {
     #[inline]
     fn write_bytes_len_prefixed(&mut self, bytes: &[u8]) {
         self.write_u64_word(bytes.len() as u64);
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let w = u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
-            self.write_u64_word(w);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.write_u64_word(u64::from_le_bytes(chunk));
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut tail = [0u8; 8];
             tail[..rem.len()].copy_from_slice(rem);
@@ -501,12 +497,17 @@ fn feed_choose_domain(h: &mut Hasher128, domain: &ChooseDomain, strings: &String
     }
 }
 
-fn hash_monitor_instance(code: &Code, strings: &StringInterner, mon: &MonitorInstance) -> u128 {
+fn hash_monitor_instance(
+    code: &Code,
+    strings: &StringInterner,
+    mon: &MonitorInstance,
+    respect_unhashed: bool,
+) -> u128 {
     let mut h = Hasher128::new(DOMAIN_MONITOR);
     h.write_u32_val(mon.machine_id);
     h.write_u32_val(mon.state);
     for (slot, val) in mon.fields.iter().enumerate() {
-        if !code.is_field_unhashed(mon.machine_id, slot) {
+        if !(respect_unhashed && code.is_field_unhashed(mon.machine_id, slot)) {
             h.write_u32_val(slot as u32);
             feed_value(&mut h, val, strings);
         }
@@ -514,7 +515,12 @@ fn hash_monitor_instance(code: &Code, strings: &StringInterner, mon: &MonitorIns
     mix128_tag(DOMAIN_MONITOR, mon.id.0, h.finish128())
 }
 
-fn hash_machine_instance_bag(code: &Code, strings: &StringInterner, m: &MachineInstance) -> u128 {
+fn hash_machine_instance_bag(
+    code: &Code,
+    strings: &StringInterner,
+    m: &MachineInstance,
+    respect_unhashed: bool,
+) -> u128 {
     let mut h = Hasher128::new(DOMAIN_MACHINE_BAG);
     h.write_u32_val(m.machine_id);
     match m.interface_id {
@@ -528,7 +534,7 @@ fn hash_machine_instance_bag(code: &Code, strings: &StringInterner, m: &MachineI
     h.write_u8_val(m.halted as u8);
 
     for (slot, val) in m.fields.iter().enumerate() {
-        if !code.is_field_unhashed(m.machine_id, slot) {
+        if !(respect_unhashed && code.is_field_unhashed(m.machine_id, slot)) {
             h.write_u32_val(slot as u32);
             feed_value(&mut h, val, strings);
         }
@@ -596,16 +602,21 @@ fn hash_machine_instance_bag(code: &Code, strings: &StringInterner, m: &MachineI
 /// orders are guaranteed to produce the exact same `u128` hash. Respects `code.is_field_unhashed`
 /// and hashes `Value::Str` by content.
 pub fn bag_state_hash(rt: &Runtime) -> u128 {
+    bag_state_hash_with_unhashed(rt, true)
+}
+
+/// Configurable version of [`bag_state_hash`] controlling write-only unhashed-field projection.
+pub fn bag_state_hash_with_unhashed(rt: &Runtime, respect_unhashed: bool) -> u128 {
     let mut acc = mix128_tag(
         DOMAIN_PLAN,
         rt.plan_idx() as u32,
         0x9e37_79b9_7f4a_7c15_u128,
     );
     for mon in rt.monitors() {
-        acc ^= hash_monitor_instance(rt.code(), rt.strings(), mon);
+        acc ^= hash_monitor_instance(rt.code(), rt.strings(), mon, respect_unhashed);
     }
     for m in rt.machines() {
-        acc ^= hash_machine_instance_bag(rt.code(), rt.strings(), m);
+        acc ^= hash_machine_instance_bag(rt.code(), rt.strings(), m, respect_unhashed);
     }
     acc
 }
@@ -805,20 +816,25 @@ fn encode_queued_event_canonical(buf: &mut Vec<u8>, qe: &QueuedEvent, strings: &
 /// Every actor's inbox is encoded as a lexicographically sorted multiset of canonical
 /// `QueuedEvent` records, guaranteeing zero hash-collision risk under `StateKeyMode::ExactBytes`.
 pub fn bag_canonical_bytes(rt: &Runtime) -> Box<[u8]> {
+    bag_canonical_bytes_with_unhashed(rt, true)
+}
+
+/// Configurable version of [`bag_canonical_bytes`] controlling write-only unhashed-field projection.
+pub fn bag_canonical_bytes_with_unhashed(rt: &Runtime, respect_unhashed: bool) -> Box<[u8]> {
     let code = rt.code();
     let strings = rt.strings();
     let mut buf = Vec::with_capacity(256);
     buf.extend_from_slice(b"PBG1");
     write_var_u64(&mut buf, rt.plan_idx() as u64);
 
-    // Monitors (respecting `code.is_field_unhashed`).
+    // Monitors (optionally respecting `code.is_field_unhashed`).
     write_var_u64(&mut buf, rt.monitors().len() as u64);
     for mon in rt.monitors() {
         write_var_u64(&mut buf, mon.id.0 as u64);
         write_var_u64(&mut buf, mon.machine_id as u64);
         write_var_u64(&mut buf, mon.state as u64);
         for (slot, val) in mon.fields.iter().enumerate() {
-            if !code.is_field_unhashed(mon.machine_id, slot) {
+            if !(respect_unhashed && code.is_field_unhashed(mon.machine_id, slot)) {
                 write_var_u64(&mut buf, slot as u64);
                 encode_value_canonical(&mut buf, val, strings);
             }
@@ -841,7 +857,7 @@ pub fn bag_canonical_bytes(rt: &Runtime) -> Box<[u8]> {
         buf.push(m.halted as u8);
 
         for (slot, val) in m.fields.iter().enumerate() {
-            if !code.is_field_unhashed(m.machine_id, slot) {
+            if !(respect_unhashed && code.is_field_unhashed(m.machine_id, slot)) {
                 write_var_u64(&mut buf, slot as u64);
                 encode_value_canonical(&mut buf, val, strings);
             }

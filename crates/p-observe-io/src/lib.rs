@@ -447,7 +447,12 @@ pub fn observe_tcp_listener_bound<F>(
 where
     F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync,
 {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to configure non-blocking TCP listener: {e}"))?;
+
     let wire_fmt: WireFormat = config.format.into();
+    let fail_fast = config.fail_fast;
     let engine = ParallelObserveEngine::new(factory, config.to_engine_config());
 
     engine.observe_with_parallel_feeder(|dispatcher| {
@@ -462,12 +467,14 @@ where
                 {
                     break;
                 }
-                if dispatcher.should_stop() {
+                if dispatcher.should_stop() || err_slot.lock().unwrap().is_some() {
                     break;
                 }
                 match listener.accept() {
                     Ok((stream, peer)) => {
                         accepted += 1;
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(50)));
                         let disp = dispatcher.clone();
                         let err_ref = &err_slot;
                         handles.push(scope.spawn(move || {
@@ -489,6 +496,9 @@ where
                                                 for rec in recs {
                                                     buf.push(rec);
                                                 }
+                                                if fail_fast {
+                                                    buf.flush();
+                                                }
                                             }
                                             Err(e) => {
                                                 let mut g = err_ref.lock().unwrap();
@@ -501,6 +511,18 @@ where
                                             }
                                         }
                                     }
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        if fail_fast {
+                                            buf.flush();
+                                        }
+                                        continue;
+                                    }
                                     Err(e) => {
                                         let mut g = err_ref.lock().unwrap();
                                         if g.is_none() {
@@ -512,6 +534,10 @@ where
                             }
                             buf.flush();
                         }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
                     }
                     Err(e) => {
                         let mut g = err_slot.lock().unwrap();

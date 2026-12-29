@@ -106,14 +106,10 @@ impl Hasher128 {
     #[inline]
     fn write_bytes_len_prefixed(&mut self, bytes: &[u8]) {
         self.write_u64_word(bytes.len() as u64);
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let w = u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
-            self.write_u64_word(w);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.write_u64_word(u64::from_le_bytes(chunk));
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut tail = [0u8; 8];
             tail[..rem.len()].copy_from_slice(rem);
@@ -299,7 +295,12 @@ fn feed_queued_event(h: &mut Hasher128, qe: &QueuedEvent, strings: &StringIntern
     feed_value(h, &qe.payload, strings);
 }
 
-fn hash_machine_instance(code: &Code, strings: &StringInterner, m: &MachineInstance) -> u128 {
+fn hash_machine_instance(
+    code: &Code,
+    strings: &StringInterner,
+    m: &MachineInstance,
+    respect_unhashed: bool,
+) -> u128 {
     let mut h = Hasher128::new(DOMAIN_MACHINE);
     h.write_u32_val(m.machine_id);
     match m.interface_id {
@@ -312,9 +313,9 @@ fn hash_machine_instance(code: &Code, strings: &StringInterner, m: &MachineInsta
     h.write_u32_val(m.state);
     h.write_u8_val(m.halted as u8);
 
-    // Slice out write-only unhashed fields (`code.is_field_unhashed`).
+    // Slice out write-only unhashed fields (`code.is_field_unhashed`) when enabled.
     for (slot, val) in m.fields.iter().enumerate() {
-        if !code.is_field_unhashed(m.machine_id, slot) {
+        if !(respect_unhashed && code.is_field_unhashed(m.machine_id, slot)) {
             h.write_u32_val(slot as u32);
             feed_value(&mut h, val, strings);
         }
@@ -367,13 +368,18 @@ fn hash_machine_instance(code: &Code, strings: &StringInterner, m: &MachineInsta
     mix128_tag(DOMAIN_MACHINE, m.id.0, h.finish128())
 }
 
-fn hash_monitor_instance(code: &Code, strings: &StringInterner, mon: &MonitorInstance) -> u128 {
+fn hash_monitor_instance(
+    code: &Code,
+    strings: &StringInterner,
+    mon: &MonitorInstance,
+    respect_unhashed: bool,
+) -> u128 {
     let mut h = Hasher128::new(DOMAIN_MONITOR);
     h.write_u32_val(mon.machine_id);
     h.write_u32_val(mon.state);
 
     for (slot, val) in mon.fields.iter().enumerate() {
-        if !code.is_field_unhashed(mon.machine_id, slot) {
+        if !(respect_unhashed && code.is_field_unhashed(mon.machine_id, slot)) {
             h.write_u32_val(slot as u32);
             feed_value(&mut h, val, strings);
         }
@@ -387,14 +393,21 @@ fn plan_contrib(plan_idx: usize) -> u128 {
     mix128_tag(DOMAIN_PLAN, plan_idx as u32, 0x9e37_79b9_7f4a_7c15_u128)
 }
 
-/// Recomputes the complete `u128` state hash from scratch with zero cached state.
+/// Recomputes the complete `u128` state hash from scratch with zero cached state,
+/// skipping write-only unhashed fields (`code.is_field_unhashed`).
 pub fn hash_full(rt: &Runtime) -> u128 {
+    hash_full_with_unhashed(rt, true)
+}
+
+/// Recomputes the complete `u128` state hash from scratch with configurable write-only
+/// unhashed-field projection (`respect_unhashed`).
+pub fn hash_full_with_unhashed(rt: &Runtime, respect_unhashed: bool) -> u128 {
     let mut acc = plan_contrib(rt.plan_idx);
     for mon in &rt.monitors {
-        acc ^= hash_monitor_instance(&rt.code, &rt.strings, mon);
+        acc ^= hash_monitor_instance(&rt.code, &rt.strings, mon, respect_unhashed);
     }
     for m in &rt.machines {
-        acc ^= hash_machine_instance(&rt.code, &rt.strings, m);
+        acc ^= hash_machine_instance(&rt.code, &rt.strings, m, respect_unhashed);
     }
     acc
 }
@@ -408,13 +421,13 @@ pub fn incremental_state_hash(rt: &mut Runtime) -> u128 {
         rt.dirty_machines.clear();
         let mut acc = plan_contrib(rt.plan_idx);
         for mon in &mut rt.monitors {
-            let c = hash_monitor_instance(&rt.code, &rt.strings, mon);
+            let c = hash_monitor_instance(&rt.code, &rt.strings, mon, true);
             mon.hashed_contrib = Some(c);
             mon.dirty = false;
             acc ^= c;
         }
         for m in &mut rt.machines {
-            let c = hash_machine_instance(&rt.code, &rt.strings, m);
+            let c = hash_machine_instance(&rt.code, &rt.strings, m, true);
             m.hashed_contrib = Some(c);
             m.dirty = false;
             acc ^= c;
@@ -433,7 +446,7 @@ pub fn incremental_state_hash(rt: &mut Runtime) -> u128 {
         if let Some(old) = mon.hashed_contrib {
             rt.combined_hash ^= old;
         }
-        let new_c = hash_monitor_instance(&rt.code, &rt.strings, mon);
+        let new_c = hash_monitor_instance(&rt.code, &rt.strings, mon, true);
         rt.combined_hash ^= new_c;
         mon.hashed_contrib = Some(new_c);
         mon.dirty = false;
@@ -448,7 +461,7 @@ pub fn incremental_state_hash(rt: &mut Runtime) -> u128 {
         if let Some(old) = m.hashed_contrib {
             rt.combined_hash ^= old;
         }
-        let new_c = hash_machine_instance(&rt.code, &rt.strings, m);
+        let new_c = hash_machine_instance(&rt.code, &rt.strings, m, true);
         rt.combined_hash ^= new_c;
         m.hashed_contrib = Some(new_c);
         m.dirty = false;

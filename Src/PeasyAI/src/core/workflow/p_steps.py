@@ -661,7 +661,8 @@ class RunCheckerStep(WorkflowStep):
             result = self.service.run_checker(
                 project_path=project_path,
                 schedules=self.schedules,
-                timeout=self.timeout
+                timeout=self.timeout,
+                test_name=context.get("test_name"),
             )
             
             summary = (
@@ -673,7 +674,10 @@ class RunCheckerStep(WorkflowStep):
                 return StepResult.success(
                     output={
                         "checker_success": True,
-                        "checker_output": summary
+                        "checker_output": summary,
+                        "checker_reports": result.reports,
+                        "checker_coverage": result.coverage,
+                        "checker_trace_logs": result.trace_logs,
                     }
                 )
             else:
@@ -682,7 +686,10 @@ class RunCheckerStep(WorkflowStep):
                 return StepResult.success(
                     output={
                         "checker_success": False,
-                        "checker_output": result.error or summary or ""
+                        "checker_output": result.error or summary or "",
+                        "checker_reports": result.reports,
+                        "checker_coverage": result.coverage,
+                        "checker_trace_logs": result.trace_logs,
                     }
                 )
                 
@@ -697,9 +704,10 @@ class RunCheckerStep(WorkflowStep):
 class FixCheckerErrorsStep(WorkflowStep):
     """Step to fix PChecker errors.
     
-    Reads the detailed trace file from PCheckerOutput/BugFinding/ for
-    accurate root-cause analysis, falling back to checker stdout if
-    no trace file is found.
+    Prefers P 4.0 ``CheckReport`` v1 JSON reports persisted under
+    ``.peasyai/last_check/`` (or ``PCheckerOutput/BugFinding*/``) and in-memory
+    ``checker_trace_logs`` from ``RunCheckerStep``, falling back gracefully to
+    legacy ``.txt`` traces or checker stdout only when JSON is absent.
     """
     
     name = "fix_checker_errors"
@@ -718,13 +726,19 @@ class FixCheckerErrorsStep(WorkflowStep):
             return StepResult.skipped("No checker errors to fix")
         
         user_guidance = context.get("user_guidance")
+        test_name = context.get("test_name")
         
-        # Read the detailed trace file from PCheckerOutput/BugFinding/
-        # This contains the full execution trace needed for analysis,
-        # rather than just the PChecker stdout summary.
-        trace_log = self._read_latest_trace(project_path)
+        # Prefer persisted P 4.0 CheckReport v1 JSON (falling back to legacy .txt),
+        # then in-memory failing CheckReport JSON from RunCheckerStep, then stdout.
+        trace_log = self._read_latest_trace(project_path, test_name=test_name)
         if not trace_log:
-            # Fall back to checker stdout if no trace file found
+            ctx_traces = context.get("checker_trace_logs")
+            if isinstance(ctx_traces, dict) and ctx_traces:
+                if test_name and test_name in ctx_traces:
+                    trace_log = ctx_traces[test_name]
+                else:
+                    trace_log = next(iter(ctx_traces.values()), "")
+        if not trace_log:
             trace_log = context.get("checker_output", "")
         
         if not trace_log:
@@ -761,16 +775,28 @@ class FixCheckerErrorsStep(WorkflowStep):
         except Exception as e:
             return StepResult.failure(str(e))
     
-    def _read_latest_trace(self, project_path: str) -> Optional[str]:
-        """Read the latest PChecker trace file from PCheckerOutput/BugFinding/."""
+    def _read_latest_trace(self, project_path: str, test_name: Optional[str] = None) -> Optional[str]:
+        """Read the latest failing P 4.0 CheckReport JSON (or legacy .txt fallback)."""
+        try:
+            from utils import checker_utils
+
+            reports = checker_utils.find_latest_check_reports(
+                project_path,
+                test_name=test_name,
+                failing_only=True,
+            )
+            if reports:
+                return reports[0][1]
+        except Exception as e:
+            logger.debug(f"Could not read persisted check reports: {e}")
+
         bug_dir = os.path.join(project_path, "PCheckerOutput", "BugFinding")
         if not os.path.isdir(bug_dir):
             return None
         
         trace_files = sorted(
-            [f for f in os.listdir(bug_dir) if f.endswith(".txt")],
-            key=lambda f: os.path.getmtime(os.path.join(bug_dir, f)),
-            reverse=True
+            [f for f in os.listdir(bug_dir) if f.endswith((".report.json", ".check.json", ".txt"))],
+            key=lambda f: (0 if f.endswith(".json") else 1, -os.path.getmtime(os.path.join(bug_dir, f))),
         )
         
         if not trace_files:
@@ -778,7 +804,7 @@ class FixCheckerErrorsStep(WorkflowStep):
         
         trace_path = os.path.join(bug_dir, trace_files[0])
         try:
-            with open(trace_path, "r") as f:
+            with open(trace_path, "r", encoding="utf-8", errors="replace") as f:
                 return f.read()
         except Exception:
             return None

@@ -15,12 +15,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use p_ir::CoreProgram;
+use p_span::SourceMap;
 use p_vm::code::Code;
-use p_vm::codec::{decode_canonical, encode_canonical};
+use p_vm::codec::{decode_canonical, encode_canonical, encode_state_key};
+use p_vm::hash::hash_full_with_unhashed;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker, TraceRecorder};
 use p_vm::runtime::{Runtime, RuntimeConfig};
 use p_vm::transport_bag::{
-    BagAction, BagRuntime, TransportMode, bag_canonical_bytes, bag_state_hash,
+    BagAction, BagRuntime, TransportMode, bag_canonical_bytes_with_unhashed,
+    bag_state_hash_with_unhashed,
 };
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmError, VmStepper};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -28,6 +31,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::bugfinding::CheckOutcome;
 use crate::explicit::liveness::{GraphEdge, LivenessCounterexample, StateGraph, check_liveness};
 use crate::explicit::scalarset::{ScalarsetConfig, ScalarsetSymmetry};
+use crate::explicit::symmetry::ChooseSymmetryReduction;
 use crate::explicit::{
     ExplicitConfig, ExplicitMode, ExplicitOutcome, ExplicitStats, NoReduction, Reduction,
     StateKeyMode,
@@ -47,10 +51,10 @@ use crate::report::{
 const PARALLEL_CACHE_SHARDS: usize = 16;
 
 /// Approximate per-entry overhead (bytes) for `FxHashMap<u128, usize>` memory capping.
-const HASH128_ENTRY_BYTES: usize = 40;
+pub(crate) const HASH128_ENTRY_BYTES: usize = 40;
 
 /// Approximate per-entry overhead (bytes) for `FxHashMap<Box<[u8]>, usize>` besides payload bytes.
-const EXACT_ENTRY_OVERHEAD_BYTES: usize = 48;
+pub(crate) const EXACT_ENTRY_OVERHEAD_BYTES: usize = 48;
 
 /// Internal representation of a discovered safety or liveness violation prior to replay.
 #[derive(Debug, Clone)]
@@ -71,58 +75,68 @@ struct SearchRunResult {
 }
 
 /// State-key canonicalizer supporting zero-overhead standard hashing as well as opt-in
-/// scalarset machine-ID symmetry quotienting (both FIFO and `UnorderedBag`).
-enum StateKeyer {
-    Standard,
-    Scalarset(ScalarsetSymmetry),
+/// scalarset machine-ID symmetry quotienting (both FIFO and `UnorderedBag`), consistently
+/// respecting `ExplicitConfig::enable_unhashed`.
+pub(crate) struct StateKeyer {
+    scalarset: Option<ScalarsetSymmetry>,
+    respect_unhashed: bool,
 }
 
 impl StateKeyer {
-    fn for_config(code: &Code, plan_idx: usize, config: &ExplicitConfig) -> Self {
-        if !config.enable_scalarset {
-            return Self::Standard;
-        }
-        let sc_cfg = ScalarsetConfig {
-            bag_mode: config.transport_mode == TransportMode::UnorderedBag,
-            ..ScalarsetConfig::default()
-        };
-        let sym = ScalarsetSymmetry::analyze(code, plan_idx, &sc_cfg);
-        if sym.has_eligible_pools() {
-            Self::Scalarset(sym)
+    pub(crate) fn for_config(code: &Code, plan_idx: usize, config: &ExplicitConfig) -> Self {
+        let respect_unhashed = config.enable_unhashed;
+        let scalarset = if config.enable_scalarset {
+            let sc_cfg = ScalarsetConfig {
+                bag_mode: config.transport_mode == TransportMode::UnorderedBag,
+                respect_unhashed,
+                ..ScalarsetConfig::default()
+            };
+            let sym = ScalarsetSymmetry::analyze(code, plan_idx, &sc_cfg);
+            sym.has_eligible_pools().then_some(sym)
         } else {
-            Self::Standard
+            None
+        };
+        Self {
+            scalarset,
+            respect_unhashed,
         }
     }
 
     #[inline]
-    fn is_scalarset(&self) -> bool {
-        matches!(self, Self::Scalarset(_))
+    pub(crate) fn is_scalarset(&self) -> bool {
+        self.scalarset.is_some()
     }
 
     #[inline]
-    fn state_hash(&self, rt: &mut Runtime) -> u128 {
-        match self {
-            Self::Standard => rt.state_hash_u128(),
-            Self::Scalarset(sym) => sym.canonical_state_hash_with_bag(rt, false),
+    pub(crate) fn state_hash(&self, rt: &mut Runtime) -> u128 {
+        if let Some(ref sym) = self.scalarset {
+            sym.canonical_state_hash_with_bag(rt, false)
+        } else if self.respect_unhashed {
+            rt.state_hash_u128()
+        } else {
+            hash_full_with_unhashed(rt, false)
         }
     }
 
     #[inline]
-    fn state_key(&self, mode: StateKeyMode, rt: &mut Runtime) -> (u128, StateKey) {
-        match (self, mode) {
-            (Self::Standard, StateKeyMode::Hash128) => {
-                let h = rt.state_hash_u128();
+    pub(crate) fn state_key(&self, mode: StateKeyMode, rt: &mut Runtime) -> (u128, StateKey) {
+        match (&self.scalarset, mode) {
+            (None, StateKeyMode::Hash128) => {
+                let h = self.state_hash(rt);
                 (h, StateKey::Hash128(h))
             }
-            (Self::Standard, StateKeyMode::ExactBytes) => {
-                let h = rt.state_hash_u128();
-                (h, StateKey::ExactBytes(canonical_state_key(rt)))
+            (None, StateKeyMode::ExactBytes) => {
+                let h = self.state_hash(rt);
+                (
+                    h,
+                    StateKey::ExactBytes(encode_state_key(rt, self.respect_unhashed)),
+                )
             }
-            (Self::Scalarset(sym), StateKeyMode::Hash128) => {
+            (Some(sym), StateKeyMode::Hash128) => {
                 let h = sym.canonical_state_hash_with_bag(rt, false);
                 (h, StateKey::Hash128(h))
             }
-            (Self::Scalarset(sym), StateKeyMode::ExactBytes) => {
+            (Some(sym), StateKeyMode::ExactBytes) => {
                 let bytes = sym.canonical_state_bytes_with_bag(rt, false);
                 let h = sym.canonical_state_hash_with_bag(rt, false);
                 (h, StateKey::ExactBytes(bytes))
@@ -132,26 +146,82 @@ impl StateKeyer {
 
     #[inline]
     fn bag_state_key(&self, mode: StateKeyMode, rt: &Runtime) -> (u128, StateKey) {
-        match (self, mode) {
-            (Self::Standard, StateKeyMode::Hash128) => {
-                let h = bag_state_hash(rt);
+        match (&self.scalarset, mode) {
+            (None, StateKeyMode::Hash128) => {
+                let h = bag_state_hash_with_unhashed(rt, self.respect_unhashed);
                 (h, StateKey::Hash128(h))
             }
-            (Self::Standard, StateKeyMode::ExactBytes) => {
-                let h = bag_state_hash(rt);
-                (h, StateKey::ExactBytes(bag_canonical_bytes(rt)))
+            (None, StateKeyMode::ExactBytes) => {
+                let h = bag_state_hash_with_unhashed(rt, self.respect_unhashed);
+                (
+                    h,
+                    StateKey::ExactBytes(bag_canonical_bytes_with_unhashed(
+                        rt,
+                        self.respect_unhashed,
+                    )),
+                )
             }
-            (Self::Scalarset(sym), StateKeyMode::Hash128) => {
+            (Some(sym), StateKeyMode::Hash128) => {
                 let h = sym.canonical_state_hash_with_bag(rt, true);
                 (h, StateKey::Hash128(h))
             }
-            (Self::Scalarset(sym), StateKeyMode::ExactBytes) => {
+            (Some(sym), StateKeyMode::ExactBytes) => {
                 let bytes = sym.canonical_state_bytes_with_bag(rt, true);
                 let h = sym.canonical_state_hash_with_bag(rt, true);
                 (h, StateKey::ExactBytes(bytes))
             }
         }
     }
+}
+
+/// Builds an early-failure [`ExplicitOutcome`] when `config.fail_on_blocking_lints` triggers.
+pub(crate) fn check_blocking_lints_early(
+    core: &CoreProgram,
+    code: &Code,
+    plan_idx: usize,
+    sm: Option<&SourceMap>,
+    config: &ExplicitConfig,
+    mode_name: &str,
+    start_time: Instant,
+) -> Option<ExplicitOutcome> {
+    if !config.fail_on_blocking_lints {
+        return None;
+    }
+    let lint_out = run_lints(core, sm);
+    if !lint_out.has_blocking {
+        return None;
+    }
+    let test_case = code
+        .plans
+        .get(plan_idx)
+        .map(|p| p.name.to_string())
+        .unwrap_or_else(|| format!("plan_{plan_idx}"));
+    let report = CheckReport {
+        schema_version: CHECK_SCHEMA_VERSION,
+        ok: false,
+        test_case,
+        mode: mode_name.to_string(),
+        schedules_explored: 0,
+        bugs_found: 0,
+        lints: lint_out.json_diagnostics,
+        bug: None,
+        coverage: CoverageSummary::default(),
+        scenarios: None,
+    };
+    Some(ExplicitOutcome {
+        check: CheckOutcome {
+            report,
+            trace: None,
+            coverage_snapshot: CoverageSnapshot::default(),
+            strategy_name: mode_name.to_string(),
+            seed: 0,
+            winning_seed: None,
+            pruned_schedules: 0,
+            timed_out: false,
+            elapsed_ms: start_time.elapsed().as_millis() as u64,
+        },
+        stats: ExplicitStats::default(),
+    })
 }
 
 /// Unified `PEx` explicit-state model checker.
@@ -176,8 +246,27 @@ impl ExplicitEngine {
         registry: Arc<ForeignRegistry>,
         config: &ExplicitConfig,
     ) -> ExplicitOutcome {
+        Self::run_with_context(core, code, plan_idx, registry, None, config)
+    }
+
+    /// Runs explicit-state exploration with an optional [`SourceMap`] so bug reports and static
+    /// lints include `.p` file/line/column source locations.
+    pub fn run_with_context(
+        core: &CoreProgram,
+        code: Arc<Code>,
+        plan_idx: usize,
+        registry: Arc<ForeignRegistry>,
+        sm: Option<&SourceMap>,
+        config: &ExplicitConfig,
+    ) -> ExplicitOutcome {
         if config.transport_mode == TransportMode::UnorderedBag {
             let start_time = Instant::now();
+            let mode_name = bag_mode_label(config.mode);
+            if let Some(early) =
+                check_blocking_lints_early(core, &code, plan_idx, sm, config, mode_name, start_time)
+            {
+                return early;
+            }
             let deadline = config
                 .timeout_ms
                 .map(|ms| start_time + Duration::from_millis(ms));
@@ -197,16 +286,19 @@ impl ExplicitEngine {
                 code,
                 plan_idx,
                 registry,
+                sm,
                 runtime_config,
                 config,
-                bag_mode_label(config.mode),
+                mode_name,
                 start_time,
                 run_res,
             );
         }
 
         if config.mode == ExplicitMode::Auto {
-            return crate::explicit::auto::run_auto(core, code, plan_idx, registry, config);
+            return crate::explicit::auto::run_auto_with_context(
+                core, code, plan_idx, registry, sm, config,
+            );
         }
 
         let keyer = StateKeyer::for_config(&code, plan_idx, config);
@@ -220,6 +312,12 @@ impl ExplicitEngine {
 
         if can_parallel {
             let start_time = Instant::now();
+            let mode_name = mode_label(config.mode);
+            if let Some(early) =
+                check_blocking_lints_early(core, &code, plan_idx, sm, config, mode_name, start_time)
+            {
+                return early;
+            }
             let deadline = config
                 .timeout_ms
                 .map(|ms| start_time + Duration::from_millis(ms));
@@ -250,25 +348,35 @@ impl ExplicitEngine {
                 code,
                 plan_idx,
                 registry,
+                sm,
                 runtime_config,
                 config,
-                mode_label(config.mode),
+                mode_name,
                 start_time,
                 run_res,
             );
         }
 
         let mut no_red = NoReduction;
-        Self::run_with_reduction(core, code, plan_idx, registry, config, &mut no_red)
+        Self::run_with_reduction_and_context(
+            core,
+            code,
+            plan_idx,
+            registry,
+            sm,
+            config,
+            &mut no_red,
+        )
     }
 
     /// Runs explicit-state exploration with a caller-supplied [`Reduction`] (e.g., DPOR,
     /// symmetry reduction, or composite reduction provided by `W3-A2`).
     ///
     /// **Safety-only `UnorderedBag` invariant**: when
-    /// `config.transport_mode == TransportMode::UnorderedBag`, receiver-FIFO DPOR / `Reduction`
-    /// pruning and weak-fairness FIFO liveness checking are automatically disabled because
-    /// receiver-FIFO independence does not hold under unordered bag message delivery.
+    /// `config.transport_mode == TransportMode::UnorderedBag`, receiver-FIFO DPOR pruning and
+    /// weak-fairness FIFO liveness checking are automatically disabled because receiver-FIFO
+    /// independence does not hold under unordered bag message delivery; transport-independent
+    /// `choose(n)` symmetry (`config.enable_symmetry`) remains supported.
     pub fn run_with_reduction<R: Reduction>(
         core: &CoreProgram,
         code: Arc<Code>,
@@ -277,14 +385,37 @@ impl ExplicitEngine {
         config: &ExplicitConfig,
         reduction: &mut R,
     ) -> ExplicitOutcome {
+        Self::run_with_reduction_and_context(
+            core, code, plan_idx, registry, None, config, reduction,
+        )
+    }
+
+    /// Runs explicit-state exploration with a caller-supplied [`Reduction`] and optional
+    /// [`SourceMap`] for `.p` source spans on bugs and static lints.
+    pub fn run_with_reduction_and_context<R: Reduction>(
+        core: &CoreProgram,
+        code: Arc<Code>,
+        plan_idx: usize,
+        registry: Arc<ForeignRegistry>,
+        sm: Option<&SourceMap>,
+        config: &ExplicitConfig,
+        reduction: &mut R,
+    ) -> ExplicitOutcome {
         if config.transport_mode == TransportMode::UnorderedBag {
             let start_time = Instant::now();
+            let mode_name = bag_mode_label(config.mode);
+            if let Some(early) =
+                check_blocking_lints_early(core, &code, plan_idx, sm, config, mode_name, start_time)
+            {
+                return early;
+            }
             let deadline = config
                 .timeout_ms
                 .map(|ms| start_time + Duration::from_millis(ms));
             let runtime_config = runtime_config_for(config);
             let keyer = StateKeyer::for_config(&code, plan_idx, config);
-            // Safety-only invariant: ignore FIFO `reduction` / DPOR under `UnorderedBag`.
+            // Safety-only invariant: ignore FIFO `reduction` / DPOR under `UnorderedBag`
+            // (transport-independent `enable_symmetry` is applied directly inside `run_bag_explicit`).
             let run_res = run_bag_explicit(
                 Arc::clone(&code),
                 plan_idx,
@@ -299,21 +430,28 @@ impl ExplicitEngine {
                 code,
                 plan_idx,
                 registry,
+                sm,
                 runtime_config,
                 config,
-                bag_mode_label(config.mode),
+                mode_name,
                 start_time,
                 run_res,
             );
         }
 
         if config.mode == ExplicitMode::Auto {
-            return crate::explicit::auto::run_auto_with_reduction(
-                core, code, plan_idx, registry, config, reduction,
+            return crate::explicit::auto::run_auto_with_reduction_and_context(
+                core, code, plan_idx, registry, sm, config, reduction,
             );
         }
 
         let start_time = Instant::now();
+        let mode_name = mode_label(config.mode);
+        if let Some(early) =
+            check_blocking_lints_early(core, &code, plan_idx, sm, config, mode_name, start_time)
+        {
+            return early;
+        }
         let deadline = config
             .timeout_ms
             .map(|ms| start_time + Duration::from_millis(ms));
@@ -368,9 +506,10 @@ impl ExplicitEngine {
             code,
             plan_idx,
             registry,
+            sm,
             runtime_config,
             config,
-            mode_label(config.mode),
+            mode_name,
             start_time,
             run_res,
         )
@@ -378,7 +517,7 @@ impl ExplicitEngine {
 }
 
 /// Applies `expect_bug` semantics onto a finished [`CheckReport`] in place.
-pub(crate) fn apply_expect_bug(report: &mut CheckReport, expect_bug: bool) {
+pub fn apply_expect_bug(report: &mut CheckReport, expect_bug: bool) {
     if !expect_bug {
         return;
     }
@@ -429,44 +568,6 @@ fn bag_mode_label(mode: ExplicitMode) -> &'static str {
     }
 }
 
-/// Extracts a step-count-independent canonical state key from `rt.encode_canonical()`.
-///
-/// `p_vm::codec::encode_canonical` writes:
-/// `[magic: 4][plan_idx: varint][next_instance_id: varint][step_count: varint][rest...]`.
-/// Stripping the monotonic `step_count` varint guarantees that semantically identical states
-/// reached at different depths deduplicate identically to `StateKeyMode::Hash128` while
-/// preserving exact byte-level equality with zero collision risk.
-pub(crate) fn canonical_state_key(rt: &Runtime) -> Box<[u8]> {
-    let raw = rt.encode_canonical();
-    if raw.len() < 4 || &raw[..4] != b"PVM1" {
-        return raw;
-    }
-    let mut pos = 4;
-    pos = skip_varint(&raw, pos); // plan_idx
-    pos = skip_varint(&raw, pos); // next_instance_id
-    let step_start = pos;
-    let step_end = skip_varint(&raw, step_start); // step_count
-    if step_end <= step_start || step_end > raw.len() {
-        return raw;
-    }
-    let mut normalized = Vec::with_capacity(raw.len() - (step_end - step_start));
-    normalized.extend_from_slice(&raw[..step_start]);
-    normalized.extend_from_slice(&raw[step_end..]);
-    normalized.into_boxed_slice()
-}
-
-#[inline]
-fn skip_varint(bytes: &[u8], mut pos: usize) -> usize {
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        pos += 1;
-        if (b & 0x80) == 0 {
-            break;
-        }
-    }
-    pos
-}
-
 /// Dual-mode visited state table supporting `Hash128` and memory-tracked `ExactBytes`.
 enum VisitedMap {
     Hash128(FxHashMap<u128, usize>),
@@ -477,9 +578,20 @@ enum VisitedMap {
 }
 
 /// Precomputed key ready to look up or insert into [`VisitedMap`].
-enum StateKey {
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum StateKey {
     Hash128(u128),
     ExactBytes(Box<[u8]>),
+}
+
+impl StateKey {
+    #[inline]
+    pub(crate) fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Hash128(_) => HASH128_ENTRY_BYTES,
+            Self::ExactBytes(b) => b.len().saturating_add(EXACT_ENTRY_OVERHEAD_BYTES),
+        }
+    }
 }
 
 impl VisitedMap {
@@ -2112,6 +2224,10 @@ fn run_bag_explicit(
     let root_id = visited.insert(root_key);
     stats.states_visited = 1;
 
+    let mut choose_sym = config
+        .enable_symmetry
+        .then(|| ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx));
+
     let root_enabled = root.enabled_actions();
     if root_enabled.is_empty() {
         if let Some(bug) = check_bag_quiescence_deadlock(&code, &root, &[]) {
@@ -2160,7 +2276,12 @@ fn run_bag_explicit(
                 continue;
             }
 
-            let actions = node_rt.enabled_actions();
+            let raw_actions = node_rt.enabled_actions();
+            let actions = if let Some(ref mut sym) = choose_sym {
+                sym.select_bag_actions(&raw_actions)
+            } else {
+                raw_actions
+            };
             let child_depth = depth + 1;
             for action in actions {
                 let mut child = node_rt.clone();
@@ -2235,9 +2356,14 @@ fn run_bag_explicit(
             depth: usize,
         }
 
+        let root_actions = if let Some(ref mut sym) = choose_sym {
+            sym.select_bag_actions(&root_enabled)
+        } else {
+            root_enabled
+        };
         let mut stack = vec![BagDfsFrame {
             rt: root,
-            actions: root_enabled,
+            actions: root_actions,
             next_idx: 0,
             depth: 0,
         }];
@@ -2323,10 +2449,15 @@ fn run_bag_explicit(
                         continue;
                     }
 
+                    let child_actions = if let Some(ref mut sym) = choose_sym {
+                        sym.select_bag_actions(&child_enabled)
+                    } else {
+                        child_enabled
+                    };
                     path.push(action);
                     stack.push(BagDfsFrame {
                         rt: child,
-                        actions: child_enabled,
+                        actions: child_actions,
                         next_idx: 0,
                         depth: child_depth,
                     });
@@ -2335,6 +2466,11 @@ fn run_bag_explicit(
         }
     }
 
+    if let Some(sym) = choose_sym {
+        stats.symmetry_pruned_actions = stats
+            .symmetry_pruned_actions
+            .saturating_add(sym.pruned_count());
+    }
     stats.exhaustive_completed = !truncated && found_bug.is_none();
 
     SearchRunResult {
@@ -2526,6 +2662,7 @@ fn finalize_outcome(
     code: Arc<Code>,
     plan_idx: usize,
     registry: Arc<ForeignRegistry>,
+    sm: Option<&SourceMap>,
     runtime_config: RuntimeConfig,
     config: &ExplicitConfig,
     mode_name: &str,
@@ -2538,7 +2675,7 @@ fn finalize_outcome(
         .map(|p| p.name.to_string())
         .unwrap_or_else(|| format!("plan_{plan_idx}"));
 
-    let lint_json = run_lints(core, None).json_diagnostics;
+    let lint_json = run_lints(core, sm).json_diagnostics;
     let mut cov_agg = CoverageAggregator::new();
 
     let (bugs_found, bug_summary, exec_trace): (usize, Option<BugSummary>, Option<ExecutionTrace>) =
@@ -2587,7 +2724,7 @@ fn finalize_outcome(
                     original_steps,
                     found.category,
                     &found.message,
-                    None,
+                    sm,
                 );
                 if let Some(ref ce) = found.liveness_ce
                     && summary.failing_machine.is_none()

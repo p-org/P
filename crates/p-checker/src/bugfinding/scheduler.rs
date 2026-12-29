@@ -86,8 +86,34 @@ impl Strategy {
                 }
                 Ok(Strategy::Probabilistic { delay_prob: p })
             }
+            "replay" => {
+                // Supports `replay`, `replay:<seed>`, or `replay:<seed>:<inner_strategy>`.
+                match param {
+                    None => Ok(Strategy::Replay {
+                        seed: 0,
+                        strategy: Box::new(Strategy::Random),
+                    }),
+                    Some(rest) => {
+                        let (seed_str, inner_opt) = match rest.split_once(':') {
+                            Some((s, inner)) => (s, Some(inner)),
+                            None => (rest, None),
+                        };
+                        let seed = seed_str
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid replay seed '{seed_str}'"))?;
+                        let inner = match inner_opt {
+                            Some(s) => Strategy::parse(s)?,
+                            None => Strategy::Random,
+                        };
+                        Ok(Strategy::Replay {
+                            seed,
+                            strategy: Box::new(inner),
+                        })
+                    }
+                }
+            }
             other => Err(format!(
-                "unknown strategy '{other}' (expected one of: random, pct, fairpct, pos, probabilistic)"
+                "unknown strategy '{other}' (expected one of: random, pct, fairpct, pos, probabilistic, replay)"
             )),
         }
     }
@@ -383,8 +409,11 @@ impl Scheduler {
                 }
             }
 
-            // If a newly created actor was spawned, give it a fresh priority immediately.
+            // If newly created actors were spawned, give each a fresh priority immediately.
             if let ActionKind::Create { child } = meta.kind {
+                priorities.insert(child, self.rng.next_u64());
+            }
+            for &child in &meta.created {
                 priorities.insert(child, self.rng.next_u64());
             }
 

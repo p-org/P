@@ -1,24 +1,14 @@
-# Keep the build context small and the image clean. The build stage only
-# needs the source required to `dotnet pack` the P command-line tool.
+# Keep the Docker build context minimal for the P 4.0 Rust single-binary build.
+# Ignore everything by default and include only the workspace manifests,
+# formatting config, and Rust crates required by `cargo build --release --locked -p p-cli`.
 
-.git
-.github
+*
+!Cargo.toml
+!Cargo.lock
+!rustfmt.toml
+!crates
+!crates/**
 
-# Build outputs / drops (regenerated inside the build stage)
-Bld/Drops
-**/bin
-**/obj
-**/target
-
-# Docs site (not needed to build the tool)
-Docs
-
-# Local editor / OS cruft
-.idea
-.vs
-.vscode
+# Exclude any nested build or OS artifacts inside crates/
+crates/**/target
 **/.DS_Store
-
-# The Dockerfile and its ignore file themselves
-Dockerfile
-.dockerignore

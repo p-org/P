@@ -74,6 +74,9 @@ pub struct ScalarsetConfig {
     /// When `true`, canonicalizes actor inboxes as unordered multisets (aligning with
     /// `TransportMode::UnorderedBag`).
     pub bag_mode: bool,
+    /// When `true` (default), excludes write-only unhashed fields (`code.is_field_unhashed`)
+    /// from canonical state keys and skeletons (matching `ExplicitConfig::enable_unhashed`).
+    pub respect_unhashed: bool,
 }
 
 impl Default for ScalarsetConfig {
@@ -82,6 +85,7 @@ impl Default for ScalarsetConfig {
             allowlist: None,
             max_permutations: DEFAULT_MAX_PERMUTATIONS,
             bag_mode: false,
+            respect_unhashed: true,
         }
     }
 }
@@ -105,6 +109,8 @@ pub enum IneligibilityReason {
     OrderedMapKeyOrder,
     /// Machine IDs (or machine sets/maps) may be passed to a foreign Rust function.
     ForeignCallEscape,
+    /// Interprocedural taint fixpoint did not converge within the safety iteration cap.
+    AnalysisNonConvergent,
 }
 
 /// Per-machine eligibility verdict produced by [`ScalarsetSymmetry::analyze`].
@@ -224,9 +230,12 @@ impl ScalarsetSymmetry {
             .filter(|members| members.len() >= 2)
             .collect();
 
+        let respect_unhashed = self.config.respect_unhashed;
+
         if pools.is_empty() {
             let identity: Vec<usize> = (0..total_ids).collect();
-            return encode_permuted_state(rt, &identity, &identity, bag_mode).into_boxed_slice();
+            return encode_permuted_state(rt, &identity, &identity, bag_mode, respect_unhashed)
+                .into_boxed_slice();
         }
 
         let mut pool_of: Vec<Option<usize>> = vec![None; total_ids];
@@ -262,7 +271,14 @@ impl ScalarsetSymmetry {
 
             // Collect incoming structural reference profiles from fixed actors/monitors and
             // resolved singleton pool members.
-            let incoming = collect_incoming_profiles(rt, &pool_of, &color, &is_singleton, bag_mode);
+            let incoming = collect_incoming_profiles(
+                rt,
+                &pool_of,
+                &color,
+                &is_singleton,
+                bag_mode,
+                respect_unhashed,
+            );
 
             let mut next_color = color.clone();
             let mut next_color_id = 0usize;
@@ -283,6 +299,7 @@ impl ScalarsetSymmetry {
                         &pool_of,
                         &color,
                         bag_mode,
+                        respect_unhashed,
                     );
                     if let Some(prof) = incoming.get(&id) {
                         write_var_u64(&mut sig, prof.len() as u64);
@@ -339,7 +356,7 @@ impl ScalarsetSymmetry {
         }
 
         // Determine which size > 1 buckets are coupled (have cross-references among tied IDs).
-        let coupled_tied = find_coupled_tied_ids(rt, &tied_ids);
+        let coupled_tied = find_coupled_tied_ids(rt, &tied_ids, respect_unhashed);
 
         // Build base permutation and list of coupled bucket ranges to permute.
         let mut base_perm: Vec<usize> = (0..total_ids).collect();
@@ -365,7 +382,8 @@ impl ScalarsetSymmetry {
 
         if permute_groups.is_empty() {
             let inv_perm = invert_perm(&base_perm);
-            return encode_permuted_state(rt, &base_perm, &inv_perm, bag_mode).into_boxed_slice();
+            return encode_permuted_state(rt, &base_perm, &inv_perm, bag_mode, respect_unhashed)
+                .into_boxed_slice();
         }
 
         // Enumerate permutations across coupled buckets up to `self.config.max_permutations`
@@ -380,6 +398,7 @@ impl ScalarsetSymmetry {
             0,
             &mut cur_perm,
             bag_mode,
+            respect_unhashed,
             &mut budget,
             &mut best,
         );
@@ -404,12 +423,14 @@ fn invert_perm(perm: &[usize]) -> Vec<usize> {
     inv
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enumerate_group_permutations(
     rt: &Runtime,
     groups: &[(Vec<usize>, Vec<usize>)],
     group_idx: usize,
     cur_perm: &mut [usize],
     bag_mode: bool,
+    respect_unhashed: bool,
     budget: &mut usize,
     best: &mut Option<Vec<u8>>,
 ) {
@@ -419,7 +440,7 @@ fn enumerate_group_permutations(
     if group_idx == groups.len() {
         *budget -= 1;
         let inv = invert_perm(cur_perm);
-        let encoded = encode_permuted_state(rt, cur_perm, &inv, bag_mode);
+        let encoded = encode_permuted_state(rt, cur_perm, &inv, bag_mode, respect_unhashed);
         let replace = match best {
             None => true,
             Some(prev) => encoded < *prev,
@@ -439,7 +460,16 @@ fn enumerate_group_permutations(
         for (&member_id, &slot_id) in ordered_members.iter().zip(target_slots.iter()) {
             cur_perm[member_id] = slot_id;
         }
-        enumerate_group_permutations(rt, groups, group_idx + 1, cur_perm, bag_mode, budget, best);
+        enumerate_group_permutations(
+            rt,
+            groups,
+            group_idx + 1,
+            cur_perm,
+            bag_mode,
+            respect_unhashed,
+            budget,
+            best,
+        );
     });
 }
 
@@ -599,30 +629,30 @@ fn taint_from_ptype(code: &Code, plan_idx: usize, ty: &PType) -> RegTaint {
         }
         PType::Set(elem) => {
             let inner = taint_from_ptype(code, plan_idx, elem);
-            t.machine_refs.merge(&inner.machine_refs);
+            t.merge(&inner);
             t.set_machine_refs.merge(&inner.machine_refs);
         }
         PType::Map(k, v) => {
             let kt = taint_from_ptype(code, plan_idx, k);
             let vt = taint_from_ptype(code, plan_idx, v);
-            t.machine_refs.merge(&kt.machine_refs);
-            t.machine_refs.merge(&vt.machine_refs);
+            t.merge(&kt);
+            t.merge(&vt);
             t.map_key_machine_refs.merge(&kt.machine_refs);
         }
         PType::Seq(elem) | PType::Option(elem) => {
             let inner = taint_from_ptype(code, plan_idx, elem);
-            t.machine_refs.merge(&inner.machine_refs);
+            t.merge(&inner);
         }
         PType::Tuple(elems) => {
             for e in elems {
                 let et = taint_from_ptype(code, plan_idx, e);
-                t.machine_refs.merge(&et.machine_refs);
+                t.merge(&et);
             }
         }
         PType::NamedTuple(fields) => {
             for (_, ft) in fields {
                 let et = taint_from_ptype(code, plan_idx, ft);
-                t.machine_refs.merge(&et.machine_refs);
+                t.merge(&et);
             }
         }
         PType::Null
@@ -652,6 +682,9 @@ fn is_machine_preserving_coercion(ty: &PType) -> bool {
     )
 }
 
+/// Generous safety iteration cap for interprocedural taint fixed-point analysis.
+const MAX_TAINT_FIXPOINT_ITERS: usize = 64;
+
 fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable {
     let n_funs = code.funs.len();
     let mut param_taints: Vec<Vec<RegTaint>> = code
@@ -661,6 +694,23 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
         .collect();
     let mut ret_taints: Vec<RegTaint> = vec![RegTaint::default(); n_funs];
 
+    // Seed per-machine field taints from declared PTypes (and propagate StoreField -> LoadField).
+    let mut field_taints: Vec<Vec<RegTaint>> = code
+        .machines
+        .iter()
+        .map(|mdef| {
+            mdef.fields
+                .iter()
+                .map(|f| {
+                    code.types
+                        .get(f.ty as usize)
+                        .map(|ty| taint_from_ptype(code, plan_idx, ty))
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .collect();
+
     // Seed entry & state-handler parameter taints from declared machine / event payload types.
     for mdef in &code.machines {
         let entry_payload = taint_from_ptype(code, plan_idx, &code.types[mdef.payload_ty as usize]);
@@ -669,15 +719,9 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                 && let Some(slot) = param_taints
                     .get_mut(efid as usize)
                     .and_then(|v| v.first_mut())
+                && st.is_start
             {
-                if st.is_start {
-                    slot.merge(&entry_payload);
-                } else {
-                    // Non-start state entry may receive payload from any `on e goto` or `goto`.
-                    for (&ev_id, act) in &st.handlers {
-                        let _ = (ev_id, act);
-                    }
-                }
+                slot.merge(&entry_payload);
             }
             for (&ev_id, act) in &st.handlers {
                 let ev_taint = code
@@ -720,14 +764,15 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
         }
     }
 
-    // Interprocedural fixed-point propagation of parameter/return taints.
+    // Interprocedural fixed-point propagation of parameter/field/return taints.
     let mut func_reg_taints: Vec<Vec<RegTaint>> = code
         .funs
         .iter()
         .map(|f| vec![RegTaint::default(); f.num_regs as usize])
         .collect();
 
-    for _iter in 0..8 {
+    let mut converged = false;
+    for _iter in 0..MAX_TAINT_FIXPOINT_ITERS {
         let mut any_changed = false;
 
         for fid in 0..n_funs {
@@ -775,13 +820,22 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                         Instr::LoadField(dst, slot) => {
                             let ft = fun
                                 .owner
-                                .and_then(|mid| code.machines.get(mid as usize))
-                                .and_then(|m| m.fields.get(slot as usize))
-                                .and_then(|f| code.types.get(f.ty as usize))
-                                .map(|ty| taint_from_ptype(code, plan_idx, ty))
+                                .and_then(|mid| field_taints.get(mid as usize))
+                                .and_then(|fields| fields.get(slot as usize))
+                                .cloned()
                                 .unwrap_or_default();
                             if let Some(r) = regs.get_mut(dst as usize) {
                                 local_changed |= r.merge(&ft);
+                            }
+                        }
+                        Instr::StoreField(slot, src) => {
+                            if let Some(owner_mid) = fun.owner
+                                && let Some(src_t) = regs.get(src as usize)
+                                && let Some(ft) = field_taints
+                                    .get_mut(owner_mid as usize)
+                                    .and_then(|fields| fields.get_mut(slot as usize))
+                            {
+                                any_changed |= ft.merge(src_t);
                             }
                         }
                         Instr::Move(dst, src)
@@ -793,93 +847,69 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                             }
                         }
                         Instr::MakeTuple(dst, base, count) => {
-                            let mut combined = OriginSet::default();
+                            let mut combined = RegTaint::default();
                             for off in 0..count {
                                 if let Some(sr) = regs.get((base + off) as usize) {
-                                    combined.merge(&sr.machine_refs);
+                                    combined.merge(sr);
                                 }
                             }
                             if let Some(r) = regs.get_mut(dst as usize) {
-                                local_changed |= r.machine_refs.merge(&combined);
+                                local_changed |= r.merge(&combined);
                             }
                         }
                         Instr::TupleGet(dst, tup, _) => {
-                            let tup_refs = regs
-                                .get(tup as usize)
-                                .map(|r| r.machine_refs.clone())
-                                .unwrap_or_default();
+                            let tup_t = regs.get(tup as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(dst as usize) {
-                                local_changed |= r.machine_refs.merge(&tup_refs);
+                                local_changed |= r.merge(&tup_t);
                             }
                         }
                         Instr::TupleSet(tup, _, val) => {
-                            let val_refs = regs
-                                .get(val as usize)
-                                .map(|r| r.machine_refs.clone())
-                                .unwrap_or_default();
+                            let val_t = regs.get(val as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(tup as usize) {
-                                local_changed |= r.machine_refs.merge(&val_refs);
+                                local_changed |= r.merge(&val_t);
                             }
                         }
                         Instr::IndexGet(dst, coll, _) => {
-                            let coll_refs = regs
-                                .get(coll as usize)
-                                .map(|r| r.machine_refs.clone())
-                                .unwrap_or_default();
+                            let coll_t = regs.get(coll as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(dst as usize) {
-                                local_changed |= r.machine_refs.merge(&coll_refs);
+                                local_changed |= r.merge(&coll_t);
                             }
                         }
                         Instr::SeqInsert(seq, _, val) => {
-                            let val_refs = regs
-                                .get(val as usize)
-                                .map(|r| r.machine_refs.clone())
-                                .unwrap_or_default();
+                            let val_t = regs.get(val as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(seq as usize) {
-                                local_changed |= r.machine_refs.merge(&val_refs);
+                                local_changed |= r.merge(&val_t);
                             }
                         }
                         Instr::SetAdd(set, val) => {
-                            let val_refs = regs
-                                .get(val as usize)
-                                .map(|r| r.machine_refs.clone())
-                                .unwrap_or_default();
+                            let val_t = regs.get(val as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(set as usize) {
-                                local_changed |= r.machine_refs.merge(&val_refs);
-                                local_changed |= r.set_machine_refs.merge(&val_refs);
+                                local_changed |= r.merge(&val_t);
+                                local_changed |= r.set_machine_refs.merge(&val_t.machine_refs);
                             }
                         }
                         Instr::MapInsert(map, key, val) | Instr::IndexSet(map, key, val) => {
-                            let key_refs = regs
-                                .get(key as usize)
-                                .map(|r| r.machine_refs.clone())
-                                .unwrap_or_default();
-                            let val_refs = regs
-                                .get(val as usize)
-                                .map(|r| r.machine_refs.clone())
-                                .unwrap_or_default();
+                            let key_t = regs.get(key as usize).cloned().unwrap_or_default();
+                            let val_t = regs.get(val as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(map as usize) {
-                                local_changed |= r.machine_refs.merge(&key_refs);
-                                local_changed |= r.machine_refs.merge(&val_refs);
-                                local_changed |= r.map_key_machine_refs.merge(&key_refs);
+                                local_changed |= r.merge(&key_t);
+                                local_changed |= r.merge(&val_t);
+                                local_changed |= r.map_key_machine_refs.merge(&key_t.machine_refs);
                             }
                         }
                         Instr::Keys(dst, map) => {
-                            let krefs = regs
-                                .get(map as usize)
-                                .map(|r| r.map_key_machine_refs.clone())
-                                .unwrap_or_default();
+                            let map_t = regs.get(map as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(dst as usize) {
-                                local_changed |= r.machine_refs.merge(&krefs);
+                                local_changed |= r.machine_refs.merge(&map_t.map_key_machine_refs);
+                                local_changed |= r.set_machine_refs.merge(&map_t.set_machine_refs);
+                                local_changed |=
+                                    r.map_key_machine_refs.merge(&map_t.map_key_machine_refs);
                             }
                         }
                         Instr::Values(dst, map) => {
-                            let vrefs = regs
-                                .get(map as usize)
-                                .map(|r| r.machine_refs.clone())
-                                .unwrap_or_default();
+                            let map_t = regs.get(map as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(dst as usize) {
-                                local_changed |= r.machine_refs.merge(&vrefs);
+                                local_changed |= r.merge(&map_t);
                             }
                         }
                         Instr::Receive(ref cases) => {
@@ -903,12 +933,9 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                             }
                         }
                         Instr::Choose(dst, Some(arg)) => {
-                            let arg_refs = regs
-                                .get(arg as usize)
-                                .map(|r| r.machine_refs.clone())
-                                .unwrap_or_default();
+                            let arg_t = regs.get(arg as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(dst as usize) {
-                                local_changed |= r.machine_refs.merge(&arg_refs);
+                                local_changed |= r.merge(&arg_t);
                             }
                         }
                         Instr::Call(dst, callee_id, base, count) => {
@@ -958,12 +985,20 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
         }
 
         if !any_changed {
+            converged = true;
             break;
         }
     }
 
     // Check every instruction in every function for symmetry-breaking operations.
     let mut rejections = RejectionTable::default();
+    if !converged {
+        let mut all_origins = OriginSet::default();
+        all_origins.set_all();
+        rejections.reject(&all_origins, IneligibilityReason::AnalysisNonConvergent);
+        return rejections;
+    }
+
     for (fid, fun) in code.funs.iter().enumerate() {
         if fun.is_foreign {
             continue;
@@ -1529,12 +1564,13 @@ fn encode_actor_skeleton(
     pool_of: &[Option<usize>],
     color: &[usize],
     bag_mode: bool,
+    respect_unhashed: bool,
 ) {
     write_var_u64(buf, m.state as u64);
     buf.push(m.halted as u8);
 
     for (slot, val) in m.fields.iter().enumerate() {
-        if !code.is_field_unhashed(m.machine_id, slot) {
+        if !(respect_unhashed && code.is_field_unhashed(m.machine_id, slot)) {
             write_var_u64(buf, slot as u64);
             encode_value_skeleton(buf, val, strings, Some(self_id), pool_of, color);
         }
@@ -1639,6 +1675,7 @@ fn collect_incoming_profiles(
     color: &[usize],
     is_singleton: &[bool],
     bag_mode: bool,
+    respect_unhashed: bool,
 ) -> BTreeMap<usize, Vec<Vec<u8>>> {
     let code = rt.code();
     let strings = rt.strings();
@@ -1650,7 +1687,7 @@ fn collect_incoming_profiles(
         prefix.push(0); // Monitor source
         write_var_u64(&mut prefix, mon.id.0 as u64);
         for (slot, val) in mon.fields.iter().enumerate() {
-            if !code.is_field_unhashed(mon.machine_id, slot) {
+            if !(respect_unhashed && code.is_field_unhashed(mon.machine_id, slot)) {
                 let mut path = prefix.clone();
                 path.push(0); // Field
                 write_var_u64(&mut path, slot as u64);
@@ -1675,7 +1712,7 @@ fn collect_incoming_profiles(
         write_var_u64(&mut prefix, source_tag.1);
 
         for (slot, val) in m.fields.iter().enumerate() {
-            if !code.is_field_unhashed(m.machine_id, slot) {
+            if !(respect_unhashed && code.is_field_unhashed(m.machine_id, slot)) {
                 let mut path = prefix.clone();
                 path.push(0); // Field
                 write_var_u64(&mut path, slot as u64);
@@ -1851,7 +1888,11 @@ fn record_value_refs(
 /// Identifies tied actors whose relative ordering within their bucket can affect the canonical
 /// encoding (i.e., actors that reference another tied actor, are referenced by another tied actor,
 /// or co-occur with another tied actor inside the same composite value/message).
-fn find_coupled_tied_ids(rt: &Runtime, tied_ids: &FxHashSet<usize>) -> FxHashSet<usize> {
+fn find_coupled_tied_ids(
+    rt: &Runtime,
+    tied_ids: &FxHashSet<usize>,
+    respect_unhashed: bool,
+) -> FxHashSet<usize> {
     let mut coupled = FxHashSet::default();
     if tied_ids.is_empty() {
         return coupled;
@@ -1864,7 +1905,7 @@ fn find_coupled_tied_ids(rt: &Runtime, tied_ids: &FxHashSet<usize>) -> FxHashSet
         let self_is_tied = tied_ids.contains(&self_id);
 
         for (slot, val) in m.fields.iter().enumerate() {
-            if !code.is_field_unhashed(m.machine_id, slot) {
+            if !(respect_unhashed && code.is_field_unhashed(m.machine_id, slot)) {
                 check_value_coupling(val, self_id, self_is_tied, tied_ids, &mut coupled);
             }
         }
@@ -1926,7 +1967,7 @@ fn find_coupled_tied_ids(rt: &Runtime, tied_ids: &FxHashSet<usize>) -> FxHashSet
     // 2. Check monitors for composite values coupling >= 2 distinct tied IDs.
     for mon in rt.monitors() {
         for (slot, val) in mon.fields.iter().enumerate() {
-            if !code.is_field_unhashed(mon.machine_id, slot) {
+            if !(respect_unhashed && code.is_field_unhashed(mon.machine_id, slot)) {
                 check_value_coupling(val, mon.id.0 as usize, false, tied_ids, &mut coupled);
             }
         }
@@ -2148,12 +2189,13 @@ fn encode_permuted_monitor(
     strings: &StringInterner,
     mon: &MonitorInstance,
     perm: &[usize],
+    respect_unhashed: bool,
 ) {
     write_var_u64(buf, mon.id.0 as u64);
     write_var_u64(buf, mon.machine_id as u64);
     write_var_u64(buf, mon.state as u64);
     for (slot, val) in mon.fields.iter().enumerate() {
-        if !code.is_field_unhashed(mon.machine_id, slot) {
+        if !(respect_unhashed && code.is_field_unhashed(mon.machine_id, slot)) {
             write_var_u64(buf, slot as u64);
             encode_permuted_value(buf, val, strings, perm);
         }
@@ -2165,6 +2207,7 @@ fn encode_permuted_state(
     perm: &[usize],
     inv_perm: &[usize],
     bag_mode: bool,
+    respect_unhashed: bool,
 ) -> Vec<u8> {
     let code = rt.code();
     let strings = rt.strings();
@@ -2177,7 +2220,7 @@ fn encode_permuted_state(
     // Monitors (never permuted; fields remapped by `perm`).
     write_var_u64(&mut buf, num_monitors as u64);
     for mon in rt.monitors() {
-        encode_permuted_monitor(&mut buf, code, strings, mon, perm);
+        encode_permuted_monitor(&mut buf, code, strings, mon, perm, respect_unhashed);
     }
 
     // Actors placed in canonical slot order (`inv_perm[canonical_id]`).
@@ -2201,7 +2244,7 @@ fn encode_permuted_state(
         buf.push(m.halted as u8);
 
         for (slot, val) in m.fields.iter().enumerate() {
-            if !code.is_field_unhashed(m.machine_id, slot) {
+            if !(respect_unhashed && code.is_field_unhashed(m.machine_id, slot)) {
                 write_var_u64(&mut buf, slot as u64);
                 encode_permuted_value(&mut buf, val, strings, perm);
             }
@@ -2315,14 +2358,10 @@ fn hash128_bytes(bytes: &[u8]) -> u128 {
         );
     };
 
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let w = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        feed(w);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        feed(u64::from_le_bytes(chunk));
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = [0u8; 8];
         tail[..rem.len()].copy_from_slice(rem);

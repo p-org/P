@@ -66,7 +66,7 @@ jobs:
             peasyai-mcp config      # verify setup
             ```
 
-            See the [README](https://github.com/${{ github.repository }}/blob/main/Src/PeasyAI/README.md) for full setup instructions.
+            See the [README](https://github.com/${{ github.repository }}/blob/master/Src/PeasyAI/README.md) for full setup instructions.
           files: |
             Src/PeasyAI/dist/*.whl
             Src/PeasyAI/dist/*.tar.gz

@@ -11,7 +11,7 @@
 # Run:     docker run --rm -it -v "$PWD":/workspace p
 # ---------------------------------------------------------------------------
 
-FROM rust:1.85-bookworm AS build
+FROM rust:1.88-bookworm AS build
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./

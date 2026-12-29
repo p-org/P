@@ -953,3 +953,169 @@ fn reduction_hooks_balanced_and_pruned_count_reported() {
     assert_eq!(red.pruned, 3);
     assert_eq!(out.stats.dpor_pruned_actions, 3);
 }
+
+#[test]
+fn exact_state_key_aligns_with_hash128_for_dynamic_strings_and_unhashed_fields() {
+    // 1. Dynamic string interning order independence:
+    //    Two actors format distinct strings ("a" vs "b") in opposite interleaving orders and both
+    //    overwrite the same local field with a shared final string ("done"). At convergence, the
+    //    VM string tables interned "a" and "b" in opposite StrId orders, yet `--exact-state` MUST
+    //    encode strings by UTF-8 content so ExactBytes and Hash128 visit the exact same state count!
+    let src_dyn_str = r#"
+        event eDone;
+        machine A {
+            var s: string;
+            start state S {
+                entry {
+                    s = format("str_{0}", 1);
+                    send this, eDone;
+                }
+                on eDone do {
+                    s = format("common_{0}", 0);
+                }
+            }
+        }
+        machine B {
+            var s: string;
+            start state S {
+                entry {
+                    s = format("str_{0}", 2);
+                    send this, eDone;
+                }
+                on eDone do {
+                    s = format("common_{0}", 0);
+                }
+            }
+        }
+        machine Main {
+            start state Init {
+                entry {
+                    new A();
+                    new B();
+                }
+            }
+        }
+    "#;
+    let (core_s, code_s) = compile_src(src_dyn_str);
+    let reg = Arc::new(ForeignRegistry::new());
+    let out_h128 = ExplicitEngine::run(
+        &core_s,
+        Arc::clone(&code_s),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            state_key_mode: StateKeyMode::Hash128,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    let out_exact = ExplicitEngine::run(
+        &core_s,
+        Arc::clone(&code_s),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            state_key_mode: StateKeyMode::ExactBytes,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(out_h128.check.report.ok && out_exact.check.report.ok);
+    assert_eq!(
+        out_exact.stats.states_visited, out_h128.stats.states_visited,
+        "ExactBytes must match Hash128 state count regardless of dynamic string interning order"
+    );
+
+    // 2. Write-only (`unhashed`) field collapse under BOTH Hash128 and ExactBytes when
+    //    `enable_unhashed: true`, and full distinction when `enable_unhashed: false`!
+    let src_unhashed = r#"
+        event eTick;
+        machine Main {
+            var write_only_log: int;
+            var live_state: int;
+            start state S {
+                entry {
+                    var c: int;
+                    c = choose(4);
+                    write_only_log = c;
+                    live_state = 1;
+                    send this, eTick;
+                }
+                on eTick do {
+                    assert live_state == 1;
+                }
+            }
+        }
+    "#;
+    let (core_u, code_u) = compile_src(src_unhashed);
+    let h_on = ExplicitEngine::run(
+        &core_u,
+        Arc::clone(&code_u),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            state_key_mode: StateKeyMode::Hash128,
+            enable_unhashed: true,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    let h_off = ExplicitEngine::run(
+        &core_u,
+        Arc::clone(&code_u),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            state_key_mode: StateKeyMode::Hash128,
+            enable_unhashed: false,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    let e_on = ExplicitEngine::run(
+        &core_u,
+        Arc::clone(&code_u),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            state_key_mode: StateKeyMode::ExactBytes,
+            enable_unhashed: true,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    let e_off = ExplicitEngine::run(
+        &core_u,
+        Arc::clone(&code_u),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            state_key_mode: StateKeyMode::ExactBytes,
+            enable_unhashed: false,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(h_on.check.report.ok && h_off.check.report.ok);
+    assert!(e_on.check.report.ok && e_off.check.report.ok);
+    assert_eq!(
+        e_on.stats.states_visited, h_on.stats.states_visited,
+        "enable_unhashed=true must collapse identically under ExactBytes and Hash128"
+    );
+    assert_eq!(
+        e_off.stats.states_visited, h_off.stats.states_visited,
+        "enable_unhashed=false must distinguish write-only fields identically under ExactBytes and Hash128"
+    );
+    assert!(
+        h_on.stats.states_visited < h_off.stats.states_visited,
+        "enable_unhashed=true ({}) must visit fewer states than enable_unhashed=false ({})",
+        h_on.stats.states_visited,
+        h_off.stats.states_visited
+    );
+}

@@ -1,10 +1,10 @@
 # Fest scenario-coverage: examples + evaluation
 
 This directory contains **example `scenario` monitors** and an **empirical
-evaluation** of the Fest scenario-coverage + feedback-guided search added in
-this PR. It is intentionally *not* part of any `.pproj`, so it is not compiled
-by CI (`tutorials.yml`) — the `.p` files here are illustrative/reproduction
-inputs, and the runnable copies live outside the repo (see below).
+evaluation** of the Fest scenario-coverage + feedback-guided search. The `.p`
+files here are illustrative/reproduction inputs overlaid onto the corresponding
+`Tutorial/` models (and automatically exercised in CI by `rust-ci.yml` via
+`crates/p-driver/tests/legacy_dynamic_parity.rs`).
 
 ## What's here
 
@@ -29,14 +29,14 @@ triggered each scenario, how many **unique satisfying timelines** were seen, and
 Coverage requires *observed behavior*: the accepting state must be reached after
 the monitor sees at least one event. A `cold` **start** state (accepting before
 anything happens) is therefore reported as a gap, not trivially covered — and the
-compiler warns about it. Write scenarios as `start hot state ... cold state Done`.
+compiler warns about it (`L0102`). Write scenarios as `start hot state ... cold state Done`.
 
 ## Reproducing the evaluation
 
 ```bash
-# 1. Build + install the branch P tool (packs a nupkg, installs global tool)
-./Bld/build.sh --install --skip-submodules -c Release
-export DOTNET_ROOT="$HOME/.dotnet"; export PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH"
+# 1. Build the P 4.0 Rust `p` binary (Rust 1.88+, zero .NET required)
+cargo build --release -p p-cli
+export PATH="$PWD/target/release:$PATH"
 
 # 2. Copy a tutorial model somewhere writable and drop the scenarios into PSpec/
 cp -r Tutorial/1_ClientServer /tmp/CS
@@ -44,17 +44,17 @@ cp eval/fest-scenario-coverage/scenarios/ClientServer/Scenarios.p /tmp/CS/PSpec/
 
 # 3. Compile + run — the scenario-coverage block appears in the report.
 #    --sch-feedbackpct is the recommended feedback strategy (see the report: best
-#    rare-behavior coverage). Use --sch-random for a baseline comparison.
-cd /tmp/CS && P compile
-P check -tc tcMultipleClients --sch-feedbackpct 10 -s 1000 --seed 1 --explore
+#    rare-behavior coverage). Use --strategy random for a baseline comparison.
+p compile --pproj /tmp/CS/ClientServer.pproj
+p check --pproj /tmp/CS/ClientServer.pproj -tc tcMultipleClients --sch-feedbackpct 10 -s 1000 --seed 1
 
 # 4. Merge per-test-case coverage into one unified report.
-#    Each `p check` writes under <out>/<testCase>/<Mode>/, so different test cases are
-#    kept separate (and re-runs rotate within their own folder). merge-scenario-coverage
-#    recurses and keeps the LATEST artifact per test case, so re-runs never double-count.
-P check -tc tcSingleClient    --sch-feedbackpct 10 -s 500 -o /tmp/CS/merge
-P check -tc tcMultipleClients --sch-feedbackpct 10 -s 500 -o /tmp/CS/merge
-P merge-scenario-coverage /tmp/CS/merge
+#    Each `p check -o <dir>` writes per-test-case `*_scenario_coverage.json`
+#    artifacts, and `p merge-scenario-coverage` recurses and keeps the LATEST
+#    artifact per test case, so re-runs never double-count.
+p check --pproj /tmp/CS/ClientServer.pproj -tc tcSingleClient    --sch-feedbackpct 10 -s 500 -o /tmp/CS/merge
+p check --pproj /tmp/CS/ClientServer.pproj -tc tcMultipleClients --sch-feedbackpct 10 -s 500 -o /tmp/CS/merge
+p merge-scenario-coverage /tmp/CS/merge
 ```
 
 The full multi-model / multi-strategy / multi-seed harness used for

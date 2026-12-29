@@ -9,6 +9,8 @@ pub mod mermaid;
 pub mod text;
 
 pub use crate::report::json::{render_check_json, render_ndjson_final, render_ndjson_progress};
-pub use crate::report::legacy::{LegacyCheckArtifacts, render_legacy_outputs};
+pub use crate::report::legacy::{
+    LegacyCheckArtifacts, render_legacy_outputs, render_legacy_outputs_with_strategy,
+};
 pub use crate::report::mermaid::render_mermaid_sequence;
 pub use crate::report::text::render_check_text;

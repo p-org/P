@@ -562,11 +562,11 @@ fn reconstruct_lasso(
 
     // Close the loop back to `hot_state_id` (ensuring at least 1 edge in the cycle).
     let must_take_edge = cycle_actions.is_empty();
-    if must_take_edge || cur != hot_state_id {
-        if let Some(back) = bfs_path_in_scc(graph, in_scc, cur, hot_state_id, must_take_edge) {
-            for (_, act) in back {
-                cycle_actions.push(act);
-            }
+    if (must_take_edge || cur != hot_state_id)
+        && let Some(back) = bfs_path_in_scc(graph, in_scc, cur, hot_state_id, must_take_edge)
+    {
+        for (_, act) in back {
+            cycle_actions.push(act);
         }
     }
 

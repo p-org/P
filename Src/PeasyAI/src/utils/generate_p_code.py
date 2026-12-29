@@ -2,7 +2,11 @@ import logging
 import time
 import traceback
 import re
-from botocore.exceptions import ClientError
+try:
+    from botocore.exceptions import ClientError
+except ImportError:  # pragma: no cover - optional AWS Bedrock dependency
+    class ClientError(Exception):
+        pass
 import os
 from utils import file_utils, regex_utils, log_utils, global_state
 from core.pipelining import prompting_pipeline
@@ -466,7 +470,7 @@ def sanity_check(system_prompt, response, all_responses, machines_list, backend_
 
 
 def get_latest_context(all_responses, machines_list):
-    enums_types_events = {"Enums_Types_Events.p": all_responses["Enums_Types_Events.p"]}
+    enums_types_events = {"Enums_Types_Events.p": all_responses.get("Enums_Types_Events.p", "")}
     return {
         "declarations": enums_types_events,
         "all_files": list(all_responses.keys()),
@@ -490,7 +494,7 @@ def compiler_analysis(system_prompt,all_responses,machines_list, num_of_iteratio
 
     P_filenames_dict = regex_utils.get_all_P_files(compilation_result)
     while (not compilation_success and num_of_iterations > 0):
-        # Parse error from compilation output
+        # Parse error from compilation output (preferring P 4.0 CompileReport v1 JSON)
         errors = compilation_service.get_all_errors(compilation_result)
         if not errors:
             break
@@ -503,12 +507,27 @@ def compiler_analysis(system_prompt,all_responses,machines_list, num_of_iteratio
         current_iteration = max_iterations - num_of_iterations
         backend_status.write(f". . . :red[[Iteration #{current_iteration}] Compilation failed in {file_name} at line {line_number}:{column_number}. Fixing the error...]")
 
-        # Get file path and contents
+        # Get file path and contents (resolving relative P 4.0 paths against recent_project_path)
         file_path = P_filenames_dict.get(file_name, error.file_path)
+        if not os.path.exists(file_path) and recent_project_path:
+            for candidate in (
+                os.path.join(recent_project_path, error.file_path),
+                os.path.join(recent_project_path, "PSrc", file_name),
+                os.path.join(recent_project_path, "PSpec", file_name),
+                os.path.join(recent_project_path, "PTst", file_name),
+            ):
+                if os.path.exists(candidate):
+                    file_path = candidate
+                    break
         file_contents = file_utils.read_file(file_path) if os.path.exists(file_path) else ""
 
         # Build correction instruction
-        custom_msg = f"Fix the following compilation error in {file_name} at line {line_number}, column {column_number}:\n{error_message}"
+        code_prefix = f"[{error.code}] " if error.code else ""
+        suggestion_suffix = f"\nHint: {error.suggestion}" if error.suggestion else ""
+        custom_msg = (
+            f"Fix the following compilation error in {file_name} at line {line_number}, "
+            f"column {column_number}:\n{code_prefix}{error_message}{suggestion_suffix}"
+        )
 
         # Get latest context with most up-to-date file versions
         latest_context = get_latest_context(all_responses, machines_list)

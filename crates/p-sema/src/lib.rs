@@ -10,9 +10,24 @@ pub mod param;
 pub mod ty;
 pub mod verif;
 
-use p_diag::DiagnosticBag;
+use p_diag::{Diagnostic, DiagnosticBag};
 use p_span::SourceMap;
 use p_syntax::ast::ProgramFile;
+
+pub(crate) fn with_did_you_mean<'a>(
+    diag: Diagnostic,
+    query: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Diagnostic {
+    let mut cands: Vec<&'a str> = candidates.into_iter().collect();
+    cands.sort_unstable();
+    cands.dedup();
+    if let Some(suggestion) = p_syntax::did_you_mean(query, cands) {
+        diag.with_help(format!("did you mean '{suggestion}'?"))
+    } else {
+        diag
+    }
+}
 
 pub use crate::hir::{
     AxiomId, ConstVal, EVENT_HALT, EVENT_NULL, EnumElemId, EnumId, EventId, EventSetId,
@@ -125,5 +140,167 @@ machine Main {
 
         let (_, ty_id) = prog.index.type_at(fid, count_use).expect("type at use");
         assert_eq!(prog.types.get(ty_id), &PType::Int);
+    }
+
+    #[test]
+    fn emits_did_you_mean_help_on_undefined_symbols() {
+        let src = r#"
+type tRequest = int;
+event eWrite: int;
+machine Server {
+    var count: int;
+    fun helper() {}
+    start state Ready {
+        entry {
+            var r: tReqeust;
+            count = coumt + 1;
+            helpre();
+            goto Reayd;
+        }
+        on eWirte do {}
+    }
+}
+"#;
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("typo.p", src);
+        let parsed = p_syntax::parse(fid, src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let (_prog, diag) = analyze(&sm, &[parsed.file], true);
+        let helps: Vec<&str> = diag
+            .diagnostics
+            .iter()
+            .filter_map(|d| d.help.as_deref())
+            .collect();
+        assert!(
+            helps.iter().any(|h| h.contains("tRequest")),
+            "expected tRequest suggestion in {helps:?}"
+        );
+        assert!(
+            helps.iter().any(|h| h.contains("count")),
+            "expected count suggestion in {helps:?}"
+        );
+        assert!(
+            helps.iter().any(|h| h.contains("helper")),
+            "expected helper suggestion in {helps:?}"
+        );
+        assert!(
+            helps.iter().any(|h| h.contains("Ready")),
+            "expected Ready suggestion in {helps:?}"
+        );
+        assert!(
+            helps.iter().any(|h| h.contains("eWrite")),
+            "expected eWrite suggestion in {helps:?}"
+        );
+    }
+
+    #[test]
+    fn validates_proof_names_records_verif_index_and_enforces_ghost_holes() {
+        // 1. Valid verification program records SymbolRef::Invariant and SymbolRef::Group
+        //    and allows machine-method foreign requires/ensures referencing fields/this.
+        let valid_src = r#"
+machine Node {
+    var val: int;
+    fun Pick(x: int) return (r: int);
+        requires x >= val;
+        ensures r >= this.val;
+    start state S {}
+}
+invariant top_inv: forall (n: Node) :: n.val >= 0;
+Lemma helpers {
+    invariant nonneg: forall (n: Node) :: n.val >= 0;
+}
+Proof P {
+    prove top_inv using helpers_nonneg;
+    prove helpers;
+}
+"#;
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("verif_ok.p", valid_src);
+        let parsed = p_syntax::parse(fid, valid_src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let (prog, diag) = analyze(&sm, &[parsed.file], true);
+        assert!(
+            !diag.has_errors(),
+            "unexpected errors: {:?}",
+            diag.diagnostics
+        );
+        assert!(
+            prog.index
+                .definition_of(SymbolRef::Invariant(InvariantId(0)))
+                .is_some()
+        );
+        assert!(
+            prog.index
+                .definition_of(SymbolRef::Invariant(InvariantId(1)))
+                .is_some()
+        );
+        assert!(
+            prog.index
+                .definition_of(SymbolRef::Group(GroupId(0)))
+                .is_some()
+        );
+
+        // 2. Unknown target/premise/exclude in Proof emits E0454 with did_you_mean.
+        let bad_proof_src = r#"
+invariant safety_inv: true;
+Proof Bad {
+    prove safety_niv using unknown_prem except missing_exc;
+}
+"#;
+        let fid2 = sm.add_file("bad_proof.p", bad_proof_src);
+        let parsed2 = p_syntax::parse(fid2, bad_proof_src);
+        assert!(parsed2.errors.is_empty(), "{:?}", parsed2.errors);
+        let (_prog2, diag2) = analyze(&sm, &[parsed2.file], true);
+        let proof_errs: Vec<_> = diag2
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Some(p_diag::codes::E_PROOF_ERROR))
+            .collect();
+        assert_eq!(
+            proof_errs.len(),
+            3,
+            "expected 3 E0454 errors: {proof_errs:?}"
+        );
+        assert!(
+            proof_errs[0]
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("safety_inv")),
+            "expected did_you_mean safety_inv, got {:?}",
+            proof_errs[0].help
+        );
+
+        // 3. Ghost isolation holes: Insert/Add/Remove lvalue index reads ghost var, and raise eGhost.
+        let ghost_src = r#"
+ghost event eGhost;
+machine M {
+    ghost var gIdx: int;
+    var nestedSeq: map[int, seq[int]];
+    var nestedSet: map[int, set[int]];
+    start state S {
+        entry {
+            nestedSeq[gIdx] += (0, 1);
+            nestedSet[gIdx] += (1);
+            nestedSet[gIdx] -= 1;
+            raise eGhost;
+        }
+    }
+}
+"#;
+        let fid3 = sm.add_file("ghost_holes.p", ghost_src);
+        let parsed3 = p_syntax::parse(fid3, ghost_src);
+        assert!(parsed3.errors.is_empty(), "{:?}", parsed3.errors);
+        let (_prog3, diag3) = analyze(&sm, &[parsed3.file], true);
+        let ghost_errs: Vec<_> = diag3
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Some(p_diag::codes::E_GHOST_ISOLATION))
+            .collect();
+        assert_eq!(
+            ghost_errs.len(),
+            4,
+            "expected 4 E_GHOST_ISOLATION errors (insert/add/remove lvalue index + raise eGhost), got: {:?}",
+            diag3.diagnostics
+        );
     }
 }

@@ -906,3 +906,160 @@ spec Monitor observes eGo {
         "L0103 should be cleared after incremental edit, got: {diags_after:#?}"
     );
 }
+
+#[test]
+fn lifecycle_errors_exit_code_and_malformed_json_recovery() {
+    use p_lsp::protocol::{error_codes, read_message, write_message};
+    use p_lsp::run_stdio_server_with_exit_code;
+
+    // 1. Pre-init notification ignored, duplicate initialize rejected (-32600), incremental sync
+    //    advertised as `change: 2`, post-shutdown request rejected (-32600), graceful exit -> 0.
+    let mut input = Vec::new();
+    let msgs = [
+        // Pre-init notification must be ignored silently (no publishDiagnostics!).
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///virtual/preinit/a.p",
+                    "languageId": "p",
+                    "version": 1,
+                    "text": "broken syntax {"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_life", "capabilities": {} }
+        }),
+        // Duplicate initialize -> INVALID_REQUEST (-32600)
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_life", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+        // Request after shutdown -> INVALID_REQUEST (-32600)
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/documentSymbol",
+            "params": { "textDocument": { "uri": "file:///virtual/p_lsp_life/a.p" } }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ];
+    for m in &msgs {
+        write_message(&mut input, m).unwrap();
+    }
+    let mut out = Vec::new();
+    let code = run_stdio_server_with_exit_code(std::io::Cursor::new(input), &mut out).unwrap();
+    assert_eq!(code, 0, "exit after shutdown must return exit code 0");
+
+    let mut cursor = std::io::Cursor::new(out);
+    let mut responses = Vec::new();
+    while let Some(m) = read_message(&mut cursor).unwrap() {
+        responses.push(m);
+    }
+    // Pre-init didOpen produced zero publishDiagnostics notifications.
+    assert!(
+        !responses
+            .iter()
+            .any(|m| m.get("method") == Some(&json!("textDocument/publishDiagnostics"))),
+        "pre-init didOpen notification must be ignored"
+    );
+    assert_eq!(
+        find_response(&responses, 1).pointer("/result/capabilities/textDocumentSync/change"),
+        Some(&json!(2)),
+        "server must advertise incremental sync (change: 2)"
+    );
+    assert_eq!(
+        find_response(&responses, 2).pointer("/error/code"),
+        Some(&json!(error_codes::INVALID_REQUEST)),
+        "duplicate initialize must return INVALID_REQUEST (-32600)"
+    );
+    assert_eq!(
+        find_response(&responses, 4).pointer("/error/code"),
+        Some(&json!(error_codes::INVALID_REQUEST)),
+        "request after shutdown must return INVALID_REQUEST (-32600)"
+    );
+
+    // 2. `exit` without prior `shutdown` must return exit code 1 (LSP 3.17 §3.1.2).
+    let mut ungraceful_in = Vec::new();
+    write_message(
+        &mut ungraceful_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "capabilities": {} }
+        }),
+    )
+    .unwrap();
+    write_message(
+        &mut ungraceful_in,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    )
+    .unwrap();
+    let mut ungraceful_out = Vec::new();
+    let ungraceful_code =
+        run_stdio_server_with_exit_code(std::io::Cursor::new(ungraceful_in), &mut ungraceful_out)
+            .unwrap();
+    assert_eq!(
+        ungraceful_code, 1,
+        "exit without prior shutdown must return exit code 1"
+    );
+
+    // 3. Malformed JSON body replies with PARSE_ERROR (-32700) non-fatally and server recovers!
+    let mut bad_in = Vec::new();
+    let bad_body = b"{not valid json";
+    bad_in.extend_from_slice(format!("Content-Length: {}\r\n\r\n", bad_body.len()).as_bytes());
+    bad_in.extend_from_slice(bad_body);
+    write_message(
+        &mut bad_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "initialize",
+            "params": { "capabilities": {} }
+        }),
+    )
+    .unwrap();
+    write_message(
+        &mut bad_in,
+        &json!({ "jsonrpc": "2.0", "id": 11, "method": "shutdown", "params": null }),
+    )
+    .unwrap();
+    write_message(
+        &mut bad_in,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    )
+    .unwrap();
+
+    let mut bad_out = Vec::new();
+    let bad_code =
+        run_stdio_server_with_exit_code(std::io::Cursor::new(bad_in), &mut bad_out).unwrap();
+    assert_eq!(bad_code, 0);
+    let mut bad_cur = std::io::Cursor::new(bad_out);
+    let mut bad_resps = Vec::new();
+    while let Some(m) = read_message(&mut bad_cur).unwrap() {
+        bad_resps.push(m);
+    }
+    assert_eq!(
+        bad_resps[0].pointer("/error/code"),
+        Some(&json!(error_codes::PARSE_ERROR)),
+        "malformed JSON must yield PARSE_ERROR (-32700)"
+    );
+    assert_eq!(
+        bad_resps[0].get("id"),
+        Some(&Value::Null),
+        "PARSE_ERROR response id must be null"
+    );
+    assert!(
+        find_response(&bad_resps, 10).get("result").is_some(),
+        "server must continue handling valid requests after PARSE_ERROR"
+    );
+}

@@ -74,32 +74,7 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
 }
 
 /// Sanitizes an arbitrary project or file name into a valid Lean `pmodule` identifier.
-pub fn sanitize_module_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        return "Protocol".to_string();
-    }
-    let mut chars = trimmed.chars();
-    let first = chars.next().unwrap();
-    if first.is_ascii_digit() {
-        format!("P_{trimmed}")
-    } else if first.is_ascii_lowercase() {
-        let mut s = String::with_capacity(trimmed.len());
-        s.push(first.to_ascii_uppercase());
-        s.push_str(chars.as_str());
-        s
-    } else {
-        trimmed.to_string()
-    }
-}
+pub use p_plean_emit::types::sanitize_module_name;
 
 /// Renders the standalone `AutoVerify.lean` entry module for `--auto` verification mode.
 pub fn render_auto_verify_lean(module_name: &str) -> String {
@@ -186,12 +161,7 @@ pub fn prepare_workspace(
 ) -> Result<PreparedWorkspace, String> {
     let protocol_lean_path = export_lean(emitted, &opts.out_dir)?;
 
-    let module_name = opts
-        .module_name
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| emitted.module_name.clone());
+    let module_name = emitted.module_name.clone();
 
     let toolchain_path = opts.out_dir.join("lean-toolchain");
     write_if_changed(&toolchain_path, &format!("{LEAN_TOOLCHAIN}\n"))

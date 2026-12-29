@@ -13,17 +13,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use p_ir::CoreProgram;
+use p_span::SourceMap;
 use p_vm::ForeignRegistry;
 use p_vm::code::{Code, Instr};
 use serde::{Deserialize, Serialize};
 
+use crate::bugfinding::prng::mix64;
 use crate::bugfinding::{BugFindingEngine, CheckConfig, CheckOutcome, Strategy};
-use crate::explicit::engine::{ExplicitEngine, apply_expect_bug};
+use crate::explicit::engine::{ExplicitEngine, apply_expect_bug, check_blocking_lints_early};
 use crate::explicit::{ExplicitConfig, ExplicitMode, ExplicitOutcome, NoReduction, Reduction};
 use crate::quality::coverage::CoverageAggregator;
 use crate::report::{CHECK_SCHEMA_VERSION, CheckReport};
 
-/// Default schedules per portfolio arm when `Auto` hands off to `BugFindingEngine`.
+/// Default schedules per portfolio arm when `Auto` hands off to `BugFindingEngine`
+/// and no explicit schedule count was specified.
 const AUTO_HANDOFF_ARM_SCHEDULES: usize = 34;
 
 /// Runs hybrid `Auto` mode with the default identity [`NoReduction`].
@@ -34,8 +37,20 @@ pub fn run_auto(
     registry: Arc<ForeignRegistry>,
     config: &ExplicitConfig,
 ) -> ExplicitOutcome {
+    run_auto_with_context(core, code, plan_idx, registry, None, config)
+}
+
+/// Runs hybrid `Auto` mode with the default identity [`NoReduction`] and optional [`SourceMap`].
+pub fn run_auto_with_context(
+    core: &CoreProgram,
+    code: Arc<Code>,
+    plan_idx: usize,
+    registry: Arc<ForeignRegistry>,
+    sm: Option<&SourceMap>,
+    config: &ExplicitConfig,
+) -> ExplicitOutcome {
     let mut no_red = NoReduction;
-    run_auto_with_reduction(core, code, plan_idx, registry, config, &mut no_red)
+    run_auto_with_reduction_and_context(core, code, plan_idx, registry, sm, config, &mut no_red)
 }
 
 /// Runs hybrid `Auto` mode with a caller-supplied [`Reduction`]:
@@ -54,7 +69,25 @@ pub fn run_auto_with_reduction<R: Reduction>(
     config: &ExplicitConfig,
     reduction: &mut R,
 ) -> ExplicitOutcome {
+    run_auto_with_reduction_and_context(core, code, plan_idx, registry, None, config, reduction)
+}
+
+/// Runs hybrid `Auto` mode with a caller-supplied [`Reduction`] and optional [`SourceMap`].
+pub fn run_auto_with_reduction_and_context<R: Reduction>(
+    core: &CoreProgram,
+    code: Arc<Code>,
+    plan_idx: usize,
+    registry: Arc<ForeignRegistry>,
+    sm: Option<&SourceMap>,
+    config: &ExplicitConfig,
+    reduction: &mut R,
+) -> ExplicitOutcome {
     let start_time = Instant::now();
+    if let Some(early) =
+        check_blocking_lints_early(core, &code, plan_idx, sm, config, "auto", start_time)
+    {
+        return early;
+    }
     let deadline = config
         .timeout_ms
         .map(|ms| start_time + Duration::from_millis(ms));
@@ -63,12 +96,14 @@ pub fn run_auto_with_reduction<R: Reduction>(
     let mut explicit_cfg = config.clone();
     explicit_cfg.mode = ExplicitMode::Dfs;
     explicit_cfg.expect_bug = false;
+    explicit_cfg.fail_on_blocking_lints = false;
 
-    let mut explicit_out = ExplicitEngine::run_with_reduction(
+    let mut explicit_out = ExplicitEngine::run_with_reduction_and_context(
         core,
         Arc::clone(&code),
         plan_idx,
         Arc::clone(&registry),
+        sm,
         &explicit_cfg,
         reduction,
     );
@@ -104,9 +139,22 @@ pub fn run_auto_with_reduction<R: Reduction>(
     let mut winning_arm: Option<CheckOutcome> = None;
     let mut timed_out = explicit_out.check.timed_out;
 
-    let max_steps = config.max_depth.clamp(200, 10_000);
+    let max_steps = config
+        .auto_handoff_max_steps
+        .unwrap_or_else(|| config.max_depth.clamp(200, 10_000));
+    let total_handoff_budget = config
+        .auto_handoff_schedules
+        .unwrap_or(AUTO_HANDOFF_ARM_SCHEDULES * portfolio.len());
 
     for (arm_idx, strategy) in portfolio.iter().enumerate() {
+        let arm_schedules = {
+            let base = total_handoff_budget / portfolio.len();
+            let rem = total_handoff_budget % portfolio.len();
+            base + usize::from(arm_idx < rem)
+        };
+        if arm_schedules == 0 {
+            continue;
+        }
         let remaining_ms = match deadline {
             Some(dl) => {
                 let now = Instant::now();
@@ -119,10 +167,12 @@ pub fn run_auto_with_reduction<R: Reduction>(
             None => None,
         };
 
+        let arm_seed = mix64(config.auto_handoff_seed, arm_idx as u64);
+
         let bf_cfg = CheckConfig {
-            schedules: AUTO_HANDOFF_ARM_SCHEDULES,
+            schedules: arm_schedules,
             max_steps,
-            seed: (arm_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            seed: arm_seed,
             strategy: strategy.clone(),
             workers: config.workers.max(1),
             timeout_ms: remaining_ms,
@@ -140,7 +190,7 @@ pub fn run_auto_with_reduction<R: Reduction>(
             plan_idx,
             Arc::clone(&registry),
             Some(core),
-            None,
+            sm,
             &bf_cfg,
             None,
         );
@@ -209,7 +259,7 @@ pub fn run_auto_with_reduction<R: Reduction>(
             trace,
             coverage_snapshot: cov_agg.into_snapshot(),
             strategy_name,
-            seed: 0,
+            seed: config.auto_handoff_seed,
             winning_seed,
             pruned_schedules: total_pruned,
             timed_out,

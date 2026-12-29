@@ -10,9 +10,11 @@
 
 mod expr;
 mod stmt;
-mod types;
+pub mod types;
 mod verif;
 mod writer;
+
+pub use crate::types::sanitize_module_name;
 
 use p_diag::Diagnostic;
 use p_ir::CoreProgram;
@@ -21,7 +23,7 @@ use p_span::{SourceMap, Span};
 
 use crate::expr::PureMeta;
 use crate::stmt::emit_machine;
-use crate::types::{TypeRegistry, sanitize_ident, sanitize_module_name};
+use crate::types::{TypeRegistry, sanitize_ident};
 use crate::verif::{emit_axioms, emit_functions, emit_inits, emit_invariants_and_proofs};
 use crate::writer::LeanWriter;
 

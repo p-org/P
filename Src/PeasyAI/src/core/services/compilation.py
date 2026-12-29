@@ -238,11 +238,12 @@ class CompilationService(BaseService):
             # Import checker utils
             from utils import checker_utils
             
-            results, trace_dicts, trace_logs = checker_utils.try_pchecker(
+            results, all_reports, trace_dicts, trace_logs = checker_utils.try_pchecker_with_reports(
                 project_path,
                 schedules=schedules,
                 timeout=timeout,
                 max_steps=max_steps,
+                test_name=test_name,
             )
             
             # Build results
@@ -277,9 +278,12 @@ class CompilationService(BaseService):
             all_passed = all(results.values())
             reports = {
                 t: d
-                for t, d in trace_dicts.items()
+                for t, d in all_reports.items()
                 if isinstance(d, dict) and d.get("schema_version") == 1
             }
+            for t, d in trace_dicts.items():
+                if t not in reports and isinstance(d, dict) and d.get("schema_version") == 1:
+                    reports[t] = d
             coverage = {
                 t: r["coverage"]
                 for t, r in reports.items()

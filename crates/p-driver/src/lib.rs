@@ -12,14 +12,16 @@ pub mod verify;
 
 pub use crate::check::{CheckCliOptions, parse_check_args, run_check_cmd};
 pub use crate::compile::{
-    CompileOptions, CompileOutput, CompileReport, build_compile_report, compile,
-    compile_report_json, run_compile_cmd,
+    CompileOptions, CompileOutput, CompileReport, build_compile_report,
+    build_compile_report_with_lints, compile, compile_report_json, compile_report_json_with_lints,
+    run_compile_cmd,
 };
 pub use crate::host::{Host, HostProjectFs, MemHost};
 pub use crate::observe::{render_observe_json, render_observe_text};
 pub use crate::report::{
     LegacyCheckArtifacts, render_check_json, render_check_text, render_legacy_outputs,
-    render_mermaid_sequence, render_ndjson_final, render_ndjson_progress,
+    render_legacy_outputs_with_strategy, render_mermaid_sequence, render_ndjson_final,
+    render_ndjson_progress,
 };
 pub use p_plean_emit::EmitOptions as PLeanEmitOptions;
 pub use p_rust_emit::{EmittedRust, RustEmitOptions};
@@ -243,7 +245,7 @@ pub fn run_merge_scenario_coverage_cmd(args: &[String], host: &mut dyn Host) -> 
 
     let mut json_paths = Vec::new();
     for input in &inputs {
-        collect_scenario_json_files(host, input, &mut json_paths);
+        collect_scenario_json_files(host, input, false, &mut json_paths);
     }
     json_paths.sort();
 
@@ -280,14 +282,14 @@ pub fn run_merge_scenario_coverage_cmd(args: &[String], host: &mut dyn Host) -> 
     0
 }
 
-fn collect_scenario_json_files(host: &dyn Host, path: &str, out: &mut Vec<String>) {
+fn collect_scenario_json_files(host: &dyn Host, path: &str, from_dir: bool, out: &mut Vec<String>) {
     if host.is_dir(path) {
         if let Ok(entries) = host.read_dir(path) {
             for entry in entries {
-                collect_scenario_json_files(host, &entry, out);
+                collect_scenario_json_files(host, &entry, true, out);
             }
         }
-    } else if path.ends_with("_scenario_coverage.json") || path.ends_with(".json") {
+    } else if path.ends_with("_scenario_coverage.json") || (!from_dir && path.ends_with(".json")) {
         out.push(path.to_string());
     }
 }
@@ -428,6 +430,12 @@ fn collect_p_files(host: &dyn Host, path: &str, out: &mut Vec<String>) {
 
 /// Pure helper used by `p-cli` for `p fmt --stdin [--check] [--indent N] [--max-width N]`.
 pub fn format_p_stdin(src: &str, args: &[String], host: &mut dyn Host) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        host.write_stdout(
+            "Usage: p fmt [--check] [--stdin] [--indent <N>] [--max-width <N>] <FILE.p | DIR...>\n",
+        );
+        return 0;
+    }
     let mut check_only = false;
     let mut fmt_opts = p_syntax::FormatOptions::default();
     let mut i = 0usize;

@@ -3,17 +3,60 @@
   <h2>Formal Modeling and Analysis of Distributed Systems</h2>
 </div>
 
-[![NuGet](https://img.shields.io/nuget/v/p.svg)](https://www.nuget.org/packages/P/)
+[![P 4.0 Verification CI](https://github.com/p-org/P/actions/workflows/rust-ci.yml/badge.svg?branch=p4-rust)](https://github.com/p-org/P/actions/workflows/rust-ci.yml)
 [![Docker image](https://img.shields.io/badge/ghcr.io-p--org%2Fp-blue?logo=docker)](https://github.com/p-org/P/pkgs/container/p)
-[![GitHub license](https://img.shields.io/badge/license-MIT-blue.svg)](https://raw.githubusercontent.com/p-org/P/master/LICENSE.txt)
-![GitHub Action (CI on Windows)](https://github.com/p-org/P/workflows/CI%20on%20Windows/badge.svg?branch=master)
-![GitHub Action (CI on Ubuntu)](https://github.com/p-org/P/workflows/CI%20on%20Ubuntu/badge.svg?branch=master)
-![GitHub Action (CI on MacOS)](https://github.com/p-org/P/workflows/CI%20on%20MacOS/badge.svg?branch=master)
-[![Tutorials](https://github.com/p-org/P/actions/workflows/tutorials.yml/badge.svg?branch=master)](https://github.com/p-org/P/actions/workflows/tutorials.yml?query=branch%3Amaster)
+[![GitHub license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.txt)
 
 ---
 
-P is a state machine based programming language for formally modeling and specifying complex distributed systems. P allows programmers to model their system design as a collection of communicating state machines and provides automated reasoning backends to check that the system satisfies the desired correctness specifications.
+P is a state-machine-based programming language for formally modeling and specifying complex distributed systems. P allows programmers to model their system design as a collection of communicating state machines and provides automated reasoning backends to check that the system satisfies the desired correctness specifications.
+
+**P 4.0** (`p4-rust`) is a clean-room, single-binary Rust toolchain (**Rust 1.88+**, Edition 2024, `#![forbid(unsafe_code)]` across all 20 crates) with zero `.NET`, Java, or Maven dependencies.
+
+## Quick Start
+
+### Build from Source (Rust 1.88+)
+
+```bash
+cargo build --release -p p-cli
+./target/release/p --version
+```
+
+Or install `p` into `~/.cargo/bin`:
+
+```bash
+cargo install --path crates/p-cli
+p --version
+```
+
+### Use the Single-Binary Docker Image
+
+The official P 4.0 Docker image bundles only the native `p` Rust binary and `graphviz` (zero `.NET`, JDK, or Maven):
+
+```bash
+docker build -t p .
+docker run --rm -it -v "$PWD":/workspace p
+```
+
+Or run a one-shot command against a P project:
+
+```bash
+docker run --rm -v "$PWD":/workspace p p compile
+docker run --rm -v "$PWD":/workspace p p check -tc tcSingleClient -s 100
+```
+
+## Unified `p` CLI Subcommands
+
+| Subcommand | Description |
+|------------|-------------|
+| `p compile` | Multi-error type-checking, module algebra elaboration, and Core P IR lowering (`--json`, `--strict-errors` / `-se`, `--ignore-foreign-files`). |
+| `p check` | Unified Rust register bytecode VM (`p-vm`) model checker supporting BugFinding (`random`, `pct`, `fairpct`, `pos`, `probabilistic`), explicit-state `PEx` (`--mode pex`, `--bfs`, `--iddfs`, `--exact-state`, `--dpor`, `--symmetry`, `--scalarset`, `--transport bag`), `Auto` hybrid handoff, Fest scenario coverage (`--sch-feedbackpct`), mutation testing, and Rust foreign code (`--allow-foreign`). |
+| `p export` | Export read-only Lean 4 `Protocol.lean` (`--lean`, non-clobbering 3-layer companion workflow) or runtime-free Sans-I/O Rust state machines & compiled native monitors (`--rust`). |
+| `p verify` | Deductive verification via external Lean 4 [`PLean`](https://github.com/p-org/PLean) (`--auto` or 3-layer companion `Verify.lean`, kernel-checked with `lake env leanchecker`). |
+| `p observe` | Massively parallel Rust `PObserve` runtime monitoring over JSONL / OpenTelemetry / `--stdin` / TCP streams using compiled Rust or `p-vm` monitors. |
+| `p fmt` | Lossless, comment-preserving, idempotent canonical P formatter (`--check` for CI, `--stdin` for pipes). |
+| `p lsp` | Clean-room JSON-RPC 2.0 LSP 3.17 language server over stdio (live multi-error diagnostics, lint quick-fixes, hover, definition/references, workspace rename, formatting, completions). |
+| `p merge-scenario-coverage` | Aggregate per-test-case `*_scenario_coverage.json` Fest artifacts into a unified report. |
 
 ## Impact
 
@@ -37,76 +80,49 @@ P enables developers to model system designs as communicating state machines—a
 | **Bug Finder** | Model checking uncovers corner-case bugs that stress testing and integration testing miss. |
 | **Faster Iteration** | After initial modeling, changes can be validated quickly before implementation. |
 
-## What's New
+## What's New in P 4.0
+
+### Clean-Room Rust Toolchain & Unified Engine
+
+- **68×–134× faster** model checking on a threadless, receiver-FIFO Rust register bytecode VM (`p-vm`) with $O(1)$ incremental 128-bit state hashing, Actor DPOR, symmetry reductions, and post-bug trace shrinking.
+- **Deductive Verification (`PLean`)**: Export `.p` models directly to read-only `Protocol.lean` and run `#pverify` + `lake env leanchecker` without clobbering companion proof files.
+- **Sans-I/O Rust Codegen (`p export --rust`)**: Lower deterministic `implementation` modules to runtime-free Rust state machines and `spec`/`scenario` monitors to compiled native Rust monitors.
+- **Parallel Rust `PObserve` (`p observe`)**: Validate service logs from any backend (Rust, Go, Java, C++, Python) against P specifications with key-partitioned multi-core shards and windowed k-way sequencing.
+- **Editor Tooling (`p lsp` & `p fmt`)**: Native LSP 3.17 server and lossless comment-preserving formatter built directly into the `p` binary.
 
 ### PeasyAI — AI-Powered Code Generation
 
-Generate P state machines, specifications, and test drivers directly from design documents.
+Generate P state machines, specifications, and test drivers directly from design documents, backed by P 4.0's versioned `--json` CLI contracts (`CompileReport` v1 & `CheckReport` v1) with zero `.NET` dependency:
 
 - Integrates with **Cursor** and **Claude Code** via MCP
-- 27 specialized tools for P development
-- Ensemble generation with auto-fix pipeline
+- **20** specialized MCP tools and **14** documentation resources for P development
+- Ensemble generation with structured auto-fix pipeline
 - 1,200+ RAG examples for context-aware generation
 
-👉 [Get started with PeasyAI](https://p-org.github.io/P/getstarted/peasyai/)
+👉 [Get started with PeasyAI](Src/PeasyAI/README.md) | [PeasyAI Guide](Docs/docs/getstarted/peasyai.md)
 
-### PObserve — Runtime Monitoring
+### Multi-Error Compilation & Structured Diagnostics
 
-Validate that production systems conform to their formal P specifications.
+`p compile` reports ALL type and semantic errors in one pass by default with stable error codes (`E0001`–`E0502`, `P0001`–`P0004`, `W0101`, `L0101`–`L0104`), cascade-suppression, and machine-readable `--json` output:
 
-- Check service logs against P monitors
-- Bridge design-time verification with runtime behavior
-- Works in both testing and production environments
-
-👉 [Learn about PObserve](https://p-org.github.io/P/advanced/pobserve/pobserve/)
-
-### Multi-Error Compilation (P 3.0+)
-
-`p compile` reports ALL type errors in one pass by default, sorted by source
-location. Cascade-suppression keeps root causes surfacing without downstream
-noise:
-
-```
-$ p compile
-[Error:] [bad.p:6:4] got type: bool, expected: int
-
-[Error:] [bad.p:8:13] could not find name 'undeclaredVar'
-
-[Error:] [bad.p:9:16] operator '+' requires both operands to be int or both float; got int and string
+```bash
+$ p compile --json            # versioned CompileReport v1 JSON (multi-error default)
+$ p compile --strict-errors   # abort-on-first legacy behavior (-se)
 ```
 
-Use `--strict-errors` (or `-se`) to restore the legacy abort-on-first
-behavior:
+## P 4.0 Architecture & Documentation
 
-```
-$ p compile --strict-errors
-[Error:] [bad.p:6:4] got type: bool, expected: int
-```
+- [Architectural Re-Evaluation](Docs/p4-rust/ARCHITECTURAL_REEVALUATION.md)
+- [Implementation Plan](Docs/p4-rust/IMPLEMENTATION_PLAN.md)
+- [Phase Status & Verification Summary](Docs/p4-rust/PHASE_STATUS.md)
+- [Test & Differential Conformance Strategy](Docs/p4-rust/TEST_STRATEGY.md)
+- [Error Code Registry](Docs/p4-rust/ERROR_CODES.md)
 
-The new default is particularly useful with AI fix loops (PeasyAI, Cursor)
-and large refactors — fix N errors per LLM round-trip instead of N
-round-trips per N errors.
+## Learn More
 
-## The P Framework
+Documentation site: **[https://p-org.github.io/P/](https://p-org.github.io/P/)**
 
-| Component | Description |
-|-----------|-------------|
-| **P Language** | Model distributed systems as communicating state machines. Specify safety and liveness properties. |
-| **P Checker** | Systematically explore message interleavings and failures to find deep bugs. Additional backends: PEx, PVerifier. |
-| **[PeasyAI](https://p-org.github.io/P/getstarted/peasyai/)** | AI-powered code generation with auto-fix and human-in-the-loop support. |
-| **[PObserve](https://p-org.github.io/P/advanced/pobserve/pobserve/)** | Validate service logs against P specifications. |
-
-## Let the fun begin!
-
-You can find most of the information about the P framework on: **[https://p-org.github.io/P/](https://p-org.github.io/P/)**
-
-> 🐳 **Want to skip the setup?** Use the official Docker image, which bundles the P CLI, .NET SDK, JDK, Maven, and graphviz (available for `amd64` and `arm64`):
-> ```shell
-> docker run --rm -it -v "$PWD":/workspace ghcr.io/p-org/p:latest
-> ```
-> See the [installation guide](https://p-org.github.io/P/getstarted/install/#alternative-use-the-docker-image) for details.
-
-[What is P?](https://p-org.github.io/P/whatisP/) | [Getting Started](https://p-org.github.io/P/getstarted/install/) | [PeasyAI](https://p-org.github.io/P/getstarted/peasyai/) | [Tutorials](https://p-org.github.io/P/tutsoutline/) | [Case Studies](https://p-org.github.io/P/casestudies/) | [Publications](https://p-org.github.io/P/publications/)
+[What is P?](https://p-org.github.io/P/whatisP/) | [Getting Started](Docs/docs/getstarted/install.md) | [PeasyAI](Docs/docs/getstarted/peasyai.md) | [Tutorials](Tutorial/) | [Case Studies](https://p-org.github.io/P/casestudies/) | [Publications](https://p-org.github.io/P/publications/)
 
 If you have any questions, please feel free to create an [issue](https://github.com/p-org/P/issues), ask on [discussions](https://github.com/p-org/P/discussions), or [email us](mailto:ankushdesai@gmail.com).
 

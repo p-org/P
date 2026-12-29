@@ -19,10 +19,20 @@ pub mod error_codes {
     pub const SERVER_NOT_INITIALIZED: i64 = -32002;
 }
 
-/// Reads a single `Content-Length: N\r\n\r\n<json>` framed LSP message.
-///
-/// Returns `Ok(None)` on clean EOF before the next message header.
-pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String> {
+/// Outcome of reading a single framed LSP JSON-RPC 2.0 message.
+#[derive(Debug)]
+pub enum ReadMessageOutcome {
+    /// Clean EOF reached before any header bytes.
+    Eof,
+    /// Successfully framed and parsed JSON-RPC message.
+    Message(Value),
+    /// Framing succeeded (`Content-Length` read cleanly), but the payload was invalid JSON.
+    ParseError(String),
+}
+
+/// Reads a single `Content-Length: N\r\n\r\n<json>` framed LSP message, distinguishing
+/// non-fatal JSON parse errors ([`ReadMessageOutcome::ParseError`]) from stream framing/I/O errors.
+pub fn read_message_outcome<R: BufRead>(reader: &mut R) -> Result<ReadMessageOutcome, String> {
     let mut content_length: Option<usize> = None;
     let mut saw_any_header = false;
     let mut line = String::new();
@@ -34,7 +44,7 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String>
             .map_err(|e| format!("failed to read LSP header: {e}"))?;
         if n == 0 {
             if !saw_any_header {
-                return Ok(None);
+                return Ok(ReadMessageOutcome::Eof);
             }
             return Err("unexpected EOF while reading LSP headers".to_string());
         }
@@ -64,9 +74,23 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String>
     reader
         .read_exact(&mut body)
         .map_err(|e| format!("failed to read LSP message body ({len} bytes): {e}"))?;
-    let value: Value =
-        serde_json::from_slice(&body).map_err(|e| format!("failed to parse JSON-RPC body: {e}"))?;
-    Ok(Some(value))
+    match serde_json::from_slice(&body) {
+        Ok(value) => Ok(ReadMessageOutcome::Message(value)),
+        Err(e) => Ok(ReadMessageOutcome::ParseError(format!(
+            "failed to parse JSON-RPC body: {e}"
+        ))),
+    }
+}
+
+/// Reads a single `Content-Length: N\r\n\r\n<json>` framed LSP message.
+///
+/// Returns `Ok(None)` on clean EOF before the next message header.
+pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String> {
+    match read_message_outcome(reader)? {
+        ReadMessageOutcome::Eof => Ok(None),
+        ReadMessageOutcome::Message(v) => Ok(Some(v)),
+        ReadMessageOutcome::ParseError(e) => Err(e),
+    }
 }
 
 /// Writes a single JSON-RPC 2.0 message framed with `Content-Length: N\r\n\r\n`.

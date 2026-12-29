@@ -68,6 +68,14 @@ pub struct ExplicitConfig {
     pub max_queue_size: Option<usize>,
     pub shrink_bug_trace: bool,
     pub expect_bug: bool,
+    /// When `true`, fail immediately if blocking static lints (`L0100+`) are present.
+    pub fail_on_blocking_lints: bool,
+    /// Optional total schedule budget for `ExplicitMode::Auto` BugFinding handoff (defaults to 102 across 3 arms).
+    pub auto_handoff_schedules: Option<usize>,
+    /// Optional per-schedule step cap for `ExplicitMode::Auto` BugFinding handoff.
+    pub auto_handoff_max_steps: Option<usize>,
+    /// Base deterministic PRNG seed for `ExplicitMode::Auto` BugFinding handoff.
+    pub auto_handoff_seed: u64,
 }
 
 impl Default for ExplicitConfig {
@@ -89,6 +97,10 @@ impl Default for ExplicitConfig {
             max_queue_size: None,
             shrink_bug_trace: true,
             expect_bug: false,
+            fail_on_blocking_lints: false,
+            auto_handoff_schedules: None,
+            auto_handoff_max_steps: None,
+            auto_handoff_seed: 0,
         }
     }
 }

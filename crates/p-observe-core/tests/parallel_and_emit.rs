@@ -365,3 +365,78 @@ fn scenario_monitor_reports_satisfied_and_unsatisfied_verdicts() {
         } if monitor == "TwoStepFlow" && state == "WaitingStep2" && p == "flow-partial"
     )));
 }
+
+#[test]
+fn scenario_start_cold_requires_observed_event_and_init_error_surfaces_with_zero_events() {
+    // 1. Start-cold scenario monitor with 0 observed events MUST report `ScenarioUnsatisfied`
+    //    (not trivially `ScenarioSatisfied`).
+    let src_cold = r#"
+        event eTarget;
+        event eUnrelated;
+        scenario StartCold observes eTarget {
+            start cold state Done {
+                on eTarget do {}
+            }
+        }
+    "#;
+    let code_cold = compile_inline_p(src_cold);
+    let factory_cold =
+        VmMonitorFactory::from_code(code_cold, &[], Arc::new(ForeignRegistry::new())).unwrap();
+    let report_unobserved = ParallelObserveEngine::new(
+        || factory_cold.instantiate(),
+        ObserveEngineConfig::default().with_workers(1),
+    )
+    .observe_slice(&[EventRecord {
+        timestamp_ns: Some(1),
+        seq: None,
+        key: Some("p0".to_string()),
+        event: "eUnrelated".to_string(),
+        payload: serde_json::Value::Null,
+        source: None,
+    }]);
+    assert!(report_unobserved.ok);
+    assert!(
+        report_unobserved.verdicts.iter().any(|v| matches!(
+            v,
+            MonitorVerdict::ScenarioUnsatisfied {
+                monitor,
+                state,
+                partition: Some(p)
+            } if monitor == "StartCold" && state == "Done" && p == "p0"
+        )),
+        "expected ScenarioUnsatisfied when 0 observed events arrived, got {:?}",
+        report_unobserved.verdicts
+    );
+
+    // 2. Spec monitor that fails in its start-state `entry` handler MUST surface the error
+    //    even when 0 events arrive!
+    let src_bad_entry = r#"
+        event ePing;
+        spec BrokenInit observes ePing {
+            start state Init {
+                entry {
+                    assert false, "broken start entry!";
+                }
+                on ePing do {}
+            }
+        }
+    "#;
+    let code_bad = compile_inline_p(src_bad_entry);
+    let factory_bad =
+        VmMonitorFactory::from_code(code_bad, &[], Arc::new(ForeignRegistry::new())).unwrap();
+    let report_zero = ParallelObserveEngine::new(
+        || factory_bad.instantiate(),
+        ObserveEngineConfig::default().with_workers(1),
+    )
+    .observe_slice(&[]);
+    assert!(
+        !report_zero.ok,
+        "0-event stream must still fail when monitor start entry fails"
+    );
+    assert_eq!(report_zero.errors.len(), 1);
+    assert!(
+        report_zero.errors[0]
+            .message
+            .contains("broken start entry!")
+    );
+}

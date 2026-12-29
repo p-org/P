@@ -426,8 +426,8 @@ fn run_lsp(args: &[String], host: &mut NativeHost) -> i32 {
     }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    match p_lsp::run_stdio_server(stdin.lock(), stdout.lock()) {
-        Ok(()) => 0,
+    match p_lsp::run_stdio_server_with_exit_code(stdin.lock(), stdout.lock()) {
+        Ok(exit_code) => exit_code,
         Err(err) => {
             host.write_stderr(&format!("error: p lsp failed: {err}\n"));
             1
@@ -436,6 +436,9 @@ fn run_lsp(args: &[String], host: &mut NativeHost) -> i32 {
 }
 
 fn run_fmt(args: &[String], host: &mut NativeHost) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return p_driver::run_fmt_cmd(args, host);
+    }
     if args.iter().any(|a| a == "--stdin") {
         let mut buf = String::new();
         if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
@@ -448,6 +451,9 @@ fn run_fmt(args: &[String], host: &mut NativeHost) -> i32 {
 }
 
 fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return p_driver::run_check_cmd(&["--help".to_string()], host);
+    }
     let uses_foreign = args.iter().any(|a| {
         a == "--allow-foreign"
             || a == "--foreign-rs"
@@ -457,12 +463,37 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
     if !uses_foreign {
         return p_driver::run_check_cmd(args, host);
     }
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        let rc = p_driver::run_check_cmd(args, host);
-        host.write_stdout(
-            "\nForeign Rust options:\n  --allow-foreign                Opt-in to compiling and executing external Rust .rs foreign modules\n  --foreign-rs <FILE.rs...>      Rust foreign implementation files (requires --allow-foreign)\n  --foreign-cache-dir <dir>      Override isolated XDG foreign build cache directory\n",
-        );
-        return rc;
+
+    // Detect whether any `.rs` files (or `--foreign-rs` arguments) are actually present.
+    // If none are provided (e.g., `p check --allow-foreign -j 2 foo.p` or
+    // `p check --allow-foreign --foreign-cache-dir /tmp/x foo.p`), strip the foreign-only
+    // flags cleanly and delegate to `p_driver::run_check_cmd` so every pure flag (`-j`,
+    // `--mode`, `--dpor`, etc.) continues to work!
+    let has_foreign_rs = args
+        .iter()
+        .any(|a| a == "--foreign-rs" || a.ends_with(".rs"));
+    if !has_foreign_rs {
+        let mut filtered: Vec<String> = Vec::with_capacity(args.len());
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--allow-foreign" => {
+                    i += 1;
+                }
+                "--foreign-cache-dir" => {
+                    if i + 1 >= args.len() {
+                        host.write_stderr("error: --foreign-cache-dir requires a directory path\n");
+                        return 2;
+                    }
+                    i += 2;
+                }
+                _ => {
+                    filtered.push(args[i].clone());
+                    i += 1;
+                }
+            }
+        }
+        return p_driver::run_check_cmd(&filtered, host);
     }
 
     let mut foreign_opts = p_foreign_abi::ForeignRunnerOptions::default();
@@ -583,12 +614,24 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
         return 1;
     }
     if req.foreign_rs_files.is_empty() {
-        // `--allow-foreign` passed with no `.rs` files: delegate to pure `p check` after stripping flag.
-        let filtered: Vec<String> = args
-            .iter()
-            .filter(|a| a.as_str() != "--allow-foreign")
-            .cloned()
-            .collect();
+        // `--foreign-rs` was passed with zero `.rs` files: delegate to pure `p check` after
+        // stripping foreign-only flags.
+        let mut filtered: Vec<String> = Vec::with_capacity(args.len());
+        let mut j = 0usize;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--allow-foreign" | "--foreign-rs" => {
+                    j += 1;
+                }
+                "--foreign-cache-dir" => {
+                    j += 2;
+                }
+                _ => {
+                    filtered.push(args[j].clone());
+                    j += 1;
+                }
+            }
+        }
         return p_driver::run_check_cmd(&filtered, host);
     }
 

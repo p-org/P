@@ -34,7 +34,7 @@ All core crates are **strictly zero-I/O and WASM-safe**, with `#![forbid(unsafe_
 p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
   └── p-diag (serde: Diagnostic, Label, Severity, DiagnosticBag, multi-label renderer, JSON schema)
         ├── p-syntax (smol_str: lossless TriviaMap lexer, error-recovering AST + PLean syntax,
-        │             recursive-descent/Pratt parser, Damerau-Levenshtein suggest)
+        │             recursive-descent/Pratt parser, Damerau-Levenshtein suggest, lossless `p fmt`)
         │     └── p-sema (rustc-hash, smol_str: arena typed HIR, SemanticIndex [Span->Symbol/Type],
         │                 multi-error checker, module algebra, verifier/ghost HIR)
         │           └── p-ir (Core P IR: flattened per-test SystemPlans, lifted anonymous handlers,
@@ -44,12 +44,12 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
         │                 ├── p-rust-emit (pure Core IR -> runtime-free Sans-I/O Rust state machines &
         │                 │                compiled native Rust spec/scenario monitors for in-process & PObserve)
         │                 └── p-vm (Arc<Code>, 3-address register bytecode, 16-byte Value [Rc<ForeignBox> + StrId],
-        │                           receiver-FIFO cooperative Runtime, O(1) incremental per-machine u128 hashing,
+        │                           receiver-FIFO + opt-in UnorderedBag Runtime, O(1) incremental per-machine u128 hashing,
         │                           canonical Box<[u8]> encoding, ForeignType/ForeignRegistry traits,
         │                           zero hot-path logging, replay-only canonical ExecutionTrace)
         │                       ├── p-checker (PChecker BugFinding + blocking lints/coverage/shrinking +
         │                       │              Fest 4 timelines/scenarios + PEx DFS/128-bit/Exact/
-        │                       │              Actor DPOR/Symmetry/Emerson-Lei/capped BFS + Auto + Mutation;
+        │                       │              Actor DPOR/Symmetry/Scalarset/Emerson-Lei/capped BFS + Auto + Mutation;
         │                       │              single canonical CheckReport + ExecutionTrace IR)
         │                       └── p-observe-core (pure parallel Rust monitoring engine: key-partitioned
         │                                           sharded dispatch, k-way merge/windowed sequencer,
@@ -59,8 +59,10 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
               ├── p-backend-plean [Priority #1] (OS lake runner, --auto AutoVerify.lean, 3-layer companion workflow)
               ├── p-observe-io (multi-threaded parallel JSONL/OTel ingestion, stdin, TCP/file streams)
               ├── p-emit (lightweight serde-only runtime event emitter)
+              ├── p-foreign-abi (Rust-only Foreign Code SDK + hardened `--allow-foreign` CLI runner)
+              ├── p-lsp [Priority #3] (clean-room JSON-RPC 2.0 LSP 3.17 server over SemanticIndex, p-lint & `p fmt`)
               ├── p-cli (`p` binary — depends ONLY on p-driver + OS I/O adapters)
-              └── p-lsp [Priority #3] (tower-lsp over SemanticIndex + comment-preserving p fmt over TriviaMap)
+              └── p-test-harness (directive-driven UI/runtime/conformance suites & cross-engine differential fuzzing)
 ```
 
 ---
@@ -70,7 +72,7 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
 ### Phase 0: Foundations, Antigravity Setup & Repo Hygiene *(Complete in Sprint 1)*
 
 - Root `Cargo.toml` workspace with clean crate DAG (`p-span`, `p-diag`, `p-syntax`, `p-project`, `p-sema`, `p-driver`, `p-cli`) and `rustfmt.toml`.
-- Antigravity customizations: `.agents/environment.json`, `.agents/rules/p4-rust.md`, `.agents/skills/p4-workflow/SKILL.md`, `/home/antigravity/env-setup.sh`, updated `CLAUDE.md`, and multi-stage Rust `Dockerfile`.
+- Antigravity customizations: `.agents/environment.json`, `.agents/rules/p4-rust.md`, `.agents/skills/p4-workflow/SKILL.md`, `env-setup.sh`, updated `CLAUDE.md`, and multi-stage Rust `Dockerfile`.
 - `p-span`: Zero-dep `FileId`, `Span`, `Location`, `SourceFile`, `SourceMap`.
 - `p-diag`: Multi-label `Diagnostic`, `LabelStyle`, `Severity`, `DiagnosticBag` (`StrictAbort`), rustc-style multi-label snippet renderer, and `JsonDiagnostic`.
 - Restored **9 pinned `MultiErrorAcceptanceTest`** cases from `master` into `crates/p-sema/tests/multi_error_acceptance.rs`.
@@ -150,7 +152,7 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
 1. **`p-vm` (High-Performance Register Bytecode VM)**:
    - Shared immutable `Arc<Code>` across all worker threads.
    - **3-address register bytecode** (`Add(dst, lhs, rhs)`, `MapGet(dst, map, key)`, etc.) — 30–50% fewer dispatched instructions than a stack VM with a smaller, cleaner ISA and zero ad-hoc stack-fusion opcodes.
-   - **16-byte compact `Value`** (`assert_eq!(size_of::<Value>(), 16)` via thin-boxed `Rc<ForeignBox>` and interned `StrId(u32)`), CoW containers with `<= 8` linear scan, and `mimalloc`.
+   - **16-byte compact `Value`** (`assert_eq!(size_of::<Value>(), 16)` via thin-boxed `Rc<ForeignBox>` and interned `StrId(u32)`), CoW containers with `<= 8` linear scan, and default system allocator (`mimalloc` optional).
    - **Threadless receiver-FIFO cooperative runtime**: explicit `Stage` continuation + register frames; `ghost` stripped completely; **zero hot-path logging** (traces generated strictly via deterministic replay on bug).
    - **$O(1)$ incremental per-machine `u128` hashing** (cached per-machine/monitor hash with `dirty` bit, verified against full-state hash in tests) + canonical `Send` `Box<[u8]>` state codec.
 2. **`p-checker` Core + Agent-Quality Gates + Canonical Report IR**:
@@ -190,9 +192,9 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
 
 ### Phase 4 (Priority #3): `p-lsp`, `p fmt`, Rust Foreign SDK & Research
 
-1. **`p-lsp` (`tower-lsp`)**: Live multi-error diagnostics, `p-lint` quick-fixes, hover types, go-to-definition, find-references, and rename powered directly by `p-sema::SemanticIndex` (no Salsa needed at ~1–5 ms full-project check times).
+1. **`p-lsp` (clean-room JSON-RPC 2.0 LSP 3.17 server)**: Zero-async-bloat `#![forbid(unsafe_code)]` server providing live multi-error diagnostics, `p-lint` quick-fixes, hover types, go-to-definition, find-references, documentSymbol, completion, formatting, and workspace rename powered directly by `p-sema::SemanticIndex` (no Salsa or `tower-lsp` bloat needed at ~1–5 ms full-project check times).
 2. **`p fmt`**: Idempotent, comment-preserving canonical P formatter powered by `p-syntax::TriviaMap`.
-3. **Rust Foreign Code SDK**: Primary `ForeignType: Clone + Eq + Hash` (+ canonical bytes) + `ForeignRegistry` traits for `cargo test` embedding; optional CLI `.rs` runner using isolated XDG cache + explicit `[workspace]` header + `--allow-foreign` security gate.
+3. **Rust Foreign Code SDK (`p-foreign-abi`)**: Primary `ForeignType: Clone + Eq + Hash` (+ canonical bytes) + `ForeignRegistry` traits for `cargo test` embedding; optional CLI `.rs` runner using isolated XDG cache + explicit `[workspace]` header + `--allow-foreign` security gate.
 4. **Opt-in Extensions**: Safety-only `UnorderedBag` transport (matching `PLean .bag`) and scalarset-gated machine-ID symmetry research milestone.
 
 ---

@@ -805,7 +805,7 @@ pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResu
 /// Executes live `rustc --edition 2024 -D warnings` lockstep differential verification on one
 /// generated deterministic protocol (alternating between deterministic machines and monitors).
 pub fn run_rust_lockstep_differential_case(seed: u64) -> Result<RustLockstepDiffResult, String> {
-    if seed % 2 == 0 {
+    if seed.is_multiple_of(2) {
         let proto = generate_deterministic_machine(seed);
         let tag = format!("gen_mach_{seed}");
         verify_fmt_invariants(&tag, &proto.source)?;

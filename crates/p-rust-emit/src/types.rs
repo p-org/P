@@ -67,6 +67,7 @@ pub(crate) struct EventMeta {
     pub(crate) payload_ptype: PType,
     pub(crate) is_unit: bool,
     pub(crate) is_halt: bool,
+    pub(crate) is_boxed: bool,
 }
 
 /// Deterministic type & symbol registry shared across `types.rs`, `machines.rs`, and `monitors.rs`.
@@ -228,6 +229,7 @@ impl RustTypeRegistry {
                     payload_ptype: PType::Null,
                     is_unit: true,
                     is_halt: true,
+                    is_boxed: false,
                 });
                 continue;
             }
@@ -244,6 +246,7 @@ impl RustTypeRegistry {
                 reg.collect_type(core, &ev.payload, Some(&hint));
                 normalize_type(&ev.payload)
             };
+            let is_boxed = !is_unit && norm_directly_contains_event(&payload_norm);
             reg.event_metas[ev.id.0 as usize] = Some(EventMeta {
                 orig_name: ev.name.clone(),
                 variant_name,
@@ -251,6 +254,7 @@ impl RustTypeRegistry {
                 payload_ptype: ev.payload.clone(),
                 is_unit,
                 is_halt: false,
+                is_boxed,
             });
         }
 
@@ -829,6 +833,26 @@ pub(crate) fn normalize_type(ty: &PType) -> NormType {
     }
 }
 
+fn norm_directly_contains_event(norm: &NormType) -> bool {
+    match norm {
+        NormType::EventMsg => true,
+        NormType::Option(inner) => norm_directly_contains_event(inner),
+        NormType::Tuple(ts) => ts.iter().any(norm_directly_contains_event),
+        NormType::NamedTuple(fs) => fs.iter().any(|(_, t)| norm_directly_contains_event(t)),
+        // Heap-allocated containers already break the recursive size cycle.
+        NormType::Seq(_) | NormType::Set(_) | NormType::Map(_, _) => false,
+        NormType::Unit
+        | NormType::Bool
+        | NormType::Int
+        | NormType::Float
+        | NormType::String
+        | NormType::Any
+        | NormType::MachineRef
+        | NormType::Enum(_)
+        | NormType::Foreign(_) => false,
+    }
+}
+
 fn norm_supports_ord_without_event(norm: &NormType) -> bool {
     match norm {
         NormType::Float | NormType::Any | NormType::EventMsg => false,
@@ -1071,6 +1095,12 @@ pub(crate) fn emit_types_rs(
             }
             if ev.is_unit {
                 w.writeln(&format!("{},", ev.variant_name));
+            } else if ev.is_boxed {
+                w.writeln(&format!(
+                    "{}(Box<{}>),",
+                    ev.variant_name,
+                    reg.format_norm_type(&ev.payload, false)
+                ));
             } else {
                 w.writeln(&format!(
                     "{}({}),",
@@ -1529,6 +1559,13 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                         if ev.is_unit {
                             w.writeln(&format!(
                                 "{:?} => Ok(Self::{}),",
+                                ev.orig_name.as_str(),
+                                ev.variant_name
+                            ));
+                        } else if ev.is_boxed {
+                            let ty_str = reg.format_norm_type(&ev.payload, false);
+                            w.writeln(&format!(
+                                "{:?} => Ok(Self::{}(Box::new(<{ty_str} as FromJsonVal>::from_json_val(payload)?))),",
                                 ev.orig_name.as_str(),
                                 ev.variant_name
                             ));

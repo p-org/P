@@ -165,4 +165,66 @@ machine M {
         // Should still have parsed eGood1, Error, eGood2, and machine M.
         assert_eq!(out.file.decls.len(), 4);
     }
+
+    #[test]
+    fn allows_moderate_nesting_depth_up_to_128() {
+        let mut sm = SourceMap::new();
+        let open = "(".repeat(80);
+        let close = ")".repeat(80);
+        let src = format!(
+            "machine M {{ start state S {{ entry {{ var x: int; x = {open}1{close}; }} }} }}"
+        );
+        let fid = sm.add_file("moderate_depth.p", &src);
+        let out = parse(fid, &src);
+        assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+    }
+
+    #[test]
+    fn parses_contextual_prefix_received_and_ident_positions() {
+        let mut sm = SourceMap::new();
+        let src = r#"
+event ePing;
+event ePong;
+machine M {
+  var received: bool;
+  fun exists() {}
+  start state S {
+    entry exists;
+    on ePing do exists;
+    on ePong goto S with exists;
+    exit exists;
+  }
+}
+module forall = { M };
+paxiom forall: true;
+Theorem safety {
+  invariant causal: forall (p: ePing, q: ePong) :: received q && received(p) ==> p ≺ q;
+}
+Proof exists {
+  prove safety;
+}
+"#;
+        let fid = sm.add_file("ctx_received.p", src);
+        let out = parse(fid, src);
+        assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
+        // Ensure a plain variable named `received` still works in expressions.
+        let var_src = r#"
+machine V {
+  var received: bool;
+  start state S {
+    entry {
+      received = true;
+      if (received && !received) {}
+    }
+  }
+}
+"#;
+        let fid2 = sm.add_file("var_received.p", var_src);
+        let out2 = parse(fid2, var_src);
+        assert!(
+            out2.errors.is_empty(),
+            "unexpected errors: {:?}",
+            out2.errors
+        );
+    }
 }

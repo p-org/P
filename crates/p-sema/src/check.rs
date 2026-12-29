@@ -925,13 +925,23 @@ impl<'a> BodyChecker<'a> {
                         Some(vid)
                     }
                     None => {
-                        self.diag.report(
+                        let var_cands = self
+                            .locals
+                            .keys()
+                            .chain(self.prog.global_param_by_name.keys())
+                            .chain(self.owner.into_iter().flat_map(|mid| {
+                                self.prog.machines[mid.0 as usize].var_by_name.keys()
+                            }))
+                            .map(SmolStr::as_str);
+                        self.diag.report(crate::with_did_you_mean(
                             Diagnostic::error(
                                 item.span,
                                 format!("undefined variable '{}'", item.as_str()),
                             )
                             .with_code(codes::E_UNDEF_VAR),
-                        )?;
+                            item.as_str(),
+                            var_cands,
+                        ))?;
                         None
                     }
                 };
@@ -1034,13 +1044,15 @@ impl<'a> BodyChecker<'a> {
                     )?;
                 }
                 let Some(&iid) = self.prog.interface_by_name.get(&interface.name) else {
-                    self.diag.report(
+                    self.diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             interface.span,
                             format!("undefined interface or machine '{}'", interface.as_str()),
                         )
                         .with_code(codes::E_UNDEF_INTERFACE),
-                    )?;
+                        interface.as_str(),
+                        self.prog.interface_by_name.keys().map(SmolStr::as_str),
+                    ))?;
                     return Ok(HirStmt::Error(*span));
                 };
                 self.prog
@@ -1063,13 +1075,24 @@ impl<'a> BodyChecker<'a> {
                     hargs.push(self.check_expr(a)?);
                 }
                 let Some(callee) = self.lookup_fun(name) else {
-                    self.diag.report(
+                    let fun_cands =
+                        self.prog
+                            .global_fun_by_name
+                            .keys()
+                            .chain(self.prog.pure_by_name.keys())
+                            .chain(self.owner.into_iter().flat_map(|mid| {
+                                self.prog.machines[mid.0 as usize].fun_by_name.keys()
+                            }))
+                            .map(SmolStr::as_str);
+                    self.diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             name.span,
                             format!("undefined function '{}'", name.as_str()),
                         )
                         .with_code(codes::E_UNDEF_FUN),
-                    )?;
+                        name.as_str(),
+                        fun_cands,
+                    ))?;
                     return Ok(HirStmt::Error(*span));
                 };
                 self.record_callee(callee);
@@ -1272,13 +1295,18 @@ impl<'a> BodyChecker<'a> {
                     .get(&target.name)
                     .copied();
                 let Some(sid) = state_opt else {
-                    self.diag.report(
+                    self.diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             target.span,
                             format!("undefined target state '{}'", target.as_str()),
                         )
                         .with_code(codes::E_UNDEF_STATE),
-                    )?;
+                        target.as_str(),
+                        self.prog.machines[mid.0 as usize]
+                            .state_by_name
+                            .keys()
+                            .map(SmolStr::as_str),
+                    ))?;
                     // Recovery rule (GotoRecoveryErrors): visit args AFTER reporting missing state!
                     for a in args {
                         let _ = self.check_expr(a)?;
@@ -1507,13 +1535,23 @@ impl<'a> BodyChecker<'a> {
                     })
                 }
                 None => {
-                    self.diag.report(
+                    let var_cands =
+                        self.locals
+                            .keys()
+                            .chain(self.prog.global_param_by_name.keys())
+                            .chain(self.owner.into_iter().flat_map(|mid| {
+                                self.prog.machines[mid.0 as usize].var_by_name.keys()
+                            }))
+                            .map(SmolStr::as_str);
+                    self.diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             ident.span,
                             format!("undefined variable '{}'", ident.as_str()),
                         )
                         .with_code(codes::E_UNDEF_VAR),
-                    )?;
+                        ident.as_str(),
+                        var_cands,
+                    ))?;
                     Ok(HirLValue {
                         kind: HirLValueKind::Error,
                         ty: PType::Error,
@@ -1736,13 +1774,34 @@ impl<'a> BodyChecker<'a> {
                         span: ident.span,
                     });
                 }
-                self.diag.report(
+                let id_cands = self
+                    .locals
+                    .keys()
+                    .chain(self.quant_binders.iter().flat_map(|s| s.keys()))
+                    .chain(self.prog.global_param_by_name.keys())
+                    .chain(self.prog.enum_elem_by_name.keys())
+                    .chain(self.prog.event_by_name.keys())
+                    .chain(
+                        self.owner
+                            .into_iter()
+                            .flat_map(|mid| self.prog.machines[mid.0 as usize].var_by_name.keys()),
+                    )
+                    .chain(
+                        self.verif_mode
+                            .then(|| self.prog.machine_by_name.keys())
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .map(SmolStr::as_str);
+                self.diag.report(crate::with_did_you_mean(
                     Diagnostic::error(
                         ident.span,
                         format!("undefined identifier '{}'", ident.as_str()),
                     )
                     .with_code(codes::E_UNDEF_VAR),
-                )?;
+                    ident.as_str(),
+                    id_cands,
+                ))?;
                 Ok(err_expr(ident.span))
             }
             Expr::Bool(b, sp) => Ok(HirExpr {
@@ -2263,13 +2322,15 @@ impl<'a> BodyChecker<'a> {
                     )?;
                 }
                 let Some(&iid) = self.prog.interface_by_name.get(&interface.name) else {
-                    self.diag.report(
+                    self.diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             interface.span,
                             format!("undefined interface or machine '{}'", interface.as_str()),
                         )
                         .with_code(codes::E_UNDEF_INTERFACE),
-                    )?;
+                        interface.as_str(),
+                        self.prog.interface_by_name.keys().map(SmolStr::as_str),
+                    ))?;
                     return Ok(err_expr(*span));
                 };
                 self.prog
@@ -2333,13 +2394,24 @@ impl<'a> BodyChecker<'a> {
                     });
                 }
                 let Some(callee) = self.lookup_fun(name) else {
-                    self.diag.report(
+                    let fun_cands =
+                        self.prog
+                            .pure_by_name
+                            .keys()
+                            .chain(self.prog.global_fun_by_name.keys())
+                            .chain(self.owner.into_iter().flat_map(|mid| {
+                                self.prog.machines[mid.0 as usize].fun_by_name.keys()
+                            }))
+                            .map(SmolStr::as_str);
+                    self.diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             name.span,
                             format!("undefined function '{}'", name.as_str()),
                         )
                         .with_code(codes::E_UNDEF_FUN),
-                    )?;
+                        name.as_str(),
+                        fun_cands,
+                    ))?;
                     return Ok(err_expr(*span));
                 };
                 self.record_callee(callee);

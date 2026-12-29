@@ -859,10 +859,26 @@ fn resolve_named_type_ready(
         prog.index.record_ref(SymbolRef::Event(evid), ident.span);
         return Ok(PType::EventInstance(evid));
     }
-    diag.report(
+    let type_cands = prog
+        .typedef_by_name
+        .keys()
+        .chain(prog.enum_by_name.keys())
+        .chain(prog.foreign_type_by_name.keys())
+        .chain(prog.event_set_by_name.keys())
+        .chain(prog.interface_by_name.keys())
+        .chain(prog.machine_by_name.keys())
+        .chain(prog.event_by_name.keys())
+        .map(SmolStr::as_str)
+        .chain([
+            "int", "bool", "float", "string", "any", "data", "event", "machine", "seq", "set",
+            "map", "option",
+        ]);
+    diag.report(crate::with_did_you_mean(
         Diagnostic::error(ident.span, format!("undefined type '{}'", ident.as_str()))
             .with_code(codes::E_UNDEF_TYPE),
-    )?;
+        ident.as_str(),
+        type_cands,
+    ))?;
     Ok(PType::Error)
 }
 
@@ -900,10 +916,12 @@ pub fn resolve_event_ref(
                 prog.index.record_ref(SymbolRef::Event(eid), id.span);
                 Ok(Some(eid))
             } else {
-                diag.report(
+                diag.report(crate::with_did_you_mean(
                     Diagnostic::error(id.span, format!("undefined event '{}'", id.as_str()))
                         .with_code(codes::E_UNDEF_EVENT),
-                )?;
+                    id.as_str(),
+                    prog.event_by_name.keys().map(SmolStr::as_str),
+                ))?;
                 Ok(None)
             }
         }
@@ -966,13 +984,15 @@ fn resolve_fun_header(
             prog.index.record_ref(SymbolRef::Interface(iid), cr.span);
             Some(iid)
         } else {
-            diag.report(
+            diag.report(crate::with_did_you_mean(
                 Diagnostic::error(
                     cr.span,
                     format!("undefined interface '{}' in creates clause", cr.as_str()),
                 )
                 .with_code(codes::E_UNDEF_INTERFACE),
-            )?;
+                cr.as_str(),
+                prog.interface_by_name.keys().map(SmolStr::as_str),
+            ))?;
             None
         }
     } else {
@@ -1345,7 +1365,7 @@ fn resolve_machine_decl(
                             .record_ref(SymbolRef::State(mid, tsid), target.span);
                         Some(tsid)
                     } else {
-                        diag.report(
+                        diag.report(crate::with_did_you_mean(
                             Diagnostic::error(
                                 target.span,
                                 format!(
@@ -1355,7 +1375,12 @@ fn resolve_machine_decl(
                                 ),
                             )
                             .with_code(codes::E_UNDEF_STATE),
-                        )?;
+                            target.as_str(),
+                            prog.machines[mid.0 as usize]
+                                .state_by_name
+                                .keys()
+                                .map(SmolStr::as_str),
+                        ))?;
                         None
                     };
                     let trans_fid = if let Some(href) = handler {
@@ -1437,13 +1462,20 @@ fn resolve_handler_ref(
                 // Pass 2 MachineChecker validates no static/foreign handlers (or report here).
                 Ok(Some(gfid))
             } else {
-                diag.report(
+                let fun_cands = prog.machines[mid.0 as usize]
+                    .fun_by_name
+                    .keys()
+                    .chain(prog.global_fun_by_name.keys())
+                    .map(SmolStr::as_str);
+                diag.report(crate::with_did_you_mean(
                     Diagnostic::error(
                         id.span,
                         format!("undefined handler function '{}'", id.as_str()),
                     )
                     .with_code(codes::E_UNDEF_FUN),
-                )?;
+                    id.as_str(),
+                    fun_cands,
+                ))?;
                 Ok(None)
             }
         }

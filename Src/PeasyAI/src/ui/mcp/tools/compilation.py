@@ -1,6 +1,6 @@
 """Compilation-related MCP tools."""
 
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from pydantic import BaseModel, Field
 import logging
 
@@ -29,6 +29,10 @@ class PCheckParams(BaseModel):
     schedules: int = Field(default=100, description="Number of schedules to explore")
     timeout: int = Field(default=60, description="Timeout in seconds")
     max_steps: int = Field(default=10000, description="Maximum steps per schedule before moving on")
+    test_name: Optional[str] = Field(
+        default=None,
+        description="Optional specific test case name to check (runs all discovered tests if omitted)"
+    )
 
 
 def register_compilation_tools(mcp, get_services, with_metadata):
@@ -110,6 +114,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
             project_path=str(validated),
             schedules=params.schedules,
             timeout=params.timeout,
+            test_name=params.test_name,
             max_steps=params.max_steps,
         )
 

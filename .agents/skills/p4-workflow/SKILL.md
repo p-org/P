@@ -25,19 +25,19 @@ git show master:Src/PObserve/PObserveRegressionTesting/src/main/java/pobserve/te
 ```
 
 ## 3. Running Differential Verification Against `.NET` P
-If the legacy `.NET` `p` binary is installed (e.g. `~/.dotnet/tools/p`):
+If the legacy `.NET` `p` binary is installed (e.g. `$HOME/.dotnet/tools/p`), ALWAYS pass `-o <scratch_dir>` / `--outdir <scratch_dir>` so neither `PGenerated/` nor `PCheckerOutput/` dirties the repository:
 ```bash
-p compile --strict-errors   # legacy single-error oracle
-p compile                   # legacy multi-error oracle
+"$HOME/.dotnet/tools/p" compile --strict-errors -o /tmp/p-oracle   # legacy single-error oracle
+"$HOME/.dotnet/tools/p" compile -o /tmp/p-oracle                   # legacy multi-error oracle
+"$HOME/.dotnet/tools/p" check <dll> --outdir /tmp/p-oracle/out     # legacy checker oracle
 ```
 
 ## 4. Running `PLean` Verification (Priority #1 Integration)
-Ensure `/home/antigravity/p-org/PLean/.lake/build/bin` (bundled `z3` 4.15.4 and `cvc5` 1.3.4) is first on `PATH`:
+Set `PLEAN_ROOT` (defaults to sibling `../PLean` or `$HOME/p-org/PLean`) and ensure `$PLEAN_ROOT/.lake/build/bin` (bundled `z3` 4.15.4 and `cvc5` 1.3.4) is first on `PATH`:
 ```bash
-cd /home/antigravity/p-org/PLean
-lake build PLean
-lake build Tests.Verify.DLockE2E
-lake env leanchecker PLean.Semantics.Log
+export PLEAN_ROOT="${PLEAN_ROOT:-$HOME/p-org/PLean}"
+export PATH="$PLEAN_ROOT/.lake/build/bin:$PATH"
+(cd "$PLEAN_ROOT" && lake build PLean && lake build Tests.Verify.DLockE2E && lake env leanchecker PLean.Semantics.Log)
 ```
 
 ## 5. Closing a Milestone

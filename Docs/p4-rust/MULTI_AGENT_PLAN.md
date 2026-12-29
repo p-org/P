@@ -1,8 +1,10 @@
 # P 4.0 (`p4-rust`) Multi-Agent Execution Plan
 
+> **Historical Playbook Notice**: This document is the historical **Wave 1–4** multi-agent execution playbook written during the P 4.0 build-out. **All Waves 1–4 and the New-World Test Architecture are now COMPLETE** across all **20** workspace crates. See [`PHASE_STATUS.md`](./PHASE_STATUS.md) for current live status and verification results.
+
 > **Authoritative Execution Playbook** — Designed to be read alongside [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) (v2), [`PHASE_STATUS.md`](./PHASE_STATUS.md), [`ARCHITECTURAL_REEVALUATION.md`](./ARCHITECTURAL_REEVALUATION.md), and [`.agents/rules/p4-rust.md`](../../.agents/rules/p4-rust.md).
 >
-> **Current Baseline**: `p4-rust` @ `427c9c8` (**Wave 1 / Phase 1b COMPLETE** at `11bb36a`: 424/424 parity, 9/9 multi-error, 22/22 tutorials, frozen `p-ir`)
+> **Historical Baseline (at playbook authoring)**: `p4-rust` @ `427c9c8` (**Wave 1 / Phase 1b COMPLETE** at `11bb36a`: 424/424 parity, 9/9 multi-error, 22/22 tutorials, frozen `p-ir`)
 > **Strategy**: 100% clean-room Rust rewrite inside `p-org/P` (`crates/`) · Permanently drop C/C#/Java codegen · **Rust-only Sans-I/O codegen (`p-rust-emit`)** + **parallel Rust `PObserve`** for non-Rust backend conformance · Rust-only foreign code · Priority order: **`PLean` (P1) → `PeasyAI` (P2) → `PEx`/`p-rust-emit`/`PObserve` → `p-lsp` & `p fmt` (P3)**
 
 ---

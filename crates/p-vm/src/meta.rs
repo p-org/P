@@ -35,6 +35,7 @@ pub struct TransitionMeta {
     pub actor: MachineInstanceId,
     pub kind: ActionKind,
     pub sends: Vec<SendTarget>,
+    pub created: Vec<MachineInstanceId>,
     pub reads_shared_spec: bool,
 }
 

@@ -214,6 +214,9 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
                     return format!("{pfx}Event::{}", ev.variant_name);
                 } else {
                     let def = ctx.reg.default_expr_norm(&ev.payload, ctx.qualify_types);
+                    if ev.is_boxed {
+                        return format!("{pfx}Event::{}(Box::new({def}))", ev.variant_name);
+                    }
                     return format!("{pfx}Event::{}({def})", ev.variant_name);
                 }
             }
@@ -627,7 +630,7 @@ pub(crate) fn emit_fun_call_expr(ctx: &mut EmitCtx<'_>, fun: FunId, args: &[HirE
         let body = if fun_uses_flow(callee) {
             if let Some(flow) = &ctx.flow_enum {
                 format!(
-                    "match {call} {{ {flow}::Done(_v) => _v, {flow}::Goto(_g) => return Ok({flow}::Goto(_g)), {flow}::Raise(_e) => return Ok({flow}::Raise(_e)) }}"
+                    "match {call} {{ {flow}::Done(_v) => _v, {flow}::Goto(_g) => return Ok({flow}::Goto(_g)), {flow}::Enter(_g) => return Ok({flow}::Enter(_g)), {flow}::Raise(_e) => return Ok({flow}::Raise(_e)) }}"
                 )
             } else {
                 let err = ctx.step_err();
@@ -728,10 +731,18 @@ pub(crate) fn emit_event_by_id(ctx: &mut EmitCtx<'_>, eid: EventId, args: &[HirE
         format!("{pfx}Event::{}", meta.variant_name)
     } else if args.is_empty() {
         let def = ctx.reg.default_expr_norm(&meta.payload, ctx.qualify_types);
-        format!("{pfx}Event::{}({def})", meta.variant_name)
+        if meta.is_boxed {
+            format!("{pfx}Event::{}(Box::new({def}))", meta.variant_name)
+        } else {
+            format!("{pfx}Event::{}({def})", meta.variant_name)
+        }
     } else {
         let payload = emit_payload_expr(ctx, args, Some(&meta.payload_ptype));
-        format!("{pfx}Event::{}({payload})", meta.variant_name)
+        if meta.is_boxed {
+            format!("{pfx}Event::{}(Box::new({payload}))", meta.variant_name)
+        } else {
+            format!("{pfx}Event::{}({payload})", meta.variant_name)
+        }
     }
 }
 

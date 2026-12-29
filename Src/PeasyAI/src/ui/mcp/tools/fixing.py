@@ -257,33 +257,65 @@ def _try_llm_checker_fix(
 
 
 def _basic_trace_analysis(trace_content: str, project_path: str, services) -> Dict[str, Any]:
-    """Basic trace analysis without specialized modules."""
+    """Basic trace analysis without specialized modules (P 4.0 CheckReport JSON first)."""
+    import json
     import re
 
-    error_match = re.search(r'<ErrorLog>\s*(.+)', trace_content)
-    error_msg = error_match.group(1) if error_match else "Unknown error"
+    category = "unknown"
+    error_msg = "Unknown error"
+    machine = None
+    state = None
+    event = None
 
-    if "null" in error_msg.lower():
-        category = "null_target"
-    elif "cannot be handled" in error_msg.lower():
-        category = "unhandled_event"
-    elif "assert" in error_msg.lower():
-        category = "assertion_failure"
-    elif "deadlock" in error_msg.lower():
-        category = "deadlock"
+    stripped = (trace_content or "").strip()
+    parsed_json = None
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, dict) and data.get("schema_version") == 1 and isinstance(data.get("bug"), dict):
+                parsed_json = data["bug"]
+        except json.JSONDecodeError:
+            parsed_json = None
+
+    if parsed_json is not None:
+        category = str(parsed_json.get("category") or "unknown").strip().lower()
+        error_msg = str(parsed_json.get("message") or "Unknown error").strip()
+        machine = parsed_json.get("failing_machine")
+        state = parsed_json.get("state")
+        event = parsed_json.get("event")
     else:
-        category = "unknown"
+        error_match = re.search(r'<ErrorLog>\s*(.+)', trace_content or "")
+        error_msg = error_match.group(1) if error_match else (stripped.splitlines()[-1] if stripped else "Unknown error")
+        lower = error_msg.lower()
+        if "null" in lower:
+            category = "null_target"
+        elif "cannot be handled" in lower or "unhandled event" in lower:
+            category = "unhandled_event"
+        elif "assert" in lower:
+            category = "assertion_failure"
+        elif "deadlock" in lower:
+            category = "deadlock"
+        elif "liveness" in lower or "hot state" in lower:
+            category = "liveness_violation"
+
+    analysis_payload: Dict[str, Any] = {
+        "error_category": category,
+        "error_message": error_msg,
+    }
+    if machine:
+        analysis_payload["machine"] = machine
+    if state:
+        analysis_payload["state"] = state
+    if event:
+        analysis_payload["event"] = event
 
     return {
         "success": True,
-        "analysis": {
-            "error_category": category,
-            "error_message": error_msg,
-        },
+        "analysis": analysis_payload,
         "root_cause": f"PChecker found a {category.replace('_', ' ')} error",
         "suggested_fixes": [
-            "Review the trace file for detailed execution path",
-            "Check the error message for specific machine and state information",
+            "Review the CheckReport JSON / shrunk trace summary for the failing execution path",
+            "Check the error message for specific machine, state, and event information",
         ],
         "fixed": False,
         "requires_manual_fix": True,
@@ -434,7 +466,7 @@ If you receive needs_guidance, ask the user the questions and call again with us
         name="peasy-ai-fix-bug",
         description="""Automatically diagnose and fix a buggy P program after a PChecker failure.
 
-Use this after peasy-ai-check returns a failure. It reads the latest PChecker trace from PCheckerOutput/BugFinding/, identifies the bug type (null_target, unhandled_event, assertion_failure, deadlock), provides root cause analysis, attempts an automatic fix, and verifies by recompiling and re-running PChecker.
+Use this after peasy-ai-check returns a failure. It reads the latest P 4.0 CheckReport JSON persisted under .peasyai/last_check/ (falling back to PCheckerOutput/BugFinding/ if present), identifies the bug type (null_target, unhandled_event, assertion_failure, deadlock, liveness_violation), provides root cause analysis, attempts an automatic fix, and verifies by recompiling and re-running PChecker.
 
 If the auto-fix fails, returns requires_manual_fix=true with step-by-step guidance and example code for manual intervention."""
     )
@@ -450,47 +482,41 @@ If the auto-fix fails, returns requires_manual_fix=true with step-by-step guidan
 
         project_path = Path(params.project_path)
 
-        # Find the most recent BugFinding*/ directory — that contains
-        # the trace for the latest failing test.
-        checker_output = project_path / "PCheckerOutput"
-        if not checker_output.exists():
-            payload = {
-                "success": False,
-                "error": f"No PChecker output found at {checker_output}. Run p_check first.",
-            }
-            return with_metadata("peasy-ai-fix-bug", payload)
+        # Locate failing P 4.0 CheckReport v1 JSON reports first (.peasyai/last_check/),
+        # falling back gracefully to PCheckerOutput/BugFinding*/ (.report.json / .txt).
+        from utils import checker_utils
 
-        bug_dirs = sorted(
-            [d for d in checker_output.glob("BugFinding*") if d.is_dir()],
-            key=lambda d: d.stat().st_mtime,
-            reverse=True,
+        all_traces: List[Tuple[Path, str]] = checker_utils.find_latest_check_reports(
+            str(project_path),
+            test_name=params.test_name,
+            failing_only=True,
         )
-        if not bug_dirs:
-            payload = {
-                "success": False,
-                "error": "No BugFinding directories found. Run p_check first.",
-            }
-            return with_metadata("peasy-ai-fix-bug", payload)
-
-        # Collect structured P 4.0 CheckReport JSON files (preferring JSON over legacy .txt).
-        all_traces: List[Tuple[Path, str]] = []
-        for bug_dir in bug_dirs:
-            for pattern in ("*.report.json", "*.check.json", "*_0_0.txt"):
-                for tf in bug_dir.glob(pattern):
-                    try:
-                        all_traces.append((tf, tf.read_text()))
-                    except Exception:
-                        pass
 
         if not all_traces:
-            payload = {
-                "success": False,
-                "error": f"No trace files found in BugFinding directories. "
-                         "The program may have passed all tests.",
-            }
+            any_reports = checker_utils.find_latest_check_reports(
+                str(project_path),
+                test_name=params.test_name,
+                failing_only=False,
+            )
+            if any_reports:
+                payload = {
+                    "success": False,
+                    "error": (
+                        "No failing PChecker reports found. "
+                        "The latest run passed all checked tests."
+                    ),
+                }
+            else:
+                payload = {
+                    "success": False,
+                    "error": (
+                        f"No PChecker output found in {project_path / '.peasyai' / 'last_check'} "
+                        f"or {project_path / 'PCheckerOutput'}. Run peasy-ai-check first."
+                    ),
+                }
             return with_metadata("peasy-ai-fix-bug", payload)
 
-        # Rank reports by structured CheckerErrorCategory actionability.
+        # Rank reports by structured CheckerErrorCategory actionability (preferring JSON reports).
         from core.compilation import PCheckerErrorParser as _PriorityParser
 
         _PRIORITY = {
@@ -503,11 +529,13 @@ If the auto-fix fails, returns requires_manual_fix=true with step-by-step guidan
         }
         _priority_parser = _PriorityParser()
 
-        def _trace_priority(content: str) -> int:
+        def _trace_priority(item: Tuple[Path, str]) -> Tuple[int, int]:
+            tf, content = item
+            is_legacy_txt = 0 if tf.suffix == ".json" else 1
             err = _priority_parser.parse(content)
-            return _PRIORITY.get(err.category.value, 99)
+            return (is_legacy_txt, _PRIORITY.get(err.category.value, 99))
 
-        all_traces.sort(key=lambda t: _trace_priority(t[1]))
+        all_traces.sort(key=_trace_priority)
         latest_trace, trace_content = all_traces[0]
 
         services = get_services()
@@ -603,7 +631,10 @@ If the auto-fix fails, returns requires_manual_fix=true with step-by-step guidan
 
                     if compile_result.success:
                         check_result = services["compilation"].run_checker(
-                            str(project_path), schedules=50, timeout=60
+                            str(project_path),
+                            schedules=50,
+                            timeout=60,
+                            test_name=params.test_name,
                         )
 
                         if check_result.success:

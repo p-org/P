@@ -923,7 +923,8 @@ pub fn run_explicit_engine(
             } else if !cfg.check_liveness {
                 run_source_set_dpor(core, code, plan_idx, reg, &cfg)
             } else {
-                let mut red = ActorDporReduction::new(Arc::clone(&code));
+                let mut red = ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
+                    .with_queue_bound(cfg.max_queue_size.is_some());
                 ExplicitEngine::run_with_reduction(core, code, plan_idx, reg, &cfg, &mut red)
             }
         }
@@ -932,7 +933,7 @@ pub fn run_explicit_engine(
             if transport == TransportMode::UnorderedBag {
                 ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
             } else {
-                let mut red = ChooseSymmetryReduction::new(Arc::clone(&code));
+                let mut red = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx);
                 ExplicitEngine::run_with_reduction(core, code, plan_idx, reg, &cfg, &mut red)
             }
         }

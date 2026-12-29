@@ -1020,3 +1020,50 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
         bag_base.stats.states_visited
     );
 }
+
+#[test]
+fn nested_container_taint_in_tuple_is_rejected_soundly() {
+    // Regression test for P0-3: a `set[Worker]` wrapped inside a tuple `(set[Worker], int)`
+    // must propagate taint through `MakeTuple`/`TupleGet`/`IndexGet` so positional set indexing
+    // rejects `Worker` from scalarset symmetry instead of silently dropping states.
+    let src = r#"
+        machine Worker {
+            start state S {}
+        }
+        machine Main {
+            var ws: set[Worker];
+            start state Boot {
+                entry {
+                    var w1: Worker;
+                    var w2: Worker;
+                    var t: (set[Worker], int);
+                    var s: set[Worker];
+                    var w: Worker;
+                    w1 = new Worker();
+                    w2 = new Worker();
+                    ws += (w1);
+                    ws += (w2);
+                    t = (ws, 1);
+                    s = t.0;
+                    w = s[0];
+                    assert w == w1 || w == w2;
+                }
+            }
+        }
+    "#;
+    let (_, code) = compile_src(src);
+    let sym = ScalarsetSymmetry::analyze(&code, 0, &ScalarsetConfig::default());
+    let worker_rep = sym
+        .pool_reports()
+        .iter()
+        .find(|r| r.machine_name == "Worker")
+        .expect("Worker report");
+    assert!(
+        !worker_rep.eligible,
+        "Worker extracted from tuple-wrapped set[Worker] via s[0] must be rejected, got eligible!"
+    );
+    assert_eq!(
+        worker_rep.reason,
+        Some(IneligibilityReason::OrderedSetIndexing)
+    );
+}

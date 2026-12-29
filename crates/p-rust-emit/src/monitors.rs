@@ -54,7 +54,14 @@ pub(crate) fn emit_monitors_rs(
 
 fn build_monitor_field_names(core: &CoreProgram, m: &IrMachine) -> BTreeMap<VarId, String> {
     let mut used = BTreeSet::new();
-    for reserved in ["state", "observed_any", "id", "halted", "deferred"] {
+    for reserved in [
+        "state",
+        "observed_any",
+        "init_error",
+        "id",
+        "halted",
+        "deferred",
+    ] {
         used.insert(reserved.to_string());
     }
     let mut map = BTreeMap::new();
@@ -76,6 +83,7 @@ fn build_monitor_method_names(
     let mut used = BTreeSet::new();
     for reserved in [
         "new",
+        "try_new",
         "on_event",
         "is_hot",
         "is_cold",
@@ -253,6 +261,7 @@ fn emit_monitor(
     w.block(&format!("pub struct {struct_name}"), |w| {
         w.writeln(&format!("pub state: {state_enum},"));
         w.writeln("pub observed_any: bool,");
+        w.writeln("pub init_error: Option<StepError>,");
         for &vid in &m.fields {
             if let Some(v) = core.vars.get(vid.0 as usize)
                 && !v.is_ghost
@@ -283,6 +292,7 @@ fn emit_monitor(
             w.indent();
             w.writeln(&format!("state: {state_enum}::{start_state_rust},"));
             w.writeln("observed_any: false,");
+            w.writeln("init_error: None,");
             for &vid in &m.fields {
                 if let Some(v) = core.vars.get(vid.0 as usize)
                     && !v.is_ghost
@@ -294,18 +304,29 @@ fn emit_monitor(
             w.dedent();
             w.writeln("};");
             if start_has_entry {
-                if let Some(pty) = &start_entry_param {
+                let init_call = if let Some(pty) = &start_entry_param {
                     let def = reg.default_expr(pty, true);
-                    w.writeln(&format!(
-                        "let _ = mon.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}({def})));"
-                    ));
+                    format!(
+                        "mon.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}({def})))"
+                    )
                 } else {
-                    w.writeln(&format!(
-                        "let _ = mon.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}));"
-                    ));
-                }
+                    format!("mon.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}))")
+                };
+                w.block(&format!("if let Err(err) = {init_call}"), |w| {
+                    w.writeln("mon.init_error = Some(err);");
+                });
             }
             w.writeln("mon");
+        });
+        w.blank();
+
+        // `try_new`
+        w.block("pub fn try_new() -> Result<Self, StepError>", |w| {
+            w.writeln("let mon = Self::new();");
+            w.block("if let Some(err) = mon.init_error", |w| {
+                w.writeln("return Err(err);");
+            });
+            w.writeln("Ok(mon)");
         });
         w.blank();
 
@@ -324,6 +345,9 @@ fn emit_monitor(
         w.block(
             "pub fn on_event(&mut self, event: &Event) -> Result<(), StepError>",
             |w| {
+                w.block("if let Some(err) = &self.init_error", |w| {
+                    w.writeln("return Err(err.clone());");
+                });
                 w.block("if !Self::observes_event_name(event.event_name())", |w| {
                     w.writeln("return Ok(());");
                 });
@@ -499,6 +523,7 @@ fn emit_monitor(
                                             *eid,
                                             &ev_meta.variant_name,
                                             ev_meta.is_unit,
+                                            ev_meta.is_boxed,
                                             act,
                                         );
                                     }
@@ -602,6 +627,19 @@ fn emit_monitor(
             w.block(
                 "fn on_event(&mut self, record: &p_observe_core::EventRecord, event_index: usize) -> Result<(), Box<p_observe_core::MonitorError>>",
                 |w| {
+                    w.block("if let Some(err) = &self.init_error", |w| {
+                        w.writeln("return Err(Box::new(p_observe_core::MonitorError {");
+                        w.indent();
+                        w.writeln(&format!("monitor: {mon_orig_name:?}.to_string(),"));
+                        w.writeln("state: self.current_state_name().to_string(),");
+                        w.writeln("event: record.event.clone(),");
+                        w.writeln("message: err.to_string(),");
+                        w.writeln("partition: record.key.clone(),");
+                        w.writeln("event_index,");
+                        w.writeln("timestamp_ns: record.timestamp_ns,");
+                        w.dedent();
+                        w.writeln("}));");
+                    });
                     w.block("if !Self::observes_event_name(&record.event)", |w| {
                         w.writeln("return Ok(());");
                     });
@@ -643,7 +681,7 @@ fn emit_monitor(
                 |w| {
                     w.writeln("let part = partition.map(str::to_string);");
                     w.block("if self.is_scenario()", |w| {
-                        w.block("if self.is_cold()", |w| {
+                        w.block("if self.init_error.is_none() && self.observed_any && self.is_cold()", |w| {
                             w.writeln(&format!(
                                 "vec![p_observe_core::MonitorVerdict::ScenarioSatisfied {{ monitor: {mon_orig_name:?}.to_string(), state: self.current_state_name().to_string(), partition: part }}]"
                             ));
@@ -686,6 +724,7 @@ fn emit_monitor_handler_arm(
     eid: EventId,
     variant_name: &str,
     is_unit: bool,
+    is_boxed: bool,
     act: &HirStateAction,
 ) {
     match act {
@@ -716,7 +755,8 @@ fn emit_monitor_handler_arm(
             };
             w.block(&format!("{pat} =>"), |w| {
                 let call = if !is_unit && takes_param {
-                    format!("self.{hmname}(_payload)?")
+                    let arg = if is_boxed { "*_payload" } else { "_payload" };
+                    format!("self.{hmname}({arg})?")
                 } else if takes_param {
                     let pty = &core.vars[hfun.params[0].0 as usize].ty;
                     let def = reg.default_expr(pty, true);
@@ -754,6 +794,11 @@ fn emit_monitor_handler_arm(
         } => {
             let target_name = &reg.state_names[&(m.id, *target)];
             let target_entry_ty = state_entry_param_type(core, m.id, *target);
+            let ev_payload_ty = reg.event_meta(eid).map(|em| &em.payload);
+            let pass_payload = match (&target_entry_ty, is_unit, ev_payload_ty) {
+                (Some(ety), false, Some(ep)) => &normalize_type(ety) == ep,
+                _ => false,
+            };
             if let Some(tf_id) = transition_fn
                 && let Some(tfun) = core.funs.get(tf_id.0 as usize)
             {
@@ -763,17 +808,25 @@ fn emit_monitor_handler_arm(
                         .vars
                         .get(tfun.params[0].0 as usize)
                         .is_some_and(|v| !v.is_ghost);
+                let bind_payload = !is_unit && (takes_param || pass_payload);
                 let pat = if is_unit {
                     format!("Event::{variant_name}")
-                } else if takes_param {
+                } else if bind_payload {
                     format!("Event::{variant_name}(_payload)")
                 } else {
                     format!("Event::{variant_name}(_)")
                 };
                 w.block(&format!("{pat} =>"), |w| {
+                    if bind_payload && is_boxed {
+                        w.writeln("let _payload = *_payload;");
+                    }
                     w.writeln("self.run_exit()?;");
                     let call = if !is_unit && takes_param {
-                        format!("self.{tfname}(_payload)?")
+                        if pass_payload {
+                            format!("self.{tfname}(_payload.clone())?")
+                        } else {
+                            format!("self.{tfname}(_payload)?")
+                        }
                     } else if takes_param {
                         let pty = &core.vars[tfun.params[0].0 as usize].ty;
                         let def = reg.default_expr(pty, true);
@@ -782,8 +835,12 @@ fn emit_monitor_handler_arm(
                         format!("self.{tfname}()?")
                     };
                     let enter_target = if let Some(pty) = &target_entry_ty {
-                        let def = reg.default_expr(pty, true);
-                        format!("{goto_enum}::{target_name}({def})")
+                        if pass_payload {
+                            format!("{goto_enum}::{target_name}(_payload)")
+                        } else {
+                            let def = reg.default_expr(pty, true);
+                            format!("{goto_enum}::{target_name}({def})")
+                        }
                     } else {
                         format!("{goto_enum}::{target_name}")
                     };
@@ -807,11 +864,6 @@ fn emit_monitor_handler_arm(
                     }
                 });
             } else {
-                let ev_payload_ty = reg.event_meta(eid).map(|em| &em.payload);
-                let pass_payload = match (&target_entry_ty, is_unit, ev_payload_ty) {
-                    (Some(ety), false, Some(ep)) => &normalize_type(ety) == ep,
-                    _ => false,
-                };
                 let pat = if is_unit {
                     format!("Event::{variant_name}")
                 } else if pass_payload {
@@ -821,7 +873,8 @@ fn emit_monitor_handler_arm(
                 };
                 let goto_expr = if let Some(ety) = &target_entry_ty {
                     if pass_payload {
-                        format!("{goto_enum}::{target_name}(_payload)")
+                        let arg = if is_boxed { "*_payload" } else { "_payload" };
+                        format!("{goto_enum}::{target_name}({arg})")
                     } else {
                         let def = reg.default_expr(ety, true);
                         format!("{goto_enum}::{target_name}({def})")

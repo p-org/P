@@ -234,7 +234,12 @@ class FixerService(BaseService):
         
         try:
             # Convert ParsedError to PCompilerError using P 4.0 diagnostic code
-            err_type, err_category = PCompilerErrorParser.classify_code(error.code)
+            code = error.code
+            if not code and error.message:
+                code_match = re.search(r"\b([EPWLV]\d{4})\b", error.message)
+                if code_match:
+                    code = code_match.group(1)
+            err_type, err_category = PCompilerErrorParser.classify_code(code)
             p_error = PCompilerError(
                 file=Path(error.file_path).name,
                 line=error.line_number,
@@ -243,7 +248,7 @@ class FixerService(BaseService):
                 category=err_category,
                 message=error.message,
                 raw_message=error.message,
-                code=error.code,
+                code=code,
                 suggestion=error.suggestion,
             )
             
@@ -727,22 +732,35 @@ class FixerService(BaseService):
                 return
 
     @staticmethod
-    def _normalize_error_for_spiral(msg: str) -> str:
+    def _normalize_error_for_spiral(msg: str, code: Optional[str] = None) -> str:
         """
         Collapse variations of the same root-cause error into a single key.
 
-        For example, these should all be treated as the same spiral:
-          - "no viable alternative at input 'totalRooms=5)'"
-          - "mismatched input '=' expecting ')'"
-          - "no viable alternative at input '(totalRooms:'"
-        All stem from using named-field tuple construction.
-
-        Similarly, "could not find spec machine 'X'" and
-        "could not find spec machine 'Y'" are the same class.
+        Prefers P 4.0 diagnostic codes (E0010–E0013, E0102–E0109, E0201, etc.)
+        and falls back to message patterns for legacy / untagged errors.
         """
         import re as _re
 
-        m = msg[:120]
+        m = (msg or "")[:120]
+
+        if code:
+            norm = code.strip().upper()
+            if norm == "E0013":
+                return "VAR_ORDER"
+            if norm == "E0011":
+                return "MISSING_SEMICOLON"
+            if norm == "E0012":
+                return "UNBALANCED_BRACES"
+            if norm == "E0010":
+                if _re.search(r"(?:named[- ]field|expected ',' or '\)'|\w+\s*=)", m, _re.IGNORECASE):
+                    return "NAMED_FIELD_TUPLE"
+                return "SYNTAX_ERROR"
+            if norm in {"E0102", "E0103", "E0104", "E0105", "E0106", "E0107", "E0108", "E0109"}:
+                return f"UNDEFINED_REF:{norm}"
+            if norm == "E0201":
+                return "TYPE_MISMATCH"
+            if norm.startswith(("E02", "E03", "E04", "P0")):
+                return f"DIAG:{norm}"
 
         # Named-field tuple errors
         if _re.search(r"no viable alternative.*\w+\s*=", m):
@@ -754,12 +772,16 @@ class FixerService(BaseService):
         if _re.search(r"no viable alternative.*\(\w+:", m):
             return "NAMED_FIELD_TUPLE_PARAM"
 
-        # Undefined-reference errors (same class regardless of the name)
-        if _re.search(r"could not find (spec machine|interface|event|type)", m):
+        # Undefined-reference errors (P 4.0 and legacy phrasing)
+        if _re.search(
+            r"(?:could not find|undefined|unknown)\s+(?:spec machine|machine|interface|event|type|variable|function|state|module)",
+            m,
+            _re.IGNORECASE,
+        ):
             return "UNDEFINED_REF"
 
-        # Extraneous var (always var-declaration-order)
-        if "extraneous input 'var'" in m:
+        # Extraneous var / var declaration order
+        if "extraneous input 'var'" in m or "variable declaration" in m.lower():
             return "VAR_ORDER"
 
         # Fallback: first 80 chars (original behaviour)
@@ -821,10 +843,7 @@ class FixerService(BaseService):
             
             # Detect spiral: if the same *root-cause* error repeats, try
             # incremental regeneration once before giving up.
-            # Normalise the message so slight variations of the same underlying
-            # bug (e.g. "no viable alternative at input 'totalRooms=5)'" vs
-            # "mismatched input '=' expecting ')'") are treated as one.
-            core_msg = self._normalize_error_for_spiral(error.message)
+            core_msg = self._normalize_error_for_spiral(error.message, code=error.code)
             recent_errors.append(core_msg)
             if recent_errors.count(core_msg) >= SPIRAL_THRESHOLD:
                 # Attempt incremental regeneration: ask the LLM to rewrite
@@ -1084,12 +1103,14 @@ class FixerService(BaseService):
             content=f"File with error ({error_filename}):\n```\n{file_content}\n```"
         ))
         
-        # Add error details
+        # Add error details (including P 4.0 diagnostic code & help hint when present)
+        code_tag = f"[{error.code}] " if error.code else ""
+        hint_line = f"\nSuggestion: {error.suggestion}" if error.suggestion else ""
         messages.append(Message(
             role=MessageRole.USER,
             content=f"""
 Compilation error at line {error.line_number}, column {error.column_number}:
-{error.message}
+{code_tag}{error.message}{hint_line}
 """
         ))
         

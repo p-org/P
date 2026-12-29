@@ -99,6 +99,11 @@ pub trait Monitor: Send {
     ) -> Result<(), Box<MonitorError>>;
     fn finish(&self, partition: Option<&str>) -> Vec<MonitorVerdict>;
     fn current_state(&self) -> &str;
+    /// Returns and clears any initialization error recorded during monitor construction
+    /// (for example, an assertion failure in a start state's `entry` handler).
+    fn take_init_error(&mut self) -> Option<Box<MonitorError>> {
+        None
+    }
 }
 
 /// Versioned `p observe --json` report (`schema_version = 1`).

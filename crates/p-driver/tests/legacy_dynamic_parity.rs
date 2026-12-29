@@ -446,6 +446,24 @@ fn portfolio_distributed_protocols_compile_and_smoke_check() {
         ),
     ];
 
+    // Explicitly documented legacy-broken PortfolioTests (2 excluded from the 16+2 valid suite):
+    // 1. `Tst/PortfolioTests/TokenRing/TokenRing.p`: uses removed P 1.x queue-bound syntax
+    //    (`machine Node assume 100`) that legacy `.NET` P 2.x also rejected.
+    // 2. `Tst/PortfolioTests/2PC/TwoPhaseCommit/TwoPhaseCommit.pproj`: upstream `.pproj` has
+    //    broken `<IncludeProject>../Common/{Timer,FailureInjector}/...` relative paths pointing
+    //    one directory too high (`Common/` lives at `./Common/` alongside the `.pproj`; both
+    //    sub-projects are validated directly in `PORTFOLIO_SUBPROJECTS` above).
+    const EXCLUDED_LEGACY_BROKEN_PORTFOLIO_TESTS: &[&str] = &[
+        "Tst/PortfolioTests/TokenRing/TokenRing.p",
+        "Tst/PortfolioTests/2PC/TwoPhaseCommit/TwoPhaseCommit.pproj",
+    ];
+    for rel in EXCLUDED_LEGACY_BROKEN_PORTFOLIO_TESTS {
+        assert!(
+            root.join(rel).is_file(),
+            "documented legacy-broken portfolio fixture missing: {rel}"
+        );
+    }
+
     assert_eq!(STANDALONE_PORTFOLIO_SUITES.len(), 16);
     assert_eq!(PORTFOLIO_SUBPROJECTS.len(), 2);
 

@@ -672,6 +672,53 @@ impl ChooseSymmetryReduction {
         }
         matched_any
     }
+
+    /// Transport-independent `choose(n)` symmetry filtering over [`p_vm::BagAction`] slices.
+    ///
+    /// Collapses provably dead/symmetric `BagAction::Step(StepAction::Choose { actor, choice })`
+    /// domains `0..k` to canonical representative `0`, leaving all `DeliverInbox` and `RunActor`
+    /// actions untouched so it remains 100% sound under `TransportMode::UnorderedBag`.
+    pub fn select_bag_actions(&mut self, enabled: &[p_vm::BagAction]) -> Vec<p_vm::BagAction> {
+        let mut choose_counts: FxHashMap<MachineInstanceId, (usize, usize)> = FxHashMap::default();
+        for &act in enabled {
+            if let p_vm::BagAction::Step(StepAction::Choose { actor, choice }) = act {
+                let entry = choose_counts.entry(actor).or_insert((0, 0));
+                entry.0 += 1;
+                if choice > entry.1 {
+                    entry.1 = choice;
+                }
+            }
+        }
+        if choose_counts.is_empty() {
+            return enabled.to_vec();
+        }
+        let mut collapsible_actors: FxHashSet<MachineInstanceId> = FxHashSet::default();
+        for (actor, (count, max_choice)) in choose_counts {
+            if count >= 2 && max_choice + 1 == count && self.can_collapse_choose_group(actor, count)
+            {
+                collapsible_actors.insert(actor);
+            }
+        }
+        if collapsible_actors.is_empty() {
+            return enabled.to_vec();
+        }
+        let mut out = Vec::with_capacity(enabled.len());
+        for &act in enabled {
+            match act {
+                p_vm::BagAction::Step(StepAction::Choose { actor, choice })
+                    if collapsible_actors.contains(&actor) =>
+                {
+                    if choice == 0 {
+                        out.push(act);
+                    } else {
+                        self.pruned_actions += 1;
+                    }
+                }
+                _ => out.push(act),
+            }
+        }
+        out
+    }
 }
 
 impl Reduction for ChooseSymmetryReduction {

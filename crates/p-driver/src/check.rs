@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
-use p_checker::explicit::auto::{MutationReport, run_auto_with_reduction, run_mutation_check};
-use p_checker::explicit::dpor::{ActorDporReduction, run_source_set_dpor};
-use p_checker::explicit::engine::ExplicitEngine;
+use p_checker::explicit::auto::{
+    MutationReport, run_auto_with_reduction_and_context, run_mutation_check,
+};
+use p_checker::explicit::dpor::{ActorDporReduction, run_source_set_dpor_with_context};
+use p_checker::explicit::engine::{ExplicitEngine, apply_expect_bug};
 use p_checker::explicit::symmetry::{ChooseSymmetryReduction, CompositeReduction};
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
 use p_checker::{
@@ -13,6 +15,7 @@ use p_checker::{
     TimelineRepr,
 };
 use p_diag::Severity;
+use p_span::SourceMap;
 use p_vm::ForeignRegistry;
 use p_vm::compile::compile_program;
 use serde::Serialize;
@@ -20,8 +23,8 @@ use serde::Serialize;
 use crate::compile::{CompileOptions, compile};
 use crate::host::Host;
 use crate::report::{
-    render_check_json, render_check_text, render_legacy_outputs, render_mermaid_sequence,
-    render_ndjson_final, render_ndjson_progress,
+    render_check_json, render_check_text, render_legacy_outputs_with_strategy,
+    render_mermaid_sequence, render_ndjson_final, render_ndjson_progress,
 };
 
 /// Parsed CLI options for `p check`.
@@ -112,6 +115,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 }
                 opts.config.schedules = n;
                 opts.feedback_pct.schedules = n;
+                opts.explicit.auto_handoff_schedules = Some(n);
                 i += 2;
             }
             "--max-steps" | "-ms" => {
@@ -126,6 +130,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 }
                 opts.config.max_steps = n;
                 opts.feedback_pct.max_steps = n;
+                opts.explicit.auto_handoff_max_steps = Some(n);
                 i += 2;
             }
             "--seed" => {
@@ -137,6 +142,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                     .map_err(|_| format!("invalid --seed value '{val}'"))?;
                 opts.config.seed = seed;
                 opts.feedback_pct.seed = seed;
+                opts.explicit.auto_handoff_seed = seed;
                 i += 2;
             }
             "-j" | "--jobs" | "--parallel" => {
@@ -197,6 +203,10 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
             }
             "--exact-state" => {
                 opts.explicit.state_key_mode = StateKeyMode::ExactBytes;
+                i += 1;
+            }
+            "--no-liveness" => {
+                opts.explicit.check_liveness = false;
                 i += 1;
             }
             "--dpor" => {
@@ -352,6 +362,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
             }
             "--strict-lints" => {
                 opts.config.fail_on_blocking_lints = true;
+                opts.explicit.fail_on_blocking_lints = true;
                 i += 1;
             }
             "--no-shrink" => {
@@ -417,10 +428,11 @@ Options:
   --max-steps, -ms <N>           Maximum steps per schedule (default: 10000)
   --seed <u64>                   Deterministic base seed (default: 0)
   -j, --jobs, --parallel <N>     Number of parallel worker threads (default: 1)
-  --strategy <name>              random | pct[:d] | fairpct[:d] | pos | probabilistic[:p]
+  --strategy <name>              random | pct[:d] | fairpct[:d] | pos | probabilistic[:p] | replay[:seed[:inner]]
   --mode <name>                  bugfinding | pex | bfs | iddfs | auto | feedbackpct
   --bfs / --iddfs                Shortcut for explicit BFS or IDDFS mode
   --exact-state                  Use exact canonical Box<[u8]> state keys in PEx mode
+  --no-liveness                  Disable Emerson-Lei / hot-monitor liveness checking in PEx (enables safety-only Source-Set DPOR & parallel DFS)
   --dpor / --symmetry            Enable Receiver-FIFO Actor DPOR / choose(n) symmetry in PEx
   --scalarset                    Enable opt-in scalarset machine-ID symmetry reduction in PEx
   --transport <fifo|bag>         Transport model: receiver FIFO (default) or safety-only UnorderedBag
@@ -442,6 +454,11 @@ Options:
   --no-shrink                    Disable post-bug counterexample trace shrinking
   --ignore-foreign-files         Ignore non-P foreign files listed in .pproj
   -h, --help                     Show this help text
+
+Foreign Rust options:
+  --allow-foreign                Opt-in to compiling and executing external Rust .rs foreign modules
+  --foreign-rs <FILE.rs...>      Rust foreign implementation files (requires --allow-foreign)
+  --foreign-cache-dir <dir>      Override isolated XDG foreign build cache directory
 ";
 
 /// Runs `p check` purely over `host`, returning exit code `0` (pass), `1` (bug/compile error),
@@ -566,10 +583,41 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         }
 
         if opts.mode == "feedbackpct" {
-            let fb = FeedbackPctEngine::run(
+            let lint_out = p_checker::quality::lint::run_lints(core, Some(&compiled.source_map));
+            if opts.config.fail_on_blocking_lints && lint_out.has_blocking {
+                let tc_name = code
+                    .plans
+                    .get(plan_idx)
+                    .map(|p| p.name.to_string())
+                    .unwrap_or_else(|| format!("plan_{plan_idx}"));
+                let report = CheckReport {
+                    schema_version: CHECK_SCHEMA_VERSION,
+                    ok: false,
+                    test_case: tc_name,
+                    mode: "feedbackpct".to_string(),
+                    schedules_explored: 0,
+                    bugs_found: 0,
+                    lints: lint_out.json_diagnostics,
+                    bug: None,
+                    coverage: CoverageSummary::default(),
+                    scenarios: None,
+                };
+                if opts.ndjson {
+                    host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
+                } else if opts.json {
+                    host.write_stdout(&format!("{}\n", render_check_json(&report)));
+                } else {
+                    host.write_stdout(&render_check_text(&report, None));
+                }
+                all_ok = false;
+                continue;
+            }
+
+            let fb = FeedbackPctEngine::run_with_context(
                 Arc::clone(&code),
                 plan_idx,
                 Arc::clone(&registry),
+                Some(&compiled.source_map),
                 &opts.feedback_pct,
             );
             if let Some(out_dir) = &opts.out_dir {
@@ -582,19 +630,21 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                     return 1;
                 }
             }
-            let report = match fb.to_check_report() {
+            let mut report = match fb.to_check_report() {
                 Ok(r) => r,
                 Err(e) => {
                     host.write_stderr(&format!("error: failed to build check report: {e}\n"));
                     return 1;
                 }
             };
+            report.lints = lint_out.json_diagnostics;
+            apply_expect_bug(&mut report, opts.explicit.expect_bug);
             if opts.ndjson {
                 host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
             } else if opts.json {
                 host.write_stdout(&format!("{}\n", render_check_json(&report)));
             } else {
-                host.write_stdout(&render_check_text(&report, None));
+                host.write_stdout(&render_check_text(&report, fb.first_bug_trace.as_ref()));
                 host.write_stdout(&format!(
                     "Fest scenario coverage: {} scenario(s), {} distinct timeline(s)\n",
                     fb.scenario_report.scenarios.len(),
@@ -613,10 +663,11 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 Arc::clone(&code),
                 plan_idx,
                 Arc::clone(&registry),
+                Some(&compiled.source_map),
                 &opts,
             ),
             _ => {
-                if opts.ndjson {
+                let mut bf_out = if opts.ndjson {
                     let mut progress_cb = |ev: ProgressEvent| {
                         host.write_stdout(&format!("{}\n", render_ndjson_progress(&ev)));
                     };
@@ -639,7 +690,9 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                         &opts.config,
                         None,
                     )
-                }
+                };
+                apply_expect_bug(&mut bf_out.report, opts.explicit.expect_bug);
+                bf_out
             }
         };
 
@@ -658,7 +711,11 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 bug.full_trace_path = Some(trace_json_path.clone());
             }
 
-            let legacy = render_legacy_outputs(&outcome.report, outcome.trace.as_ref());
+            let legacy = render_legacy_outputs_with_strategy(
+                &outcome.report,
+                outcome.trace.as_ref(),
+                Some(&outcome.strategy_name),
+            );
             if let Err(e) = host.write_file(&txt_path, &legacy.txt) {
                 host.write_stderr(&format!("error: failed to write '{txt_path}': {e}\n"));
                 return 1;
@@ -706,50 +763,66 @@ fn run_explicit_plan(
     code: Arc<p_vm::code::Code>,
     plan_idx: usize,
     registry: Arc<ForeignRegistry>,
+    sm: Option<&SourceMap>,
     opts: &CheckCliOptions,
 ) -> CheckOutcome {
     let cfg = &opts.explicit;
+    let has_queue_bound = cfg.max_queue_size.is_some();
     if cfg.transport_mode == p_checker::TransportMode::UnorderedBag {
-        return ExplicitEngine::run(core, code, plan_idx, registry, cfg).check;
+        // Safety-only UnorderedBag disables FIFO DPOR while preserving `cfg.enable_symmetry`
+        // directly inside `ExplicitEngine::run_with_context`.
+        return ExplicitEngine::run_with_context(core, code, plan_idx, registry, sm, cfg).check;
     }
     let exp = match (cfg.mode, cfg.enable_dpor, cfg.enable_symmetry) {
         (ExplicitMode::Auto, true, true) => {
             let mut red = CompositeReduction::new(
-                ActorDporReduction::new(Arc::clone(&code)),
-                ChooseSymmetryReduction::new(Arc::clone(&code)),
+                ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
+                    .with_queue_bound(has_queue_bound),
+                ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx),
             );
-            run_auto_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+            run_auto_with_reduction_and_context(core, code, plan_idx, registry, sm, cfg, &mut red)
         }
         (ExplicitMode::Auto, true, false) => {
-            let mut red = ActorDporReduction::new(Arc::clone(&code));
-            run_auto_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+            let mut red = ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
+                .with_queue_bound(has_queue_bound);
+            run_auto_with_reduction_and_context(core, code, plan_idx, registry, sm, cfg, &mut red)
         }
         (ExplicitMode::Auto, false, true) => {
-            let mut red = ChooseSymmetryReduction::new(Arc::clone(&code));
-            run_auto_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+            let mut red = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx);
+            run_auto_with_reduction_and_context(core, code, plan_idx, registry, sm, cfg, &mut red)
         }
         (ExplicitMode::Auto, false, false) => {
-            ExplicitEngine::run(core, code, plan_idx, registry, cfg)
+            ExplicitEngine::run_with_context(core, code, plan_idx, registry, sm, cfg)
         }
         (ExplicitMode::Dfs, true, false) if !cfg.check_liveness => {
-            run_source_set_dpor(core, code, plan_idx, registry, cfg)
+            run_source_set_dpor_with_context(core, code, plan_idx, registry, sm, cfg)
         }
         (_, true, true) => {
             let mut red = CompositeReduction::new(
-                ActorDporReduction::new(Arc::clone(&code)),
-                ChooseSymmetryReduction::new(Arc::clone(&code)),
+                ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
+                    .with_queue_bound(has_queue_bound),
+                ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx),
             );
-            ExplicitEngine::run_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+            ExplicitEngine::run_with_reduction_and_context(
+                core, code, plan_idx, registry, sm, cfg, &mut red,
+            )
         }
         (_, true, false) => {
-            let mut red = ActorDporReduction::new(Arc::clone(&code));
-            ExplicitEngine::run_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+            let mut red = ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
+                .with_queue_bound(has_queue_bound);
+            ExplicitEngine::run_with_reduction_and_context(
+                core, code, plan_idx, registry, sm, cfg, &mut red,
+            )
         }
         (_, false, true) => {
-            let mut red = ChooseSymmetryReduction::new(Arc::clone(&code));
-            ExplicitEngine::run_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+            let mut red = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx);
+            ExplicitEngine::run_with_reduction_and_context(
+                core, code, plan_idx, registry, sm, cfg, &mut red,
+            )
         }
-        (_, false, false) => ExplicitEngine::run(core, code, plan_idx, registry, cfg),
+        (_, false, false) => {
+            ExplicitEngine::run_with_context(core, code, plan_idx, registry, sm, cfg)
+        }
     };
     exp.check
 }

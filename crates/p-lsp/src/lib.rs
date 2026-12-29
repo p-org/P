@@ -18,3 +18,14 @@ pub fn run_stdio_server<R: BufRead, W: Write>(reader: R, writer: W) -> Result<()
     let mut srv = LspServer::new();
     srv.run(reader, writer)
 }
+
+/// Runs the LSP 3.17 JSON-RPC 2.0 stdio loop and returns the LSP §3.1.2 exit status
+/// (`0` if `shutdown` preceded `exit`, `1` if `exit` arrived without prior `shutdown`).
+pub fn run_stdio_server_with_exit_code<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+) -> Result<i32, String> {
+    let mut srv = LspServer::new();
+    srv.run(reader, writer)?;
+    Ok(srv.exit_code())
+}

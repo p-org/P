@@ -59,7 +59,7 @@ jobs:
           PATH: "${{ github.workspace }}/target/debug:${{ env.PATH }}"
         run: |
           python3 -m pip install --quiet pytest pydantic pyyaml whatthepatch
-          pytest Src/PeasyAI/tests/test_p4_json_contracts.py Src/PeasyAI/tests/test_error_parsers.py -v
+          python3 -m pytest Src/PeasyAI/tests/test_p4_json_contracts.py Src/PeasyAI/tests/test_error_parsers.py Src/PeasyAI/tests/test_mcp_contracts.py -v
 
   # ============================================================================
   # Tier 2: Formal PLean & Lockstep Conformance Gate (PLEAN_REQUIRED=1 — zero skips)
@@ -82,9 +82,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "P -> target"
+      - name: Cache elan toolchain and PLean Lake build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            PLean/.lake
+          key: ${{ runner.os }}-plean-${{ hashFiles('PLean/lean-toolchain', 'PLean/lake-manifest.json', 'PLean/lakefile.lean', 'PLean/lakefile.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-plean-
       - name: Install elan & prebuild PLean
         run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.elan/bin:$PATH"
           cd PLean
@@ -117,4 +128,4 @@ jobs:
         run: |
           cargo build --release --bin p
           time ./target/release/p check --pproj Tutorial/1_ClientServer/ClientServer.pproj -tc tcSingleClient -s 500
-          time ./target/release/p check --pproj Tutorial/6_Raft/Raft.pproj -tc tcRaftSafety -s 200 || true
+          time ./target/release/p check --pproj Tutorial/6_Raft/Raft.pproj -tc oneClientThreeServersReliable -s 200

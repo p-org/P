@@ -15,7 +15,7 @@ When filing an issue, please check existing open, or recently closed, issues to 
 reported the issue. Please try to include as much information as you can. Details like these are incredibly useful:
 
 * A reproducible test case or series of steps
-* The version of our code being used
+* The version of our code being used (`p --version`)
 * Any modifications you've made relevant to the bug
 * Anything unusual about your environment or deployment
 
@@ -23,20 +23,40 @@ reported the issue. Please try to include as much information as you can. Detail
 ## Contributing via Pull Requests
 Contributions via pull requests are much appreciated. Before sending us a pull request, please ensure that:
 
-1. You are working against the latest source on the *main* branch.
+1. You are working against the latest source on the **`p4-rust`** branch for P 4.0 Rust toolchain development (or **`master`** for maintenance on the legacy P 3.x `.NET`/Java baseline).
 2. You check existing open, and recently merged, pull requests to make sure someone else hasn't addressed the problem already.
 3. You open an issue to discuss any significant work - we would hate for your time to be wasted.
+
+### Pre-Submission Verification Checklist (P 4.0 Rust)
+
+Before committing or opening a pull request on `p4-rust` (requires **Rust 1.88+**), please ensure all workspace checks pass cleanly with zero warnings:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+If your changes touch `Src/PeasyAI`, also run the PeasyAI contract and parser test suite against the built Rust `p` binary:
+
+```bash
+cargo build --bin p
+PATH="$PWD/target/debug:$PATH" python3 -m pytest \
+  Src/PeasyAI/tests/test_p4_json_contracts.py \
+  Src/PeasyAI/tests/test_error_parsers.py \
+  Src/PeasyAI/tests/test_mcp_contracts.py -v
+```
 
 To send us a pull request, please:
 
 1. Fork the repository.
-2. Modify the source; please focus on the specific change you are contributing. If you also reformat all the code, it will be hard for us to focus on your change.
-3. Ensure local tests pass.
+2. Modify the source; please focus on the specific change you are contributing. If you also reformat unrelated code, it will be hard for us to focus on your change.
+3. Run the verification checklist above and ensure all local tests pass.
 4. Commit to your fork using clear commit messages.
 5. Send us a pull request, answering any default questions in the pull request interface.
 6. Pay attention to any automated CI failures reported in the pull request, and stay involved in the conversation.
 
-GitHub provides additional document on [forking a repository](https://help.github.com/articles/fork-a-repo/) and
+GitHub provides additional documentation on [forking a repository](https://help.github.com/articles/fork-a-repo/) and
 [creating a pull request](https://help.github.com/articles/creating-a-pull-request/).
 
 
@@ -51,4 +71,4 @@ opensource-codeofconduct@amazon.com with any additional questions or comments.
 
 ## Licensing
 
-See the [LICENSE](LICENSE) file for our project's licensing. We will ask you to confirm the licensing of your contribution.
+See the [LICENSE.txt](LICENSE.txt) file for our project's licensing. We will ask you to confirm the licensing of your contribution.

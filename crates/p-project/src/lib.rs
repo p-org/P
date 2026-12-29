@@ -8,7 +8,6 @@ pub mod fs;
 use std::collections::BTreeSet;
 
 use p_diag::{Diagnostic, codes};
-use p_span::Span;
 
 pub use crate::fs::ProjectFs;
 
@@ -107,7 +106,6 @@ pub fn parse_pproj(xml: &str) -> Result<ProjectManifest, Diagnostic> {
             _ => {}
         }
     }
-    let _ = Span::DUMMY;
     Ok(manifest)
 }
 
@@ -471,10 +469,12 @@ fn is_hidden_basename(path: &str) -> bool {
 }
 
 fn has_ext_ignore_case(path: &str, ext: &str) -> bool {
-    if path.len() < ext.len() {
+    let pb = path.as_bytes();
+    let eb = ext.as_bytes();
+    if pb.len() < eb.len() {
         return false;
     }
-    path[path.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    pb[pb.len() - eb.len()..].eq_ignore_ascii_case(eb)
 }
 
 fn is_legacy_foreign_path(path: &str) -> bool {
@@ -628,5 +628,14 @@ mod tests {
         .expect("should succeed with ignore_foreign_files");
         assert_eq!(proj.p_files, vec!["/app/PSrc/Main.p"]);
         assert_eq!(proj.ignored_foreign_files, vec!["/app/PSrc/Helper.cs"]);
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_paths_without_slicing_panic() {
+        assert!(has_ext_ignore_case("café.p", ".p"));
+        assert!(has_ext_ignore_case("αβ.CS", ".cs"));
+        assert!(!has_ext_ignore_case("café", ".cs"));
+        assert!(!has_ext_ignore_case("é", ".java"));
+        assert!(!has_ext_ignore_case("日本語", ".p"));
     }
 }

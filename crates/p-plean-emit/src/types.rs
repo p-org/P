@@ -677,7 +677,7 @@ pub(crate) fn sanitize_ident(raw: &str) -> String {
 }
 
 /// Sanitizes a Lean `pmodule` name (must start with an ASCII letter).
-pub(crate) fn sanitize_module_name(raw: &str) -> String {
+pub fn sanitize_module_name(raw: &str) -> String {
     let mut s: String = raw
         .chars()
         .map(|c| {

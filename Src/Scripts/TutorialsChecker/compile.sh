@@ -1,38 +1,32 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Compile all tutorial P projects using the P 4.0 Rust `p` CLI.
+# Usage: ./compile.sh [tutorials_dir]
 
-cd $1
+set -euo pipefail
 
-# Get list of subfolders
-folders=$(ls -d */)
+TUTORIALS_DIR="${1:-Tutorial}"
+P_BIN="${P_CLI_PATH:-p}"
 
-# Loop through each subfolder
-for folder in $folders; do
-  # Check if folder contains a .pproj file
-  pprojFiles=$(ls $folder/*.pproj 2> /dev/null)
+if ! command -v "${P_BIN}" >/dev/null 2>&1 && [ ! -x "${P_BIN}" ]; then
+  echo "Error: P 4.0 'p' binary not found on PATH (or set P_CLI_PATH)." >&2
+  exit 1
+fi
 
-  # If so, change into folder and compile
-  if [ -n "$pprojFiles" ]; then
-    cd $folder
-    rm -rf PGenerated
+for folder in "${TUTORIALS_DIR}"/*/; do
+  [ -d "${folder}" ] || continue
+  shopt -s nullglob
+  pproj_files=("${folder}"*.pproj)
+  shopt -u nullglob
 
+  if [ "${#pproj_files[@]}" -gt 0 ]; then
+    pproj="${pproj_files[0]}"
     echo "------------------------------------------------------"
-    echo "Compiling $folder!"
+    echo "Compiling ${pproj}"
     echo "------------------------------------------------------"
-
-    p compile
-
-    # Check and print any errors
-    if [ $? -ne 0 ]; then
-      echo "Error compiling $folder"
-      exit 1
-    fi
-
-    cd ..
+    "${P_BIN}" compile --pproj "${pproj}" --ignore-foreign-files
   else
     echo "------------------------------------------------------"
-    echo "Skipping $folder as it does not contain a .pproj file!"
+    echo "Skipping ${folder} (no top-level .pproj file)"
     echo "------------------------------------------------------"
   fi
 done
-
-exit 0

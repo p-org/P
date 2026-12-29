@@ -273,3 +273,62 @@ fn multi_file_kway_merge_and_parallel_unsorted_file_ingestion() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn tcp_fail_fast_terminates_promptly_with_unbounded_connections() {
+    // Regression test for P1-6: `observe_tcp_listener_bound` with `max_connections: None`
+    // and `fail_fast: true` MUST exit promptly once a violation occurs rather than hanging
+    // forever in blocking `TcpListener::accept()`.
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let p_spec = fixtures_root()
+        .join("spec")
+        .join("pSpecs")
+        .join("test_case_5.p");
+    let factory = compile_p_project_to_factory(
+        None,
+        &[p_spec],
+        &["AlternatingInts".to_string()],
+        Arc::new(ForeignRegistry::new()),
+    )
+    .expect("compile test_case_5.p");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let cfg = ObserveIoConfig {
+        workers: 2,
+        fail_fast: true,
+        format: InputFormat::Jsonl,
+        ..ObserveIoConfig::default()
+    };
+
+    let start = Instant::now();
+    let client = std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(addr).expect("connect to observer");
+        // Two consecutive `value: 0` events violate `AlternatingInts`!
+        let e1 = json!({"timestamp_ns": 1, "key": "k1", "event": "eNewAlternatingInt", "payload": {"timestamp": 1, "key": 1, "value": 0}});
+        let e2 = json!({"timestamp_ns": 2, "key": "k1", "event": "eNewAlternatingInt", "payload": {"timestamp": 2, "key": 1, "value": 0}});
+        writeln!(stream, "{e1}").unwrap();
+        writeln!(stream, "{e2}").unwrap();
+        stream.flush().unwrap();
+        // Deliberately keep connection open briefly to verify fail-fast exits without waiting for EOF!
+        std::thread::sleep(Duration::from_millis(150));
+    });
+
+    let report = observe_tcp_listener_bound(listener, None, || factory.instantiate(), &cfg)
+        .expect("observe_tcp_listener_bound failed");
+    let elapsed = start.elapsed();
+    client.join().expect("client thread panicked");
+
+    assert!(
+        !report.ok && !report.errors.is_empty(),
+        "expected AlternatingInts violation, got {report:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "TCP --fail-fast must exit promptly without blocking on accept(), took {elapsed:?}"
+    );
+}

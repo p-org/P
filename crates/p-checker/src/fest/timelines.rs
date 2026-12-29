@@ -373,6 +373,18 @@ impl TimelineBuilder {
         };
         self.on_event(primary);
 
+        for &child in &meta.created {
+            if !matches!(meta.kind, ActionKind::Create { child: c } if c == child) {
+                self.on_event(TimelineEvent {
+                    actor: meta.actor,
+                    kind: TimelineEventKind::Create,
+                    event_id: None,
+                    target: Some(child),
+                    monitor_state: None,
+                });
+            }
+        }
+
         for send in &meta.sends {
             self.on_event(TimelineEvent {
                 actor: meta.actor,

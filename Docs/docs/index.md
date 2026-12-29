@@ -10,15 +10,15 @@
   <h2>Formal Modeling and Analysis of Distributed Systems</h2>
 </div>
 
-[![NuGet](https://img.shields.io/nuget/v/p.svg)](https://www.nuget.org/packages/P/)
+[![P 4.0 Verification CI](https://github.com/p-org/P/actions/workflows/rust-ci.yml/badge.svg?branch=p4-rust)](https://github.com/p-org/P/actions/workflows/rust-ci.yml)
+[![Docker image](https://img.shields.io/badge/ghcr.io-p--org%2Fp-blue?logo=docker)](https://github.com/p-org/P/pkgs/container/p)
 [![GitHub license](https://img.shields.io/badge/license-MIT-blue.svg)](https://raw.githubusercontent.com/p-org/P/master/LICENSE.txt)
-![GitHub Action (CI on Windows)](https://github.com/p-org/P/workflows/CI%20on%20Windows/badge.svg)
-![GitHub Action (CI on Ubuntu)](https://github.com/p-org/P/workflows/CI%20on%20Ubuntu/badge.svg)
-![GitHub Action (CI on MacOS)](https://github.com/p-org/P/workflows/CI%20on%20MacOS/badge.svg)
 
 ---
 
-P is a state machine based programming language for formally modeling and specifying complex distributed systems. P allows programmers to model their system design as a collection of communicating state machines and provides automated reasoning backends to check that the system satisfies the desired correctness specifications.
+P is a state-machine-based programming language for formally modeling and specifying complex distributed systems. P allows programmers to model their system design as a collection of communicating state machines and provides automated reasoning backends to check that the system satisfies the desired correctness specifications.
+
+**P 4.0** ships as a single native Rust binary (`p`, Rust 1.88+, zero `.NET`/Java/Maven dependencies) unifying multi-error compilation, fast bytecode model checking (`BugFinding` & explicit `PEx`), Fest scenario coverage, Lean 4 deductive verification (`PLean`), Sans-I/O Rust codegen, parallel Rust `PObserve` runtime monitoring, `p fmt`, and an LSP 3.17 language server (`p lsp`).
 
 ![P framework toolchain overview](toolchain.jpg){ align=center }
 
@@ -32,15 +32,15 @@ P is a state machine based programming language for formally modeling and specif
 
     ---
 
-    Generate P state machines, specifications, and test drivers from design documents using AI. Integrates with **Cursor** and **Claude Code** via MCP with 27 tools, ensemble generation, auto-fix pipeline, and 1,200+ RAG examples.
+    Generate P state machines, specifications, and test drivers from design documents using AI. Integrates with **Cursor** and **Claude Code** via MCP with **20** tools and **14** resources, backed directly by P 4.0's versioned `--json` CLI contracts (`CompileReport` v1 & `CheckReport` v1), ensemble generation, auto-fix pipeline, and 1,200+ RAG examples.
 
     [:octicons-arrow-right-24: Get started with PeasyAI](getstarted/peasyai.md)
 
--   :material-monitor-eye:{ .lg .middle } **PObserve — Runtime Monitoring**
+-   :material-monitor-eye:{ .lg .middle } **PObserve — Parallel Rust Runtime Monitoring**
 
     ---
 
-    Validate that your **production system conforms to its formal P specifications** by checking service logs against P monitors — bridging the gap between design-time verification and runtime behavior, without additional instrumentation.
+    Validate that your **production system conforms to its formal P specifications** by checking JSONL / OpenTelemetry / TCP service logs against compiled Rust or `p-vm` P monitors via `p observe` — bridging design-time verification and runtime behavior for Rust, Go, Java, C++, and Python services.
 
     [:octicons-arrow-right-24: Learn about PObserve](advanced/pobserve/pobserve.md)
 
@@ -52,29 +52,29 @@ P is a state machine based programming language for formally modeling and specif
 
 <div class="grid cards" markdown>
 
--   :material-file-document-edit-outline:{ .lg .middle } **P Language**
+-   :material-file-document-edit-outline:{ .lg .middle } **P Language & Tooling**
 
     ---
 
-    Model distributed systems as communicating state machines. Specify safety and liveness properties. A programming language — not a mathematical notation.
+    Model distributed systems as communicating state machines with safety, liveness, and scenario specifications. Includes multi-error diagnostics (`p compile --json`), canonical formatting (`p fmt`), and native LSP 3.17 editor support (`p lsp`).
 
 -   :material-robot-outline:{ .lg .middle } **PeasyAI**
 
     ---
 
-    AI-powered code generation from design documents. Generates types, machines, specs, and tests with auto-fix and human-in-the-loop support.
+    AI-powered code generation from design documents. Generates types, machines, specs, and tests with structured P 4.0 auto-fix and human-in-the-loop support (zero `.NET` dependency).
 
--   :material-shield-check-outline:{ .lg .middle } **P-Checker**
-
-    ---
-
-    Systematically explore interleavings of messages and failures to find deep bugs. Reproducible error traces for debugging. Additional backends: PEx, PVerifier.
-
--   :material-monitor-eye:{ .lg .middle } **PObserve**
+-   :material-shield-check-outline:{ .lg .middle } **Unified P Checker, PEx & PLean**
 
     ---
 
-    Validate service logs against P specifications in testing and production. Ensure implementation conforms to the verified design.
+    Systematically explore message interleavings and failures on the Rust `p-vm` register bytecode VM (`p check` with BugFinding, explicit `PEx` + Actor DPOR / symmetry / scalarset / Emerson-Lei, and Fest scenario coverage), or prove unbounded correctness via Lean 4 `PLean` (`p export --lean` & `p verify`).
+
+-   :material-monitor-eye:{ .lg .middle } **Sans-I/O Rust Codegen & PObserve**
+
+    ---
+
+    Export deterministic implementation modules and compiled monitors to runtime-free Rust (`p export --rust`) or validate any service's logs at runtime with parallel Rust `PObserve` (`p observe`).
 
 </div>
 

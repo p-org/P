@@ -41,22 +41,42 @@ pub struct CompileOutput {
     pub program: Option<Program>,
     pub core_ir: Option<CoreProgram>,
     pub diagnostics: Vec<Diagnostic>,
+    pub lints: Vec<Diagnostic>,
 }
 
 /// Renders diagnostics into a versioned JSON [`CompileReport`].
 pub fn build_compile_report(sm: &SourceMap, diagnostics: &[Diagnostic]) -> CompileReport {
+    build_compile_report_with_lints(sm, diagnostics, &[])
+}
+
+/// Renders diagnostics and static lints into a versioned JSON [`CompileReport`].
+pub fn build_compile_report_with_lints(
+    sm: &SourceMap,
+    diagnostics: &[Diagnostic],
+    lints: &[Diagnostic],
+) -> CompileReport {
     let ok = diagnostics.iter().all(|d| d.severity != Severity::Error);
     CompileReport {
         schema_version: JSON_SCHEMA_VERSION,
         ok,
         diagnostics: diagnostics.iter().map(|d| d.to_json(sm)).collect(),
-        lints: Vec::new(),
+        lints: lints.iter().map(|d| d.to_json(sm)).collect(),
     }
 }
 
 /// Serializes a [`CompileReport`] to pretty JSON.
 pub fn compile_report_json(sm: &SourceMap, diagnostics: &[Diagnostic]) -> String {
     serde_json::to_string_pretty(&build_compile_report(sm, diagnostics))
+        .expect("CompileReport serialization cannot fail")
+}
+
+/// Serializes a [`CompileReport`] including static lints to pretty JSON.
+pub fn compile_report_json_with_lints(
+    sm: &SourceMap,
+    diagnostics: &[Diagnostic],
+    lints: &[Diagnostic],
+) -> String {
+    serde_json::to_string_pretty(&build_compile_report_with_lints(sm, diagnostics, lints))
         .expect("CompileReport serialization cannot fail")
 }
 
@@ -98,6 +118,7 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
                 program: None,
                 core_ir: None,
                 diagnostics: all_diags,
+                lints: Vec::new(),
             };
         }
     };
@@ -120,6 +141,7 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
                         program: None,
                         core_ir: None,
                         diagnostics: all_diags,
+                        lints: Vec::new(),
                     };
                 }
                 continue;
@@ -137,6 +159,7 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
                 program: None,
                 core_ir: None,
                 diagnostics: all_diags,
+                lints: Vec::new(),
             };
         }
         all_diags.extend(parsed.errors);
@@ -152,6 +175,7 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
             program: None,
             core_ir: None,
             diagnostics: all_diags,
+            lints: Vec::new(),
         };
     }
 
@@ -168,6 +192,7 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
             program: Some(program),
             core_ir: None,
             diagnostics: all_diags,
+            lints: Vec::new(),
         };
     }
 
@@ -182,6 +207,7 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
     all_diags.extend(ir_diag.diagnostics);
 
     let ok = all_diags.iter().all(|d| d.severity != Severity::Error);
+    let lints = p_lint::lint_program(&core_ir);
     CompileOutput {
         ok,
         source_map: sm,
@@ -189,6 +215,7 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
         program: Some(program),
         core_ir: Some(core_ir),
         diagnostics: all_diags,
+        lints,
     }
 }
 
@@ -291,7 +318,7 @@ pub fn run_compile_cmd(args: &[String], host: &mut dyn Host) -> i32 {
 
     let out = compile(host, &opts);
     if opts.json {
-        let json = compile_report_json(&out.source_map, &out.diagnostics);
+        let json = compile_report_json_with_lints(&out.source_map, &out.diagnostics, &out.lints);
         host.write_stdout(&format!("{json}\n"));
     } else if out.ok {
         for d in &out.diagnostics {

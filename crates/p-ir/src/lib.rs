@@ -16,8 +16,8 @@ pub use p_sema;
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_sema::hir::{
     self, ConstVal, EnumId, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,
-    HirLValueKind, HirStmt, InterfaceId, MachineId, ModuleInfo, Program, PureId, StateId, VarId,
-    VarRole,
+    HirLValueKind, HirLoopInvariant, HirStmt, InterfaceId, MachineId, ModuleInfo, Program, PureId,
+    StateId, VarId, VarRole,
 };
 use p_sema::ty::PType;
 use p_sema::{MachineKind, Temperature};
@@ -49,6 +49,7 @@ pub struct CoreProgram {
     pub global_funs: Vec<FunId>,
     pub pures: Vec<IrPure>,
     pub plans: Vec<SystemPlan>,
+    pub impls: Vec<SystemPlan>,
     pub verif: VerifMeta,
     pub unhashed: UnhashedMask,
 }
@@ -317,6 +318,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
             })
             .collect(),
         plans: build_system_plans(program),
+        impls: build_impl_plans(program),
         verif: VerifMeta {
             invariants: program.verif.invariants.clone(),
             groups: program.verif.groups.clone(),
@@ -354,6 +356,24 @@ fn lower_fun(f: &HirFun) -> IrFun {
         caps: f.caps.clone(),
         span: f.span,
     }
+}
+
+fn build_impl_plans(prog: &Program) -> Vec<SystemPlan> {
+    let mut impls = Vec::new();
+    for imp in &prog.impls {
+        let Some(info) = &imp.info else {
+            continue;
+        };
+        impls.push(plan_from_module_info(
+            imp.name.clone(),
+            None,
+            imp.main,
+            info,
+            BTreeMap::new(),
+            imp.span,
+        ));
+    }
+    impls
 }
 
 fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
@@ -399,25 +419,17 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
     // If no explicit `test` declarations exist, lower `implementation` declarations first so
     // module bindings (`link_map` / `interface_def`) are preserved for `p check`.
     if plans.is_empty() {
-        for imp in &prog.impls {
-            let Some(info) = &imp.info else {
-                continue;
-            };
-            plans.push(plan_from_module_info(
-                imp.name.clone(),
-                None,
-                imp.main,
-                info,
-                BTreeMap::new(),
-                imp.span,
-            ));
-        }
+        plans.extend(build_impl_plans(prog));
     }
 
     // If neither `test` nor `implementation` declarations exist, synthesize a default closed plan.
     if plans.is_empty() && !prog.machines.is_empty() {
         let mut info = ModuleInfo::default();
-        let mut main = prog.machine_by_name.get("Main").copied();
+        let mut main = prog
+            .machine_by_name
+            .get("Main")
+            .copied()
+            .filter(|mid| !prog.machines[mid.0 as usize].is_monitor());
         let mut bound_ifaces = Vec::new();
         for m in &prog.machines {
             if !m.is_monitor() {
@@ -503,6 +515,38 @@ fn inline_machine_local_helpers(
     Ok(())
 }
 
+fn strip_trailing_void_return(stmts: &[HirStmt]) -> Vec<HirStmt> {
+    let mut out = stmts.to_vec();
+    while matches!(out.last(), Some(HirStmt::Empty(_))) {
+        out.pop();
+    }
+    if matches!(out.last(), Some(HirStmt::Return { value: None, .. })) {
+        out.pop();
+    } else if let Some(HirStmt::Block(inner, sp)) = out.last().cloned() {
+        let stripped = strip_trailing_void_return(&inner);
+        if stripped.len() != inner.len() {
+            *out.last_mut().unwrap() = HirStmt::Block(stripped, sp);
+        }
+    }
+    out
+}
+
+fn contains_return(stmt: &HirStmt) -> bool {
+    match stmt {
+        HirStmt::Return { .. } => true,
+        HirStmt::Block(ss, _) => ss.iter().any(contains_return),
+        HirStmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            contains_return(then_branch) || else_branch.as_ref().is_some_and(|e| contains_return(e))
+        }
+        HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => contains_return(body),
+        _ => false,
+    }
+}
+
 fn inline_stmts(
     stmts: &[HirStmt],
     core: &mut CoreProgram,
@@ -534,14 +578,24 @@ fn inline_stmts(
                         out.push(s.clone());
                         continue;
                     }
-                    // Clone parameters & locals to fresh VarIds to avoid collisions.
+                    // Strip a single trailing `return;`; if any early (non-tail) `return`
+                    // remains, skip inlining so we never return out of the caller early.
+                    let inlinable_body = strip_trailing_void_return(&callee.body);
+                    if inlinable_body.iter().any(contains_return) {
+                        out.push(s.clone());
+                        continue;
+                    }
+                    // Clone parameters & locals to fresh VarIds with disambiguated names to avoid
+                    // duplicate `var x : T` declarations when a helper is inlined multiple times.
                     let mut subst: FxHashMap<VarId, VarId> = FxHashMap::default();
                     let mut block_stmts = Vec::new();
                     for (&pvid, arg) in callee.params.iter().zip(args.iter()) {
                         let pv = core.vars[pvid.0 as usize].clone();
                         let fresh = VarId(core.vars.len() as u32);
+                        let fresh_name = SmolStr::new(format!("{}_{}", pv.name, fresh.0));
                         core.vars.push(IrVar {
                             id: fresh,
+                            name: fresh_name,
                             ..pv.clone()
                         });
                         subst.insert(pvid, fresh);
@@ -559,13 +613,17 @@ fn inline_stmts(
                     for &lvid in &callee.locals {
                         let lv = core.vars[lvid.0 as usize].clone();
                         let fresh = VarId(core.vars.len() as u32);
-                        core.vars.push(IrVar { id: fresh, ..lv });
+                        let fresh_name = SmolStr::new(format!("{}_{}", lv.name, fresh.0));
+                        core.vars.push(IrVar {
+                            id: fresh,
+                            name: fresh_name,
+                            ..lv
+                        });
                         subst.insert(lvid, fresh);
                         new_locals.push(fresh);
                     }
                     stack.push(*fun);
-                    let rewritten: Vec<HirStmt> = callee
-                        .body
+                    let rewritten: Vec<HirStmt> = inlinable_body
                         .iter()
                         .map(|st| subst_vars_stmt(st, &subst))
                         .collect();
@@ -733,7 +791,14 @@ fn subst_vars_stmt(stmt: &HirStmt, map: &FxHashMap<VarId, VarId>) -> HirStmt {
             span,
         } => HirStmt::While {
             cond: subst_vars_expr(cond, map),
-            invariants: invariants.clone(),
+            invariants: invariants
+                .iter()
+                .map(|inv| HirLoopInvariant {
+                    name: inv.name.clone(),
+                    body: subst_vars_expr(&inv.body, map),
+                    span: inv.span,
+                })
+                .collect(),
             done_with: done_with.as_ref().map(|e| subst_vars_expr(e, map)),
             decreasing: decreasing.as_ref().map(|e| subst_vars_expr(e, map)),
             body: Box::new(subst_vars_stmt(body, map)),
@@ -748,7 +813,14 @@ fn subst_vars_stmt(stmt: &HirStmt, map: &FxHashMap<VarId, VarId>) -> HirStmt {
         } => HirStmt::Foreach {
             item: map.get(item).copied().unwrap_or(*item),
             collection: subst_vars_expr(collection, map),
-            invariants: invariants.clone(),
+            invariants: invariants
+                .iter()
+                .map(|inv| HirLoopInvariant {
+                    name: inv.name.clone(),
+                    body: subst_vars_expr(&inv.body, map),
+                    span: inv.span,
+                })
+                .collect(),
             body: Box::new(subst_vars_stmt(body, map)),
             span: *span,
         },
@@ -813,7 +885,11 @@ fn subst_vars_stmt(stmt: &HirStmt, map: &FxHashMap<VarId, VarId>) -> HirStmt {
             args: args.iter().map(|a| subst_vars_expr(a, map)).collect(),
             span: *span,
         },
-        other => other.clone(),
+        HirStmt::Break(_)
+        | HirStmt::Continue(_)
+        | HirStmt::Receive { .. }
+        | HirStmt::Empty(_)
+        | HirStmt::Error(_) => stmt.clone(),
     }
 }
 
@@ -855,6 +931,15 @@ fn subst_vars_expr(e: &HirExpr, map: &FxHashMap<VarId, VarId>) -> HirExpr {
             base: Box::new(subst_vars_expr(base, map)),
             field: field.clone(),
             index: *index,
+        },
+        HirExprKind::MachineFieldAccess { base, machine, var } => HirExprKind::MachineFieldAccess {
+            base: Box::new(subst_vars_expr(base, map)),
+            machine: *machine,
+            var: map.get(var).copied().unwrap_or(*var),
+        },
+        HirExprKind::EventPayloadAccess { base, field } => HirExprKind::EventPayloadAccess {
+            base: Box::new(subst_vars_expr(base, map)),
+            field: field.clone(),
         },
         HirExprKind::TupleAccess { base, index } => HirExprKind::TupleAccess {
             base: Box::new(subst_vars_expr(base, map)),
@@ -900,7 +985,46 @@ fn subst_vars_expr(e: &HirExpr, map: &FxHashMap<VarId, VarId>) -> HirExpr {
             pure: *pure,
             args: args.iter().map(|x| subst_vars_expr(x, map)).collect(),
         },
-        other => other.clone(),
+        HirExprKind::Is { expr, target } => HirExprKind::Is {
+            expr: Box::new(subst_vars_expr(expr, map)),
+            target: target.clone(),
+        },
+        HirExprKind::Targets { expr, target } => HirExprKind::Targets {
+            expr: Box::new(subst_vars_expr(expr, map)),
+            target: Box::new(subst_vars_expr(target, map)),
+        },
+        HirExprKind::Inflight(x) => HirExprKind::Inflight(Box::new(subst_vars_expr(x, map))),
+        HirExprKind::Sent(x) => HirExprKind::Sent(Box::new(subst_vars_expr(x, map))),
+        HirExprKind::Received(x) => HirExprKind::Received(Box::new(subst_vars_expr(x, map))),
+        HirExprKind::StateOf(x) => HirExprKind::StateOf(Box::new(subst_vars_expr(x, map))),
+        HirExprKind::NewSends { binder, body } => HirExprKind::NewSends {
+            binder: *binder,
+            body: Box::new(subst_vars_expr(body, map)),
+        },
+        HirExprKind::Quant {
+            kind,
+            diff,
+            binders,
+            body,
+        } => HirExprKind::Quant {
+            kind: *kind,
+            diff: *diff,
+            binders: binders.clone(),
+            body: Box::new(subst_vars_expr(body, map)),
+        },
+        HirExprKind::EnumElem(_, _)
+        | HirExprKind::EventRef(_)
+        | HirExprKind::Bool(_)
+        | HirExprKind::Int(_)
+        | HirExprKind::Float(_)
+        | HirExprKind::Null
+        | HirExprKind::String(_)
+        | HirExprKind::This(_)
+        | HirExprKind::SpecRef(_)
+        | HirExprKind::Nondet
+        | HirExprKind::FairNondet
+        | HirExprKind::Default(_)
+        | HirExprKind::Error => e.kind.clone(),
     };
     HirExpr {
         kind,
@@ -909,7 +1033,8 @@ fn subst_vars_expr(e: &HirExpr, map: &FxHashMap<VarId, VarId>) -> HirExpr {
     }
 }
 
-/// Computes per-machine write-only / dead-field masks across all function bodies and invariants.
+/// Computes per-machine write-only / dead-field masks across all function bodies, pure
+/// predicates, and invariants.
 fn compute_unhashed_mask(core: &CoreProgram) -> UnhashedMask {
     let mut read_vars: FxHashSet<VarId> = FxHashSet::default();
     for f in &core.funs {
@@ -921,6 +1046,11 @@ fn compute_unhashed_mask(core: &CoreProgram) -> UnhashedMask {
         }
         for e in &f.ensures {
             collect_reads_expr(e, &mut read_vars);
+        }
+    }
+    for p in &core.pures {
+        if let Some(body) = &p.body {
+            collect_reads_expr(body, &mut read_vars);
         }
     }
     for inv in &core.verif.invariants {
@@ -965,22 +1095,27 @@ fn collect_reads_stmt(stmt: &HirStmt, reads: &mut FxHashSet<VarId>) {
         HirStmt::Print { msg, .. } => collect_reads_expr(msg, reads),
         HirStmt::Return { value: Some(v), .. } => collect_reads_expr(v, reads),
         HirStmt::Assign { lhs, rhs, .. } => {
-            collect_reads_lv_indices(lhs, reads);
+            // Whole-variable overwrite (`x = rhs`) does not observe the previous value of `x`;
+            // any partial/container mutation (`x[i] = rhs`, `x.f = rhs`, `x.0 = rhs`) observes
+            // the existing container/struct and can fault or depend on prior contents.
+            if !matches!(lhs.kind, HirLValueKind::Var(_)) {
+                collect_reads_lv_full(lhs, reads);
+            }
             collect_reads_expr(rhs, reads);
         }
         HirStmt::Insert {
             lhs, index, value, ..
         } => {
-            collect_reads_lv_indices(lhs, reads);
+            collect_reads_lv_full(lhs, reads);
             collect_reads_expr(index, reads);
             collect_reads_expr(value, reads);
         }
         HirStmt::Add { lhs, value, .. } => {
-            collect_reads_lv_indices(lhs, reads);
+            collect_reads_lv_full(lhs, reads);
             collect_reads_expr(value, reads);
         }
         HirStmt::Remove { lhs, key, .. } => {
-            collect_reads_lv_indices(lhs, reads);
+            collect_reads_lv_full(lhs, reads);
             collect_reads_expr(key, reads);
         }
         HirStmt::While {
@@ -1059,16 +1194,19 @@ fn collect_reads_stmt(stmt: &HirStmt, reads: &mut FxHashSet<VarId>) {
     }
 }
 
-fn collect_reads_lv_indices(lv: &HirLValue, reads: &mut FxHashSet<VarId>) {
+fn collect_reads_lv_full(lv: &HirLValue, reads: &mut FxHashSet<VarId>) {
     match &lv.kind {
+        HirLValueKind::Var(v) => {
+            reads.insert(*v);
+        }
         HirLValueKind::Index(base, idx) => {
-            collect_reads_lv_indices(base, reads);
+            collect_reads_lv_full(base, reads);
             collect_reads_expr(idx, reads);
         }
         HirLValueKind::NamedField(base, _, _) | HirLValueKind::TupleIndex(base, _) => {
-            collect_reads_lv_indices(base, reads);
+            collect_reads_lv_full(base, reads);
         }
-        HirLValueKind::Var(_) | HirLValueKind::Error => {}
+        HirLValueKind::Error => {}
     }
 }
 
@@ -1190,5 +1328,192 @@ machine Worker {
         let m0 = MachineId(0);
         assert!(!core.unhashed.is_field_unhashed(m0, 0));
         assert!(core.unhashed.is_field_unhashed(m0, 1));
+    }
+
+    #[test]
+    fn unhashed_mask_treats_container_mutations_and_pure_reads_as_read() {
+        let src = r#"
+type tRec = (a: int, b: int);
+machine M {
+    var s: seq[int];
+    var mp: map[int, int];
+    var rec: tRec;
+    var pureRead: int;
+    var writeOnlyScalar: int;
+
+    start state S {
+        entry {
+            s += (0, 1);
+            mp += (1, 2);
+            mp -= 1;
+            rec.a = 5;
+            writeOnlyScalar = 1;
+            writeOnlyScalar = 2;
+        }
+    }
+}
+pure readsPure(m: M): bool = m.pureRead >= 0;
+"#;
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("unhashed_sound.p", src);
+        let parsed = p_syntax::parse(fid, src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let (prog, sdiag) = p_sema::analyze(&sm, &[parsed.file], true);
+        assert!(!sdiag.has_errors(), "{:?}", sdiag.diagnostics);
+
+        let (core, irdiag) = lower(&prog, &LowerOptions::default());
+        assert!(!irdiag.has_errors(), "{:?}", irdiag.diagnostics);
+
+        let m0 = MachineId(0);
+        // 0: s (Insert), 1: mp (Insert/Remove), 2: rec (NamedField Assign), 3: pureRead (pure)
+        assert!(
+            !core.unhashed.is_field_unhashed(m0, 0),
+            "seq += (0, 1) must NOT be unhashed"
+        );
+        assert!(
+            !core.unhashed.is_field_unhashed(m0, 1),
+            "map += / -= must NOT be unhashed"
+        );
+        assert!(
+            !core.unhashed.is_field_unhashed(m0, 2),
+            "rec.a = 5 must NOT be unhashed"
+        );
+        assert!(
+            !core.unhashed.is_field_unhashed(m0, 3),
+            "pure-read field must NOT be unhashed"
+        );
+        // 4: writeOnlyScalar IS write-only
+        assert!(
+            core.unhashed.is_field_unhashed(m0, 4),
+            "write-only scalar MUST be unhashed"
+        );
+    }
+
+    #[test]
+    fn helper_inlining_guards_early_returns_and_disambiguates_locals() {
+        let src = r#"
+machine M {
+    var x: int;
+
+    fun withEarlyReturn(flag: bool) {
+        if (flag) {
+            return;
+        }
+        x = 1;
+    }
+
+    fun withTailReturn(delta: int) {
+        var tmp: int;
+        tmp = delta;
+        x = x + tmp;
+        return;
+    }
+
+    start state S {
+        entry {
+            withEarlyReturn(true);
+            withTailReturn(1);
+            withTailReturn(2);
+        }
+    }
+}
+"#;
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("inline_test.p", src);
+        let parsed = p_syntax::parse(fid, src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let (prog, sdiag) = p_sema::analyze(&sm, &[parsed.file], true);
+        assert!(!sdiag.has_errors(), "{:?}", sdiag.diagnostics);
+
+        let (core, irdiag) = lower(
+            &prog,
+            &LowerOptions {
+                inline_machine_helpers: true,
+                continue_on_error: true,
+            },
+        );
+        assert!(!irdiag.has_errors(), "{:?}", irdiag.diagnostics);
+
+        let entry_fid = core.machines[0].states[0].entry.unwrap();
+        let entry_fn = &core.funs[entry_fid.0 as usize];
+        // First statement must remain an un-inlined FunCall (early return guarded).
+        assert!(
+            matches!(entry_fn.body.first(), Some(HirStmt::FunCall { .. })),
+            "helper with early return should not be inlined: {:?}",
+            entry_fn.body
+        );
+        // No leaked `HirStmt::Return` inside entry_fn body after stripping tail returns.
+        assert!(
+            !entry_fn.body.iter().any(contains_return),
+            "inlined tail returns must be stripped: {:?}",
+            entry_fn.body
+        );
+        // Two inlined calls to `withTailReturn` must have distinct local variable names.
+        let local_names: BTreeSet<&str> = entry_fn
+            .locals
+            .iter()
+            .map(|vid| core.vars[vid.0 as usize].name.as_str())
+            .collect();
+        assert_eq!(
+            local_names.len(),
+            entry_fn.locals.len(),
+            "inlined locals must have unique disambiguated names: {local_names:?}"
+        );
+        assert_eq!(entry_fn.locals.len(), 4); // 2x (delta, tmp)
+    }
+
+    #[test]
+    fn core_program_retains_impls_and_fallback_main_skips_monitors() {
+        let src = r#"
+event ePing;
+spec Main observes ePing {
+    start state S {
+        ignore ePing;
+    }
+}
+machine Worker {
+    start state Ready {
+        ignore ePing;
+    }
+}
+implementation ProdImpl: { Worker };
+test tCheck [main=Worker]: assert Main in { Worker };
+"#;
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("impls_test.p", src);
+        let parsed = p_syntax::parse(fid, src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let (prog, sdiag) = p_sema::analyze(&sm, &[parsed.file], true);
+        assert!(!sdiag.has_errors(), "{:?}", sdiag.diagnostics);
+
+        let (core, _) = lower(&prog, &LowerOptions::default());
+        assert_eq!(core.plans.len(), 1);
+        assert_eq!(core.plans[0].name, "tCheck");
+        assert_eq!(core.impls.len(), 1);
+        assert_eq!(core.impls[0].name, "ProdImpl");
+
+        // Fallback plan without test/implementation must NOT pick `spec Main` as main machine.
+        let fallback_src = r#"
+event ePing;
+spec Main observes ePing {
+    start state S {
+        ignore ePing;
+    }
+}
+machine Worker {
+    start state Ready {
+        ignore ePing;
+    }
+}
+"#;
+        let fid2 = sm.add_file("fallback_main.p", fallback_src);
+        let parsed2 = p_syntax::parse(fid2, fallback_src);
+        assert!(parsed2.errors.is_empty(), "{:?}", parsed2.errors);
+        let (prog2, sdiag2) = p_sema::analyze(&sm, &[parsed2.file], true);
+        assert!(!sdiag2.has_errors(), "{:?}", sdiag2.diagnostics);
+        let (core2, _) = lower(&prog2, &LowerOptions::default());
+        assert_eq!(core2.plans.len(), 1);
+        let main_mid = core2.plans[0].main.expect("fallback main");
+        assert_eq!(core2.machines[main_mid.0 as usize].name, "Worker");
     }
 }

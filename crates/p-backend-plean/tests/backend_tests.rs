@@ -654,3 +654,88 @@ fn verify_p_project_propagates_compile_errors() {
         "expected compile diagnostic in VerifyReport"
     );
 }
+
+#[test]
+fn parser_indexes_spec_monitors_paths_with_spaces_and_rejects_missing_pverify() {
+    let protocol_lean = "\
+import PLean
+open PLean Std.WP
+
+pmodule SpaceMod
+  system s
+  event ePing : Int
+
+  -- @p-span /my workspace/spec dir/My Spec.p:12:3
+  spec SafetyMon observes [ePing] {
+    -- @p-span /my workspace/spec dir/My Spec.p:14:5
+    start state Watching {
+      -- @p-span /my workspace/spec dir/My Spec.p:16:7
+      on ePing (x : Int) {
+        assert x >= 0
+      }
+    }
+  }
+end SpaceMod
+";
+    let markers = parse_span_markers(protocol_lean);
+    assert_eq!(markers.len(), 3, "paths with spaces must not be dropped");
+    assert_eq!(markers[0].source_file, "/my workspace/spec dir/My Spec.p");
+    assert_eq!(markers[0].source_line, 12);
+    assert_eq!(markers[0].source_col, 3);
+
+    let idx = SpanIndex::from_protocol_lean(protocol_lean);
+    assert_eq!(
+        idx.by_key.get("SafetyMon").map(|m| m.source_line),
+        Some(12),
+        "spec monitor should be indexed in SpanIndex"
+    );
+    assert_eq!(
+        idx.by_key.get("SafetyMon.Watching").map(|m| m.source_line),
+        Some(14)
+    );
+    assert_eq!(
+        idx.by_key
+            .get("SafetyMon.Watching.ePing")
+            .map(|m| m.source_line),
+        Some(16)
+    );
+
+    // Missing `#pverify` output MUST NOT pass vacuously even if build_ok && leanchecker_ok!
+    let report = build_verify_report(
+        "SpaceMod",
+        false,
+        None,
+        "Build completed successfully.\n",
+        protocol_lean,
+        true,
+        true,
+    );
+    assert!(
+        !report.ok,
+        "Verify.lean without #pverify output must never report ok = true"
+    );
+
+    // Unified sanitize_module_name and prepare_workspace always using emitted.module_name.
+    assert_eq!(
+        p_backend_plean::sanitize_module_name("6_DistributedLock"),
+        p_plean_emit::types::sanitize_module_name("6_DistributedLock")
+    );
+    let dir = fresh_scratch_dir("unit_emitted_mod_name");
+    let emitted = sample_emitted(
+        "M6_DistributedLock",
+        "import PLean\nopen PLean Std.WP\npmodule M6_DistributedLock\nend M6_DistributedLock\n",
+    );
+    let opts = PLeanBackendOptions {
+        plean_root: synthetic_plean_root(),
+        out_dir: dir,
+        module_name: Some("DifferentName".to_string()),
+        auto_verify: true,
+        jobs: 1,
+        tstack_kb: None,
+        json: false,
+    };
+    let ws = prepare_workspace(&emitted, &opts).expect("prepare_workspace");
+    assert_eq!(ws.module_name, "M6_DistributedLock");
+    let auto_lean = fs::read_to_string(&ws.entry_file_path).unwrap();
+    assert!(auto_lean.contains("#gen_module M6_DistributedLock"));
+}

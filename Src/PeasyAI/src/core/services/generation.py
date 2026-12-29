@@ -1437,19 +1437,25 @@ class GenerationService(BaseService):
                 with open(target_path, "w") as f:
                     f.write(candidate.code)
 
-                # Try compiling
-                from ..compilation import ensure_environment
+                # Try compiling via P 4.0 `p compile --json`
+                from ..compilation import ensure_environment, parse_compilation_output
                 env = ensure_environment()
                 if env.is_valid and env.p_compiler_path:
                     import subprocess
                     result = subprocess.run(
-                        [env.p_compiler_path, "compile"],
+                        [env.p_compiler_path, "compile", "--json"],
                         cwd=project_path,
                         capture_output=True,
                         text=True,
                         timeout=30,
                     )
-                    if result.returncode == 0:
+                    parsed_compile = parse_compilation_output(result.stdout or "")
+                    compile_ok = (
+                        parsed_compile.success and result.returncode == 0
+                        if parsed_compile.schema_version == 1
+                        else result.returncode == 0
+                    )
+                    if compile_ok:
                         logger.info(f"  Candidate compiles successfully (+{COMPILE_BONUS} bonus)")
                         re_scored.append((candidate, heuristic_score + COMPILE_BONUS))
                     else:

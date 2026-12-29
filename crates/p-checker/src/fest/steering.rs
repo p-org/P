@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use p_ir::p_sema::{MachineKind, Temperature};
+use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::runtime::{Runtime, RuntimeConfig};
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
@@ -18,11 +19,14 @@ use crate::fest::minhash::NoveltyCorpus;
 use crate::fest::scenarios::{ScenarioComplianceObserver, ensure_scenarios_attached};
 use crate::fest::timelines::TimelineBuilder;
 use crate::fest::{FeedbackObserver, ScenarioCoverageReport, TimelineRepr};
-use crate::quality::shrink::classify_vm_error;
+use crate::quality::coverage::CoverageAggregator;
+use crate::quality::shrink::{DEFAULT_MAX_SHRINK_REPLAYS, classify_vm_error, shrink_bug_trace};
 use crate::quality::trace_convert::{
-    find_deadlocked_machine_info, find_hot_monitor_info, format_vm_error,
+    find_deadlocked_machine_info, find_hot_monitor_info, format_vm_error, replay_for_bug_report,
 };
-use crate::report::{BugCategory, CHECK_SCHEMA_VERSION, CheckReport, CoverageSummary};
+use crate::report::{
+    BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CoverageSummary, ExecutionTrace,
+};
 
 /// Exponential moving average smoothing factor for actor/choice rewards.
 const EMA_ALPHA: f64 = 0.25;
@@ -75,11 +79,40 @@ pub struct FeedbackRunOutcome {
     pub bugs_found: usize,
     pub first_bug_message: Option<String>,
     pub first_bug_category: Option<BugCategory>,
+    pub first_bug: Option<BugSummary>,
+    pub first_bug_trace: Option<ExecutionTrace>,
+    pub first_bug_seed: Option<u64>,
+    pub first_bug_coverage: CoverageSummary,
 }
 
 impl FeedbackRunOutcome {
-    /// Converts this Fest feedback run into a canonical [`CheckReport`] with populated `scenarios`.
+    /// Converts this Fest feedback run into a canonical [`CheckReport`] with populated
+    /// `scenarios` and (whenever `bugs_found > 0`) populated `bug` summary.
     pub fn to_check_report(&self) -> Result<CheckReport, serde_json::Error> {
+        let bug = self.first_bug.clone().or_else(|| {
+            if self.bugs_found > 0 {
+                Some(BugSummary {
+                    category: self
+                        .first_bug_category
+                        .unwrap_or(BugCategory::AssertionFailure),
+                    message: self
+                        .first_bug_message
+                        .clone()
+                        .unwrap_or_else(|| "Bug found during feedbackpct exploration".to_string()),
+                    failing_machine: None,
+                    state: None,
+                    event: None,
+                    sender: None,
+                    span: None,
+                    shrunk_steps: 0,
+                    original_steps: 0,
+                    shrunk_trace_summary: Vec::new(),
+                    full_trace_path: None,
+                })
+            } else {
+                None
+            }
+        });
         Ok(CheckReport {
             schema_version: CHECK_SCHEMA_VERSION,
             ok: self.bugs_found == 0,
@@ -88,8 +121,8 @@ impl FeedbackRunOutcome {
             schedules_explored: self.schedules_explored,
             bugs_found: self.bugs_found,
             lints: Vec::new(),
-            bug: None,
-            coverage: CoverageSummary::default(),
+            bug,
+            coverage: self.first_bug_coverage.clone(),
             scenarios: Some(serde_json::to_value(&self.scenario_report)?),
         })
     }
@@ -482,6 +515,18 @@ impl FeedbackPctEngine {
         registry: Arc<ForeignRegistry>,
         config: &FeedbackPctConfig,
     ) -> FeedbackRunOutcome {
+        Self::run_with_context(code, plan_idx, registry, None, config)
+    }
+
+    /// Runs `config.schedules` feedback-steered PCT schedules with an optional [`SourceMap`]
+    /// so discovered bug summaries include `.p` file/line/column locations.
+    pub fn run_with_context(
+        code: Arc<Code>,
+        plan_idx: usize,
+        registry: Arc<ForeignRegistry>,
+        sm: Option<&SourceMap>,
+        config: &FeedbackPctConfig,
+    ) -> FeedbackRunOutcome {
         let code = ensure_scenarios_attached(code, plan_idx);
         let total_schedules = config.schedules.max(1);
         let liveness_threshold = config.effective_liveness_threshold();
@@ -501,9 +546,12 @@ impl FeedbackPctEngine {
         let mut bugs_found = 0usize;
         let mut first_bug_message: Option<String> = None;
         let mut first_bug_category: Option<BugCategory> = None;
+        let mut first_bug_actions: Option<Vec<StepAction>> = None;
+        let mut first_bug_seed: Option<u64> = None;
 
         let mut schedule_actors: Vec<MachineInstanceId> = Vec::with_capacity(16);
         let mut schedule_choices: Vec<(MachineInstanceId, usize)> = Vec::with_capacity(32);
+        let mut schedule_actions: Vec<StepAction> = Vec::with_capacity(64);
 
         for sched_idx in 0..total_schedules {
             let sched_seed = mix64(config.seed, sched_idx as u64);
@@ -513,6 +561,7 @@ impl FeedbackPctEngine {
             scenarios.on_schedule_start(sched_idx);
             schedule_actors.clear();
             schedule_choices.clear();
+            schedule_actions.clear();
 
             let mut rt = match Runtime::new_with_config(
                 Arc::clone(&code),
@@ -528,6 +577,8 @@ impl FeedbackPctEngine {
                         if first_bug_message.is_none() {
                             first_bug_message = Some(format_vm_error(&code, None, &err));
                             first_bug_category = Some(cat);
+                            first_bug_actions = Some(Vec::new());
+                            first_bug_seed = Some(sched_seed);
                         }
                     }
                     let features = timeline.build();
@@ -573,6 +624,8 @@ impl FeedbackPctEngine {
                             };
                             first_bug_message = Some(msg);
                             first_bug_category = Some(BugCategory::LivenessViolation);
+                            first_bug_actions = Some(schedule_actions.clone());
+                            first_bug_seed = Some(sched_seed);
                         }
                     } else if rt.is_deadlocked() {
                         bugs_found += 1;
@@ -588,6 +641,8 @@ impl FeedbackPctEngine {
                             };
                             first_bug_message = Some(msg);
                             first_bug_category = Some(BugCategory::Deadlock);
+                            first_bug_actions = Some(schedule_actions.clone());
+                            first_bug_seed = Some(sched_seed);
                         }
                     }
                     break;
@@ -605,6 +660,9 @@ impl FeedbackPctEngine {
                     }
                     StepAction::RunActor(_) => None,
                 };
+                if first_bug_actions.is_none() {
+                    schedule_actions.push(action);
+                }
 
                 match rt.step(action) {
                     Ok(meta) => {
@@ -641,6 +699,8 @@ impl FeedbackPctEngine {
                                 };
                                 first_bug_message = Some(msg);
                                 first_bug_category = Some(BugCategory::LivenessViolation);
+                                first_bug_actions = Some(schedule_actions.clone());
+                                first_bug_seed = Some(sched_seed);
                             }
                             break;
                         }
@@ -656,6 +716,8 @@ impl FeedbackPctEngine {
                                     first_bug_message =
                                         Some(format_vm_error(&code, Some(&rt), &err));
                                     first_bug_category = Some(cat);
+                                    first_bug_actions = Some(schedule_actions.clone());
+                                    first_bug_seed = Some(sched_seed);
                                 }
                             }
                         }
@@ -692,13 +754,61 @@ impl FeedbackPctEngine {
             }
         }
 
+        let scenario_report = scenarios.report();
+        let (first_bug, first_bug_trace, first_bug_coverage) =
+            if let (Some(actions), Some(cat), Some(msg)) = (
+                first_bug_actions.as_ref(),
+                first_bug_category,
+                first_bug_message.as_ref(),
+            ) {
+                let original_steps = actions.len();
+                let final_actions = if original_steps > 1 {
+                    shrink_bug_trace(
+                        Arc::clone(&code),
+                        plan_idx,
+                        Arc::clone(&registry),
+                        runtime_config.clone(),
+                        liveness_threshold,
+                        actions,
+                        cat,
+                        DEFAULT_MAX_SHRINK_REPLAYS,
+                    )
+                    .actions
+                } else {
+                    actions.clone()
+                };
+                let (trace, summary, cov_snap) = replay_for_bug_report(
+                    Arc::clone(&code),
+                    plan_idx,
+                    Arc::clone(&registry),
+                    runtime_config,
+                    liveness_threshold,
+                    &scenario_report.test_case,
+                    first_bug_seed.unwrap_or(config.seed),
+                    &final_actions,
+                    original_steps,
+                    cat,
+                    msg,
+                    sm,
+                );
+                let mut cov_agg = CoverageAggregator::new();
+                cov_agg.merge_snapshot(&cov_snap);
+                (Some(summary), Some(trace), cov_agg.to_summary(&code))
+            } else {
+                (None, None, CoverageSummary::default())
+            };
+
         FeedbackRunOutcome {
-            scenario_report: scenarios.report(),
+            scenario_report,
             distinct_timelines: corpus.distinct_timelines(),
             schedules_explored,
             bugs_found,
             first_bug_message,
             first_bug_category,
+            first_bug,
+            first_bug_trace,
+            first_bug_seed,
+            first_bug_coverage,
         }
     }
 }

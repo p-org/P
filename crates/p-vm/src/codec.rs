@@ -643,6 +643,308 @@ pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
     enc.buf.into_boxed_slice()
 }
 
+const STATE_KEY_MAGIC: [u8; 4] = *b"PSK1";
+
+/// Encodes the semantic state of `rt` into a step-count-independent, string-interning-order-
+/// independent canonical byte key (`Box<[u8]>`) for `StateKeyMode::ExactBytes`.
+///
+/// Unlike [`encode_canonical`] (which preserves raw `StrId` tables and `step_count` for exact
+/// snapshot [`decode_canonical`] round-trips), `encode_state_key`:
+/// - encodes `Value::Str` directly by UTF-8 content (invariant under dynamic interning order),
+/// - canonically sorts `Value::Set` and `Value::Map` entries by normalized bytes,
+/// - skips write-only unhashed fields (`code.is_field_unhashed`) iff `respect_unhashed == true`.
+///
+/// Aligned 1:1 with [`crate::hash::hash_full_with_unhashed`].
+pub fn encode_state_key(rt: &Runtime, respect_unhashed: bool) -> Box<[u8]> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(&STATE_KEY_MAGIC);
+    sk_write_var_u64(&mut buf, rt.plan_idx as u64);
+
+    let code = &rt.code;
+    let strings = &rt.strings;
+
+    // Monitors
+    sk_write_var_u64(&mut buf, rt.monitors.len() as u64);
+    for mon in &rt.monitors {
+        sk_write_var_u64(&mut buf, mon.id.0 as u64);
+        sk_write_var_u64(&mut buf, mon.machine_id as u64);
+        sk_write_var_u64(&mut buf, mon.state as u64);
+        let included_count = mon
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| {
+                !(respect_unhashed && code.is_field_unhashed(mon.machine_id, *slot))
+            })
+            .count();
+        sk_write_var_u64(&mut buf, included_count as u64);
+        for (slot, val) in mon.fields.iter().enumerate() {
+            if !(respect_unhashed && code.is_field_unhashed(mon.machine_id, slot)) {
+                sk_write_var_u64(&mut buf, slot as u64);
+                sk_encode_value(&mut buf, val, strings);
+            }
+        }
+    }
+
+    // Machines (FIFO queue order preserved)
+    sk_write_var_u64(&mut buf, rt.machines.len() as u64);
+    for m in &rt.machines {
+        sk_write_var_u64(&mut buf, m.id.0 as u64);
+        sk_write_var_u64(&mut buf, m.machine_id as u64);
+        match m.interface_id {
+            None => buf.push(0),
+            Some(iid) => {
+                buf.push(1);
+                sk_write_var_u64(&mut buf, iid as u64);
+            }
+        }
+        sk_write_var_u64(&mut buf, m.state as u64);
+        buf.push(m.halted as u8);
+
+        let included_count = m
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| !(respect_unhashed && code.is_field_unhashed(m.machine_id, *slot)))
+            .count();
+        sk_write_var_u64(&mut buf, included_count as u64);
+        for (slot, val) in m.fields.iter().enumerate() {
+            if !(respect_unhashed && code.is_field_unhashed(m.machine_id, slot)) {
+                sk_write_var_u64(&mut buf, slot as u64);
+                sk_encode_value(&mut buf, val, strings);
+            }
+        }
+
+        sk_write_var_u64(&mut buf, m.queue.len() as u64);
+        for qe in &m.queue {
+            sk_write_var_u64(&mut buf, qe.event_id as u64);
+            match qe.sender {
+                None => buf.push(0),
+                Some(s) => {
+                    buf.push(1);
+                    sk_write_var_u64(&mut buf, s.0 as u64);
+                }
+            }
+            sk_encode_value(&mut buf, &qe.payload, strings);
+        }
+
+        match &m.stage {
+            MachineStage::PendingEntry { payload } => {
+                buf.push(0);
+                sk_encode_value(&mut buf, payload, strings);
+            }
+            MachineStage::Idle => {
+                buf.push(1);
+            }
+            MachineStage::WaitingReceive {
+                frames,
+                cont,
+                cases,
+            } => {
+                buf.push(2);
+                sk_encode_frames(&mut buf, frames, strings);
+                sk_encode_cont(&mut buf, cont, strings);
+                sk_encode_recv_cases(&mut buf, cases);
+            }
+            MachineStage::WaitingChoose {
+                frames,
+                cont,
+                dst,
+                choices,
+                fair,
+            } => {
+                buf.push(3);
+                sk_encode_frames(&mut buf, frames, strings);
+                sk_encode_cont(&mut buf, cont, strings);
+                sk_write_var_u64(&mut buf, *dst as u64);
+                buf.push(u8::from(*fair));
+                sk_encode_choose_domain(&mut buf, choices, strings);
+            }
+            MachineStage::Yielded { frames, cont } => {
+                buf.push(4);
+                sk_encode_frames(&mut buf, frames, strings);
+                sk_encode_cont(&mut buf, cont, strings);
+            }
+        }
+    }
+
+    buf.into_boxed_slice()
+}
+
+fn sk_write_var_u64(buf: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn sk_write_bytes_lp(buf: &mut Vec<u8>, bytes: &[u8]) {
+    sk_write_var_u64(buf, bytes.len() as u64);
+    buf.extend_from_slice(bytes);
+}
+
+fn sk_encode_value(buf: &mut Vec<u8>, val: &Value, strings: &crate::value::StringInterner) {
+    buf.push(val.tag());
+    match val {
+        Value::Null => {}
+        Value::Bool(b) => buf.push(*b as u8),
+        Value::Int(i) => buf.extend_from_slice(&i.to_le_bytes()),
+        Value::Float(bits) => buf.extend_from_slice(&norm_float_bits(*bits).to_le_bytes()),
+        Value::Str(sid) => sk_write_bytes_lp(buf, strings.get(*sid).as_bytes()),
+        Value::Event(id) => sk_write_var_u64(buf, *id as u64),
+        Value::Enum(eid, v) => {
+            sk_write_var_u64(buf, *eid as u64);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::Machine(mid) => sk_write_var_u64(buf, mid.0 as u64),
+        Value::Seq(rc) | Value::Tuple(rc) => {
+            sk_write_var_u64(buf, rc.len() as u64);
+            for elem in rc.iter() {
+                sk_encode_value(buf, elem, strings);
+            }
+        }
+        Value::Set(rc) => {
+            let mut items: Vec<Vec<u8>> = rc
+                .iter()
+                .map(|elem| {
+                    let mut b = Vec::new();
+                    sk_encode_value(&mut b, elem, strings);
+                    b
+                })
+                .collect();
+            items.sort();
+            sk_write_var_u64(buf, items.len() as u64);
+            for item in items {
+                sk_write_bytes_lp(buf, &item);
+            }
+        }
+        Value::Map(rc) => {
+            let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = rc
+                .iter()
+                .map(|(k, v)| {
+                    let mut kb = Vec::new();
+                    let mut vb = Vec::new();
+                    sk_encode_value(&mut kb, k, strings);
+                    sk_encode_value(&mut vb, v, strings);
+                    (kb, vb)
+                })
+                .collect();
+            pairs.sort();
+            sk_write_var_u64(buf, pairs.len() as u64);
+            for (kb, vb) in pairs {
+                sk_write_bytes_lp(buf, &kb);
+                sk_write_bytes_lp(buf, &vb);
+            }
+        }
+        Value::Foreign(fb) => {
+            sk_write_bytes_lp(buf, fb.0.type_name().as_bytes());
+            let mut fbuf = Vec::new();
+            fb.0.encode_canonical(&mut fbuf);
+            sk_write_bytes_lp(buf, &fbuf);
+        }
+    }
+}
+
+fn sk_encode_frames(
+    buf: &mut Vec<u8>,
+    frames: &[CallFrame],
+    strings: &crate::value::StringInterner,
+) {
+    sk_write_var_u64(buf, frames.len() as u64);
+    for f in frames {
+        sk_write_var_u64(buf, f.func_id as u64);
+        sk_write_var_u64(buf, f.pc as u64);
+        match f.return_dst {
+            None => buf.push(0),
+            Some(r) => {
+                buf.push(1);
+                sk_write_var_u64(buf, r as u64);
+            }
+        }
+        sk_write_var_u64(buf, f.regs.len() as u64);
+        for v in &f.regs {
+            sk_encode_value(buf, v, strings);
+        }
+    }
+}
+
+fn sk_encode_cont(
+    buf: &mut Vec<u8>,
+    cont: &TransitionCont,
+    strings: &crate::value::StringInterner,
+) {
+    match cont {
+        TransitionCont::None => buf.push(0),
+        TransitionCont::AfterExit {
+            target,
+            transition_fn,
+            payload,
+        } => {
+            buf.push(1);
+            sk_write_var_u64(buf, *target as u64);
+            match transition_fn {
+                None => buf.push(0),
+                Some(fid) => {
+                    buf.push(1);
+                    sk_write_var_u64(buf, *fid as u64);
+                }
+            }
+            sk_encode_value(buf, payload, strings);
+        }
+        TransitionCont::AfterTransitionFn { target, payload } => {
+            buf.push(2);
+            sk_write_var_u64(buf, *target as u64);
+            sk_encode_value(buf, payload, strings);
+        }
+    }
+}
+
+fn sk_encode_recv_cases(buf: &mut Vec<u8>, cases: &[RecvCaseCode]) {
+    sk_write_var_u64(buf, cases.len() as u64);
+    for c in cases {
+        sk_write_var_u64(buf, c.events.len() as u64);
+        for &ev in &c.events {
+            sk_write_var_u64(buf, ev as u64);
+        }
+        match c.payload_reg {
+            None => buf.push(0),
+            Some(r) => {
+                buf.push(1);
+                sk_write_var_u64(buf, r as u64);
+            }
+        }
+        sk_write_var_u64(buf, c.target_pc as u64);
+    }
+}
+
+fn sk_encode_choose_domain(
+    buf: &mut Vec<u8>,
+    domain: &ChooseDomain,
+    strings: &crate::value::StringInterner,
+) {
+    match domain {
+        ChooseDomain::Bool => buf.push(0),
+        ChooseDomain::Int(n) => {
+            buf.push(1);
+            sk_write_var_u64(buf, *n as u64);
+        }
+        ChooseDomain::Values(vs) => {
+            buf.push(2);
+            sk_write_var_u64(buf, vs.len() as u64);
+            for v in vs {
+                sk_encode_value(buf, v, strings);
+            }
+        }
+    }
+}
+
 /// Decodes a canonical snapshot produced by [`encode_canonical`] back into an executable [`Runtime`].
 pub fn decode_canonical(
     code: Arc<Code>,

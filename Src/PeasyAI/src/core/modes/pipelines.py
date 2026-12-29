@@ -45,12 +45,27 @@ def compiler_analysis(model_id, pipeline, all_responses, num_of_iterations, ctx_
 
         print(f". . . :red[[Iteration #{(max_iterations - num_of_iterations)}] Compilation failed in {file_name} at line {line_number}:{column_number}. Fixing the error...]")
 
-        # Get file path and contents
+        # Get file path and contents (resolving relative P 4.0 paths against recent_project_path)
         file_path = P_filenames_dict.get(file_name, error.file_path)
+        if not os.path.exists(file_path) and recent_project_path:
+            for candidate in (
+                os.path.join(recent_project_path, error.file_path),
+                os.path.join(recent_project_path, "PSrc", file_name),
+                os.path.join(recent_project_path, "PSpec", file_name),
+                os.path.join(recent_project_path, "PTst", file_name),
+            ):
+                if os.path.exists(candidate):
+                    file_path = candidate
+                    break
         file_contents = file_utils.read_file(file_path) if os.path.exists(file_path) else ""
 
         # Build correction instruction
-        custom_msg = f"Fix the following compilation error in {file_name} at line {line_number}, column {column_number}:\n{error.message}"
+        code_prefix = f"[{error.code}] " if error.code else ""
+        suggestion_suffix = f"\nHint: {error.suggestion}" if error.suggestion else ""
+        custom_msg = (
+            f"Fix the following compilation error in {file_name} at line {line_number}, "
+            f"column {column_number}:\n{code_prefix}{error.message}{suggestion_suffix}"
+        )
 
         # Continue the conversation to fix compiler errors
         pipeline.add_user_msg(custom_msg)
@@ -231,7 +246,7 @@ def generate_hot_state_analysis_prompt(test_case, p_code, trace_log):
             error_trace=reduce_trace_size(trace_log),
             p_code=p_code, 
             tool="PChecker",
-            additional_error_info="The line that starts with \"<ErrorLog>\" has the error message. You are only given the last 50 lines."
+            additional_error_info="The P 4.0 CheckReport JSON 'bug' field (or legacy '<ErrorLog>' line) contains the error details."
             )
     return llm_query
     
@@ -479,23 +494,55 @@ class ErrorCategories(Enum):
 
 def categorize_error(log):
     """Categorize an error log based on its content."""
-    log_lower = log.lower()
-    if "deadlock detected" in log_lower:
+    log_lower = (log or "").lower()
+    if "deadlock" in log_lower:
         return ErrorCategories.DEADLOCK
-    elif "received event" in log_lower and "cannot be handled" in log_lower:
+    elif ("received event" in log_lower and "cannot be handled" in log_lower) or "unhandled event" in log_lower or "unhandled_event" in log_lower:
         return ErrorCategories.UNHANDLED_EVENT
-    elif "in hot state" in log_lower and "at the end of program" in log_lower:
+    elif ("in hot state" in log_lower and "at the end of program" in log_lower) or "liveness" in log_lower:
         return ErrorCategories.ENDED_IN_HOT_STATE
-    elif "assertion failed" in log_lower:
+    elif "assertion failed" in log_lower or "assertion_failure" in log_lower:
         return ErrorCategories.FAILED_ASSERTION
-    elif "exception" in log_lower:
+    elif "exception" in log_lower or "null target" in log_lower or "null_target" in log_lower or "queue_overflow" in log_lower:
         return ErrorCategories.EXCEPTION
     else:
         return ErrorCategories.UNKNOWN
 
 def identify_error_category(trace_str):
-    error_lines = re.findall(r'<ErrorLog> (.*?)$', trace_str, re.MULTILINE)
-    return categorize_error(error_lines[0])
+    """Identify the ErrorCategories value from a P 4.0 CheckReport JSON or legacy trace string."""
+    if not trace_str:
+        return ErrorCategories.UNKNOWN
+
+    # 1. Preferred: P 4.0 CheckReport v1 JSON (or structured bug dict)
+    stripped = str(trace_str).strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, dict):
+                bug = data.get("bug") if isinstance(data.get("bug"), dict) else data
+                cat = str(bug.get("category") or "").strip().lower()
+                if cat:
+                    _json_cat_map = {
+                        "deadlock": ErrorCategories.DEADLOCK,
+                        "unhandled_event": ErrorCategories.UNHANDLED_EVENT,
+                        "liveness_violation": ErrorCategories.ENDED_IN_HOT_STATE,
+                        "assertion_failure": ErrorCategories.FAILED_ASSERTION,
+                        "null_target": ErrorCategories.EXCEPTION,
+                        "queue_overflow": ErrorCategories.EXCEPTION,
+                    }
+                    if cat in _json_cat_map:
+                        return _json_cat_map[cat]
+                msg = str(bug.get("message") or "").strip()
+                if msg:
+                    return categorize_error(msg)
+        except json.JSONDecodeError:
+            pass
+
+    # 2. Legacy fallback: <ErrorLog> line (never crashing with IndexError if absent)
+    error_lines = re.findall(r'<ErrorLog>\s*(.*?)$', stripped, re.MULTILINE)
+    if error_lines:
+        return categorize_error(error_lines[0])
+    return categorize_error(stripped)
     
 
 def compute_progress_percentage(i, total):

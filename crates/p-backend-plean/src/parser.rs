@@ -55,7 +55,9 @@ impl SpanIndex {
             }
 
             // Record semantic associations for the declaration following a pending `-- @p-span`.
-            if let Some(name) = parse_decl_ident(trimmed, "machine ") {
+            if let Some(name) =
+                parse_decl_ident(trimmed, "machine ").or_else(|| parse_decl_ident(trimmed, "spec "))
+            {
                 let start_depth = brace_depth;
                 if let Some(ref m) = pending {
                     index.by_key.insert(name.clone(), m.clone());
@@ -510,6 +512,7 @@ pub fn build_verify_report(
 
     report.ok = build_ok
         && leanchecker_ok
+        && parsed.found_report
         && report.failed_count == 0
         && !parsed.has_assembly_error
         && !parsed.vacuous
@@ -730,52 +733,67 @@ fn parse_lean_error_line(trimmed: &str) -> Option<(&str, u32, u32, &str)> {
     None
 }
 
+fn parse_file_line_col(spec: &str) -> Option<(&str, u32, u32)> {
+    let mut parts = spec.rsplitn(3, ':');
+    let last = parts.next()?;
+    let mid = parts.next()?;
+    if let Some(file_part) = parts.next() {
+        if !file_part.is_empty()
+            && let (Ok(line_num), Ok(col_num)) = (mid.parse::<u32>(), last.parse::<u32>())
+        {
+            return Some((file_part, line_num, col_num));
+        }
+        // Fall back to `<file>:<line>` when `<file>` itself contains a colon (e.g. Windows drive).
+        let (file_part, line_s) = spec.rsplit_once(':')?;
+        if !file_part.is_empty()
+            && let Ok(line_num) = line_s.parse::<u32>()
+        {
+            return Some((file_part, line_num, 1));
+        }
+        return None;
+    }
+    if !mid.is_empty()
+        && let Ok(line_num) = last.parse::<u32>()
+    {
+        return Some((mid, line_num, 1));
+    }
+    None
+}
+
 fn parse_span_marker_line(lean_line: u32, trimmed: &str) -> Option<LeanSpanMarker> {
     let rest = trimmed.strip_prefix("-- @p-span ")?.trim();
     if rest.is_empty() {
         return None;
     }
-    let (spec, label) = match rest.find(char::is_whitespace) {
-        Some(idx) => {
-            let lbl = rest[idx..].trim();
-            (
-                &rest[..idx],
-                if lbl.is_empty() {
-                    None
-                } else {
-                    Some(lbl.to_string())
-                },
-            )
-        }
-        None => (rest, None),
-    };
 
-    // Parse `<file>:<line>:<col>` or `<file>:<line>` from the right so paths containing colons work.
-    let (before_last, last) = spec.rsplit_once(':')?;
-    let last_num = last.parse::<u32>().ok()?;
-    if let Some((file_part, mid)) = before_last.rsplit_once(':')
-        && let Ok(line_num) = mid.parse::<u32>()
-        && !file_part.is_empty()
-    {
+    // 1. Parse `<path>:<line>:<col>` (or `<path>:<line>`) from the right first so `.p` paths
+    //    containing spaces (and/or colons) are preserved verbatim without splitting on whitespace.
+    if let Some((file_part, source_line, source_col)) = parse_file_line_col(rest) {
         return Some(LeanSpanMarker {
             lean_line,
             source_file: file_part.to_string(),
-            source_line: line_num,
-            source_col: last_num,
-            label,
+            source_line,
+            source_col,
+            label: None,
         });
     }
 
-    if before_last.is_empty() {
-        return None;
+    // 2. Otherwise support an optional trailing whitespace-delimited label after `<path>:<line>:<col>`.
+    if let Some((before_ws, lbl)) = rest.rsplit_once(char::is_whitespace) {
+        let spec = before_ws.trim_end();
+        let lbl = lbl.trim();
+        if let Some((file_part, source_line, source_col)) = parse_file_line_col(spec) {
+            return Some(LeanSpanMarker {
+                lean_line,
+                source_file: file_part.to_string(),
+                source_line,
+                source_col,
+                label: (!lbl.is_empty()).then(|| lbl.to_string()),
+            });
+        }
     }
-    Some(LeanSpanMarker {
-        lean_line,
-        source_file: before_last.to_string(),
-        source_line: last_num,
-        source_col: 1,
-        label,
-    })
+
+    None
 }
 
 fn parse_decl_ident(trimmed: &str, keyword: &str) -> Option<String> {

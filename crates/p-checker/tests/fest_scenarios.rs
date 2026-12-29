@@ -113,6 +113,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
             event_id: 10,
         },
         sends: Vec::new(),
+        created: Vec::new(),
         reads_shared_spec: false,
     };
     let step_b = TransitionMeta {
@@ -123,6 +124,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
             event_id: 20,
         },
         sends: Vec::new(),
+        created: Vec::new(),
         reads_shared_spec: false,
     };
 
@@ -180,6 +182,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
             receiver: srv,
             event_id: 100,
         }],
+        created: Vec::new(),
         reads_shared_spec: false,
     };
     let send_b = TransitionMeta {
@@ -189,6 +192,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
             receiver: srv,
             event_id: 200,
         }],
+        created: Vec::new(),
         reads_shared_spec: false,
     };
     let deliver_a = TransitionMeta {
@@ -199,6 +203,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
             event_id: 100,
         },
         sends: Vec::new(),
+        created: Vec::new(),
         reads_shared_spec: false,
     };
     let deliver_b = TransitionMeta {
@@ -209,6 +214,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
             event_id: 200,
         },
         sends: Vec::new(),
+        created: Vec::new(),
         reads_shared_spec: false,
     };
 
@@ -789,6 +795,7 @@ fn scenario_compliance_observer_implements_feedback_observer_trait() {
             actor: MachineInstanceId(1),
             kind: ActionKind::Control,
             sends: Vec::new(),
+            created: Vec::new(),
             reads_shared_spec: false,
         },
     );
@@ -801,4 +808,50 @@ fn scenario_compliance_observer_implements_feedback_observer_trait() {
     assert_eq!(report.scenarios[0].max_states_visited, 1);
     assert_eq!(report.scenarios[0].monitor_states, 2);
     assert!(obs.report_json().is_ok());
+}
+
+#[test]
+fn feedback_pct_populates_bug_summary_and_shrunk_trace() {
+    // Regression test for P1-3: when FeedbackPctEngine discovers a bug, `to_check_report()`
+    // MUST populate `report.bug` (`Some(...)`) AND retain `first_bug_trace`!
+    let src = r#"
+        event eFail;
+        machine Worker {
+            start state S {
+                on eFail do {
+                    assert false, "feedbackpct caught bug";
+                }
+            }
+        }
+        machine Main {
+            start state Boot {
+                entry {
+                    var w: Worker;
+                    w = new Worker();
+                    send w, eFail;
+                }
+            }
+        }
+    "#;
+    let code = compile_src(src);
+    let cfg = FeedbackPctConfig {
+        schedules: 10,
+        max_steps: 50,
+        seed: 7,
+        ..FeedbackPctConfig::default()
+    };
+    let outcome = FeedbackPctEngine::run(code, 0, Arc::new(ForeignRegistry::new()), &cfg);
+    assert!(outcome.bugs_found > 0);
+    assert!(
+        outcome.first_bug_trace.is_some(),
+        "expected first failing trace to be retained"
+    );
+    let report = outcome.to_check_report().expect("to_check_report");
+    assert!(!report.ok);
+    let bug = report
+        .bug
+        .as_ref()
+        .expect("FeedbackRunOutcome::to_check_report MUST populate report.bug when bugs_found > 0");
+    assert!(bug.message.contains("feedbackpct caught bug"));
+    assert!(bug.shrunk_steps <= bug.original_steps);
 }

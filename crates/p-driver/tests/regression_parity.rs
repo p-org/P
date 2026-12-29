@@ -259,6 +259,134 @@ fn compiles_all_22_tutorial_projects_to_core_ir() {
 }
 
 #[test]
+fn p4_gap_closing_dynamic_execution_fixtures() {
+    use std::sync::Arc;
+
+    use p_checker::explicit::engine::ExplicitEngine;
+    use p_checker::{BugCategory, BugFindingEngine, CheckConfig, ExplicitConfig, ExplicitMode};
+    use p_vm::ForeignRegistry;
+    use p_vm::compile::compile_program;
+
+    let root = repo_root();
+    let host = FsHost;
+    let registry = Arc::new(ForeignRegistry::new());
+
+    struct DynamicFixture {
+        rel_path: &'static str,
+        expect_ok: bool,
+        expect_bug: Option<BugCategory>,
+    }
+
+    let fixtures = [
+        DynamicFixture {
+            rel_path: "Tst/P4Tests/Liveness/Correct/FairChoiceExitsHot/FairChoiceExitsHot.p",
+            expect_ok: true,
+            expect_bug: None,
+        },
+        DynamicFixture {
+            rel_path: "Tst/P4Tests/Liveness/DynamicError/MultiLoopFairCycle/MultiLoopFairCycle.p",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::LivenessViolation),
+        },
+        DynamicFixture {
+            rel_path: "Tst/P4Tests/ModuleSystem/Correct/ComposeHideRename/ComposeHideRename.p",
+            expect_ok: true,
+            expect_bug: None,
+        },
+        DynamicFixture {
+            rel_path: "Tst/P4Tests/ModuleSystem/DynamicError/RenamedMachineAssertion/RenamedMachineAssertion.p",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::AssertionFailure),
+        },
+    ];
+
+    for fx in &fixtures {
+        let abs = root.join(fx.rel_path).to_string_lossy().into_owned();
+        let out = compile(
+            &host,
+            &CompileOptions {
+                pfiles: vec![abs],
+                ..Default::default()
+            },
+        );
+        assert!(
+            out.ok && out.core_ir.is_some(),
+            "{}: compile failed: {:?}",
+            fx.rel_path,
+            out.diagnostics
+        );
+        let core = out.core_ir.as_ref().unwrap();
+        let code = compile_program(core).expect("p-vm compile");
+        assert!(
+            !code.plans.is_empty(),
+            "{}: expected at least 1 executable plan",
+            fx.rel_path
+        );
+
+        // 1. BugFindingEngine check
+        let bf_cfg = CheckConfig {
+            schedules: 30,
+            max_steps: 250,
+            seed: 42,
+            liveness_temperature_threshold: Some(100),
+            ..CheckConfig::default()
+        };
+        let bf_out = BugFindingEngine::check_with_context(
+            Arc::clone(&code),
+            0,
+            Arc::clone(&registry),
+            Some(core),
+            Some(&out.source_map),
+            &bf_cfg,
+            None,
+        );
+        assert_eq!(
+            bf_out.report.ok, fx.expect_ok,
+            "{}: BugFindingEngine ok mismatch (bug={:?})",
+            fx.rel_path, bf_out.report.bug
+        );
+        if let Some(exp_cat) = fx.expect_bug {
+            assert_eq!(
+                bf_out.report.bug.as_ref().map(|b| b.category),
+                Some(exp_cat),
+                "{}: BugFindingEngine bug category mismatch",
+                fx.rel_path
+            );
+        }
+
+        // 2. ExplicitEngine (DFS + Emerson-Lei liveness) check
+        let exp_cfg = ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            check_liveness: true,
+            max_states: 10_000,
+            max_depth: 100,
+            ..ExplicitConfig::default()
+        };
+        let exp_out = ExplicitEngine::run_with_context(
+            core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&registry),
+            Some(&out.source_map),
+            &exp_cfg,
+        );
+        assert_eq!(
+            exp_out.check.report.ok, fx.expect_ok,
+            "{}: ExplicitEngine ok mismatch (bug={:?})",
+            fx.rel_path, exp_out.check.report.bug
+        );
+        if let Some(exp_cat) = fx.expect_bug {
+            assert_eq!(
+                exp_out.check.report.bug.as_ref().map(|b| b.category),
+                Some(exp_cat),
+                "{}: ExplicitEngine bug category mismatch",
+                fx.rel_path
+            );
+        }
+    }
+}
+
+#[test]
 fn enforces_crate_dag_and_forbid_unsafe_invariants() {
     let root = repo_root();
     let output = std::process::Command::new("cargo")
@@ -271,6 +399,37 @@ fn enforces_crate_dag_and_forbid_unsafe_invariants() {
     let meta: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("parse cargo metadata");
     let packages = meta["packages"].as_array().expect("packages array");
+    assert_eq!(
+        packages.len(),
+        20,
+        "expected 20 workspace crates in P 4.0 DAG"
+    );
+
+    const OS_OR_CLI_CRATES: &[&str] = &[
+        "p-backend-plean",
+        "p-observe-io",
+        "p-lsp",
+        "p-foreign-abi",
+        "p-test-harness",
+        "p-cli",
+    ];
+
+    const PURE_CRATES: &[&str] = &[
+        "p-span",
+        "p-diag",
+        "p-emit",
+        "p-project",
+        "p-syntax",
+        "p-sema",
+        "p-ir",
+        "p-lint",
+        "p-plean-emit",
+        "p-rust-emit",
+        "p-vm",
+        "p-checker",
+        "p-observe-core",
+        "p-driver",
+    ];
 
     for pkg in packages {
         let name = pkg["name"].as_str().unwrap();
@@ -282,13 +441,129 @@ fn enforces_crate_dag_and_forbid_unsafe_invariants() {
             .filter_map(|d| d["name"].as_str())
             .collect();
 
+        // Zero-I/O invariant: no pure crate may ever depend on OS/CLI/harness adapters.
+        if PURE_CRATES.contains(&name) {
+            for forbidden in OS_OR_CLI_CRATES {
+                assert!(
+                    !deps.contains(forbidden),
+                    "pure crate '{name}' must not depend on OS/CLI/harness crate '{forbidden}' (deps: {deps:?})"
+                );
+            }
+        }
+
+        // Strict upward DAG edge prohibitions across all 20 crates.
         match name {
             "p-span" => assert!(deps.is_empty(), "p-span must have 0 deps, got: {deps:?}"),
+            "p-diag" => {
+                for forbidden in [
+                    "p-syntax",
+                    "p-sema",
+                    "p-ir",
+                    "p-vm",
+                    "p-checker",
+                    "p-driver",
+                ] {
+                    assert!(
+                        !deps.contains(&forbidden),
+                        "p-diag must not depend on '{forbidden}'"
+                    );
+                }
+            }
+            "p-emit" => {
+                for d in &deps {
+                    assert!(
+                        !d.starts_with("p-"),
+                        "lightweight p-emit must have zero internal p-* deps, got: {deps:?}"
+                    );
+                }
+            }
             "p-project" => {
-                assert!(
-                    !deps.contains(&"p-syntax") && !deps.contains(&"p-driver"),
-                    "p-project must never depend on p-syntax or p-driver, got: {deps:?}"
-                );
+                let allowed = ["p-span", "p-diag", "roxmltree"];
+                for d in &deps {
+                    assert!(
+                        allowed.contains(d),
+                        "p-project may depend ONLY on p-span, p-diag, roxmltree; found '{d}' (all: {deps:?})"
+                    );
+                }
+            }
+            "p-syntax" => {
+                for forbidden in [
+                    "p-sema",
+                    "p-ir",
+                    "p-vm",
+                    "p-checker",
+                    "p-project",
+                    "p-driver",
+                ] {
+                    assert!(
+                        !deps.contains(&forbidden),
+                        "p-syntax must never depend on '{forbidden}' (deps: {deps:?})"
+                    );
+                }
+            }
+            "p-sema" => {
+                for forbidden in ["p-ir", "p-vm", "p-checker", "p-driver", "p-lint"] {
+                    assert!(
+                        !deps.contains(&forbidden),
+                        "p-sema must never depend on '{forbidden}' (deps: {deps:?})"
+                    );
+                }
+            }
+            "p-ir" => {
+                for forbidden in [
+                    "p-vm",
+                    "p-checker",
+                    "p-driver",
+                    "p-lint",
+                    "p-plean-emit",
+                    "p-rust-emit",
+                    "p-observe-core",
+                ] {
+                    assert!(
+                        !deps.contains(&forbidden),
+                        "p-ir must never depend on '{forbidden}' (deps: {deps:?})"
+                    );
+                }
+            }
+            "p-lint" => {
+                for forbidden in ["p-vm", "p-checker", "p-driver"] {
+                    assert!(
+                        !deps.contains(&forbidden),
+                        "p-lint must never depend on '{forbidden}' (deps: {deps:?})"
+                    );
+                }
+            }
+            "p-plean-emit" | "p-rust-emit" => {
+                for forbidden in ["p-vm", "p-checker", "p-driver", "p-observe-core"] {
+                    assert!(
+                        !deps.contains(&forbidden),
+                        "pure {name} must not depend on '{forbidden}' (deps: {deps:?})"
+                    );
+                }
+            }
+            "p-vm" => {
+                for forbidden in ["p-checker", "p-driver", "p-observe-core"] {
+                    assert!(
+                        !deps.contains(&forbidden),
+                        "p-vm must never depend on '{forbidden}' (deps: {deps:?})"
+                    );
+                }
+            }
+            "p-checker" => {
+                for forbidden in ["p-driver", "p-observe-core"] {
+                    assert!(
+                        !deps.contains(&forbidden),
+                        "p-checker must never depend on '{forbidden}' (deps: {deps:?})"
+                    );
+                }
+            }
+            "p-observe-core" => {
+                for forbidden in ["p-driver", "p-checker"] {
+                    assert!(
+                        !deps.contains(&forbidden),
+                        "p-observe-core must never depend on '{forbidden}' (deps: {deps:?})"
+                    );
+                }
             }
             "p-cli" => {
                 let allowed = [
@@ -303,28 +578,6 @@ fn enforces_crate_dag_and_forbid_unsafe_invariants() {
                     assert!(
                         allowed.contains(d),
                         "p-cli depends on disallowed crate '{d}' (all deps: {deps:?})"
-                    );
-                }
-            }
-            "p-plean-emit" | "p-rust-emit" => {
-                for forbidden in [
-                    "p-vm",
-                    "p-checker",
-                    "p-backend-plean",
-                    "p-observe-io",
-                    "p-lsp",
-                ] {
-                    assert!(
-                        !deps.contains(&forbidden),
-                        "pure {name} must not depend on '{forbidden}'"
-                    );
-                }
-            }
-            "p-driver" => {
-                for forbidden in ["p-backend-plean", "p-observe-io", "p-lsp"] {
-                    assert!(
-                        !deps.contains(&forbidden),
-                        "pure p-driver must not depend on OS crate '{forbidden}'"
                     );
                 }
             }

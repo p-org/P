@@ -111,13 +111,18 @@ fn check_main_machine(
     diag: &mut DiagnosticBag,
 ) -> Result<Option<crate::hir::MachineId>, StrictAbort> {
     let Some(&mid) = prog.machine_by_name.get(&main_ident.name) else {
-        diag.report(
+        diag.report(crate::with_did_you_mean(
             Diagnostic::error(
                 main_ident.span,
                 format!("undefined main machine '{}'", main_ident.as_str()),
             )
             .with_code(codes::E_INVALID_MAIN),
-        )?;
+            main_ident.as_str(),
+            prog.machines
+                .iter()
+                .filter(|m| !m.is_monitor())
+                .map(|m| m.name.as_str()),
+        ))?;
         return Ok(None);
     };
     prog.index
@@ -212,13 +217,18 @@ fn eval_mod_expr(
             let mut info = ModuleInfo::default();
             for b in binds {
                 let Some(&mid) = prog.machine_by_name.get(&b.machine.name) else {
-                    diag.report(
+                    diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             b.machine.span,
                             format!("undefined machine '{}'", b.machine.as_str()),
                         )
                         .with_code(codes::E_UNDEF_MACHINE),
-                    )?;
+                        b.machine.as_str(),
+                        prog.machines
+                            .iter()
+                            .filter(|m| !m.is_monitor())
+                            .map(|m| m.name.as_str()),
+                    ))?;
                     return Ok(None);
                 };
                 prog.index
@@ -239,13 +249,15 @@ fn eval_mod_expr(
                 let iid = match &b.interface {
                     Some(iface_ident) => {
                         let Some(&id) = prog.interface_by_name.get(&iface_ident.name) else {
-                            diag.report(
+                            diag.report(crate::with_did_you_mean(
                                 Diagnostic::error(
                                     iface_ident.span,
                                     format!("undefined interface '{}'", iface_ident.as_str()),
                                 )
                                 .with_code(codes::E_UNDEF_INTERFACE),
-                            )?;
+                                iface_ident.as_str(),
+                                prog.interface_by_name.keys().map(|s| s.as_str()),
+                            ))?;
                             return Ok(None);
                         };
                         prog.index
@@ -336,10 +348,12 @@ fn eval_mod_expr(
         }
         ModExpr::Named(ident) => {
             let Some(&mod_id) = prog.module_by_name.get(&ident.name) else {
-                diag.report(
+                diag.report(crate::with_did_you_mean(
                     Diagnostic::error(ident.span, format!("undefined module '{}'", ident.as_str()))
                         .with_code(codes::E_UNDEF_MODULE),
-                )?;
+                    ident.as_str(),
+                    prog.module_by_name.keys().map(|s| s.as_str()),
+                ))?;
                 return Ok(None);
             };
             prog.index.record_ref(SymbolRef::Module(mod_id), ident.span);
@@ -470,13 +484,15 @@ fn eval_mod_expr(
             };
             for id in ifaces {
                 let Some(&iid) = prog.interface_by_name.get(&id.name) else {
-                    diag.report(
+                    diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             id.span,
                             format!("undefined interface '{}'", id.as_str()),
                         )
                         .with_code(codes::E_UNDEF_INTERFACE),
-                    )?;
+                        id.as_str(),
+                        prog.interface_by_name.keys().map(|s| s.as_str()),
+                    ))?;
                     return Ok(None);
                 };
                 prog.index.record_ref(SymbolRef::Interface(iid), id.span);
@@ -508,13 +524,18 @@ fn eval_mod_expr(
             let monitored: Vec<InterfaceId> = inner_info.interface_def.keys().copied().collect();
             for mon in monitors {
                 let Some(&mid) = prog.machine_by_name.get(&mon.name) else {
-                    diag.report(
+                    diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             mon.span,
                             format!("undefined spec/scenario monitor '{}'", mon.as_str()),
                         )
                         .with_code(codes::E_UNDEF_MACHINE),
-                    )?;
+                        mon.as_str(),
+                        prog.machines
+                            .iter()
+                            .filter(|m| m.is_monitor())
+                            .map(|m| m.name.as_str()),
+                    ))?;
                     return Ok(None);
                 };
                 prog.index.record_ref(SymbolRef::Machine(mid), mon.span);
@@ -556,26 +577,30 @@ fn eval_mod_expr(
                 return Ok(None);
             };
             let Some(&old_iid) = prog.interface_by_name.get(&old.name) else {
-                diag.report(
+                diag.report(crate::with_did_you_mean(
                     Diagnostic::error(
                         old.span,
                         format!("undefined interface '{}' in rename", old.as_str()),
                     )
                     .with_code(codes::E_RENAME_ERROR),
-                )?;
+                    old.as_str(),
+                    prog.interface_by_name.keys().map(|s| s.as_str()),
+                ))?;
                 return Ok(None);
             };
             prog.index
                 .record_ref(SymbolRef::Interface(old_iid), old.span);
 
             let Some(&new_iid) = prog.interface_by_name.get(&new.name) else {
-                diag.report(
+                diag.report(crate::with_did_you_mean(
                     Diagnostic::error(
                         new.span,
                         format!("undefined interface '{}' in rename", new.as_str()),
                     )
                     .with_code(codes::E_RENAME_ERROR),
-                )?;
+                    new.as_str(),
+                    prog.interface_by_name.keys().map(|s| s.as_str()),
+                ))?;
                 return Ok(None);
             };
             prog.index

@@ -9,7 +9,7 @@ use crate::ast::*;
 use crate::lexer::lex;
 use crate::token::{Token, TokenKind, TriviaMap};
 
-const MAX_DEPTH: usize = 64;
+const MAX_DEPTH: usize = 128;
 
 pub struct ParseOutput {
     pub file: ProgramFile,
@@ -750,7 +750,7 @@ impl<'a> Parser<'a> {
         match self.peek_kind() {
             Entry => {
                 let start = self.bump().span;
-                if self.at(Ident) {
+                if Self::is_ident_kind(self.peek_kind()) {
                     let name = self.expect_ident()?;
                     let end = self.expect(Semi)?.span;
                     Ok(StateItem::Entry(HandlerRef::Named(name), start.merge(end)))
@@ -762,7 +762,7 @@ impl<'a> Parser<'a> {
             }
             Exit => {
                 let start = self.bump().span;
-                if self.at(Ident) {
+                if Self::is_ident_kind(self.peek_kind()) {
                     let name = self.expect_ident()?;
                     let end = self.expect(Semi)?.span;
                     Ok(StateItem::Exit(HandlerRef::Named(name), start.merge(end)))
@@ -788,7 +788,7 @@ impl<'a> Parser<'a> {
                 let start = self.bump().span;
                 let events = self.parse_event_list()?;
                 if self.eat(Do).is_some() {
-                    if self.at(Ident) {
+                    if Self::is_ident_kind(self.peek_kind()) {
                         let name = self.expect_ident()?;
                         let end = self.expect(Semi)?.span;
                         Ok(StateItem::OnDo {
@@ -808,7 +808,7 @@ impl<'a> Parser<'a> {
                 } else if self.eat(Goto).is_some() {
                     let target = self.expect_ident()?;
                     if self.eat(With).is_some() {
-                        if self.at(Ident) {
+                        if Self::is_ident_kind(self.peek_kind()) {
                             let name = self.expect_ident()?;
                             let end = self.expect(Semi)?.span;
                             Ok(StateItem::OnGoto {
@@ -1319,13 +1319,14 @@ impl<'a> Parser<'a> {
 
     fn parse_loop_invariant(&mut self) -> Result<LoopInvariant, ()> {
         let start = self.expect(TokenKind::Invariant)?.span;
-        let name = if self.at(TokenKind::Ident) && self.peek_at(1).kind == TokenKind::Colon {
-            let id = self.expect_ident()?;
-            self.expect(TokenKind::Colon)?;
-            Some(id)
-        } else {
-            None
-        };
+        let name =
+            if Self::is_ident_kind(self.peek_kind()) && self.peek_at(1).kind == TokenKind::Colon {
+                let id = self.expect_ident()?;
+                self.expect(TokenKind::Colon)?;
+                Some(id)
+            } else {
+                None
+            };
         let body = self.parse_expr()?;
         let end = self.expect(TokenKind::Semi)?.span;
         Ok(LoopInvariant {
@@ -1479,97 +1480,26 @@ impl<'a> Parser<'a> {
         let mut lhs = self.parse_prefix_expr()?;
 
         loop {
-            // Postfix operations (highest precedence = 100)
-            if min_bp <= 100 {
-                match self.peek_kind() {
-                    TokenKind::Dot => {
-                        self.bump();
-                        if self.at(TokenKind::IntLit) {
-                            let tok = self.bump();
-                            let raw = self.slice(tok.span);
-                            let idx = match raw.parse::<i32>() {
-                                Ok(v) if v >= 0 => v as u32,
-                                _ => {
-                                    self.error(
-                                        tok.span,
-                                        format!("tuple index '{raw}' out of range"),
-                                    );
-                                    u32::MAX
-                                }
-                            };
-                            let span = lhs.span().merge(tok.span);
-                            lhs = Expr::TupleAccess {
-                                base: Box::new(lhs),
-                                index: idx,
-                                span,
-                            };
-                        } else {
-                            let field = self.expect_ident()?;
-                            let span = lhs.span().merge(field.span);
-                            lhs = Expr::FieldAccess {
-                                base: Box::new(lhs),
-                                field,
-                                span,
-                            };
-                        }
-                        continue;
-                    }
-                    TokenKind::LBrack => {
-                        self.bump();
-                        let index = self.parse_expr()?;
-                        let end = self.expect(TokenKind::RBrack)?.span;
-                        let span = lhs.span().merge(end);
-                        lhs = Expr::Index {
-                            base: Box::new(lhs),
-                            index: Box::new(index),
-                            span,
-                        };
-                        continue;
-                    }
-                    TokenKind::Is => {
-                        self.bump();
-                        let kind = self.expect_ident()?;
-                        let span = lhs.span().merge(kind.span);
-                        lhs = Expr::Is {
-                            expr: Box::new(lhs),
-                            kind,
-                            span,
-                        };
-                        continue;
-                    }
-                    _ => {}
-                }
+            if min_bp <= 100
+                && matches!(
+                    self.peek_kind(),
+                    TokenKind::Dot | TokenKind::LBrack | TokenKind::Is
+                )
+            {
+                lhs = self.parse_postfix_step(lhs)?;
+                continue;
             }
 
             // Verification `targets` operator binds looser than postfix `.` / `[...]` so
             // `e2 targets e1.acceptor` parses as `e2 targets (e1.acceptor)`.
             if min_bp <= 45 && self.at(TokenKind::Targets) {
-                self.bump();
-                let target = self.parse_expr_bp(46)?;
-                let span = lhs.span().merge(target.span());
-                lhs = Expr::Targets {
-                    expr: Box::new(lhs),
-                    target: Box::new(target),
-                    span,
-                };
+                lhs = self.parse_targets_step(lhs)?;
                 continue;
             }
 
             // Cast operators (`as`, `to`) sit between `+`/`-` (bp 60) and `<`/`>`/`in` (bp 40)
             if min_bp <= 50 && matches!(self.peek_kind(), TokenKind::As | TokenKind::To) {
-                let kind = if self.bump().kind == TokenKind::As {
-                    CastKind::As
-                } else {
-                    CastKind::To
-                };
-                let ty = self.parse_type()?;
-                let span = lhs.span().merge(ty.span());
-                lhs = Expr::Cast {
-                    expr: Box::new(lhs),
-                    kind,
-                    ty,
-                    span,
-                };
+                lhs = self.parse_cast_step(lhs)?;
                 continue;
             }
 
@@ -1594,7 +1524,109 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
+    #[inline(never)]
+    fn parse_postfix_step(&mut self, lhs: Expr) -> Result<Expr, ()> {
+        match self.peek_kind() {
+            TokenKind::Dot => {
+                self.bump();
+                if self.at(TokenKind::IntLit) {
+                    let tok = self.bump();
+                    let raw = self.slice(tok.span);
+                    let idx = match raw.parse::<i32>() {
+                        Ok(v) if v >= 0 => v as u32,
+                        _ => {
+                            self.error(tok.span, format!("tuple index '{raw}' out of range"));
+                            u32::MAX
+                        }
+                    };
+                    let span = lhs.span().merge(tok.span);
+                    Ok(Expr::TupleAccess {
+                        base: Box::new(lhs),
+                        index: idx,
+                        span,
+                    })
+                } else {
+                    let field = self.expect_ident()?;
+                    let span = lhs.span().merge(field.span);
+                    Ok(Expr::FieldAccess {
+                        base: Box::new(lhs),
+                        field,
+                        span,
+                    })
+                }
+            }
+            TokenKind::LBrack => {
+                self.bump();
+                let index = self.parse_expr()?;
+                let end = self.expect(TokenKind::RBrack)?.span;
+                let span = lhs.span().merge(end);
+                Ok(Expr::Index {
+                    base: Box::new(lhs),
+                    index: Box::new(index),
+                    span,
+                })
+            }
+            TokenKind::Is => {
+                self.bump();
+                let kind = self.expect_ident()?;
+                let span = lhs.span().merge(kind.span);
+                Ok(Expr::Is {
+                    expr: Box::new(lhs),
+                    kind,
+                    span,
+                })
+            }
+            _ => Ok(lhs),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_targets_step(&mut self, lhs: Expr) -> Result<Expr, ()> {
+        self.bump();
+        let target = self.parse_expr_bp(46)?;
+        let span = lhs.span().merge(target.span());
+        Ok(Expr::Targets {
+            expr: Box::new(lhs),
+            target: Box::new(target),
+            span,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_cast_step(&mut self, lhs: Expr) -> Result<Expr, ()> {
+        let kind = if self.bump().kind == TokenKind::As {
+            CastKind::As
+        } else {
+            CastKind::To
+        };
+        let ty = self.parse_type()?;
+        let span = lhs.span().merge(ty.span());
+        Ok(Expr::Cast {
+            expr: Box::new(lhs),
+            kind,
+            ty,
+            span,
+        })
+    }
+
     fn parse_prefix_expr(&mut self) -> Result<Expr, ()> {
+        use TokenKind::*;
+        match self.peek_kind() {
+            LParen => self.parse_paren_or_tuple_expr(),
+            Minus | Bang | Inflight | Sent => self.parse_unary_prefix_expr(),
+            Forall | Exists
+                if self.peek_at(1).kind == LParen
+                    || (self.peek_at(1).kind == New && self.peek_at(2).kind == LParen) =>
+            {
+                self.parse_quant_expr()
+            }
+            Ident | Forall | Exists => self.parse_ident_primary_expr(),
+            _ => self.parse_primary_expr(),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_unary_prefix_expr(&mut self) -> Result<Expr, ()> {
         use TokenKind::*;
         match self.peek_kind() {
             Minus => {
@@ -1623,42 +1655,104 @@ impl<'a> Parser<'a> {
                 let span = start.merge(e.span());
                 Ok(Expr::Inflight(Box::new(e), span))
             }
-            Sent => {
+            _ => {
                 let start = self.bump().span;
                 let e = self.parse_expr_bp(90)?;
                 let span = start.merge(e.span());
                 Ok(Expr::Sent(Box::new(e), span))
             }
-            Forall | Exists
-                if self.peek_at(1).kind == LParen
-                    || (self.peek_at(1).kind == New && self.peek_at(2).kind == LParen) =>
-            {
-                let tok = self.bump();
-                let kind = if tok.kind == Forall {
-                    QuantKind::Forall
-                } else {
-                    QuantKind::Exists
-                };
-                let diff = self.eat(New).is_some();
-                self.expect(LParen)?;
-                let binders = self.parse_param_list()?;
-                self.expect(RParen)?;
-                self.expect(Colon)?;
-                self.expect(Colon)?;
-                let body = self.parse_expr_bp(0)?;
-                let span = tok.span.merge(body.span());
-                Ok(Expr::Quant {
-                    kind,
-                    diff,
-                    binders,
-                    body: Box::new(body),
-                    span,
-                })
-            }
-            _ => self.parse_primary_expr(),
         }
     }
 
+    #[inline(never)]
+    fn parse_quant_expr(&mut self) -> Result<Expr, ()> {
+        use TokenKind::*;
+        let tok = self.bump();
+        let kind = if tok.kind == Forall {
+            QuantKind::Forall
+        } else {
+            QuantKind::Exists
+        };
+        let diff = self.eat(New).is_some();
+        self.expect(LParen)?;
+        let binders = self.parse_param_list()?;
+        self.expect(RParen)?;
+        self.expect(Colon)?;
+        self.expect(Colon)?;
+        let body = self.parse_expr_bp(0)?;
+        let span = tok.span.merge(body.span());
+        Ok(Expr::Quant {
+            kind,
+            diff,
+            binders,
+            body: Box::new(body),
+            span,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_ident_primary_expr(&mut self) -> Result<Expr, ()> {
+        use TokenKind::*;
+        // Contextual PLean `new_sends e => P`
+        if self.at_ident_text("new_sends")
+            && Self::is_ident_kind(self.peek_at(1).kind)
+            && self.peek_at(2).kind == FatArrow
+        {
+            let start = self.bump().span;
+            let binder = self.expect_ident()?;
+            self.expect(FatArrow)?;
+            let body = self.parse_expr_bp(0)?;
+            let span = start.merge(body.span());
+            return Ok(Expr::NewSends {
+                binder,
+                body: Box::new(body),
+                span,
+            });
+        }
+        // Contextual PLean `received(e)` or `received e`
+        if self.at_ident_text("received") {
+            let next = self.peek_at(1).kind;
+            if next == LParen {
+                let start = self.bump().span;
+                self.expect(LParen)?;
+                let e = self.parse_expr()?;
+                let end = self.expect(RParen)?.span;
+                return Ok(Expr::Received(Box::new(e), start.merge(end)));
+            }
+            if Self::is_ident_kind(next) || next == This {
+                let start = self.bump().span;
+                let e = self.parse_expr_bp(90)?;
+                let span = start.merge(e.span());
+                return Ok(Expr::Received(Box::new(e), span));
+            }
+        }
+        // Contextual PLean `stateOf(m)`
+        if self.at_ident_text("stateOf") && self.peek_at(1).kind == LParen {
+            let start = self.bump().span;
+            self.expect(LParen)?;
+            let e = self.parse_expr()?;
+            let end = self.expect(RParen)?.span;
+            return Ok(Expr::StateOf(Box::new(e), start.merge(end)));
+        }
+        let id = self.expect_ident()?;
+        if self.eat(LParen).is_some() {
+            let args = if self.at(RParen) {
+                Vec::new()
+            } else {
+                self.parse_rvalue_list()?
+            };
+            let end = self.expect(RParen)?.span;
+            Ok(Expr::Call {
+                span: id.span.merge(end),
+                name: id,
+                args,
+            })
+        } else {
+            Ok(Expr::Ident(id))
+        }
+    }
+
+    #[inline(never)]
     fn parse_primary_expr(&mut self) -> Result<Expr, ()> {
         use TokenKind::*;
         match self.peek_kind() {
@@ -1796,57 +1890,6 @@ impl<'a> Parser<'a> {
                     span: start.merge(end),
                 })
             }
-            LParen => self.parse_paren_or_tuple_expr(),
-            Ident | Forall | Exists => {
-                // Contextual PLean `new_sends e => P`
-                if self.at_ident_text("new_sends")
-                    && self.peek_at(1).kind == Ident
-                    && self.peek_at(2).kind == FatArrow
-                {
-                    let start = self.bump().span;
-                    let binder = self.expect_ident()?;
-                    self.expect(FatArrow)?;
-                    let body = self.parse_expr_bp(0)?;
-                    let span = start.merge(body.span());
-                    return Ok(Expr::NewSends {
-                        binder,
-                        body: Box::new(body),
-                        span,
-                    });
-                }
-                // Contextual PLean `received(e)` or `received e`
-                if self.at_ident_text("received") && self.peek_at(1).kind == LParen {
-                    let start = self.bump().span;
-                    self.expect(LParen)?;
-                    let e = self.parse_expr()?;
-                    let end = self.expect(RParen)?.span;
-                    return Ok(Expr::Received(Box::new(e), start.merge(end)));
-                }
-                // Contextual PLean `stateOf(m)`
-                if self.at_ident_text("stateOf") && self.peek_at(1).kind == LParen {
-                    let start = self.bump().span;
-                    self.expect(LParen)?;
-                    let e = self.parse_expr()?;
-                    let end = self.expect(RParen)?.span;
-                    return Ok(Expr::StateOf(Box::new(e), start.merge(end)));
-                }
-                let id = self.expect_ident()?;
-                if self.eat(LParen).is_some() {
-                    let args = if self.at(RParen) {
-                        Vec::new()
-                    } else {
-                        self.parse_rvalue_list()?
-                    };
-                    let end = self.expect(RParen)?.span;
-                    Ok(Expr::Call {
-                        span: id.span.merge(end),
-                        name: id,
-                        args,
-                    })
-                } else {
-                    Ok(Expr::Ident(id))
-                }
-            }
             _ => {
                 let tok = self.peek();
                 self.error(
@@ -1858,55 +1901,66 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_paren_or_tuple_expr(&mut self) -> Result<Expr, ()> {
         let start = self.expect(TokenKind::LParen)?.span;
         // Named tuple: `(name = expr, ...)`
         if Self::is_ident_kind(self.peek_kind()) && self.peek_at(1).kind == TokenKind::Eq {
-            let mut fields = Vec::new();
-            let f0 = self.expect_ident()?;
-            self.expect(TokenKind::Eq)?;
-            let v0 = self.parse_expr()?;
-            fields.push((f0, v0));
-            // 1-element named tuple requires trailing comma `(a = 1,)`; 2+ elements are comma-separated.
-            self.expect(TokenKind::Comma)?;
-            if !self.at(TokenKind::RParen) {
-                loop {
-                    let fname = self.expect_ident()?;
-                    self.expect(TokenKind::Eq)?;
-                    let val = self.parse_expr()?;
-                    fields.push((fname, val));
-                    if self.eat(TokenKind::Comma).is_none() {
-                        break;
-                    }
-                    if self.at(TokenKind::RParen) {
-                        break;
-                    }
-                }
-            }
-            let end = self.expect(TokenKind::RParen)?.span;
-            return Ok(Expr::NamedTuple(fields, start.merge(end)));
+            return self.parse_named_tuple_expr(start);
         }
 
         let first = self.parse_expr()?;
         if self.eat(TokenKind::Comma).is_some() {
-            let mut elems = vec![first];
-            if !self.at(TokenKind::RParen) {
-                loop {
-                    elems.push(self.parse_expr()?);
-                    if self.eat(TokenKind::Comma).is_none() {
-                        break;
-                    }
-                    if self.at(TokenKind::RParen) {
-                        break;
-                    }
-                }
-            }
-            let end = self.expect(TokenKind::RParen)?.span;
-            Ok(Expr::Tuple(elems, start.merge(end)))
+            self.parse_tuple_tail(start, first)
         } else {
             self.expect(TokenKind::RParen)?;
             Ok(first)
         }
+    }
+
+    #[inline(never)]
+    fn parse_named_tuple_expr(&mut self, start: Span) -> Result<Expr, ()> {
+        let mut fields = Vec::new();
+        let f0 = self.expect_ident()?;
+        self.expect(TokenKind::Eq)?;
+        let v0 = self.parse_expr()?;
+        fields.push((f0, v0));
+        // 1-element named tuple requires trailing comma `(a = 1,)`; 2+ elements are comma-separated.
+        self.expect(TokenKind::Comma)?;
+        if !self.at(TokenKind::RParen) {
+            loop {
+                let fname = self.expect_ident()?;
+                self.expect(TokenKind::Eq)?;
+                let val = self.parse_expr()?;
+                fields.push((fname, val));
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
+                if self.at(TokenKind::RParen) {
+                    break;
+                }
+            }
+        }
+        let end = self.expect(TokenKind::RParen)?.span;
+        Ok(Expr::NamedTuple(fields, start.merge(end)))
+    }
+
+    #[inline(never)]
+    fn parse_tuple_tail(&mut self, start: Span, first: Expr) -> Result<Expr, ()> {
+        let mut elems = vec![first];
+        if !self.at(TokenKind::RParen) {
+            loop {
+                elems.push(self.parse_expr()?);
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
+                if self.at(TokenKind::RParen) {
+                    break;
+                }
+            }
+        }
+        let end = self.expect(TokenKind::RParen)?.span;
+        Ok(Expr::Tuple(elems, start.merge(end)))
     }
 
     // ---- Module system & tests ----
@@ -2041,7 +2095,7 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
-            Ident => Ok(ModExpr::Named(self.expect_ident()?)),
+            Ident | Forall | Exists => Ok(ModExpr::Named(self.expect_ident()?)),
             _ => {
                 let tok = self.peek();
                 self.error(
@@ -2230,13 +2284,14 @@ impl<'a> Parser<'a> {
     fn parse_axiom(&mut self) -> Result<AxiomDecl, ()> {
         let start = self.expect(TokenKind::Axiom)?.span;
         // Support both PLean named `paxiom name : prop;` and legacy `axiom prop;`.
-        let name = if self.at(TokenKind::Ident) && self.peek_at(1).kind == TokenKind::Colon {
-            let id = self.expect_ident()?;
-            self.expect(TokenKind::Colon)?;
-            Some(id)
-        } else {
-            None
-        };
+        let name =
+            if Self::is_ident_kind(self.peek_kind()) && self.peek_at(1).kind == TokenKind::Colon {
+                let id = self.expect_ident()?;
+                self.expect(TokenKind::Colon)?;
+                Some(id)
+            } else {
+                None
+            };
         let body = self.parse_expr()?;
         let end = self.expect(TokenKind::Semi)?.span;
         Ok(AxiomDecl {
@@ -2258,7 +2313,7 @@ impl<'a> Parser<'a> {
 
     fn parse_proof_block(&mut self) -> Result<ProofBlockDecl, ()> {
         let start = self.expect(TokenKind::Proof)?.span;
-        let name = if self.at(TokenKind::Ident) {
+        let name = if Self::is_ident_kind(self.peek_kind()) {
             Some(self.expect_ident()?)
         } else {
             None

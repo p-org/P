@@ -676,3 +676,68 @@ fn inlines_world_reading_pure_functions_in_sharded_kv() {
         "expected default init-holds for Node.kv in:\n{lean}"
     );
 }
+
+#[test]
+fn emits_v0101_for_exit_handlers_tuple_index_assign_and_non_inlined_calls() {
+    let src = r#"
+fun globalCompute(x: int): int {
+    return x + 1;
+}
+
+machine M {
+    var x: int;
+    var pair: (int, int);
+
+    fun earlyHelper(flag: bool) {
+        if (flag) {
+            return;
+        }
+        x = 2;
+    }
+
+    start state S {
+        entry {
+            pair.0 = 42;
+            earlyHelper(true);
+            x = globalCompute(1);
+        }
+        exit {
+            x = 0;
+        }
+    }
+}
+"#;
+    let (sm, core) = compile_source("v0101_checks.p", src);
+    let emitted = emit_protocol_lean(
+        &sm,
+        &core,
+        &EmitOptions {
+            module_name: "V0101Checks".to_string(),
+            emit_span_markers: true,
+            auto_machine_kind_invariants: true,
+        },
+    );
+    let v0101: Vec<_> = emitted
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(p_diag::codes::V_UNSUPPORTED_PLEAN))
+        .collect();
+    assert!(
+        v0101.iter().any(|d| d.message.contains("exit handler")),
+        "expected V0101 for state exit handler, got: {v0101:?}"
+    );
+    assert!(
+        v0101
+            .iter()
+            .any(|d| d.message.contains("tuple element assignment")),
+        "expected V0101 for TupleIndex lvalue assignment, got: {v0101:?}"
+    );
+    assert!(
+        v0101.iter().any(|d| d.message.contains("earlyHelper")),
+        "expected V0101 for non-inlined FunCall 'earlyHelper', got: {v0101:?}"
+    );
+    assert!(
+        v0101.iter().any(|d| d.message.contains("globalCompute")),
+        "expected V0101 for non-inlined expression Call 'globalCompute', got: {v0101:?}"
+    );
+}

@@ -64,12 +64,7 @@ pub fn resolve_lake_binary() -> PathBuf {
 /// 4. Parses `.lake/pverify/<Mod>.txt` and Lean output into [`VerifyReport`] with `.p` span
 ///    back-mapping and explicit `unbounded_Z` / `fifo` assumptions.
 pub fn verify_emitted_lean(emitted: &EmittedLean, opts: &PLeanBackendOptions) -> VerifyReport {
-    let module_name = opts
-        .module_name
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| emitted.module_name.clone());
+    let module_name = emitted.module_name.clone();
 
     let ws = match prepare_workspace(emitted, opts) {
         Ok(ws) => ws,

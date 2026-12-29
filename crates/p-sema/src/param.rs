@@ -27,7 +27,10 @@ pub fn eval_simple_expr(
         Expr::Unary { op, expr, .. } => {
             let v = eval_simple_expr(store, expr)?;
             match (op, v) {
-                (UnaryOp::Neg, ConstVal::Int(i)) => Ok(ConstVal::Int(-i)),
+                (UnaryOp::Neg, ConstVal::Int(i)) => i
+                    .checked_neg()
+                    .map(ConstVal::Int)
+                    .ok_or_else(|| "integer overflow in assume expression".to_string()),
                 (UnaryOp::Not, ConstVal::Bool(b)) => Ok(ConstVal::Bool(!b)),
                 _ => Err("type mismatch in unary assume expression".to_string()),
             }
@@ -36,21 +39,34 @@ pub fn eval_simple_expr(
             let l = eval_simple_expr(store, lhs)?;
             let r = eval_simple_expr(store, rhs)?;
             match (op, l, r) {
-                (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a + b)),
-                (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a - b)),
-                (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a * b)),
+                (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => a
+                    .checked_add(b)
+                    .map(ConstVal::Int)
+                    .ok_or_else(|| "integer overflow in assume expression".to_string()),
+                (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => a
+                    .checked_sub(b)
+                    .map(ConstVal::Int)
+                    .ok_or_else(|| "integer overflow in assume expression".to_string()),
+                (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => a
+                    .checked_mul(b)
+                    .map(ConstVal::Int)
+                    .ok_or_else(|| "integer overflow in assume expression".to_string()),
                 (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) => {
                     if b == 0 {
                         Err("division by zero in assume expression".to_string())
                     } else {
-                        Ok(ConstVal::Int(a / b))
+                        a.checked_div(b)
+                            .map(ConstVal::Int)
+                            .ok_or_else(|| "integer overflow in assume expression".to_string())
                     }
                 }
                 (BinOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) => {
                     if b == 0 {
                         Err("modulo by zero in assume expression".to_string())
                     } else {
-                        Ok(ConstVal::Int(a % b))
+                        a.checked_rem(b)
+                            .map(ConstVal::Int)
+                            .ok_or_else(|| "integer overflow in assume expression".to_string())
                     }
                 }
                 (BinOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a < b)),
@@ -230,13 +246,15 @@ pub fn check_parametric_tests(
                 continue;
             }
             let Some(&vid) = prog.global_param_by_name.get(&binding.name.name) else {
-                diag.report(
+                diag.report(crate::with_did_you_mean(
                     Diagnostic::error(
                         binding.name.span,
                         format!("undefined global param '{}'", binding.name.as_str()),
                     )
                     .with_code(codes::E_PARAM_ERROR),
-                )?;
+                    binding.name.as_str(),
+                    prog.global_param_by_name.keys().map(SmolStr::as_str),
+                ))?;
                 continue;
             };
             prog.index
@@ -444,5 +462,24 @@ mod tests {
         let filtered = generate_assignments(&params, None, Some(&assume)).unwrap();
         assert_eq!(filtered.len(), 6);
         assert!(filtered.iter().all(|m| m["a"] != m["c"]));
+    }
+
+    #[test]
+    fn simple_expr_eval_checked_arithmetic_prevents_overflow_panics() {
+        let empty = BTreeMap::new();
+        assert!(eval_simple_expr(&empty, &bin(BinOp::Div, int_e(i64::MIN), int_e(-1))).is_err());
+        assert!(eval_simple_expr(&empty, &bin(BinOp::Mod, int_e(i64::MIN), int_e(-1))).is_err());
+        assert!(eval_simple_expr(&empty, &bin(BinOp::Add, int_e(i64::MAX), int_e(1))).is_err());
+        assert!(
+            eval_simple_expr(
+                &empty,
+                &Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(int_e(i64::MIN)),
+                    span: Span::DUMMY,
+                },
+            )
+            .is_err()
+        );
     }
 }

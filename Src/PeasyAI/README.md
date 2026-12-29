@@ -2,23 +2,24 @@
 
 AI-powered code generation, compilation, and formal verification for the [P programming language](https://p-org.github.io/P/).
 
-PeasyAI exposes an MCP (Model Context Protocol) server that works with **Cursor** and **Claude Code**, giving you 27 tools and 14 resources for generating P state machines from design documents, compiling them, and verifying correctness with PChecker.
+PeasyAI exposes an MCP (Model Context Protocol) server that works with **Cursor** and **Claude Code**, giving you **20 tools** and **14 resources** for generating P state machines from design documents, compiling them via P 4.0 `p compile --json`, and verifying correctness via `p check --json` (zero `.NET` or Java dependency).
 
 ## Features
 
 - **Design Doc → Verified P Code** — Generate types, state machines, safety specs, and test drivers from a plain-text design document
+- **Native P 4.0 JSON Integration** — Consumes versioned `CompileReport` v1 and `CheckReport` v1 JSON directly from the single native Rust `p` binary
 - **Multi-Provider LLM Support** — Snowflake Cortex, AWS Bedrock, Direct Anthropic
-- **Ensemble Generation** — Best-of-N candidate selection for higher quality code
-- **Auto-Fix Pipeline** — Automatically fix compilation errors and PChecker failures
+- **Ensemble Generation** — Best-of-N candidate selection with live compile scoring
+- **Auto-Fix Pipeline** — Diagnostic-code-driven compilation error fixers and structured `CheckReport` bug diagnosis & repair
 - **Human-in-the-Loop** — Falls back to user guidance when automated fixing fails
-- **RAG-Enhanced** — 1 200+ indexed P code examples improve generation quality
+- **RAG-Enhanced** — 1,200+ indexed P code examples improve generation quality
 
 ---
 
 ## Quick Start
 
-> **Prerequisite:** Install Python ≥ 3.10, .NET SDK 8.0, Java ≥ 11, and the P compiler first.
-> See the [P installation guide](https://p-org.github.io/P/getstarted/install/) for details.
+> **Prerequisite:** Install Python ≥ 3.10 and the P 4.0 Rust `p` binary first (zero `.NET` or Java required).
+> See the [P installation guide](../../Docs/docs/getstarted/install.md) for details.
 
 ```bash
 # 1. Install PeasyAI from the latest GitHub release
@@ -38,22 +39,18 @@ peasyai-mcp init          # creates ~/.peasyai/settings.json — edit with your 
 
 ### Prerequisites
 
-PeasyAI relies on the P toolchain at runtime to compile and model-check your programs. Make sure the following are installed **before** using PeasyAI:
+PeasyAI relies on the P 4.0 Rust `p` binary at runtime to compile and model-check your programs:
 
 | Dependency | Why it's needed | Install |
 |------------|-----------------|---------|
 | **Python ≥ 3.10** | Runs the PeasyAI MCP server | [python.org/downloads](https://www.python.org/downloads/) |
-| **.NET SDK, Java, and P compiler** | Compiles and model-checks P programs | [**Follow the P installation guide**](https://p-org.github.io/P/getstarted/install/) |
-
-> P requires a specific version of .NET SDK (8.0) and Java (≥ 11). The [P installation guide](https://p-org.github.io/P/getstarted/install/) has platform-specific instructions for macOS, Ubuntu, Amazon Linux, and Windows.
+| **P 4.0 Rust `p` binary** | Compiles (`p compile --json`) and model-checks (`p check --json`) P programs | `cargo install --path crates/p-cli` ([installation guide](../../Docs/docs/getstarted/install.md)) |
 
 Verify your setup:
 
 ```bash
 python3 --version          # ≥ 3.10
-dotnet --list-sdks         # must show 8.0.*
-java -version              # ≥ 11
-p --version                # P compiler is on PATH
+p --version                # P 4.0 Rust CLI on PATH (or set P_CLI_PATH)
 ```
 
 ### Install PeasyAI
@@ -172,7 +169,7 @@ All configuration lives in **`~/.peasyai/settings.json`**.
 | `generation.ensemble_size` | `3` | Best-of-N candidates per file |
 | `generation.output_dir` | `"./PGenerated"` | Default output directory |
 
-**Precedence:** Environment variables > `~/.peasyai/settings.json` > built-in defaults.
+**Precedence:** Environment variables (`P_CLI_PATH`, LLM keys) > `~/.peasyai/settings.json` > built-in defaults.
 
 ---
 
@@ -195,37 +192,30 @@ Ensure `~/.aws/credentials` is configured, then set `"provider": "bedrock"`.
 
 ---
 
-## MCP Tools (27)
+## MCP Tools (20)
 
 | Category | Tool | Description |
 |----------|------|-------------|
-| **Generation** | `peasy-ai-create-project` | Create P project skeleton (PSrc/, PSpec/, PTst/) |
+| **Generation** | `peasy-ai-create-project` | Create P project skeleton (`PSrc/`, `PSpec/`, `PTst/`, `.pproj`) |
 | | `peasy-ai-gen-types-events` | Generate types, enums, and events file |
 | | `peasy-ai-gen-machine` | Generate a single state machine (two-stage, ensemble) |
 | | `peasy-ai-gen-spec` | Generate safety specification / monitor |
 | | `peasy-ai-gen-test` | Generate test driver |
-| | `peasy-ai-gen-full-project` | One-shot full project generation |
-| | `peasy-ai-save-file` | Save generated code to disk |
-| **Compilation** | `peasy-ai-compile` | Compile a P project |
-| | `peasy-ai-check` | Run PChecker model-checking verification |
+| | `peasy-ai-save-file` | Save generated code to disk with proactive compilation check |
+| **Compilation** | `peasy-ai-compile` | Compile a P project via `p compile --json` |
+| | `peasy-ai-check` | Run model-checking verification via `p check --json` |
 | **Fixing** | `peasy-ai-fix-compile-error` | Fix a single compilation error |
-| | `peasy-ai-fix-checker-error` | Fix a PChecker error from trace analysis |
+| | `peasy-ai-fix-checker-error` | Fix a PChecker error from a `CheckReport` JSON or trace |
 | | `peasy-ai-fix-all` | Iteratively fix all compilation errors |
-| | `peasy-ai-fix-bug` | Auto-diagnose and fix PChecker failures |
-| **Workflows** | `peasy-ai-run-workflow` | Execute a multi-step workflow (compile_and_fix, full_verification, etc.) |
+| | `peasy-ai-fix-bug` | Auto-diagnose and fix PChecker failures from the latest `CheckReport` |
+| **Workflows** | `peasy-ai-run-workflow` | Execute a multi-step workflow (`compile_and_fix`, `full_verification`, etc.) |
 | | `peasy-ai-resume-workflow` | Resume a paused workflow with user guidance |
 | | `peasy-ai-list-workflows` | List available and active workflows |
 | **Query** | `peasy-ai-syntax-help` | P language syntax help by topic |
-| | `peasy-ai-list-files` | List all .p files in a project |
-| | `peasy-ai-read-file` | Read contents of a P file |
 | **RAG** | `peasy-ai-search-examples` | Search the P program database |
-| | `peasy-ai-get-context` | Get examples to improve generation quality |
+| | `peasy-ai-get-context` | Get contextual examples and hints for P code generation |
 | | `peasy-ai-index-examples` | Index your own P files into the corpus |
-| | `peasy-ai-get-protocol-examples` | Get examples for common protocols (Paxos, Raft, …) |
-| | `peasy-ai-corpus-stats` | Get corpus statistics |
-| **Trace** | `peasy-ai-explore-trace` | Explore a PChecker execution trace |
-| | `peasy-ai-query-trace` | Query machine state at a point in the trace |
-| **Environment** | `peasy-ai-validate-env` | Check P toolchain, LLM provider, and config |
+| **Environment** | `peasy-ai-validate-env` | Check P 4.0 `p` binary, LLM provider, and config |
 
 ## MCP Resources (14)
 
@@ -284,9 +274,8 @@ The `peasy-ai-fix-compile-error` and `peasy-ai-fix-checker-error` tools try up t
 
 | Problem | Fix |
 |---------|-----|
-| `peasyai-mcp: command not found` | Make sure the pip install location is on your `PATH`. Try `python -m site --user-base` to find it, or use `pipx install` instead. |
-| `p: command not found` | Install the P compiler following the [P installation guide](https://p-org.github.io/P/getstarted/install/) and ensure `~/.dotnet/tools` is on your `PATH`. |
-| `dotnet: command not found` | Install .NET SDK 8.0 following the [P installation guide](https://p-org.github.io/P/getstarted/install/#step-1-install-net-core-sdk). |
+| `peasyai-mcp: command not found` | Make sure the pip install location is on your `PATH`. Try `python3 -m site --user-base` to find it, or use `pipx install` instead. |
+| `p: command not found` | Build or install the P 4.0 Rust binary (`cargo install --path crates/p-cli`), ensure `~/.cargo/bin` is on your `PATH`, or set `P_CLI_PATH`. |
 | MCP server not showing in Cursor | Restart Cursor after editing `~/.cursor/mcp.json`. Check the MCP panel for error messages. |
 | LLM calls failing | Run `peasyai-mcp config` to verify your credentials are loaded correctly. |
 
@@ -300,9 +289,8 @@ The `peasy-ai-fix-compile-error` and `peasy-ai-fix-checker-error` tools try up t
 # Installed
 peasyai-mcp
 
-# Development (from source)
-cd Src/PeasyAI
-.venv/bin/python -m ui.mcp.entry
+# Development (from source, repo-relative launcher)
+./run_mcp.sh
 ```
 
 ### Streamlit Web App
@@ -316,7 +304,16 @@ streamlit run src/app.py
 ### Running Tests
 
 ```bash
+# From the P repo root (with built Rust `p` binary on PATH)
+cargo build --bin p
+PATH="$PWD/target/debug:$PATH" python3 -m pytest \
+  Src/PeasyAI/tests/test_p4_json_contracts.py \
+  Src/PeasyAI/tests/test_error_parsers.py \
+  Src/PeasyAI/tests/test_mcp_contracts.py -v
+
+# Or from Src/PeasyAI
 cd Src/PeasyAI
+make test-unit         # offline unit tests
 make test-contracts    # MCP contract tests
 make regression        # full regression suite
 ```

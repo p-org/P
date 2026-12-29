@@ -842,3 +842,192 @@ fn main() {
 
     compile_and_run_generated("accumulator", &emitted, Some(harness));
 }
+
+#[test]
+fn helper_goto_transition_payload_recursive_event_map_errors_and_scenario_monitors_compile_and_run()
+{
+    let src = r#"
+event eTrigger: int;
+event eStep: int;
+event eWrap: event;
+event eWrapRec: (ev: event, tag: int);
+event eMapInsert: (int, int);
+event eMapRemove: int;
+
+machine FlowAndMaps {
+    var log: seq[int];
+    var mp: map[int, int];
+    var wrappedSeen: int;
+
+    fun jumpViaHelper(v: int) {
+        log += (sizeof(log), v);
+        goto Target, v;
+    }
+
+    start state Start {
+        on eTrigger do (v: int) {
+            jumpViaHelper(v);
+        }
+
+        on eStep goto Target with (v: int) {
+            log += (sizeof(log), v * 10);
+        }
+
+        on eWrap do (inner: event) {
+            var tmp: event;
+            tmp = inner;
+            wrappedSeen = wrappedSeen + 1;
+        }
+
+        on eWrapRec do (r: (ev: event, tag: int)) {
+            wrappedSeen = wrappedSeen + r.tag;
+        }
+
+        on eMapInsert do (kv: (int, int)) {
+            mp += (kv.0, kv.1);
+        }
+
+        on eMapRemove do (k: int) {
+            mp -= k;
+        }
+    }
+
+    state Target {
+        entry (receivedVal: int) {
+            log += (sizeof(log), receivedVal + 1);
+        }
+
+        on eStep goto Start;
+    }
+}
+
+scenario ColdStartScenario observes eStep {
+    var seen: int;
+
+    start cold state Initial {
+        on eStep goto Done with (v: int) {
+            seen = v;
+        }
+    }
+
+    cold state Done {
+        entry (v: int) {
+            seen = seen + v;
+        }
+        ignore eStep;
+    }
+}
+
+spec FailingInitSpec observes eStep {
+    start state Bad {
+        entry {
+            assert false, "boom on start entry";
+        }
+        ignore eStep;
+    }
+}
+"#;
+
+    let core = compile_source("FlowAndMaps.p", src);
+    let emitted = emit_rust(
+        &core,
+        &RustEmitOptions {
+            crate_name: Some("flow_and_maps_gen".to_string()),
+            emit_machines: true,
+            emit_monitors: true,
+            p_observe_core_path: None,
+        },
+    )
+    .expect("emit FlowAndMaps");
+
+    // Verify `p_observe_core::Monitor::finish()` requires `self.observed_any && self.is_cold()`.
+    assert!(
+        emitted
+            .monitors_rs
+            .contains("if self.init_error.is_none() && self.observed_any && self.is_cold()"),
+        "scenario finish() must check observed_any && is_cold:\n{}",
+        emitted.monitors_rs
+    );
+    // Verify recursive Event payloads are boxed in Event enum.
+    assert!(
+        emitted.types_rs.contains("EWrap(Box<Event>),"),
+        "expected boxed EWrap(Box<Event>) in:\n{}",
+        emitted.types_rs
+    );
+    assert!(
+        emitted.types_rs.contains("EWrapRec(Box<EWrapRecPayload>),"),
+        "expected boxed EWrapRec(Box<EWrapRecPayload>) in:\n{}",
+        emitted.types_rs
+    );
+
+    let harness = r#"
+use flow_and_maps_gen::machines::{FlowAndMaps, FlowAndMapsState};
+use flow_and_maps_gen::monitors::{ColdStartScenarioMonitor, FailingInitSpecMonitor};
+use flow_and_maps_gen::types::{EWrapRecPayload, Event, MachineId, StepError};
+
+fn main() {
+    // 1. Helper method triggering `goto` (exercises `{flow}::Enter(_g)` arm)
+    let mut m1 = FlowAndMaps::new(MachineId(1));
+    m1.start(None).unwrap();
+    m1.step(Event::ETrigger(5)).unwrap();
+    assert_eq!(m1.state, FlowAndMapsState::Target);
+    assert_eq!(m1.log, vec![5, 6]);
+
+    // 2. `on eStep goto Target with (v: int)` passes cloned payload to Target::entry(v)
+    let mut m2 = FlowAndMaps::new(MachineId(2));
+    m2.start(None).unwrap();
+    m2.step(Event::EStep(7)).unwrap();
+    assert_eq!(m2.state, FlowAndMapsState::Target);
+    // Transition fn pushed 70, Target entry received 7 (not default 0!) and pushed 8
+    assert_eq!(m2.log, vec![70, 8]);
+
+    // 3. Recursive boxed Event payloads compile and dispatch cleanly
+    let mut m3 = FlowAndMaps::new(MachineId(3));
+    m3.start(None).unwrap();
+    m3.step(Event::EWrap(Box::new(Event::EStep(1)))).unwrap();
+    m3.step(Event::EWrapRec(Box::new(EWrapRecPayload {
+        ev: Event::EWrap(Box::new(Event::Halt)),
+        tag: 41,
+    })))
+    .unwrap();
+    assert_eq!(m3.wrappedSeen, 42);
+
+    // 4. Map `+=` duplicate key and `-=` missing key return StepError::InvalidOperation
+    m3.step(Event::EMapInsert((10, 100))).unwrap();
+    let dup_err = m3
+        .step(Event::EMapInsert((10, 200)))
+        .expect_err("duplicate map += must fail");
+    assert!(matches!(dup_err, StepError::InvalidOperation(_)));
+    let miss_err = m3
+        .step(Event::EMapRemove(999))
+        .expect_err("missing map -= must fail");
+    assert!(matches!(miss_err, StepError::InvalidOperation(_)));
+    m3.step(Event::EMapRemove(10)).unwrap();
+
+    // 5. Scenario monitor: `observed_any == false` initially even in `start cold state`,
+    //    and `on eStep goto Done with tf` forwards payload to `Done::entry`.
+    let mut scen = ColdStartScenarioMonitor::try_new().unwrap();
+    assert!(scen.is_scenario());
+    assert!(scen.is_cold());
+    assert!(!scen.observed_any);
+    scen.on_event(&Event::EStep(9)).unwrap();
+    assert!(scen.observed_any);
+    assert!(scen.is_cold());
+    assert_eq!(scen.seen, 18); // 9 from transition fn + 9 from Done entry
+
+    // 6. Start-state entry error is captured in `init_error` and surfaced by `try_new` and `on_event`
+    let try_err = FailingInitSpecMonitor::try_new()
+        .expect_err("start-state entry assertion failure must surface from try_new");
+    assert!(matches!(try_err, StepError::AssertionFailed(ref s) if s.contains("boom on start entry")));
+
+    let mut bad = FailingInitSpecMonitor::new();
+    assert!(bad.init_error.is_some());
+    let ev_err = bad
+        .on_event(&Event::EStep(1))
+        .expect_err("init_error must surface on on_event");
+    assert!(matches!(ev_err, StepError::AssertionFailed(ref s) if s.contains("boom on start entry")));
+}
+"#;
+
+    compile_and_run_generated("flow_and_maps", &emitted, Some(harness));
+}

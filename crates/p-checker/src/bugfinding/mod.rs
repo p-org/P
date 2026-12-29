@@ -420,7 +420,7 @@ fn run_single_threaded(
             }
         }
 
-        if explored % progress_stride == 0 || explored == total_schedules {
+        if explored.is_multiple_of(progress_stride) || explored == total_schedules {
             emit_progress(
                 on_progress,
                 test_case,
@@ -531,7 +531,7 @@ fn run_multi_threaded(
                             if let Some(c) = coverage {
                                 local_cov.merge(&c);
                             }
-                            if done % progress_stride == 0 || done == total_schedules {
+                            if done.is_multiple_of(progress_stride) || done == total_schedules {
                                 let _ = tx_c.send(ProgressEvent {
                                     test_case: test_case.to_string(),
                                     schedules_completed: done,
@@ -547,7 +547,7 @@ fn run_multi_threaded(
                             if let Some(c) = coverage {
                                 local_cov.merge(&c);
                             }
-                            if done % progress_stride == 0 || done == total_schedules {
+                            if done.is_multiple_of(progress_stride) || done == total_schedules {
                                 let _ = tx_c.send(ProgressEvent {
                                     test_case: test_case.to_string(),
                                     schedules_completed: done,

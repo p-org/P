@@ -686,6 +686,9 @@ fn emit_lvalue_insert(
         emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
         match &lhs.ty {
             PType::Map(_, _) => {
+                w.writeln(&format!(
+                    "if _lv_ref.contains_key(&_idx) {{ return Err({err}::InvalidOperation(format!(\"duplicate key {{_idx:?}} inserted into map\"))); }}"
+                ));
                 w.writeln("_lv_ref.insert(_idx, _val);");
             }
             _ => {
@@ -745,7 +748,12 @@ fn emit_lvalue_remove(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue
         let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
         emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
         match &lhs.ty {
-            PType::Map(_, _) | PType::Set(_) => {
+            PType::Map(_, _) => {
+                w.writeln(&format!(
+                    "if _lv_ref.remove(&_key).is_none() {{ return Err({err}::InvalidOperation(format!(\"key {{_key:?}} not found in map\"))); }}"
+                ));
+            }
+            PType::Set(_) => {
                 w.writeln("_lv_ref.remove(&_key);");
             }
             _ => {

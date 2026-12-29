@@ -856,6 +856,7 @@ pub struct VmMonitor {
     next_machine_id: u32,
     fields: Vec<MonValue>,
     state: u32,
+    observed_any: bool,
     init_error: Option<Box<MonitorError>>,
 }
 
@@ -865,6 +866,11 @@ const _: () = {
 };
 
 impl VmMonitor {
+    /// Returns any initialization error recorded during start-state `entry` execution.
+    pub fn init_error(&self) -> Option<&MonitorError> {
+        self.init_error.as_deref()
+    }
+
     /// Instantiates a single `VmMonitor` for `monitor_name` directly from compiled `Arc<Code>`.
     pub fn new(
         code: Arc<Code>,
@@ -915,6 +921,7 @@ impl VmMonitor {
             next_machine_id: 1,
             fields,
             state: start_state,
+            observed_any: false,
             init_error: None,
         };
 
@@ -2054,6 +2061,7 @@ impl Monitor for VmMonitor {
             }));
         }
 
+        self.observed_any = true;
         Ok(())
     }
 
@@ -2064,7 +2072,10 @@ impl Monitor for VmMonitor {
         let state = state_def.name.to_string();
 
         if self.is_scenario() {
-            if state_def.temperature == Temperature::Cold {
+            if self.init_error.is_none()
+                && self.observed_any
+                && state_def.temperature == Temperature::Cold
+            {
                 vec![MonitorVerdict::ScenarioSatisfied {
                     monitor,
                     state,
@@ -2090,6 +2101,10 @@ impl Monitor for VmMonitor {
 
     fn current_state(&self) -> &str {
         self.machine_def().states[self.state as usize].name.as_str()
+    }
+
+    fn take_init_error(&mut self) -> Option<Box<MonitorError>> {
+        self.init_error.take()
     }
 }
 

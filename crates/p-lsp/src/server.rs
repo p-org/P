@@ -10,9 +10,9 @@ use crate::features;
 use crate::protocol::{
     CodeActionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
     DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams,
-    DocumentSymbolParams, ReferenceParams, RenameParams, RpcErrorResponse, RpcNotification,
-    RpcSuccessResponse, TextDocumentPositionParams, error_codes, read_message, uri_to_path,
-    write_message,
+    DocumentSymbolParams, ReadMessageOutcome, ReferenceParams, RenameParams, RpcErrorResponse,
+    RpcNotification, RpcSuccessResponse, TextDocumentPositionParams, error_codes,
+    read_message_outcome, uri_to_path, write_message,
 };
 
 /// Stateful LSP 3.17 server wrapping [`WorkspaceState`] over generic streams.
@@ -22,11 +22,24 @@ pub struct LspServer {
     pub initialized: bool,
     pub shutdown_requested: bool,
     pub should_exit: bool,
+    pub saw_exit: bool,
 }
 
 impl LspServer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the LSP 3.17 §3.1.2 process exit code: `0` when `shutdown` was received prior to
+    /// `exit` (or on clean EOF without `exit`), and `1` when `exit` arrived without a prior
+    /// `shutdown` request.
+    #[inline]
+    pub fn exit_code(&self) -> i32 {
+        if self.saw_exit && !self.shutdown_requested {
+            1
+        } else {
+            0
+        }
     }
 
     /// Runs the JSON-RPC 2.0 message loop until `exit` or EOF.
@@ -36,10 +49,18 @@ impl LspServer {
         mut writer: W,
     ) -> Result<(), String> {
         while !self.should_exit {
-            let Some(msg) = read_message(&mut reader)? else {
-                break;
-            };
-            self.handle_message(msg, &mut writer)?;
+            match read_message_outcome(&mut reader)? {
+                ReadMessageOutcome::Eof => break,
+                ReadMessageOutcome::ParseError(err) => {
+                    write_message(
+                        &mut writer,
+                        &RpcErrorResponse::new(Value::Null, error_codes::PARSE_ERROR, err),
+                    )?;
+                }
+                ReadMessageOutcome::Message(msg) => {
+                    self.handle_message(msg, &mut writer)?;
+                }
+            }
         }
         Ok(())
     }
@@ -78,7 +99,28 @@ impl LspServer {
         params: Value,
         writer: &mut W,
     ) -> Result<(), String> {
+        if self.shutdown_requested {
+            return write_message(
+                writer,
+                &RpcErrorResponse::new(
+                    id,
+                    error_codes::INVALID_REQUEST,
+                    format!("server is shutting down; rejecting request '{method}'"),
+                ),
+            );
+        }
+
         if method == "initialize" {
+            if self.initialized {
+                return write_message(
+                    writer,
+                    &RpcErrorResponse::new(
+                        id,
+                        error_codes::INVALID_REQUEST,
+                        "server has already been initialized",
+                    ),
+                );
+            }
             self.extract_workspace_roots(&params);
             self.initialized = true;
             let result = server_capabilities_response();
@@ -313,12 +355,18 @@ impl LspServer {
         params: Value,
         writer: &mut W,
     ) -> Result<(), String> {
+        if method == "exit" {
+            self.saw_exit = true;
+            self.should_exit = true;
+            return Ok(());
+        }
+
+        if !self.initialized || self.shutdown_requested {
+            return Ok(());
+        }
+
         match method {
             "initialized" => Ok(()),
-            "exit" => {
-                self.should_exit = true;
-                Ok(())
-            }
             "textDocument/didOpen" => {
                 if let Ok(p) = parse_params::<DidOpenTextDocumentParams>(params) {
                     let uri = p.text_document.uri;
@@ -426,7 +474,7 @@ fn server_capabilities_response() -> Value {
             "positionEncoding": "utf-16",
             "textDocumentSync": {
                 "openClose": true,
-                "change": 1,
+                "change": 2,
                 "save": {
                     "includeText": true
                 }

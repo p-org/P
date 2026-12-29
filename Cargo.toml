@@ -28,7 +28,7 @@ version = "4.0.0-alpha.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/p-org/P"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 p-span = { path = "crates/p-span" }

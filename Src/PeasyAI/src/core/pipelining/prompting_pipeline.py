@@ -1,7 +1,13 @@
-import boto3
 import json
-from botocore.exceptions import ClientError
-from botocore.config import Config
+try:
+    import boto3
+    from botocore.exceptions import ClientError
+    from botocore.config import Config
+except ImportError:  # pragma: no cover - optional AWS Bedrock dependency
+    boto3 = None
+    Config = None
+    class ClientError(Exception):
+        pass
 from pathlib import Path
 from utils import file_utils, global_state
 import os

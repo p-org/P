@@ -167,13 +167,27 @@ impl<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> ShardWorker<'a, F> {
             if self.monitor_names.is_empty() {
                 self.monitor_names = mons.iter().map(|m| m.name().to_string()).collect();
             }
-            let slots = mons
-                .into_iter()
-                .map(|monitor| MonitorSlot {
-                    monitor,
-                    faulted: false,
-                })
-                .collect();
+            let mut slots = Vec::with_capacity(mons.len());
+            for mut monitor in mons {
+                if let Some(mut err) = monitor.take_init_error() {
+                    if err.partition.is_none() && !key.is_empty() {
+                        err.partition = Some(key.to_string());
+                    }
+                    self.errors.push(*err);
+                    if self.config.fail_fast {
+                        self.stop.store(true, Ordering::Relaxed);
+                    }
+                    slots.push(MonitorSlot {
+                        monitor,
+                        faulted: true,
+                    });
+                } else {
+                    slots.push(MonitorSlot {
+                        monitor,
+                        faulted: false,
+                    });
+                }
+            }
             self.partitions.insert(
                 key.to_string(),
                 PartitionState {
@@ -181,6 +195,9 @@ impl<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> ShardWorker<'a, F> {
                     sequencer: self.config.make_sequencer(),
                 },
             );
+            if self.config.fail_fast && self.stop.load(Ordering::Relaxed) {
+                return;
+            }
         }
 
         let pstate = self.partitions.get_mut(key).unwrap();
@@ -529,10 +546,12 @@ where
         }
 
         if monitors.is_empty() {
-            monitors = (self.factory)()
-                .into_iter()
-                .map(|m| m.name().to_string())
-                .collect();
+            for mut m in (self.factory)() {
+                monitors.push(m.name().to_string());
+                if let Some(err) = m.take_init_error() {
+                    errors.push(*err);
+                }
+            }
         }
 
         errors.sort_by(|a, b| {

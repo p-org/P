@@ -369,3 +369,279 @@ fn tutorial_6_raft_runs_cleanly_without_internal_vm_errors() {
     assert_eq!(rep.bugs_found, 0);
     assert_eq!(rep.schedules_explored, 5);
 }
+
+#[test]
+fn legacy_output_matches_correct_logs_bugs2_structure() {
+    // Regression test for P0-5: compare `--legacy-output` artifacts structurally against
+    // `Tst/CorrectLogs/bugs2/{bug2_0_0.txt, bug2_0_0.trace.json, bug2.coverage.txt}`.
+    let bugs2_dir = repo_root().join("Tst/CorrectLogs/bugs2");
+    let ref_txt = std::fs::read_to_string(bugs2_dir.join("bug2_0_0.txt")).expect("bug2_0_0.txt");
+    let ref_json_raw = std::fs::read_to_string(bugs2_dir.join("bug2_0_0.trace.json"))
+        .expect("bug2_0_0.trace.json");
+    let ref_cov =
+        std::fs::read_to_string(bugs2_dir.join("bug2.coverage.txt")).expect("bug2.coverage.txt");
+
+    assert!(ref_txt.contains("<StrategyLog> Found bug using 'random' strategy."));
+    let ref_trace: Vec<serde_json::Value> =
+        serde_json::from_str(&ref_json_raw).expect("valid ref trace.json");
+    assert!(
+        ref_trace
+            .iter()
+            .any(|e| e["details"]["payload"] == serde_json::json!(3)),
+        "expected typed integer payload in CorrectLogs/bugs2 reference"
+    );
+    assert!(ref_cov.contains("Total event coverage:"));
+    assert!(ref_cov.contains("StateMachine: Main"));
+
+    // Run a structurally analogous program raising an unhandled event with integer payload 3.
+    let src = r#"
+        event eX: int;
+        event eA: int;
+        machine Main {
+            start state S {
+                entry {
+                    raise eX, 3;
+                }
+                on eX do (v: int) {
+                    raise eA, v;
+                }
+            }
+        }
+        test tcBug2 [main=Main]: { Main };
+    "#;
+    let mut host = MemHost::new();
+    host.add_file("/work/Bug2.p", src);
+    let rc = run_cli(
+        args(&[
+            "check",
+            "-pf",
+            "/work/Bug2.p",
+            "-tc",
+            "tcBug2",
+            "--strategy",
+            "random",
+            "-s",
+            "1",
+            "--legacy-output",
+            "-o",
+            "/work/out",
+            "--json",
+        ]),
+        &mut host,
+    );
+    assert_eq!(rc, 1, "expected unhandled event bug");
+
+    let out_txt = host
+        .read_to_string("/work/out/tcBug2_0_0.txt")
+        .expect("legacy txt");
+    assert!(
+        out_txt.contains("<StrategyLog> Found bug using 'random' strategy."),
+        "expected strategy label in legacy txt, got:\n{out_txt}"
+    );
+    assert!(out_txt.contains("<StrategyLog> Checking statistics:"));
+    assert!(out_txt.contains("<StrategyLog> Found 1 bug."));
+    assert!(out_txt.contains("<StrategyLog> Scheduling statistics:"));
+    assert!(out_txt.contains("<StrategyLog> Explored 1 schedule"));
+    assert!(out_txt.contains("<StrategyLog> Explored 1 timeline"));
+    assert!(out_txt.contains("<StrategyLog> Found 100.00% buggy schedules."));
+
+    let out_trace_raw = host
+        .read_to_string("/work/out/tcBug2_0_0.trace.json")
+        .expect("legacy trace.json");
+    let out_trace: Vec<serde_json::Value> =
+        serde_json::from_str(&out_trace_raw).expect("valid trace json");
+    assert!(
+        out_trace
+            .iter()
+            .any(|e| e["type"] == "RaiseEvent" && e["details"]["payload"] == serde_json::json!(3)),
+        "expected typed integer payload 3 in RaiseEvent entry, got:\n{out_trace_raw}"
+    );
+    assert!(
+        out_trace.iter().any(|e| e["type"] == "AssertionFailure"),
+        "expected AssertionFailure entry in legacy trace json"
+    );
+
+    let out_cov = host
+        .read_to_string("/work/out/tcBug2.coverage.txt")
+        .expect("legacy coverage.txt");
+    assert!(
+        out_cov.contains("Total event coverage:"),
+        "missing Total event coverage:\n{out_cov}"
+    );
+    assert!(
+        out_cov.contains("StateMachine: Main"),
+        "missing StateMachine: Main:\n{out_cov}"
+    );
+    assert!(
+        out_cov.contains("\tState: S"),
+        "missing State: S:\n{out_cov}"
+    );
+    assert!(
+        out_cov.contains("\t\tEvents sent:"),
+        "missing Events sent:\n{out_cov}"
+    );
+    assert!(
+        out_cov.contains("Total statement coverage:"),
+        "missing Total statement coverage:\n{out_cov}"
+    );
+}
+
+#[test]
+fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_filter() {
+    // 1. `p check --help` advertises `--no-liveness` and Foreign Rust flags unconditionally.
+    let mut host = MemHost::new();
+    let rc_help = run_cli(args(&["check", "--help"]), &mut host);
+    assert_eq!(rc_help, 0);
+    assert!(host.stdout.contains("--no-liveness"));
+    assert!(host.stdout.contains("--allow-foreign"));
+    assert!(host.stdout.contains("--foreign-rs"));
+    assert!(host.stdout.contains("--foreign-cache-dir"));
+    assert!(host.stdout.contains("replay"));
+
+    // 2. `p compile --json` populates `lints` without failing `ok` (R-1 P1-7).
+    let lint_src = r#"
+        event eGo;
+        machine Main {
+            start state S {
+                entry {
+                    return;
+                    assert true;
+                }
+            }
+            state UnreachableState {
+                on eGo do {}
+            }
+        }
+    "#;
+    let mut host = MemHost::new();
+    host.add_file("/work/Lints.p", lint_src);
+    let rc_compile = run_cli(
+        args(&["compile", "--json", "-pf", "/work/Lints.p"]),
+        &mut host,
+    );
+    assert_eq!(rc_compile, 0, "lints must not fail compile ok");
+    let comp_val: serde_json::Value = serde_json::from_str(&host.stdout).expect("compile json");
+    assert_eq!(comp_val["ok"], true);
+    assert!(
+        comp_val["lints"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "p compile --json must populate lints, got: {comp_val:#}"
+    );
+
+    // 3. `--strict-lints` fails cleanly in Explicit (`--mode pex`), Auto, and FeedbackPct modes!
+    for extra in [
+        &["--mode", "pex"][..],
+        &["--mode", "auto"][..],
+        &["--sch-feedbackpct", "-s", "2"][..],
+    ] {
+        let mut host = MemHost::new();
+        host.add_file("/work/Lints.p", lint_src);
+        let mut argv = vec!["check", "-pf", "/work/Lints.p", "--strict-lints", "--json"];
+        argv.extend_from_slice(extra);
+        let rc = run_cli(args(&argv), &mut host);
+        assert_eq!(
+            rc, 1,
+            "--strict-lints must fail for {extra:?}: {}",
+            host.stdout
+        );
+        let rep: CheckReport = serde_json::from_str(&host.stdout).expect("check json");
+        assert!(!rep.ok);
+        assert!(!rep.lints.is_empty());
+    }
+
+    // 4. `--expect-bug` in BugFinding & FeedbackPct modes inverts verdict cleanly!
+    let bug_src = r#"
+        machine Main {
+            start state S {
+                entry {
+                    assert false, "known bug";
+                }
+            }
+        }
+    "#;
+    for mode_args in [
+        &["-s", "2"][..],
+        &["--sch-feedbackpct", "-s", "2"][..],
+        &["--mode", "pex", "--dpor", "--no-liveness"][..],
+    ] {
+        let mut host = MemHost::new();
+        host.add_file("/work/Bug.p", bug_src);
+        let mut argv = vec!["check", "-pf", "/work/Bug.p", "--expect-bug", "--json"];
+        argv.extend_from_slice(mode_args);
+        let rc = run_cli(args(&argv), &mut host);
+        assert_eq!(
+            rc, 0,
+            "--expect-bug should return 0 when bug reproduced for {mode_args:?}: {}",
+            host.stdout
+        );
+        let rep: CheckReport = serde_json::from_str(&host.stdout).expect("check json");
+        assert!(rep.ok);
+        assert!(rep.bugs_found >= 1);
+    }
+
+    // 5. `--no-liveness` disables hot-monitor liveness check in `--dpor` mode!
+    let hot_src = r#"
+        event eNever;
+        machine Main {
+            start state S { entry {} }
+        }
+        spec HotMon observes eNever {
+            start hot state Stuck {
+                on eNever goto ColdDone;
+            }
+            cold state ColdDone {}
+        }
+        test tcHot [main=Main]: assert HotMon in { Main };
+    "#;
+    let mut host = MemHost::new();
+    host.add_file("/work/Hot.p", hot_src);
+    let rc_live = run_cli(
+        args(&["check", "-pf", "/work/Hot.p", "--dpor", "--json"]),
+        &mut host,
+    );
+    assert_eq!(
+        rc_live, 1,
+        "default --dpor checks liveness and fails hot monitor"
+    );
+
+    let mut host = MemHost::new();
+    host.add_file("/work/Hot.p", hot_src);
+    let rc_nolive = run_cli(
+        args(&[
+            "check",
+            "-pf",
+            "/work/Hot.p",
+            "--dpor",
+            "--no-liveness",
+            "--json",
+        ]),
+        &mut host,
+    );
+    assert_eq!(
+        rc_nolive, 0,
+        "--dpor --no-liveness must run safety-only Source-Set DPOR and pass: {}",
+        host.stdout
+    );
+
+    // 6. `merge-scenario-coverage <dir>` ignores unrelated `.json` files in directories (P1-7)!
+    let mut host = MemHost::new();
+    host.add_file("/out/unrelated.json", r#"{"not": "a scenario report"}"#);
+    host.add_file(
+        "/out/tc1_scenario_coverage.json",
+        r#"{
+            "version": 1,
+            "testCase": "tc1",
+            "scenarios": []
+        }"#,
+    );
+    let rc_merge = run_cli(
+        args(&["merge-scenario-coverage", "/out", "--json"]),
+        &mut host,
+    );
+    assert_eq!(
+        rc_merge, 0,
+        "merge-scenario-coverage must ignore unrelated .json files in dir, stderr: {}",
+        host.stderr
+    );
+}

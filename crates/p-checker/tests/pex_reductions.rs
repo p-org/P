@@ -138,12 +138,14 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         actor: a1,
         kind: ActionKind::Control,
         sends: vec![],
+        created: vec![],
         reads_shared_spec: false,
     };
     let t_same_2 = TransitionMeta {
         actor: a1,
         kind: ActionKind::Control,
         sends: vec![],
+        created: vec![],
         reads_shared_spec: false,
     };
     assert!(!are_independent(&t_same_1, &t_same_2));
@@ -153,12 +155,14 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         actor: a1,
         kind: ActionKind::Control,
         sends: vec![],
+        created: vec![],
         reads_shared_spec: false,
     };
     let t_local_a2 = TransitionMeta {
         actor: a2,
         kind: ActionKind::Control,
         sends: vec![],
+        created: vec![],
         reads_shared_spec: false,
     };
     assert!(are_independent(&t_local_a1, &t_local_a2));
@@ -171,6 +175,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
             receiver: r1,
             event_id: 2,
         }],
+        created: vec![],
         reads_shared_spec: false,
     };
     let t_send_r2 = TransitionMeta {
@@ -180,6 +185,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
             receiver: r2,
             event_id: 3,
         }],
+        created: vec![],
         reads_shared_spec: false,
     };
     assert!(are_independent(&t_send_r1, &t_send_r2));
@@ -192,6 +198,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
             receiver: r1,
             event_id: 3,
         }],
+        created: vec![],
         reads_shared_spec: false,
     };
     assert!(!are_independent(&t_send_r1, &t_send_r1_from_a2));
@@ -205,6 +212,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
             receiver: a2,
             event_id: 2,
         }],
+        created: vec![],
         reads_shared_spec: false,
     };
     assert!(!are_independent(&t_a1_to_a2, &t_local_a2));
@@ -215,12 +223,14 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         actor: a1,
         kind: ActionKind::Control,
         sends: vec![],
+        created: vec![],
         reads_shared_spec: true,
     };
     let t_spec_a2 = TransitionMeta {
         actor: a2,
         kind: ActionKind::Control,
         sends: vec![],
+        created: vec![],
         reads_shared_spec: true,
     };
     assert!(!are_independent(&t_spec_a1, &t_spec_a2));
@@ -232,6 +242,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         actor: a1,
         kind: ActionKind::Create { child: a2 },
         sends: vec![],
+        created: vec![a2],
         reads_shared_spec: false,
     };
     assert!(!are_independent(&t_create_a2, &t_local_a2));
@@ -241,6 +252,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         actor: a1,
         kind: ActionKind::Create { child },
         sends: vec![],
+        created: vec![child],
         reads_shared_spec: false,
     };
     let t_send_child = TransitionMeta {
@@ -250,17 +262,37 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
             receiver: child,
             event_id: 2,
         }],
+        created: vec![],
         reads_shared_spec: false,
     };
     let t_create_other = TransitionMeta {
         actor: a2,
         kind: ActionKind::Create { child: r1 },
         sends: vec![],
+        created: vec![r1],
         reads_shared_spec: false,
     };
     assert!(!are_independent(&t_create_child, &t_send_child));
     assert!(!are_independent(&t_send_child, &t_create_child));
     assert!(!are_independent(&t_create_child, &t_create_other));
+
+    // Deliver/Control step that dynamically spawns a child via `TransitionMeta::created`:
+    let t_deliver_creates = TransitionMeta {
+        actor: a1,
+        kind: ActionKind::Control,
+        sends: vec![],
+        created: vec![child],
+        reads_shared_spec: false,
+    };
+    let t_other_creates = TransitionMeta {
+        actor: a2,
+        kind: ActionKind::Control,
+        sends: vec![],
+        created: vec![r1],
+        reads_shared_spec: false,
+    };
+    assert!(!are_independent(&t_deliver_creates, &t_send_child));
+    assert!(!are_independent(&t_deliver_creates, &t_other_creates));
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,40 +1165,75 @@ fn unhashed_projection_verifies_tutorials_and_collapses_write_only_counter() {
     );
 
     let reg = Arc::new(ForeignRegistry::new());
-    let hash128_out = ExplicitEngine::run(
+    let hash128_on = ExplicitEngine::run(
         &core,
         Arc::clone(&code),
         0,
         Arc::clone(&reg),
         &ExplicitConfig {
             state_key_mode: StateKeyMode::Hash128,
+            enable_unhashed: true,
             check_liveness: false,
             ..ExplicitConfig::default()
         },
     );
-    let exact_out = ExplicitEngine::run(
+    let exact_on = ExplicitEngine::run(
         &core,
         Arc::clone(&code),
         0,
         Arc::clone(&reg),
         &ExplicitConfig {
             state_key_mode: StateKeyMode::ExactBytes,
+            enable_unhashed: true,
             check_liveness: false,
             ..ExplicitConfig::default()
         },
     );
-    assert!(hash128_out.check.report.ok);
-    assert!(exact_out.check.report.ok);
-    // Hash128 collapses all 8 `writeOnlyCounter = n` states into 1 post-choose state (+1 quiescence = 4 total),
-    // while ExactBytes keeps all 8 distinct values (2 + 8 + 8 = 18 states)!
-    assert!(
-        hash128_out.stats.states_visited < exact_out.stats.states_visited,
-        "unhashed field slicing must collapse N counter states (hash128={}, exact={})",
-        hash128_out.stats.states_visited,
-        exact_out.stats.states_visited
+    let hash128_off = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            state_key_mode: StateKeyMode::Hash128,
+            enable_unhashed: false,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    let exact_off = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            state_key_mode: StateKeyMode::ExactBytes,
+            enable_unhashed: false,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(hash128_on.check.report.ok && exact_on.check.report.ok);
+    assert!(hash128_off.check.report.ok && exact_off.check.report.ok);
+    // With `enable_unhashed: true`, BOTH Hash128 and ExactBytes collapse all 8 `writeOnlyCounter = n`
+    // states into 1 post-choose state (+1 quiescence = 4 total), while `enable_unhashed: false`
+    // keeps all 8 distinct values (2 + 8 + 8 = 18 states) under both Hash128 and ExactBytes!
+    assert_eq!(
+        hash128_on.stats.states_visited, exact_on.stats.states_visited,
+        "Hash128 and ExactBytes must agree when enable_unhashed=true"
     );
     assert_eq!(
-        exact_out.stats.states_visited - hash128_out.stats.states_visited,
+        hash128_off.stats.states_visited, exact_off.stats.states_visited,
+        "Hash128 and ExactBytes must agree when enable_unhashed=false"
+    );
+    assert!(
+        hash128_on.stats.states_visited < hash128_off.stats.states_visited,
+        "unhashed field slicing must collapse N counter states (on={}, off={})",
+        hash128_on.stats.states_visited,
+        hash128_off.stats.states_visited
+    );
+    assert_eq!(
+        exact_off.stats.states_visited - exact_on.stats.states_visited,
         14,
         "expected 7 collapsed post-choose states + 7 collapsed quiescent states"
     );
@@ -1400,4 +1467,151 @@ fn on_null_vs_send_race_is_preserved_by_all_reductions() {
     let ss_out = run_source_set_dpor(&core, Arc::clone(&code), 0, Arc::clone(&reg), &cfg);
     assert!(!ss_out.check.report.ok);
     assert_eq!(bug_cat(&ss_out), Some(BugCategory::AssertionFailure));
+}
+
+#[test]
+fn dpor_and_symmetry_for_plan_catch_bugs_in_plan_1_when_plan_0_is_isolated() {
+    // Regression test for P0-1:
+    // - Plan 0 (`tcIsolated`): isolated acyclic non-main workers + dead `choose(4)` (so analyzing
+    //   plan 0 would mark all non-main actors isolated and mark `choose(4)` dead/collapsible!).
+    // - Plan 1 (`tcBuggy`): live race between two senders targeting a shared Receiver AND a live
+    //   `choose(4)` where only `choice == 3` triggers an assertion failure!
+    // Using `ActorDporReduction::for_plan(code, 1)` and `ChooseSymmetryReduction::for_plan(code, 1)`
+    // MUST analyze plan 1 and catch the live bugs!
+    let src = r#"
+        event eA;
+        event eB;
+        event eLocal;
+
+        machine SafeWorker {
+            start state S {
+                entry {
+                    var ignored: int;
+                    ignored = choose(4);
+                    send this, eLocal;
+                }
+                on eLocal do {}
+            }
+        }
+
+        machine SafeMain {
+            start state Init {
+                entry {
+                    new SafeWorker();
+                    new SafeWorker();
+                }
+            }
+        }
+
+        machine Target {
+            var saw_b: bool;
+            start state S {
+                on eA do {
+                    assert !saw_b, "race bug: eB arrived before eA!";
+                }
+                on eB do {
+                    saw_b = true;
+                }
+            }
+        }
+
+        machine SenderA {
+            start state S {
+                entry (t: Target) {
+                    send t, eA;
+                }
+            }
+        }
+
+        machine SenderB {
+            start state S {
+                entry (t: Target) {
+                    var x: int;
+                    x = choose(4);
+                    if (x == 3) {
+                        send t, eB;
+                    }
+                }
+            }
+        }
+
+        machine BuggyMain {
+            start state Init {
+                entry {
+                    var t: Target;
+                    t = new Target();
+                    new SenderA(t);
+                    new SenderB(t);
+                }
+            }
+        }
+
+        test tcIsolated [main=SafeMain]: { SafeMain, SafeWorker };
+        test tcBuggy [main=BuggyMain]: { BuggyMain, Target, SenderA, SenderB };
+    "#;
+
+    let (core, code) = compile_src(src);
+    assert_eq!(code.plans.len(), 2, "expected 2 test plans");
+    let plan_buggy = code
+        .plans
+        .iter()
+        .position(|p| p.name.as_str() == "tcBuggy")
+        .expect("tcBuggy plan");
+    assert_eq!(plan_buggy, 1);
+
+    let reg = Arc::new(ForeignRegistry::new());
+    let cfg = oracle_config();
+
+    // 1. ActorDporReduction::for_plan(_, 1) catches the race bug in plan 1!
+    let mut dpor_p1 = ActorDporReduction::for_plan(Arc::clone(&code), plan_buggy)
+        .with_queue_bound(cfg.max_queue_size.is_some());
+    let dpor_out = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        plan_buggy,
+        Arc::clone(&reg),
+        &cfg,
+        &mut dpor_p1,
+    );
+    assert!(
+        !dpor_out.check.report.ok,
+        "ActorDporReduction::for_plan(_, 1) MUST catch the bug in plan 1"
+    );
+    assert_eq!(bug_cat(&dpor_out), Some(BugCategory::AssertionFailure));
+
+    // 2. ChooseSymmetryReduction::for_plan(_, 1) catches the live choose(4) bug in plan 1!
+    let mut sym_p1 = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_buggy);
+    let sym_out = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        plan_buggy,
+        Arc::clone(&reg),
+        &cfg,
+        &mut sym_p1,
+    );
+    assert!(
+        !sym_out.check.report.ok,
+        "ChooseSymmetryReduction::for_plan(_, 1) MUST catch the live choose bug in plan 1"
+    );
+    assert_eq!(bug_cat(&sym_out), Some(BugCategory::AssertionFailure));
+
+    // 3. CompositeReduction of both for plan 1 also catches the bug!
+    let mut comp_p1 = CompositeReduction::new(
+        ActorDporReduction::for_plan(Arc::clone(&code), plan_buggy)
+            .with_queue_bound(cfg.max_queue_size.is_some()),
+        ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_buggy),
+    );
+    let comp_out = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        plan_buggy,
+        Arc::clone(&reg),
+        &cfg,
+        &mut comp_p1,
+    );
+    assert!(
+        !comp_out.check.report.ok,
+        "CompositeReduction for plan 1 MUST catch the bug"
+    );
+    assert_eq!(bug_cat(&comp_out), Some(BugCategory::AssertionFailure));
 }

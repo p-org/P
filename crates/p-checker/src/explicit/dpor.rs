@@ -15,15 +15,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use p_ir::CoreProgram;
+use p_span::SourceMap;
 use p_vm::code::{
     CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeConst, FuncId, Instr, Reg, StateActionCode,
 };
 use p_vm::runtime::{Runtime, RuntimeConfig};
 use p_vm::{ActionKind, ForeignRegistry, MachineInstanceId, StepAction, TransitionMeta, VmStepper};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bugfinding::CheckOutcome;
-use crate::explicit::engine::{apply_expect_bug, runtime_config_for};
+use crate::explicit::engine::{
+    StateKey, StateKeyer, apply_expect_bug, check_blocking_lints_early, runtime_config_for,
+};
 use crate::explicit::liveness::action_actor;
 use crate::explicit::{ExplicitConfig, ExplicitOutcome, ExplicitStats, Reduction};
 use crate::quality::coverage::CoverageAggregator;
@@ -42,8 +45,9 @@ use crate::report::{
 /// 1. Neither reads/mutates shared `spec`/`scenario` monitors (`!reads_shared_spec`),
 /// 2. Neither targets the same receiver queue (`sends` have disjoint receiver sets),
 /// 3. Neither sends to the other's actor (prevents `on null`, `receive`, `halt`, and queue-bound races),
-/// 4. Neither is `ActionKind::Create` creating the other's actor, sending to a created child, or
-///    concurrently creating machines (which share `next_instance_id`).
+/// 4. Neither creates the other's actor, sends to a child created by the other, or concurrently
+///    creates machines (which share `next_instance_id`) via either `ActionKind::Create` or
+///    `TransitionMeta::created`.
 pub fn are_independent(a: &TransitionMeta, b: &TransitionMeta) -> bool {
     if a.actor == b.actor {
         return false;
@@ -52,17 +56,31 @@ pub fn are_independent(a: &TransitionMeta, b: &TransitionMeta) -> bool {
         return false;
     }
 
+    let a_creates = matches!(a.kind, ActionKind::Create { .. }) || !a.created.is_empty();
+    let b_creates = matches!(b.kind, ActionKind::Create { .. }) || !b.created.is_empty();
+    if a_creates && b_creates {
+        return false;
+    }
+
     if let ActionKind::Create { child } = a.kind
-        && (child == b.actor
-            || matches!(b.kind, ActionKind::Create { .. })
-            || b.sends.iter().any(|s| s.receiver == child))
+        && (child == b.actor || b.sends.iter().any(|s| s.receiver == child))
     {
         return false;
+    }
+    for &child in &a.created {
+        if child == b.actor || b.sends.iter().any(|s| s.receiver == child) {
+            return false;
+        }
     }
     if let ActionKind::Create { child } = b.kind
         && (child == a.actor || a.sends.iter().any(|s| s.receiver == child))
     {
         return false;
+    }
+    for &child in &b.created {
+        if child == a.actor || a.sends.iter().any(|s| s.receiver == child) {
+            return false;
+        }
     }
 
     for sa in &a.sends {
@@ -894,43 +912,201 @@ fn analyze_plan_profile(code: &Code, plan_idx: usize) -> PlanDporProfile {
 }
 
 // ---------------------------------------------------------------------------
-// Full Dynamic Source-Set / Sleep-Set DPOR over `Runtime`
+// Full Dynamic Stateful Source-Set / Sleep-Set DPOR over `Runtime`
 // ---------------------------------------------------------------------------
 
+/// Per-actor observable effect summary accumulated over a fully explored subtree.
+///
+/// Used on `visited_sleep` cache hits to backpropagate all direct happens-before races
+/// between transitions on the current DFS prefix and transitions hidden inside the
+/// cached subtree (Yang et al., SPIN 2008 stateful DPOR soundness condition).
 #[derive(Clone, Debug)]
-struct DporStepMeta {
-    meta: TransitionMeta,
+struct ActorSubtreeEffects {
+    actor: MachineInstanceId,
+    reads_shared_spec: bool,
+    creates: bool,
     created_children: Vec<MachineInstanceId>,
+    send_receivers: Vec<MachineInstanceId>,
 }
 
-fn are_dpor_independent(a: &DporStepMeta, b: &DporStepMeta) -> bool {
-    if !are_independent(&a.meta, &b.meta) {
-        return false;
-    }
-    if !a.created_children.is_empty() && !b.created_children.is_empty() {
-        return false;
-    }
-    for &child in &a.created_children {
-        if child == b.meta.actor || b.meta.sends.iter().any(|s| s.receiver == child) {
-            return false;
+impl ActorSubtreeEffects {
+    fn from_meta(meta: &TransitionMeta) -> Self {
+        let mut created_children = Vec::new();
+        if let ActionKind::Create { child } = meta.kind {
+            created_children.push(child);
+        }
+        for &child in &meta.created {
+            if !created_children.contains(&child) {
+                created_children.push(child);
+            }
+        }
+        let mut send_receivers = Vec::new();
+        for s in &meta.sends {
+            if !send_receivers.contains(&s.receiver) {
+                send_receivers.push(s.receiver);
+            }
+        }
+        let creates = matches!(meta.kind, ActionKind::Create { .. }) || !meta.created.is_empty();
+        Self {
+            actor: meta.actor,
+            reads_shared_spec: meta.reads_shared_spec,
+            creates,
+            created_children,
+            send_receivers,
         }
     }
-    for &child in &b.created_children {
-        if child == a.meta.actor || a.meta.sends.iter().any(|s| s.receiver == child) {
-            return false;
+
+    fn merge_meta(&mut self, meta: &TransitionMeta) {
+        self.reads_shared_spec |= meta.reads_shared_spec;
+        self.creates |= matches!(meta.kind, ActionKind::Create { .. }) || !meta.created.is_empty();
+        if let ActionKind::Create { child } = meta.kind
+            && !self.created_children.contains(&child)
+        {
+            self.created_children.push(child);
+        }
+        for &child in &meta.created {
+            if !self.created_children.contains(&child) {
+                self.created_children.push(child);
+            }
+        }
+        for s in &meta.sends {
+            if !self.send_receivers.contains(&s.receiver) {
+                self.send_receivers.push(s.receiver);
+            }
         }
     }
-    true
+
+    fn merge_other(&mut self, other: &Self) {
+        self.reads_shared_spec |= other.reads_shared_spec;
+        self.creates |= other.creates;
+        for &child in &other.created_children {
+            if !self.created_children.contains(&child) {
+                self.created_children.push(child);
+            }
+        }
+        for &rx in &other.send_receivers {
+            if !self.send_receivers.contains(&rx) {
+                self.send_receivers.push(rx);
+            }
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        32 + (self.created_children.len() + self.send_receivers.len())
+            * std::mem::size_of::<MachineInstanceId>()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SubtreeSummary {
+    /// When `true`, the cached subtree exited via a proper ancestor cycle or scalarset quotient;
+    /// on a cache hit, conservatively schedule all remaining non-sleeping enabled actions along
+    /// the current prefix so no cross-cycle or permuted-actor race can ever be missed.
+    opaque: bool,
+    actors: Vec<ActorSubtreeEffects>,
+}
+
+impl SubtreeSummary {
+    fn record_step(&mut self, meta: &TransitionMeta) {
+        if let Some(existing) = self.actors.iter_mut().find(|a| a.actor == meta.actor) {
+            existing.merge_meta(meta);
+        } else {
+            self.actors.push(ActorSubtreeEffects::from_meta(meta));
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.opaque |= other.opaque;
+        for eff in &other.actors {
+            if let Some(existing) = self.actors.iter_mut().find(|a| a.actor == eff.actor) {
+                existing.merge_other(eff);
+            } else {
+                self.actors.push(eff.clone());
+            }
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        24 + self
+            .actors
+            .iter()
+            .map(ActorSubtreeEffects::approx_bytes)
+            .sum::<usize>()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedSleepEntry {
+    sleep: Vec<StepAction>,
+    summary: SubtreeSummary,
+}
+
+impl CachedSleepEntry {
+    fn approx_bytes(&self) -> usize {
+        32 + self.sleep.len() * std::mem::size_of::<StepAction>() + self.summary.approx_bytes()
+    }
+}
+
+#[inline]
+fn sleep_is_subset(sub: &[StepAction], sup: &[StepAction]) -> bool {
+    sub.iter().all(|a| sup.contains(a))
+}
+
+fn step_conflicts_with_summary(step: &TransitionMeta, eff: &ActorSubtreeEffects) -> bool {
+    if step.actor == eff.actor {
+        return true;
+    }
+    if step.reads_shared_spec || eff.reads_shared_spec {
+        return true;
+    }
+    let step_creates = matches!(step.kind, ActionKind::Create { .. }) || !step.created.is_empty();
+    if step_creates && eff.creates {
+        return true;
+    }
+    if let ActionKind::Create { child } = step.kind
+        && (child == eff.actor || eff.send_receivers.contains(&child))
+    {
+        return true;
+    }
+    for &child in &step.created {
+        if child == eff.actor || eff.send_receivers.contains(&child) {
+            return true;
+        }
+    }
+    for &child in &eff.created_children {
+        if child == step.actor || step.sends.iter().any(|s| s.receiver == child) {
+            return true;
+        }
+    }
+    for sa in &step.sends {
+        if sa.receiver == eff.actor || eff.send_receivers.contains(&sa.receiver) {
+            return true;
+        }
+    }
+    eff.send_receivers.contains(&step.actor)
+}
+
+fn step_strictly_causes_actor(step: &TransitionMeta, target: MachineInstanceId) -> bool {
+    if let ActionKind::Create { child } = step.kind
+        && child == target
+    {
+        return true;
+    }
+    step.created.contains(&target) || step.sends.iter().any(|s| s.receiver == target)
 }
 
 struct SourceSetFrame {
-    state_hash: u128,
+    state_key: StateKey,
     rt: Runtime,
     enabled: Vec<StepAction>,
     backtrack: Vec<StepAction>,
     done: Vec<StepAction>,
-    done_metas: Vec<(StepAction, DporStepMeta)>,
-    sleep: Vec<(StepAction, DporStepMeta)>,
+    done_metas: Vec<(StepAction, TransitionMeta)>,
+    sleep: Vec<(StepAction, TransitionMeta)>,
+    subtree_summary: SubtreeSummary,
+    truncated_subtree: bool,
+    min_cycle_ancestor_depth: Option<usize>,
+    min_sleeping_cycle_ancestor_depth: Option<usize>,
 }
 
 struct FoundDporBug {
@@ -939,8 +1115,13 @@ struct FoundDporBug {
     actions: Vec<StepAction>,
 }
 
-fn check_quiescence_bug(code: &Code, rt: &Runtime, actions: &[StepAction]) -> Option<FoundDporBug> {
-    if rt.has_hot_monitor() {
+fn check_quiescence_bug(
+    code: &Code,
+    rt: &Runtime,
+    actions: &[StepAction],
+    check_liveness: bool,
+) -> Option<FoundDporBug> {
+    if check_liveness && rt.has_hot_monitor() {
         let (m_label, st_name, _) = find_hot_monitor_info(code, rt);
         let message = match (m_label, st_name) {
             (Some(m), Some(s)) => {
@@ -971,28 +1152,26 @@ fn check_quiescence_bug(code: &Code, rt: &Runtime, actions: &[StepAction]) -> Op
     None
 }
 
-/// Updates `frame.backtrack` at race index `i` for a direct race `(i, depth)` following
-/// Flanagan-Godefroid / Abdulla et al. Source-Set DPOR.
-fn update_backtrack_at_race(
-    frame: &mut SourceSetFrame,
-    path_metas: &[DporStepMeta],
-    i: usize,
-    depth: usize,
-    cur_hb: &[bool],
-    dpor_meta: &DporStepMeta,
-) {
-    // Collect candidate actors `cand_actors`: `dpor_meta.actor` plus all intermediate actors `j`
-    // in `(i + 1)..depth` that happen-before `dpor_meta`.
-    let mut cand_actors: Vec<MachineInstanceId> = vec![dpor_meta.meta.actor];
-    for j in (i + 1)..depth {
-        if cur_hb[j] {
-            let act_j = path_metas[j].meta.actor;
-            if !cand_actors.contains(&act_j) {
-                cand_actors.push(act_j);
-            }
+fn schedule_all_unsleep_enabled(frame: &mut SourceSetFrame) {
+    let enabled_copy = frame.enabled.clone();
+    for act in enabled_copy {
+        if !frame.done.contains(&act)
+            && !frame.backtrack.contains(&act)
+            && !frame.sleep.iter().any(|(sa, _)| *sa == act)
+        {
+            frame.backtrack.push(act);
         }
     }
+}
 
+/// Updates `frame.backtrack` at race index `i` for a direct race `(i, target_actor)` following
+/// Flanagan-Godefroid / Abdulla et al. Source-Set DPOR.
+fn update_backtrack_for_race(
+    frame: &mut SourceSetFrame,
+    step_i: &TransitionMeta,
+    cand_actors: &[MachineInstanceId],
+    target_actor: MachineInstanceId,
+) {
     let initials: Vec<StepAction> = frame
         .enabled
         .iter()
@@ -1001,22 +1180,20 @@ fn update_backtrack_at_race(
         .collect();
 
     if !initials.is_empty() {
-        // Already covered if any initial action is scheduled in `backtrack` or already explored in `done`.
         let already_covered = initials
             .iter()
             .any(|a| frame.backtrack.contains(a) || frame.done.contains(a));
         if already_covered {
             return;
         }
-        // Pick one non-sleeping initial actor and schedule all of its non-sleeping enabled actions.
         if let Some(first_unsleep) = initials
             .iter()
             .copied()
             .find(|a| !frame.sleep.iter().any(|(sa, _)| sa == a))
         {
-            let target_actor = action_actor(first_unsleep);
+            let chosen = action_actor(first_unsleep);
             for &act in &frame.enabled {
-                if action_actor(act) == target_actor
+                if action_actor(act) == chosen
                     && !frame.backtrack.contains(&act)
                     && !frame.done.contains(&act)
                     && !frame.sleep.iter().any(|(sa, _)| *sa == act)
@@ -1028,27 +1205,93 @@ fn update_backtrack_at_race(
         return;
     }
 
-    // If `initials` is empty because `path_metas[i]` itself created or sent to `dpor_meta.actor`,
-    // the dependency is strictly causal (not reversible at state `i`).
-    let strictly_causal = path_metas[i]
-        .created_children
-        .contains(&dpor_meta.meta.actor)
-        || path_metas[i]
-            .meta
-            .sends
-            .iter()
-            .any(|s| s.receiver == dpor_meta.meta.actor);
-    if strictly_causal {
+    if step_strictly_causes_actor(step_i, target_actor) {
         return;
     }
 
     // Defensive soundness fallback: schedule all remaining non-sleeping enabled actions at `i`.
-    for &act in &frame.enabled {
-        if !frame.backtrack.contains(&act)
-            && !frame.done.contains(&act)
-            && !frame.sleep.iter().any(|(sa, _)| *sa == act)
-        {
-            frame.backtrack.push(act);
+    schedule_all_unsleep_enabled(frame);
+}
+
+/// Updates `frame.backtrack` at race index `i` for a direct race `(i, depth)`.
+fn update_backtrack_at_race(
+    frame: &mut SourceSetFrame,
+    path_metas: &[TransitionMeta],
+    i: usize,
+    depth: usize,
+    cur_hb: &[bool],
+    dpor_meta: &TransitionMeta,
+) {
+    let mut cand_actors: Vec<MachineInstanceId> = vec![dpor_meta.actor];
+    for j in (i + 1)..depth {
+        if cur_hb[j] {
+            let act_j = path_metas[j].actor;
+            if !cand_actors.contains(&act_j) {
+                cand_actors.push(act_j);
+            }
+        }
+    }
+    update_backtrack_for_race(frame, &path_metas[i], &cand_actors, dpor_meta.actor);
+}
+
+/// Sound stateful DPOR race backpropagation on a `visited_sleep` cache hit: checks every
+/// actor effect recorded in `summary` against prefix steps `0..=depth` (`path_metas[0..depth]`
+/// followed by `dpor_meta` at index `depth`) and schedules any required backtrack actions.
+fn propagate_summary_races(
+    stack: &mut [SourceSetFrame],
+    path_metas: &[TransitionMeta],
+    path_hb: &[Vec<bool>],
+    dpor_meta: &TransitionMeta,
+    cur_hb: &[bool],
+    depth: usize,
+    summary: &SubtreeSummary,
+) {
+    if summary.opaque {
+        for frame in stack.iter_mut().take(depth + 1) {
+            schedule_all_unsleep_enabled(frame);
+        }
+        return;
+    }
+
+    let prefix_len = depth + 1;
+    let mut eff_hb = vec![false; prefix_len];
+    let mut cand_actors: Vec<MachineInstanceId> = Vec::with_capacity(8);
+
+    for eff in &summary.actors {
+        eff_hb.fill(false);
+        for i in (0..prefix_len).rev() {
+            let step_i = if i == depth {
+                dpor_meta
+            } else {
+                &path_metas[i]
+            };
+            if step_conflicts_with_summary(step_i, eff) {
+                let is_direct = !eff_hb[i];
+                if is_direct && step_i.actor != eff.actor {
+                    cand_actors.clear();
+                    cand_actors.push(eff.actor);
+                    for j in (i + 1)..prefix_len {
+                        if eff_hb[j] {
+                            let act_j = if j == depth {
+                                dpor_meta.actor
+                            } else {
+                                path_metas[j].actor
+                            };
+                            if !cand_actors.contains(&act_j) {
+                                cand_actors.push(act_j);
+                            }
+                        }
+                    }
+                    update_backtrack_for_race(&mut stack[i], step_i, &cand_actors, eff.actor);
+                }
+                eff_hb[i] = true;
+                let hb_row = if i == depth { cur_hb } else { &path_hb[i] };
+                for (k, &is_hb) in hb_row.iter().enumerate() {
+                    if is_hb {
+                        eff_hb[k] = true;
+                    }
+                }
+            }
         }
     }
 }
@@ -1056,9 +1299,9 @@ fn update_backtrack_at_race(
 /// Runs full dynamic Receiver-FIFO Source-Set / Sleep-Set DPOR directly over `Runtime`.
 ///
 /// Explores exact Mazurkiewicz trace equivalence classes with dynamic happens-before race
-/// detection, sleep-set pruning, and DFS-stack cycle cutoff. Preserves 100% of safety bugs,
-/// deadlocks, and terminal hot-monitor violations while achieving exponential state-space
-/// reduction on independent actors.
+/// detection, sleep-set pruning, sound sleep-set-aware visited-state caching (with subtree
+/// race backpropagation), and DFS-stack cycle cutoff. Preserves 100% of safety bugs,
+/// deadlocks, and (when `config.check_liveness`) terminal hot-monitor violations.
 pub fn run_source_set_dpor(
     core: &CoreProgram,
     code: Arc<Code>,
@@ -1066,7 +1309,31 @@ pub fn run_source_set_dpor(
     registry: Arc<ForeignRegistry>,
     config: &ExplicitConfig,
 ) -> ExplicitOutcome {
+    run_source_set_dpor_with_context(core, code, plan_idx, registry, None, config)
+}
+
+/// Runs full dynamic Receiver-FIFO Source-Set / Sleep-Set DPOR with an optional [`SourceMap`]
+/// so bug reports and static lints preserve `.p` file/line/column locations.
+pub fn run_source_set_dpor_with_context(
+    core: &CoreProgram,
+    code: Arc<Code>,
+    plan_idx: usize,
+    registry: Arc<ForeignRegistry>,
+    sm: Option<&SourceMap>,
+    config: &ExplicitConfig,
+) -> ExplicitOutcome {
     let start_time = Instant::now();
+    if let Some(early) = check_blocking_lints_early(
+        core,
+        &code,
+        plan_idx,
+        sm,
+        config,
+        "explicit-dpor",
+        start_time,
+    ) {
+        return early;
+    }
     let deadline = config
         .timeout_ms
         .map(|ms| start_time + Duration::from_millis(ms));
@@ -1086,6 +1353,7 @@ pub fn run_source_set_dpor(
         code,
         plan_idx,
         registry,
+        sm,
         runtime_config,
         config,
         start_time,
@@ -1135,12 +1403,13 @@ fn run_source_set_dpor_inner(
         return (None, stats, false);
     }
 
-    let root_hash = root_rt.state_hash_u128();
+    let keyer = StateKeyer::for_config(&code, plan_idx, config);
+    let (_, root_key) = keyer.state_key(config.state_key_mode, &mut root_rt);
     let root_enabled = root_rt.enabled_actions();
     stats.states_visited = 1;
 
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[], config.check_liveness) {
             return (Some(bug), stats, false);
         }
         stats.exhaustive_completed = true;
@@ -1159,19 +1428,28 @@ fn run_source_set_dpor_inner(
         .collect();
 
     let mut stack: Vec<SourceSetFrame> = vec![SourceSetFrame {
-        state_hash: root_hash,
+        state_key: root_key.clone(),
         rt: root_rt,
         enabled: root_enabled,
         backtrack: root_backtrack,
         done: Vec::new(),
         done_metas: Vec::new(),
         sleep: Vec::new(),
+        subtree_summary: SubtreeSummary::default(),
+        truncated_subtree: false,
+        min_cycle_ancestor_depth: None,
+        min_sleeping_cycle_ancestor_depth: None,
     }];
-    let mut on_stack_hashes: FxHashSet<u128> = FxHashSet::default();
-    on_stack_hashes.insert(root_hash);
+    let mut on_stack_depth: FxHashMap<StateKey, usize> = FxHashMap::default();
+    on_stack_depth.insert(root_key, 0);
+
+    // Sound sleep-set-aware stateful visited-state cache: maps `StateKey` to an antichain of
+    // `(sleep_set, subtree_summary)` entries whose exploration completed without truncation.
+    let mut visited_sleep: FxHashMap<StateKey, Vec<CachedSleepEntry>> = FxHashMap::default();
+    let mut visited_bytes: usize = 0;
 
     let mut path_actions: Vec<StepAction> = Vec::new();
-    let mut path_metas: Vec<DporStepMeta> = Vec::new();
+    let mut path_metas: Vec<TransitionMeta> = Vec::new();
     let mut path_hb: Vec<Vec<bool>> = Vec::new();
 
     let mut found_bug: Option<FoundDporBug> = None;
@@ -1195,10 +1473,88 @@ fn run_source_set_dpor_inner(
             .find(|a| !frame.done.contains(a) && !frame.sleep.iter().any(|(sa, _)| sa == a));
 
         let Some(action) = next_action else {
+            let my_depth = stack.len() - 1;
             let finished = stack.pop().expect("DPOR stack non-empty");
-            on_stack_hashes.remove(&finished.state_hash);
+            on_stack_depth.remove(&finished.state_key);
             let skipped = finished.enabled.len().saturating_sub(finished.done.len());
             stats.dpor_pruned_actions += skipped;
+
+            // Propagate subtree summary and truncation/cycle status to parent frame.
+            if let Some(parent) = stack.last_mut() {
+                parent.subtree_summary.merge(&finished.subtree_summary);
+                parent.truncated_subtree |= finished.truncated_subtree;
+                if let Some(anc) = finished.min_cycle_ancestor_depth
+                    && anc < my_depth
+                {
+                    parent.min_cycle_ancestor_depth = Some(
+                        parent
+                            .min_cycle_ancestor_depth
+                            .map_or(anc, |cur| cur.min(anc)),
+                    );
+                }
+                if let Some(anc) = finished.min_sleeping_cycle_ancestor_depth
+                    && anc < my_depth
+                {
+                    parent.min_sleeping_cycle_ancestor_depth = Some(
+                        parent
+                            .min_sleeping_cycle_ancestor_depth
+                            .map_or(anc, |cur| cur.min(anc)),
+                    );
+                }
+            }
+
+            // Cache completed frame in `visited_sleep` iff it was not truncated and did not
+            // cycle back to a proper ancestor carrying a non-empty sleep set.
+            let hit_proper_sleeping_anc = finished
+                .min_sleeping_cycle_ancestor_depth
+                .is_some_and(|anc| anc < my_depth);
+            if !finished.truncated_subtree && !hit_proper_sleeping_anc {
+                let sleep_actions: Vec<StepAction> =
+                    finished.sleep.iter().map(|(a, _)| *a).collect();
+                let mut cached_summary = finished.subtree_summary;
+                if finished
+                    .min_cycle_ancestor_depth
+                    .is_some_and(|anc| anc < my_depth)
+                    || keyer.is_scalarset()
+                {
+                    cached_summary.opaque = true;
+                }
+                let key_bytes = finished.state_key.approx_bytes();
+                let is_new_bucket = !visited_sleep.contains_key(&finished.state_key);
+                let bucket = visited_sleep.entry(finished.state_key).or_default();
+                let already_subsumed = bucket.iter().any(|old| {
+                    if keyer.is_scalarset() {
+                        old.sleep.is_empty()
+                    } else {
+                        sleep_is_subset(&old.sleep, &sleep_actions)
+                    }
+                });
+                if !already_subsumed {
+                    let mut removed_bytes = 0usize;
+                    bucket.retain(|old| {
+                        let dominated = sleep_is_subset(&sleep_actions, &old.sleep);
+                        if dominated {
+                            removed_bytes += old.approx_bytes();
+                        }
+                        !dominated
+                    });
+                    visited_bytes = visited_bytes.saturating_sub(removed_bytes);
+                    let entry = CachedSleepEntry {
+                        sleep: sleep_actions,
+                        summary: cached_summary,
+                    };
+                    let added =
+                        entry.approx_bytes() + if is_new_bucket { key_bytes + 64 } else { 0 };
+                    if visited_bytes.saturating_add(added) <= config.max_memory_bytes {
+                        visited_bytes += added;
+                        bucket.push(entry);
+                    } else {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+
             path_actions.pop();
             path_metas.pop();
             path_hb.pop();
@@ -1208,7 +1564,6 @@ fn run_source_set_dpor_inner(
         frame.done.push(action);
         let depth = path_actions.len();
         let mut child_rt = frame.rt.clone();
-        let before_machines = child_rt.machines().len();
         stats.transitions_explored += 1;
 
         match child_rt.step(action) {
@@ -1216,15 +1571,7 @@ fn run_source_set_dpor_inner(
                 None => {
                     // `assume false` pruned this action: do NOT add it to sleep sets, and ensure
                     // remaining non-sleeping enabled actions are explored so no actor is starved.
-                    let enabled_copy = frame.enabled.clone();
-                    for act in enabled_copy {
-                        if !frame.done.contains(&act)
-                            && !frame.backtrack.contains(&act)
-                            && !frame.sleep.iter().any(|(sa, _)| *sa == act)
-                        {
-                            frame.backtrack.push(act);
-                        }
-                    }
+                    schedule_all_unsleep_enabled(frame);
                     continue;
                 }
                 Some(category) => {
@@ -1238,23 +1585,13 @@ fn run_source_set_dpor_inner(
                     break;
                 }
             },
-            Ok(meta) => {
-                let created_children: Vec<MachineInstanceId> = child_rt.machines()
-                    [before_machines..]
-                    .iter()
-                    .map(|m| m.id)
-                    .collect();
-                let dpor_meta = DporStepMeta {
-                    meta,
-                    created_children,
-                };
-
+            Ok(dpor_meta) => {
                 // 1. Dynamic happens-before & direct-race backtrack updates.
                 let mut cur_hb = vec![false; depth];
                 for i in (0..depth).rev() {
-                    if !are_dpor_independent(&path_metas[i], &dpor_meta) {
+                    if !are_independent(&path_metas[i], &dpor_meta) {
                         let is_direct = !cur_hb[i];
-                        if is_direct && path_metas[i].meta.actor != dpor_meta.meta.actor {
+                        if is_direct && path_metas[i].actor != dpor_meta.actor {
                             update_backtrack_at_race(
                                 &mut stack[i],
                                 &path_metas,
@@ -1273,39 +1610,71 @@ fn run_source_set_dpor_inner(
                     }
                 }
 
-                // 2. Propagate sleep set to child and record current step in `done_metas`.
-                let mut child_sleep: Vec<(StepAction, DporStepMeta)> = Vec::new();
+                // 2. Propagate sleep set to child, record step in `done_metas` & `subtree_summary`.
+                let mut child_sleep: Vec<(StepAction, TransitionMeta)> = Vec::new();
                 {
                     let cur_frame = stack.last_mut().expect("DPOR stack non-empty");
                     for (sa, s_meta) in &cur_frame.sleep {
-                        if are_dpor_independent(s_meta, &dpor_meta) {
+                        if are_independent(s_meta, &dpor_meta) {
                             child_sleep.push((*sa, s_meta.clone()));
                         }
                     }
                     for (da, d_meta) in &cur_frame.done_metas {
-                        if are_dpor_independent(d_meta, &dpor_meta)
+                        if are_independent(d_meta, &dpor_meta)
                             && !child_sleep.iter().any(|(sa, _)| sa == da)
                         {
                             child_sleep.push((*da, d_meta.clone()));
                         }
                     }
                     cur_frame.done_metas.push((action, dpor_meta.clone()));
+                    cur_frame.subtree_summary.record_step(&dpor_meta);
                 }
 
-                // 3. Cycle cutoff on active DFS stack with Peled C3 cycle proviso:
-                //    closing a cycle must never ignore any other enabled actor at this state.
-                let child_hash = child_rt.state_hash_u128();
-                if on_stack_hashes.contains(&child_hash) {
+                // 3. Cycle cutoff on active DFS stack with Peled C3 cycle proviso.
+                let (_, child_key) = keyer.state_key(config.state_key_mode, &mut child_rt);
+                if let Some(&anc_idx) = on_stack_depth.get(&child_key) {
+                    let anc_has_sleep = !stack[anc_idx].sleep.is_empty();
                     let cur_frame = stack.last_mut().expect("DPOR stack non-empty");
-                    let enabled_copy = cur_frame.enabled.clone();
-                    for act in enabled_copy {
-                        if !cur_frame.done.contains(&act)
-                            && !cur_frame.backtrack.contains(&act)
-                            && !cur_frame.sleep.iter().any(|(sa, _)| *sa == act)
-                        {
-                            cur_frame.backtrack.push(act);
-                        }
+                    schedule_all_unsleep_enabled(cur_frame);
+                    cur_frame.min_cycle_ancestor_depth = Some(
+                        cur_frame
+                            .min_cycle_ancestor_depth
+                            .map_or(anc_idx, |cur| cur.min(anc_idx)),
+                    );
+                    if anc_has_sleep {
+                        cur_frame.min_sleeping_cycle_ancestor_depth = Some(
+                            cur_frame
+                                .min_sleeping_cycle_ancestor_depth
+                                .map_or(anc_idx, |cur| cur.min(anc_idx)),
+                        );
                     }
+                    continue;
+                }
+
+                // 4. Sound sleep-set-aware stateful visited cache lookup:
+                //    if `child_key` was already completely explored with a sleep set `Z' ⊆ Z`,
+                //    backpropagate all races from `cached.summary` along `0..=depth` and skip!
+                let child_sleep_actions: Vec<StepAction> =
+                    child_sleep.iter().map(|(a, _)| *a).collect();
+                if let Some(bucket) = visited_sleep.get(&child_key)
+                    && let Some(cached) = bucket.iter().find(|entry| {
+                        if keyer.is_scalarset() {
+                            entry.sleep.is_empty()
+                        } else {
+                            sleep_is_subset(&entry.sleep, &child_sleep_actions)
+                        }
+                    })
+                {
+                    propagate_summary_races(
+                        &mut stack,
+                        &path_metas,
+                        &path_hb,
+                        &dpor_meta,
+                        &cur_hb,
+                        depth,
+                        &cached.summary,
+                    );
+                    stack[depth].subtree_summary.merge(&cached.summary);
                     continue;
                 }
 
@@ -1314,29 +1683,41 @@ fn run_source_set_dpor_inner(
                 if child_depth > stats.max_depth_reached {
                     stats.max_depth_reached = child_depth;
                 }
-                stats.states_visited += 1;
 
-                // 4. Quiescence check (hot monitor / deadlock).
+                // 5. Quiescence check (hot monitor when `check_liveness` / deadlock).
                 if child_enabled.is_empty() {
+                    stats.states_visited += 1;
                     let mut candidate_actions = path_actions.clone();
                     candidate_actions.push(action);
-                    if let Some(bug) = check_quiescence_bug(&code, &child_rt, &candidate_actions) {
+                    if let Some(bug) = check_quiescence_bug(
+                        &code,
+                        &child_rt,
+                        &candidate_actions,
+                        config.check_liveness,
+                    ) {
                         found_bug = Some(bug);
+                        break;
+                    }
+                    // Cache clean quiescent terminal state with empty sleep set so converging
+                    // DAG paths never re-visit or double-count it.
+                    let key_bytes = child_key.approx_bytes();
+                    let entry = CachedSleepEntry {
+                        sleep: Vec::new(),
+                        summary: SubtreeSummary::default(),
+                    };
+                    let added = entry.approx_bytes() + key_bytes + 64;
+                    if visited_bytes.saturating_add(added) <= config.max_memory_bytes {
+                        visited_bytes += added;
+                        visited_sleep.entry(child_key).or_default().push(entry);
+                    }
+                    if stats.states_visited >= config.max_states {
+                        truncated = true;
                         break;
                     }
                     continue;
                 }
 
-                if stats.states_visited >= config.max_states {
-                    truncated = true;
-                    break;
-                }
-                if child_depth >= config.max_depth {
-                    truncated = true;
-                    continue;
-                }
-
-                // 5. Sleep-set blocked check.
+                // 6. Sleep-set blocked check.
                 let non_sleep: Vec<StepAction> = child_enabled
                     .iter()
                     .copied()
@@ -1347,7 +1728,19 @@ fn run_source_set_dpor_inner(
                     continue;
                 }
 
-                // 6. Seed child backtrack set with one non-sleeping actor's enabled actions.
+                if stats.states_visited >= config.max_states {
+                    truncated = true;
+                    break;
+                }
+                if child_depth >= config.max_depth {
+                    truncated = true;
+                    stack[depth].truncated_subtree = true;
+                    continue;
+                }
+
+                stats.states_visited += 1;
+
+                // 7. Seed child backtrack set with one non-sleeping actor's enabled actions.
                 let chosen_actor = action_actor(non_sleep[0]);
                 let child_backtrack: Vec<StepAction> = non_sleep
                     .iter()
@@ -1355,18 +1748,23 @@ fn run_source_set_dpor_inner(
                     .filter(|a| action_actor(*a) == chosen_actor)
                     .collect();
 
-                on_stack_hashes.insert(child_hash);
+                let next_stack_idx = stack.len();
+                on_stack_depth.insert(child_key.clone(), next_stack_idx);
                 path_actions.push(action);
                 path_metas.push(dpor_meta);
                 path_hb.push(cur_hb);
                 stack.push(SourceSetFrame {
-                    state_hash: child_hash,
+                    state_key: child_key,
                     rt: child_rt,
                     enabled: child_enabled,
                     backtrack: child_backtrack,
                     done: Vec::new(),
                     done_metas: Vec::new(),
                     sleep: child_sleep,
+                    subtree_summary: SubtreeSummary::default(),
+                    truncated_subtree: false,
+                    min_cycle_ancestor_depth: None,
+                    min_sleeping_cycle_ancestor_depth: None,
                 });
             }
         }
@@ -1382,6 +1780,7 @@ fn finalize_dpor_outcome(
     code: Arc<Code>,
     plan_idx: usize,
     registry: Arc<ForeignRegistry>,
+    sm: Option<&SourceMap>,
     runtime_config: RuntimeConfig,
     config: &ExplicitConfig,
     start_time: Instant,
@@ -1395,7 +1794,7 @@ fn finalize_dpor_outcome(
         .map(|p| p.name.to_string())
         .unwrap_or_else(|| format!("plan_{plan_idx}"));
 
-    let lint_json = run_lints(core, None).json_diagnostics;
+    let lint_json = run_lints(core, sm).json_diagnostics;
     let mut cov_agg = CoverageAggregator::new();
 
     let (bugs_found, bug_summary, exec_trace): (usize, Option<BugSummary>, Option<ExecutionTrace>) =
@@ -1429,7 +1828,7 @@ fn finalize_dpor_outcome(
                 original_steps,
                 found.category,
                 &found.message,
-                None,
+                sm,
             );
             cov_agg.merge_snapshot(&replay_cov);
             (1, Some(summary), Some(trace))

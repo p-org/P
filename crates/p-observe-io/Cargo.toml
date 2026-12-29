@@ -1,0 +1,22 @@
+[package]
+name = "p-observe-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Multi-threaded OS I/O adapters for parallel Rust PObserve (JSONL/OTel files, stdin, TCP)"
+
+[dependencies]
+p-diag.workspace = true
+p-ir.workspace = true
+p-vm.workspace = true
+p-observe-core.workspace = true
+p-driver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+p-syntax.workspace = true
+p-sema.workspace = true
+p-project.workspace = true

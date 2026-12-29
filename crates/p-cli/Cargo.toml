@@ -14,3 +14,4 @@ path = "src/main.rs"
 [dependencies]
 p-driver.workspace = true
 p-backend-plean.workspace = true
+p-observe-io.workspace = true

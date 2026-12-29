@@ -1,0 +1,24 @@
+[package]
+name = "p-observe-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure parallel Rust PObserve runtime monitoring engine (compiled & p-vm monitors, k-way sequencer, key partitioning)"
+
+[dependencies]
+p-span.workspace = true
+p-diag.workspace = true
+p-ir.workspace = true
+p-vm.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true
+
+[dev-dependencies]
+p-emit.workspace = true
+p-syntax.workspace = true
+p-sema.workspace = true
+p-project.workspace = true

@@ -72,7 +72,10 @@ dependencies = [
  "p-driver",
  "p-ir",
  "p-plean-emit",
+ "p-sema",
  "p-span",
+ "p-syntax",
+ "p-vm",
  "serde",
  "serde_json",
 ]
@@ -100,6 +103,7 @@ version = "4.0.0-alpha.1"
 dependencies = [
  "p-backend-plean",
  "p-driver",
+ "p-observe-io",
 ]
 
 [[package]]
@@ -118,12 +122,22 @@ dependencies = [
  "p-diag",
  "p-ir",
  "p-lint",
+ "p-observe-core",
  "p-plean-emit",
  "p-project",
+ "p-rust-emit",
  "p-sema",
  "p-span",
  "p-syntax",
  "p-vm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "p-emit"
+version = "4.0.0-alpha.1"
+dependencies = [
  "serde",
  "serde_json",
 ]
@@ -153,6 +167,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "p-observe-core"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-emit",
+ "p-ir",
+ "p-project",
+ "p-sema",
+ "p-span",
+ "p-syntax",
+ "p-vm",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "smol_str",
+]
+
+[[package]]
+name = "p-observe-io"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-driver",
+ "p-ir",
+ "p-observe-core",
+ "p-project",
+ "p-sema",
+ "p-syntax",
+ "p-vm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "p-plean-emit"
 version = "4.0.0-alpha.1"
 dependencies = [
@@ -172,6 +220,19 @@ dependencies = [
  "p-diag",
  "p-span",
  "roxmltree",
+]
+
+[[package]]
+name = "p-rust-emit"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-ir",
+ "p-project",
+ "p-sema",
+ "p-span",
+ "p-syntax",
+ "smol_str",
 ]
 
 [[package]]

@@ -1,0 +1,19 @@
+[package]
+name = "p-rust-emit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure Core P IR -> runtime-free Sans-I/O Rust state machines and compiled native Rust monitors"
+
+[dependencies]
+p-span.workspace = true
+p-diag.workspace = true
+p-ir.workspace = true
+smol_str.workspace = true
+
+[dev-dependencies]
+p-syntax.workspace = true
+p-sema.workspace = true
+p-project.workspace = true

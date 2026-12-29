@@ -9,9 +9,13 @@ members = [
     "crates/p-ir",
     "crates/p-plean-emit",
     "crates/p-backend-plean",
+    "crates/p-rust-emit",
     "crates/p-lint",
     "crates/p-vm",
     "crates/p-checker",
+    "crates/p-observe-core",
+    "crates/p-observe-io",
+    "crates/p-emit",
     "crates/p-driver",
     "crates/p-cli",
 ]
@@ -32,9 +36,13 @@ p-sema = { path = "crates/p-sema" }
 p-ir = { path = "crates/p-ir" }
 p-plean-emit = { path = "crates/p-plean-emit" }
 p-backend-plean = { path = "crates/p-backend-plean" }
+p-rust-emit = { path = "crates/p-rust-emit" }
 p-lint = { path = "crates/p-lint" }
 p-vm = { path = "crates/p-vm" }
 p-checker = { path = "crates/p-checker" }
+p-observe-core = { path = "crates/p-observe-core" }
+p-observe-io = { path = "crates/p-observe-io" }
+p-emit = { path = "crates/p-emit" }
 p-driver = { path = "crates/p-driver" }
 roxmltree = "0.21"
 rustc-hash = "2"

@@ -6,6 +6,7 @@
 pub mod check;
 pub mod compile;
 pub mod host;
+pub mod observe;
 pub mod report;
 pub mod verify;
 

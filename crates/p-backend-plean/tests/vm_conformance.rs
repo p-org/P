@@ -16,14 +16,14 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use p_backend_plean::{
-    DEFAULT_TSTACK_KB, LEAN_TOOLCHAIN, LakeLibSpec, build_plean_path, render_lakefile,
-    resolve_lake_binary,
+    DEFAULT_TSTACK_KB, LEAN_TOOLCHAIN, LakeLibSpec, build_plean_path, discover_plean_root,
+    plean_required_in_env, render_lakefile, resolve_lake_binary,
 };
 use p_ir::p_sema::ty::PType;
 use p_ir::{CoreProgram, LowerOptions};
@@ -36,8 +36,6 @@ use p_vm::foreign::ForeignRegistry;
 use p_vm::meta::{MachineInstanceId, StepAction, VmError};
 use p_vm::runtime::{ChooseDomain, MachineStage, Runtime};
 use p_vm::value::Value;
-
-const PLEAN_ROOT: &str = "/home/antigravity/p-org/PLean";
 
 // ============================================================================
 // Shared P test protocols
@@ -1285,11 +1283,24 @@ fn p_vm_and_live_plean_fifo_lockstep_differential_conformance() {
     );
 
     // ------------------------------------------------------------------------
-    // 3. Check live Lean 4 + PLean availability (skip gracefully ONLY if absent)
+    // 3. Check live Lean 4 + PLean availability (panic if PLEAN_REQUIRED=1)
     // ------------------------------------------------------------------------
-    let plean_root = Path::new(PLEAN_ROOT);
+    let Some(plean_root_buf) = discover_plean_root() else {
+        if plean_required_in_env() {
+            panic!("PLEAN_REQUIRED=1 is set, but PLean repository was not found");
+        }
+        eprintln!("SKIPPED live Lean 4 conformance check: PLean repo not found (set PLEAN_ROOT)");
+        return;
+    };
+    let plean_root = plean_root_buf.as_path();
     let lake_bin = resolve_lake_binary();
     if !plean_root.join(".lake/build/lib/lean/PLean.olean").exists() {
+        if plean_required_in_env() {
+            panic!(
+                "PLEAN_REQUIRED=1 is set, but prebuilt PLean.olean not found at {}",
+                plean_root.display()
+            );
+        }
         eprintln!(
             "SKIPPED live Lean 4 conformance check: prebuilt PLean not found at {}",
             plean_root.display()
@@ -1305,6 +1316,12 @@ fn p_vm_and_live_plean_fifo_lockstep_differential_conformance() {
         )
         .output();
     if !lake_probe.as_ref().is_ok_and(|o| o.status.success()) {
+        if plean_required_in_env() {
+            panic!(
+                "PLEAN_REQUIRED=1 is set, but lake binary '{}' unavailable",
+                lake_bin.display()
+            );
+        }
         eprintln!(
             "SKIPPED live Lean 4 conformance check: lake binary '{}' unavailable",
             lake_bin.display()

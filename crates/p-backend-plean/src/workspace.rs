@@ -7,7 +7,7 @@ use p_plean_emit::EmittedLean;
 
 use crate::PLeanBackendOptions;
 
-/// Exact Lean 4 toolchain pinned by `/home/antigravity/p-org/PLean/lean-toolchain`.
+/// Exact Lean 4 toolchain pinned by `<PLEAN_ROOT>/lean-toolchain`.
 ///
 /// Writing `lean-toolchain` into every generated workspace is critical because `elan 4.5.0`
 /// has no global default toolchain configured.

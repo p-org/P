@@ -1,31 +1,81 @@
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use p_backend_plean::{
     DEFAULT_TSTACK_KB, LEAN_TOOLCHAIN, PLeanBackendOptions, SpanIndex, build_plean_path,
-    build_verify_report, export_lean, export_project_to_lean, parse_lean_error_diagnostics,
-    parse_span_markers, prepare_workspace, verify_emitted_lean, verify_p_project,
+    build_verify_report, discover_plean_root, export_lean, export_project_to_lean,
+    parse_lean_error_diagnostics, parse_span_markers, plean_required_in_env, prepare_workspace,
+    resolve_lake_binary, verify_emitted_lean, verify_p_project,
 };
 use p_driver::verify::ObligationStatus;
 use p_driver::{CompileOptions, MemHost};
 use p_plean_emit::EmittedLean;
-
-const SCRATCH_ROOT: &str = "/home/antigravity/.gemini/jetski/scratch/plean_smoke";
-const PLEAN_ROOT: &str = "/home/antigravity/p-org/PLean";
 
 /// Serializes live `lake` invocations across test threads so two `lake build` processes
 /// never contend on the devbox or shared `PLean` build artifacts.
 static LAKE_MUTEX: Mutex<()> = Mutex::new(());
 
 fn fresh_scratch_dir(name: &str) -> PathBuf {
-    let dir = Path::new(SCRATCH_ROOT).join(name);
+    let dir = std::env::temp_dir().join("p4_plean_smoke").join(name);
     if dir.exists() {
         let _ = fs::remove_dir_all(&dir);
     }
     fs::create_dir_all(&dir).expect("create scratch test dir");
     dir
+}
+
+fn synthetic_plean_root() -> PathBuf {
+    discover_plean_root().unwrap_or_else(|| std::env::temp_dir().join("p4_synthetic_plean"))
+}
+
+fn require_live_plean_or_skip(test_name: &str) -> Option<PathBuf> {
+    let Some(root) = discover_plean_root() else {
+        if plean_required_in_env() {
+            panic!("{test_name}: PLEAN_REQUIRED=1 is set, but PLean repo was not found");
+        }
+        eprintln!(
+            "SKIPPED {test_name}: PLean repository not found (set PLEAN_ROOT or checkout sibling ../PLean)"
+        );
+        return None;
+    };
+    if !root.join(".lake/build/lib/lean/PLean.olean").exists() {
+        if plean_required_in_env() {
+            panic!(
+                "{test_name}: PLEAN_REQUIRED=1 is set, but prebuilt PLean.olean missing at {}",
+                root.display()
+            );
+        }
+        eprintln!(
+            "SKIPPED {test_name}: prebuilt PLean.olean not found at {}",
+            root.display()
+        );
+        return None;
+    }
+    let lake_bin = resolve_lake_binary();
+    let probe = std::process::Command::new(&lake_bin)
+        .current_dir(&root)
+        .arg("--version")
+        .env(
+            "PATH",
+            build_plean_path(&root, std::env::var_os("PATH").as_deref()),
+        )
+        .output();
+    if !probe.as_ref().is_ok_and(|o| o.status.success()) {
+        if plean_required_in_env() {
+            panic!(
+                "{test_name}: PLEAN_REQUIRED=1 is set, but lake '{}' is unavailable",
+                lake_bin.display()
+            );
+        }
+        eprintln!(
+            "SKIPPED {test_name}: lake binary '{}' unavailable",
+            lake_bin.display()
+        );
+        return None;
+    }
+    Some(root)
 }
 
 fn sample_emitted(module_name: &str, body: &str) -> EmittedLean {
@@ -87,7 +137,7 @@ fn prepare_workspace_auto_and_companion_modes() {
         "import PLean\nopen PLean Std.WP\npmodule LockServer\nend LockServer\n",
     );
     let auto_opts = PLeanBackendOptions {
-        plean_root: PathBuf::from(PLEAN_ROOT),
+        plean_root: synthetic_plean_root(),
         out_dir: auto_dir.clone(),
         module_name: Some("LockServer".to_string()),
         auto_verify: true,
@@ -120,7 +170,7 @@ fn prepare_workspace_auto_and_companion_modes() {
     // 2. Companion mode without Verify.lean must fail cleanly.
     let comp_dir = fresh_scratch_dir("unit_prepare_companion");
     let comp_opts = PLeanBackendOptions {
-        plean_root: PathBuf::from(PLEAN_ROOT),
+        plean_root: synthetic_plean_root(),
         out_dir: comp_dir.clone(),
         module_name: Some("LockServer".to_string()),
         auto_verify: false,
@@ -163,12 +213,12 @@ fn prepare_workspace_auto_and_companion_modes() {
 
 #[test]
 fn build_plean_path_pins_solver_bin_first() {
-    let plean = Path::new(PLEAN_ROOT);
-    let path = build_plean_path(plean, Some(OsStr::new("/usr/local/bin:/usr/bin")));
+    let plean = synthetic_plean_root();
+    let path = build_plean_path(&plean, Some(OsStr::new("/usr/local/bin:/usr/bin")));
     let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
     assert!(!entries.is_empty());
-    let expected_first = fs::canonicalize(plean)
-        .unwrap_or_else(|_| plean.to_path_buf())
+    let expected_first = fs::canonicalize(&plean)
+        .unwrap_or_else(|_| plean.clone())
         .join(".lake")
         .join("build")
         .join("bin");
@@ -393,7 +443,7 @@ fn export_project_to_lean_cli_helper_preserves_companions() {
         ..CompileOptions::default()
     };
     let backend_opts = PLeanBackendOptions {
-        plean_root: PathBuf::from(PLEAN_ROOT),
+        plean_root: synthetic_plean_root(),
         out_dir: out_dir.clone(),
         module_name: None,
         auto_verify: false,
@@ -415,7 +465,11 @@ fn export_project_to_lean_cli_helper_preserves_companions() {
 #[test]
 fn live_plean_auto_verify_and_leanchecker_smoke() {
     let _guard = LAKE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let plean_root = Path::new(PLEAN_ROOT);
+    let Some(plean_root) =
+        require_live_plean_or_skip("live_plean_auto_verify_and_leanchecker_smoke")
+    else {
+        return;
+    };
     assert!(
         plean_root.join(".lake/build/bin/z3").exists(),
         "expected bundled PLean z3 binary at {}",
@@ -457,7 +511,7 @@ end PingPongTrivial
 
     let emitted = sample_emitted("PingPongTrivial", protocol_lean);
     let opts = PLeanBackendOptions {
-        plean_root: plean_root.to_path_buf(),
+        plean_root: plean_root.clone(),
         out_dir: out_dir.clone(),
         module_name: Some("PingPongTrivial".to_string()),
         auto_verify: true,
@@ -504,7 +558,11 @@ end PingPongTrivial
 #[test]
 fn live_plean_companion_mode_preserves_user_proofs() {
     let _guard = LAKE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let plean_root = Path::new(PLEAN_ROOT);
+    let Some(plean_root) =
+        require_live_plean_or_skip("live_plean_companion_mode_preserves_user_proofs")
+    else {
+        return;
+    };
     let out_dir = fresh_scratch_dir("companion_smoke");
 
     let protocol_lean = "\
@@ -535,7 +593,7 @@ end CompanionSmoke
 
     let emitted = sample_emitted("CompanionSmoke", protocol_lean);
     let opts = PLeanBackendOptions {
-        plean_root: plean_root.to_path_buf(),
+        plean_root: plean_root.clone(),
         out_dir: out_dir.clone(),
         module_name: Some("CompanionSmoke".to_string()),
         auto_verify: false,
@@ -575,7 +633,7 @@ fn verify_p_project_propagates_compile_errors() {
         ..CompileOptions::default()
     };
     let backend_opts = PLeanBackendOptions {
-        plean_root: PathBuf::from(PLEAN_ROOT),
+        plean_root: synthetic_plean_root(),
         out_dir,
         module_name: None,
         auto_verify: true,

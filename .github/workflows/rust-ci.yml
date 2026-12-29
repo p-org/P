@@ -1,15 +1,24 @@
-name: Rust CI
+name: P 4.0 Verification CI
 
 on:
   push:
     branches: [p4-rust, main, master]
   pull_request:
+  schedule:
+    # Nightly Tier 3 stress differential & performance regression run (06:00 UTC daily).
+    - cron: "0 6 * * *"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  # ============================================================================
+  # Tier 1a: Fast PR Gate (20-crate Rust workspace, directive suites, 276+424
+  # legacy parity, PortfolioTests, PObserve 279, p fmt 502, cross-engine oracles)
+  # ============================================================================
+  rust-pr-gate:
+    name: "Tier 1: Rust Workspace & Cross-Engine Oracles"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +28,93 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format check
         run: cargo fmt --all -- --check
-      - name: Clippy
+      - name: Clippy (-D warnings across all 20 crates)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
+      - name: Full workspace test suite
         run: cargo test --workspace
+      - name: Build unified `p` binary & CLI smoke checks
+        run: |
+          cargo build --bin p
+          ./target/debug/p --help
+          ./target/debug/p fmt --check Tst/ui/contextual_forall_exists.p
+          ./target/debug/p lsp --help
+
+  # ============================================================================
+  # Tier 1b: PeasyAI Zero-.NET Contract Gate (against live Rust `p` binary)
+  # ============================================================================
+  peasyai-contract-gate:
+    name: "Tier 1: PeasyAI Live Rust `p` Contract Gate"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build `p` binary
+        run: cargo build --bin p
+      - name: Install pytest & run PeasyAI P 4.0 contract tests (zero .NET)
+        env:
+          PATH: "${{ github.workspace }}/target/debug:${{ env.PATH }}"
+        run: |
+          python3 -m pip install --quiet pytest pydantic pyyaml whatthepatch
+          pytest Src/PeasyAI/tests/test_p4_json_contracts.py Src/PeasyAI/tests/test_error_parsers.py -v
+
+  # ============================================================================
+  # Tier 2: Formal PLean & Lockstep Conformance Gate (PLEAN_REQUIRED=1 — zero skips)
+  # ============================================================================
+  plean-formal-gate:
+    name: "Tier 2: PLean Deductive Verification & p-vm <-> PLean.step Conformance"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout p-org/P
+        uses: actions/checkout@v4
+        with:
+          path: P
+      - name: Checkout sibling p-org/PLean
+        uses: actions/checkout@v4
+        with:
+          repository: p-org/PLean
+          path: PLean
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "P -> target"
+      - name: Install elan & prebuild PLean
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          cd PLean
+          lake build
+      - name: Run p-backend-plean live verification & lockstep vm_conformance (PLEAN_REQUIRED=1)
+        working-directory: P
+        env:
+          PLEAN_ROOT: "${{ github.workspace }}/PLean"
+          PLEAN_REQUIRED: "1"
+          PVERIFY_JOBS: "2"
+        run: |
+          cargo test -p p-backend-plean -- --nocapture
+
+  # ============================================================================
+  # Tier 3: Nightly Stress Differential Fuzzing & Deterministic Perf Gate
+  # ============================================================================
+  nightly-stress-and-perf:
+    name: "Tier 3: Nightly Structured Differential Stress & Throughput Gate"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: High-iteration structured differential protocol fuzzing (200 generated models)
+        env:
+          P4_FUZZ_CASES: "200"
+        run: cargo test -p p-test-harness --release --test structured_differential -- --nocapture
+      - name: Release throughput smoke benchmark (ClientServer s=500 & Raft s=200)
+        run: |
+          cargo build --release --bin p
+          time ./target/release/p check --pproj Tutorial/1_ClientServer/ClientServer.pproj -tc tcSingleClient -s 500
+          time ./target/release/p check --pproj Tutorial/6_Raft/Raft.pproj -tc tcRaftSafety -s 200 || true

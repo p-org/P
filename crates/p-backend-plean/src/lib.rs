@@ -45,10 +45,47 @@ pub struct PLeanBackendOptions {
     pub json: bool,
 }
 
+/// Discovers the local `PLean` repository via `PLEAN_ROOT` or a sibling `../PLean` directory.
+pub fn discover_plean_root() -> Option<PathBuf> {
+    if let Ok(env_root) = std::env::var("PLEAN_ROOT") {
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    let mut bases = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        bases.push(cwd);
+    }
+    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+        bases.push(PathBuf::from(manifest));
+    }
+    for base in bases {
+        for anc in base.ancestors() {
+            let cand = anc.join("PLean");
+            if cand.join("lakefile.lean").is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when `PLEAN_REQUIRED=1` (or `true`/`yes`) enforces that live Lean 4
+/// verification & conformance tests must fail loudly rather than skip when `PLean` is absent.
+pub fn plean_required_in_env() -> bool {
+    std::env::var("PLEAN_REQUIRED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 impl Default for PLeanBackendOptions {
     fn default() -> Self {
         Self {
-            plean_root: PathBuf::from("/home/antigravity/p-org/PLean"),
+            plean_root: discover_plean_root().unwrap_or_else(|| PathBuf::from("../PLean")),
             out_dir: PathBuf::from("PGenerated/PLean"),
             module_name: None,
             auto_verify: false,

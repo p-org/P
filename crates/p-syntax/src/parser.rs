@@ -138,8 +138,15 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn is_ident_kind(kind: TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::Ident | TokenKind::Forall | TokenKind::Exists
+        )
+    }
+
     fn expect_ident(&mut self) -> Result<Ident, ()> {
-        if self.at(TokenKind::Ident) {
+        if Self::is_ident_kind(self.peek_kind()) {
             let tok = self.bump();
             Ok(Ident::new(self.slice(tok.span), tok.span))
         } else {
@@ -1177,7 +1184,7 @@ impl<'a> Parser<'a> {
                 let sp = self.bump().span;
                 Ok(Stmt::Empty(sp))
             }
-            Ident => {
+            Ident | Forall | Exists => {
                 // Disambiguate `fun(args);` vs `lvalue (= | += | -=) ...;`
                 if self.peek_at(1).kind == LParen {
                     let name = self.expect_ident()?;
@@ -1407,7 +1414,7 @@ impl<'a> Parser<'a> {
             }
             LParen => {
                 let start = self.bump().span;
-                if self.at(Ident) && self.peek_at(1).kind == Colon {
+                if Self::is_ident_kind(self.peek_kind()) && self.peek_at(1).kind == Colon {
                     let mut fields = Vec::new();
                     loop {
                         let fname = self.expect_ident()?;
@@ -1432,7 +1439,7 @@ impl<'a> Parser<'a> {
                     Ok(TypeExpr::Tuple(elems, start.merge(end)))
                 }
             }
-            Ident => {
+            Ident | Forall | Exists => {
                 // Contextual PLean `option[T]` type
                 if self.at_ident_text("option") && self.peek_at(1).kind == LBrack {
                     let start = self.bump().span;
@@ -1622,7 +1629,10 @@ impl<'a> Parser<'a> {
                 let span = start.merge(e.span());
                 Ok(Expr::Sent(Box::new(e), span))
             }
-            Forall | Exists => {
+            Forall | Exists
+                if self.peek_at(1).kind == LParen
+                    || (self.peek_at(1).kind == New && self.peek_at(2).kind == LParen) =>
+            {
                 let tok = self.bump();
                 let kind = if tok.kind == Forall {
                     QuantKind::Forall
@@ -1787,7 +1797,7 @@ impl<'a> Parser<'a> {
                 })
             }
             LParen => self.parse_paren_or_tuple_expr(),
-            Ident => {
+            Ident | Forall | Exists => {
                 // Contextual PLean `new_sends e => P`
                 if self.at_ident_text("new_sends")
                     && self.peek_at(1).kind == Ident
@@ -1851,7 +1861,7 @@ impl<'a> Parser<'a> {
     fn parse_paren_or_tuple_expr(&mut self) -> Result<Expr, ()> {
         let start = self.expect(TokenKind::LParen)?.span;
         // Named tuple: `(name = expr, ...)`
-        if self.at(TokenKind::Ident) && self.peek_at(1).kind == TokenKind::Eq {
+        if Self::is_ident_kind(self.peek_kind()) && self.peek_at(1).kind == TokenKind::Eq {
             let mut fields = Vec::new();
             let f0 = self.expect_ident()?;
             self.expect(TokenKind::Eq)?;

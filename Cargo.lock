@@ -296,6 +296,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "p-test-harness"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-checker",
+ "p-diag",
+ "p-driver",
+ "p-ir",
+ "p-lint",
+ "p-lsp",
+ "p-observe-core",
+ "p-project",
+ "p-rust-emit",
+ "p-sema",
+ "p-span",
+ "p-syntax",
+ "p-vm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "p-vm"
 version = "4.0.0-alpha.1"
 dependencies = [

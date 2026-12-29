@@ -1,0 +1,2189 @@
+//! Zero-compile interpreted `p-vm` runtime monitors (`VmMonitor` & `VmMonitorFactory`).
+//!
+//! Executes compiled `p-vm` register bytecode (`Arc<Code>`) synchronously inside the
+//! unified [`Monitor`] trait with `#![forbid(unsafe_code)]`, zero OS I/O, and 100% `Send + Sync`
+//! factory sharing across parallel key-partitioned workers.
+
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use p_ir::CoreProgram;
+use p_ir::p_sema::ty::PType;
+use p_ir::p_sema::{MachineKind, Temperature};
+use p_vm::code::{CODE_EVENT_NULL, Code, CodeConst, FuncId, Instr, Pc, Reg, StateActionCode};
+use p_vm::compile::compile_program;
+use p_vm::value::{CANONICAL_NAN_BITS, EMPTY_STR_ID, LINEAR_SCAN_THRESHOLD, StringInterner};
+use p_vm::{ForeignBox, ForeignRegistry, MachineInstanceId, StrId, Value, VmError};
+use rustc_hash::{FxHashMap, FxHashSet};
+use smol_str::SmolStr;
+
+use crate::{EventRecord, Monitor, MonitorError, MonitorVerdict};
+
+/// Default per-event bytecode instruction budget guarding against non-terminating monitor loops.
+pub const DEFAULT_MAX_INSTRUCTIONS_PER_EVENT: usize = 1_000_000;
+
+/// Maximum nested function call depth inside a single monitor event handler.
+const MAX_CALL_DEPTH: usize = 1024;
+
+// ---------------------------------------------------------------------------
+// Thread-safe (`Send + Sync`) copy-on-write runtime value mirroring `p_vm::Value`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum MonValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Str(StrId),
+    Event(u32),
+    Enum(u32, i32),
+    Machine(MachineInstanceId),
+    Seq(Arc<Vec<MonValue>>),
+    Set(Arc<Vec<MonValue>>),
+    Map(Arc<Vec<(MonValue, MonValue)>>),
+    Tuple(Arc<Vec<MonValue>>),
+    Foreign(Arc<ForeignBox>),
+}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<MonValue>;
+};
+
+#[inline]
+fn norm_float_bits(bits: u64) -> u64 {
+    let f = f64::from_bits(bits);
+    if f.is_nan() {
+        CANONICAL_NAN_BITS
+    } else if f == 0.0 {
+        0
+    } else {
+        bits
+    }
+}
+
+impl MonValue {
+    #[inline]
+    fn float(f: f64) -> Self {
+        Self::Float(Value::canonical_f64_bits(f))
+    }
+
+    #[inline]
+    fn empty_seq() -> Self {
+        Self::Seq(Arc::new(Vec::new()))
+    }
+
+    #[inline]
+    fn seq(elems: Vec<MonValue>) -> Self {
+        Self::Seq(Arc::new(elems))
+    }
+
+    #[inline]
+    fn empty_set() -> Self {
+        Self::Set(Arc::new(Vec::new()))
+    }
+
+    fn set_from_iter(iter: impl IntoIterator<Item = MonValue>) -> Self {
+        let mut v: Vec<MonValue> = iter.into_iter().collect();
+        v.sort();
+        v.dedup();
+        Self::Set(Arc::new(v))
+    }
+
+    #[inline]
+    fn empty_map() -> Self {
+        Self::Map(Arc::new(Vec::new()))
+    }
+
+    fn map_from_iter(iter: impl IntoIterator<Item = (MonValue, MonValue)>) -> Self {
+        let mut map = Self::empty_map();
+        for (k, v) in iter {
+            let _ = map.map_insert_or_update(k, v);
+        }
+        map
+    }
+
+    #[inline]
+    fn tuple(elems: Vec<MonValue>) -> Self {
+        Self::Tuple(Arc::new(elems))
+    }
+
+    #[inline]
+    fn tag(&self) -> u8 {
+        match self {
+            MonValue::Null => 0,
+            MonValue::Bool(_) => 1,
+            MonValue::Int(_) => 2,
+            MonValue::Float(_) => 3,
+            MonValue::Str(_) => 4,
+            MonValue::Event(_) => 5,
+            MonValue::Enum(_, _) => 6,
+            MonValue::Machine(_) => 7,
+            MonValue::Seq(_) => 8,
+            MonValue::Set(_) => 9,
+            MonValue::Map(_) => 10,
+            MonValue::Tuple(_) => 11,
+            MonValue::Foreign(_) => 12,
+        }
+    }
+
+    fn from_const(c: CodeConst) -> Self {
+        match c {
+            CodeConst::Null => MonValue::Null,
+            CodeConst::Bool(b) => MonValue::Bool(b),
+            CodeConst::Int(i) => MonValue::Int(i),
+            CodeConst::Float(bits) => MonValue::Float(bits),
+            CodeConst::Str(id) => MonValue::Str(id),
+            CodeConst::Event(id) => MonValue::Event(id),
+            CodeConst::Enum(eid, val) => MonValue::Enum(eid, val),
+        }
+    }
+
+    fn to_vm_value(&self) -> Value {
+        match self {
+            MonValue::Null => Value::Null,
+            MonValue::Bool(b) => Value::Bool(*b),
+            MonValue::Int(i) => Value::Int(*i),
+            MonValue::Float(bits) => Value::Float(*bits),
+            MonValue::Str(id) => Value::Str(*id),
+            MonValue::Event(id) => Value::Event(*id),
+            MonValue::Enum(eid, v) => Value::Enum(*eid, *v),
+            MonValue::Machine(id) => Value::Machine(*id),
+            MonValue::Seq(arc) => Value::seq(arc.iter().map(MonValue::to_vm_value).collect()),
+            MonValue::Set(arc) => {
+                Value::Set(Rc::new(arc.iter().map(MonValue::to_vm_value).collect()))
+            }
+            MonValue::Map(arc) => Value::Map(Rc::new(
+                arc.iter()
+                    .map(|(k, v)| (k.to_vm_value(), v.to_vm_value()))
+                    .collect(),
+            )),
+            MonValue::Tuple(arc) => Value::tuple(arc.iter().map(MonValue::to_vm_value).collect()),
+            MonValue::Foreign(arc) => Value::Foreign(Rc::new(arc.as_ref().clone())),
+        }
+    }
+
+    fn from_vm_value(v: &Value) -> Self {
+        match v {
+            Value::Null => MonValue::Null,
+            Value::Bool(b) => MonValue::Bool(*b),
+            Value::Int(i) => MonValue::Int(*i),
+            Value::Float(bits) => MonValue::Float(*bits),
+            Value::Str(id) => MonValue::Str(*id),
+            Value::Event(id) => MonValue::Event(*id),
+            Value::Enum(eid, val) => MonValue::Enum(*eid, *val),
+            Value::Machine(id) => MonValue::Machine(*id),
+            Value::Seq(rc) => MonValue::seq(rc.iter().map(MonValue::from_vm_value).collect()),
+            Value::Set(rc) => {
+                MonValue::Set(Arc::new(rc.iter().map(MonValue::from_vm_value).collect()))
+            }
+            Value::Map(rc) => MonValue::Map(Arc::new(
+                rc.iter()
+                    .map(|(k, v)| (MonValue::from_vm_value(k), MonValue::from_vm_value(v)))
+                    .collect(),
+            )),
+            Value::Tuple(rc) => MonValue::tuple(rc.iter().map(MonValue::from_vm_value).collect()),
+            Value::Foreign(rc) => MonValue::Foreign(Arc::new(rc.as_ref().clone())),
+        }
+    }
+
+    fn default_for_type(ty: &PType, code: &Code, registry: &ForeignRegistry) -> Self {
+        match ty {
+            PType::Bool => MonValue::Bool(false),
+            PType::Int => MonValue::Int(0),
+            PType::Float => MonValue::float(0.0),
+            PType::String => MonValue::Str(EMPTY_STR_ID),
+            PType::Enum(eid) => {
+                let dv = code
+                    .enums
+                    .get(eid.0 as usize)
+                    .map(|e| e.default_value)
+                    .unwrap_or(0);
+                MonValue::Enum(eid.0, dv)
+            }
+            PType::Seq(_) => MonValue::empty_seq(),
+            PType::Set(_) => MonValue::empty_set(),
+            PType::Map(_, _) => MonValue::empty_map(),
+            PType::Tuple(elems) => MonValue::tuple(
+                elems
+                    .iter()
+                    .map(|t| MonValue::default_for_type(t, code, registry))
+                    .collect(),
+            ),
+            PType::NamedTuple(fields) => MonValue::tuple(
+                fields
+                    .iter()
+                    .map(|(_, t)| MonValue::default_for_type(t, code, registry))
+                    .collect(),
+            ),
+            PType::Foreign(fid) => code
+                .foreign_types
+                .get(fid.0 as usize)
+                .and_then(|name| registry.default_value(name.as_str()))
+                .map(|v| MonValue::from_vm_value(&v))
+                .unwrap_or(MonValue::Null),
+            PType::Null
+            | PType::Any
+            | PType::Event
+            | PType::Machine
+            | PType::Data
+            | PType::NamedMachine(_)
+            | PType::Interface(_)
+            | PType::EventSet(_)
+            | PType::Option(_)
+            | PType::EventInstance(_)
+            | PType::Error => MonValue::Null,
+        }
+    }
+
+    #[inline]
+    fn as_bool(&self) -> Result<bool, String> {
+        match self {
+            MonValue::Bool(b) => Ok(*b),
+            other => Err(format!("expected bool value, found tag {}", other.tag())),
+        }
+    }
+
+    #[inline]
+    fn as_i64(&self) -> Result<i64, String> {
+        match self {
+            MonValue::Int(i) => Ok(*i),
+            other => Err(format!("expected int value, found tag {}", other.tag())),
+        }
+    }
+
+    fn seq_get(&self, idx: i64) -> Result<&MonValue, String> {
+        let MonValue::Seq(arc) = self else {
+            return Err("expected seq".into());
+        };
+        let u = checked_index(idx, arc.len(), "seq")?;
+        Ok(&arc[u])
+    }
+
+    fn seq_set(&mut self, idx: i64, val: MonValue) -> Result<(), String> {
+        let MonValue::Seq(arc) = self else {
+            return Err("expected seq".into());
+        };
+        let u = checked_index(idx, arc.len(), "seq")?;
+        Arc::make_mut(arc)[u] = val;
+        Ok(())
+    }
+
+    fn seq_insert(&mut self, idx: i64, val: MonValue) -> Result<(), String> {
+        let MonValue::Seq(arc) = self else {
+            return Err("expected seq".into());
+        };
+        if idx < 0 || (idx as usize) > arc.len() {
+            return Err(format!(
+                "seq insert index {idx} out of bounds for len {}",
+                arc.len()
+            ));
+        }
+        Arc::make_mut(arc).insert(idx as usize, val);
+        Ok(())
+    }
+
+    fn seq_remove(&mut self, idx: i64) -> Result<MonValue, String> {
+        let MonValue::Seq(arc) = self else {
+            return Err("expected seq".into());
+        };
+        let u = checked_index(idx, arc.len(), "seq")?;
+        Ok(Arc::make_mut(arc).remove(u))
+    }
+
+    fn set_add(&mut self, val: MonValue) -> Result<(), String> {
+        let MonValue::Set(arc) = self else {
+            return Err("expected set".into());
+        };
+        if arc.last().is_none_or(|last| *last < val) {
+            Arc::make_mut(arc).push(val);
+            return Ok(());
+        }
+        if let Err(pos) = find_in_sorted_set(arc, &val) {
+            Arc::make_mut(arc).insert(pos, val);
+        }
+        Ok(())
+    }
+
+    fn set_remove(&mut self, val: &MonValue) -> Result<(), String> {
+        let MonValue::Set(arc) = self else {
+            return Err("expected set".into());
+        };
+        if let Ok(pos) = find_in_sorted_set(arc, val) {
+            Arc::make_mut(arc).remove(pos);
+        }
+        Ok(())
+    }
+
+    fn set_get(&self, idx: i64) -> Result<&MonValue, String> {
+        let MonValue::Set(arc) = self else {
+            return Err("expected set".into());
+        };
+        let u = checked_index(idx, arc.len(), "set")?;
+        Ok(&arc[u])
+    }
+
+    fn map_get(&self, key: &MonValue) -> Result<&MonValue, String> {
+        let MonValue::Map(arc) = self else {
+            return Err("expected map".into());
+        };
+        match find_in_sorted_map(arc, key) {
+            Ok(pos) => Ok(&arc[pos].1),
+            Err(_) => Err("key not found in map".into()),
+        }
+    }
+
+    fn map_insert_or_update(&mut self, key: MonValue, val: MonValue) -> Result<(), String> {
+        let MonValue::Map(arc) = self else {
+            return Err("expected map".into());
+        };
+        if arc.last().is_none_or(|(last_k, _)| *last_k < key) {
+            Arc::make_mut(arc).push((key, val));
+            return Ok(());
+        }
+        match find_in_sorted_map(arc, &key) {
+            Ok(pos) => Arc::make_mut(arc)[pos].1 = val,
+            Err(pos) => Arc::make_mut(arc).insert(pos, (key, val)),
+        }
+        Ok(())
+    }
+
+    fn map_insert_new(&mut self, key: MonValue, val: MonValue) -> Result<(), String> {
+        let MonValue::Map(arc) = self else {
+            return Err("expected map".into());
+        };
+        if arc.last().is_none_or(|(last_k, _)| *last_k < key) {
+            Arc::make_mut(arc).push((key, val));
+            return Ok(());
+        }
+        match find_in_sorted_map(arc, &key) {
+            Ok(_) => Err("duplicate key inserted into map".into()),
+            Err(pos) => {
+                Arc::make_mut(arc).insert(pos, (key, val));
+                Ok(())
+            }
+        }
+    }
+
+    fn map_remove(&mut self, key: &MonValue) -> Result<(), String> {
+        let MonValue::Map(arc) = self else {
+            return Err("expected map".into());
+        };
+        if let Ok(pos) = find_in_sorted_map(arc, key) {
+            Arc::make_mut(arc).remove(pos);
+        }
+        Ok(())
+    }
+
+    fn map_keys(&self) -> Result<MonValue, String> {
+        let MonValue::Map(arc) = self else {
+            return Err("expected map".into());
+        };
+        Ok(MonValue::seq(arc.iter().map(|(k, _)| k.clone()).collect()))
+    }
+
+    fn map_values(&self) -> Result<MonValue, String> {
+        let MonValue::Map(arc) = self else {
+            return Err("expected map".into());
+        };
+        Ok(MonValue::seq(arc.iter().map(|(_, v)| v.clone()).collect()))
+    }
+
+    fn tuple_get(&self, idx: usize) -> Result<&MonValue, String> {
+        let MonValue::Tuple(arc) = self else {
+            return Err("expected tuple".into());
+        };
+        arc.get(idx)
+            .ok_or_else(|| format!("tuple index {idx} out of bounds for arity {}", arc.len()))
+    }
+
+    fn tuple_set(&mut self, idx: usize, val: MonValue) -> Result<(), String> {
+        let MonValue::Tuple(arc) = self else {
+            return Err("expected tuple".into());
+        };
+        if idx >= arc.len() {
+            return Err(format!(
+                "tuple index {idx} out of bounds for arity {}",
+                arc.len()
+            ));
+        }
+        Arc::make_mut(arc)[idx] = val;
+        Ok(())
+    }
+
+    fn container_len(&self) -> Result<usize, String> {
+        match self {
+            MonValue::Seq(arc) | MonValue::Set(arc) => Ok(arc.len()),
+            MonValue::Map(arc) => Ok(arc.len()),
+            _ => Err("sizeof requires seq, set, or map".into()),
+        }
+    }
+
+    fn container_contains(&self, elem: &MonValue) -> Result<bool, String> {
+        match self {
+            MonValue::Seq(arc) => Ok(arc.contains(elem)),
+            MonValue::Set(arc) => Ok(find_in_sorted_set(arc, elem).is_ok()),
+            MonValue::Map(arc) => Ok(find_in_sorted_map(arc, elem).is_ok()),
+            _ => Err("'in' requires seq, set, or map".into()),
+        }
+    }
+
+    fn index_get(&self, idx: &MonValue) -> Result<MonValue, String> {
+        match self {
+            MonValue::Seq(_) => Ok(self.seq_get(idx.as_i64()?)?.clone()),
+            MonValue::Set(_) => Ok(self.set_get(idx.as_i64()?)?.clone()),
+            MonValue::Map(_) => Ok(self.map_get(idx)?.clone()),
+            _ => Err("indexing requires seq, set, or map".into()),
+        }
+    }
+
+    fn index_set(&mut self, idx: MonValue, val: MonValue) -> Result<(), String> {
+        match self {
+            MonValue::Seq(_) => self.seq_set(idx.as_i64()?, val),
+            MonValue::Map(_) => self.map_insert_or_update(idx, val),
+            _ => Err("index assignment requires seq or map".into()),
+        }
+    }
+
+    fn container_remove(&mut self, key: &MonValue) -> Result<(), String> {
+        match self {
+            MonValue::Seq(_) => {
+                self.seq_remove(key.as_i64()?)?;
+                Ok(())
+            }
+            MonValue::Set(_) => self.set_remove(key),
+            MonValue::Map(_) => self.map_remove(key),
+            _ => Err("remove '-=' requires seq, set, or map".into()),
+        }
+    }
+
+    fn format_display(&self, interner: &StringInterner, code: &Code) -> String {
+        match self {
+            MonValue::Null => "null".to_string(),
+            MonValue::Bool(b) => b.to_string(),
+            MonValue::Int(i) => i.to_string(),
+            MonValue::Float(bits) => f64::from_bits(norm_float_bits(*bits)).to_string(),
+            MonValue::Str(id) => interner.get(*id).to_string(),
+            MonValue::Event(id) => code.event_name(*id).to_string(),
+            MonValue::Enum(eid, val) => code
+                .enums
+                .get(*eid as usize)
+                .and_then(|e| e.element_name(*val))
+                .map(str::to_string)
+                .unwrap_or_else(|| val.to_string()),
+            MonValue::Machine(mid) => format!("machine({})", mid.0),
+            MonValue::Seq(arc) => {
+                let items: Vec<String> = arc
+                    .iter()
+                    .map(|v| v.format_display(interner, code))
+                    .collect();
+                format!("[{}]", items.join(", "))
+            }
+            MonValue::Set(arc) => {
+                let items: Vec<String> = arc
+                    .iter()
+                    .map(|v| v.format_display(interner, code))
+                    .collect();
+                format!("{{{}}}", items.join(", "))
+            }
+            MonValue::Map(arc) => {
+                let items: Vec<String> = arc
+                    .iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{}: {}",
+                            k.format_display(interner, code),
+                            v.format_display(interner, code)
+                        )
+                    })
+                    .collect();
+                format!("{{{}}}", items.join(", "))
+            }
+            MonValue::Tuple(arc) => {
+                let items: Vec<String> = arc
+                    .iter()
+                    .map(|v| v.format_display(interner, code))
+                    .collect();
+                format!("({})", items.join(", "))
+            }
+            MonValue::Foreign(fb) => format!("{:?}", fb.0),
+        }
+    }
+}
+
+impl PartialEq for MonValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (MonValue::Null, MonValue::Null) => true,
+            (MonValue::Bool(a), MonValue::Bool(b)) => a == b,
+            (MonValue::Int(a), MonValue::Int(b)) => a == b,
+            (MonValue::Float(a), MonValue::Float(b)) => norm_float_bits(*a) == norm_float_bits(*b),
+            (MonValue::Str(a), MonValue::Str(b)) => a == b,
+            (MonValue::Event(a), MonValue::Event(b)) => a == b,
+            (MonValue::Enum(ea, va), MonValue::Enum(eb, vb)) => ea == eb && va == vb,
+            (MonValue::Machine(a), MonValue::Machine(b)) => a == b,
+            (MonValue::Seq(a), MonValue::Seq(b)) => Arc::ptr_eq(a, b) || a == b,
+            (MonValue::Set(a), MonValue::Set(b)) => Arc::ptr_eq(a, b) || a == b,
+            (MonValue::Map(a), MonValue::Map(b)) => Arc::ptr_eq(a, b) || a == b,
+            (MonValue::Tuple(a), MonValue::Tuple(b)) => Arc::ptr_eq(a, b) || a == b,
+            (MonValue::Foreign(a), MonValue::Foreign(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for MonValue {}
+
+impl Hash for MonValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tag().hash(state);
+        match self {
+            MonValue::Null => {}
+            MonValue::Bool(b) => b.hash(state),
+            MonValue::Int(i) => i.hash(state),
+            MonValue::Float(bits) => norm_float_bits(*bits).hash(state),
+            MonValue::Str(id) => id.hash(state),
+            MonValue::Event(id) => id.hash(state),
+            MonValue::Enum(eid, v) => {
+                eid.hash(state);
+                v.hash(state);
+            }
+            MonValue::Machine(id) => id.hash(state),
+            MonValue::Seq(arc) | MonValue::Set(arc) | MonValue::Tuple(arc) => arc.hash(state),
+            MonValue::Map(arc) => arc.hash(state),
+            MonValue::Foreign(arc) => arc.hash(state),
+        }
+    }
+}
+
+impl PartialOrd for MonValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MonValue {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (MonValue::Null, MonValue::Null) => Ordering::Equal,
+            (MonValue::Bool(a), MonValue::Bool(b)) => a.cmp(b),
+            (MonValue::Int(a), MonValue::Int(b)) => a.cmp(b),
+            (MonValue::Float(a), MonValue::Float(b)) => {
+                let fa = f64::from_bits(norm_float_bits(*a));
+                let fb = f64::from_bits(norm_float_bits(*b));
+                fa.total_cmp(&fb)
+            }
+            (MonValue::Str(a), MonValue::Str(b)) => a.cmp(b),
+            (MonValue::Event(a), MonValue::Event(b)) => a.cmp(b),
+            (MonValue::Enum(ea, va), MonValue::Enum(eb, vb)) => ea.cmp(eb).then_with(|| va.cmp(vb)),
+            (MonValue::Machine(a), MonValue::Machine(b)) => a.cmp(b),
+            (MonValue::Seq(a), MonValue::Seq(b))
+            | (MonValue::Set(a), MonValue::Set(b))
+            | (MonValue::Tuple(a), MonValue::Tuple(b)) => {
+                if Arc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    a.cmp(b)
+                }
+            }
+            (MonValue::Map(a), MonValue::Map(b)) => {
+                if Arc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    a.cmp(b)
+                }
+            }
+            (MonValue::Foreign(a), MonValue::Foreign(b)) => {
+                if Arc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    a.cmp(b)
+                }
+            }
+            _ => self.tag().cmp(&other.tag()),
+        }
+    }
+}
+
+#[inline]
+fn checked_index(idx: i64, len: usize, kind: &str) -> Result<usize, String> {
+    if idx < 0 || (idx as usize) >= len {
+        Err(format!("{kind} index {idx} out of bounds for len {len}"))
+    } else {
+        Ok(idx as usize)
+    }
+}
+
+#[inline]
+fn find_in_sorted_set(slice: &[MonValue], key: &MonValue) -> Result<usize, usize> {
+    if slice.len() <= LINEAR_SCAN_THRESHOLD {
+        for (i, item) in slice.iter().enumerate() {
+            match item.cmp(key) {
+                Ordering::Equal => return Ok(i),
+                Ordering::Greater => return Err(i),
+                Ordering::Less => {}
+            }
+        }
+        Err(slice.len())
+    } else {
+        slice.binary_search(key)
+    }
+}
+
+#[inline]
+fn find_in_sorted_map(slice: &[(MonValue, MonValue)], key: &MonValue) -> Result<usize, usize> {
+    if slice.len() <= LINEAR_SCAN_THRESHOLD {
+        for (i, (k, _)) in slice.iter().enumerate() {
+            match k.cmp(key) {
+                Ordering::Equal => return Ok(i),
+                Ordering::Greater => return Err(i),
+                Ordering::Less => {}
+            }
+        }
+        Err(slice.len())
+    } else {
+        slice.binary_search_by(|(k, _)| k.cmp(key))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared immutable metadata & `VmMonitorFactory`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct SharedMonitorMeta {
+    code: Arc<Code>,
+    registry: Arc<ForeignRegistry>,
+    event_by_name: FxHashMap<SmolStr, u32>,
+    param_values: Vec<CodeConst>,
+    max_instructions_per_event: usize,
+}
+
+#[derive(Debug)]
+struct PerMonitorMeta {
+    machine_id: u32,
+    observed_names: FxHashSet<SmolStr>,
+}
+
+/// Thread-safe (`Send + Sync`), cheaply clonable factory that instantiates independent
+/// [`VmMonitor`] sets per partition key across worker threads with zero locking.
+#[derive(Clone, Debug)]
+pub struct VmMonitorFactory {
+    shared: Arc<SharedMonitorMeta>,
+    monitors: Arc<Vec<PerMonitorMeta>>,
+}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<VmMonitorFactory>;
+};
+
+impl VmMonitorFactory {
+    /// Compiles a [`CoreProgram`] to `p-vm` bytecode and builds a factory for `selected_monitors`.
+    ///
+    /// If `selected_monitors` is empty, all `spec` and `scenario` monitors declared in the program
+    /// are selected in declaration order.
+    pub fn from_core_program(
+        core: &CoreProgram,
+        selected_monitors: &[String],
+    ) -> Result<Self, String> {
+        let code = compile_program(core).map_err(|diags| {
+            diags
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join("; ")
+        })?;
+        Self::from_code(code, selected_monitors, Arc::new(ForeignRegistry::new()))
+    }
+
+    /// Builds a factory from pre-compiled `Arc<Code>` and a Rust [`ForeignRegistry`].
+    pub fn from_code(
+        code: Arc<Code>,
+        selected_monitors: &[String],
+        registry: Arc<ForeignRegistry>,
+    ) -> Result<Self, String> {
+        let mut event_by_name = FxHashMap::default();
+        for ev in &code.events {
+            event_by_name.insert(ev.name.clone(), ev.id);
+        }
+
+        let param_values = if let Some(first_plan) = code.plans.first() {
+            first_plan.param_values.clone()
+        } else {
+            code.global_params.iter().map(|p| p.default_val).collect()
+        };
+
+        let mut selected_ids = Vec::new();
+        if selected_monitors.is_empty() {
+            for m in &code.machines {
+                if m.is_monitor() {
+                    selected_ids.push(m.id);
+                }
+            }
+        } else {
+            for name in selected_monitors {
+                let Some(m) = code.machine_by_name(name) else {
+                    return Err(format!("monitor '{name}' not found in compiled P program"));
+                };
+                if !m.is_monitor() {
+                    return Err(format!(
+                        "'{name}' is a machine, not a spec or scenario monitor"
+                    ));
+                }
+                selected_ids.push(m.id);
+            }
+        }
+
+        let mut monitors = Vec::with_capacity(selected_ids.len());
+        for mid in selected_ids {
+            let mdef = &code.machines[mid as usize];
+            let mut observed_names = FxHashSet::default();
+            for &eid in &mdef.observes {
+                if let Some(ev) = code.events.get(eid as usize) {
+                    observed_names.insert(ev.name.clone());
+                }
+            }
+            monitors.push(PerMonitorMeta {
+                machine_id: mid,
+                observed_names,
+            });
+        }
+
+        let shared = Arc::new(SharedMonitorMeta {
+            code,
+            registry,
+            event_by_name,
+            param_values,
+            max_instructions_per_event: DEFAULT_MAX_INSTRUCTIONS_PER_EVENT,
+        });
+
+        Ok(Self {
+            shared,
+            monitors: Arc::new(monitors),
+        })
+    }
+
+    /// Returns the compiled `Arc<Code>` backing this factory.
+    pub fn code(&self) -> &Arc<Code> {
+        &self.shared.code
+    }
+
+    /// Returns the names of all monitors instantiated by this factory.
+    pub fn monitor_names(&self) -> Vec<String> {
+        self.monitors
+            .iter()
+            .map(|pm| {
+                self.shared.code.machines[pm.machine_id as usize]
+                    .name
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Instantiates a fresh set of [`VmMonitor`] instances, returning an error immediately if any
+    /// start-state `entry` handler fails.
+    pub fn create_monitors(&self) -> Result<Vec<Box<dyn Monitor>>, Box<MonitorError>> {
+        let mut out: Vec<Box<dyn Monitor>> = Vec::with_capacity(self.monitors.len());
+        for (idx, _) in self.monitors.iter().enumerate() {
+            let mon = VmMonitor::new_internal(
+                Arc::clone(&self.shared),
+                Arc::clone(&self.monitors),
+                idx,
+                true,
+            )?;
+            out.push(Box::new(mon));
+        }
+        Ok(out)
+    }
+
+    /// Instantiates a fresh set of [`VmMonitor`] instances for use inside
+    /// [`crate::ParallelObserveEngine`]. Any start-state `entry` error is deferred to the first
+    /// event handled by that monitor so factory invocation is infallible.
+    pub fn instantiate(&self) -> Vec<Box<dyn Monitor>> {
+        let mut out: Vec<Box<dyn Monitor>> = Vec::with_capacity(self.monitors.len());
+        for (idx, _) in self.monitors.iter().enumerate() {
+            let mon = VmMonitor::new_internal(
+                Arc::clone(&self.shared),
+                Arc::clone(&self.monitors),
+                idx,
+                false,
+            )
+            .expect("infallible mode records init_error internally");
+            out.push(Box::new(mon));
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-monitor bytecode interpreter (`VmMonitor`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct CallFrame {
+    func_id: FuncId,
+    pc: Pc,
+    regs: Vec<MonValue>,
+    return_dst: Option<Reg>,
+}
+
+#[derive(Clone, Debug)]
+enum TransitionCont {
+    None,
+    AfterExit {
+        target: u32,
+        transition_fn: Option<FuncId>,
+        payload: MonValue,
+    },
+    AfterTransitionFn {
+        target: u32,
+        payload: MonValue,
+    },
+}
+
+/// Zero-compile `p-vm` interpreted runtime monitor implementing [`Monitor`].
+#[derive(Debug)]
+pub struct VmMonitor {
+    shared: Arc<SharedMonitorMeta>,
+    monitors_meta: Arc<Vec<PerMonitorMeta>>,
+    meta_idx: usize,
+    strings: StringInterner,
+    machine_ids: FxHashMap<String, MachineInstanceId>,
+    next_machine_id: u32,
+    fields: Vec<MonValue>,
+    state: u32,
+    init_error: Option<Box<MonitorError>>,
+}
+
+const _: () = {
+    fn assert_send<T: Send>() {}
+    let _ = assert_send::<VmMonitor>;
+};
+
+impl VmMonitor {
+    /// Instantiates a single `VmMonitor` for `monitor_name` directly from compiled `Arc<Code>`.
+    pub fn new(
+        code: Arc<Code>,
+        monitor_name: &str,
+        registry: Arc<ForeignRegistry>,
+    ) -> Result<Self, Box<MonitorError>> {
+        let factory = VmMonitorFactory::from_code(code, &[monitor_name.to_string()], registry)
+            .map_err(|msg| {
+                Box::new(MonitorError {
+                    monitor: monitor_name.to_string(),
+                    state: String::new(),
+                    event: "<init>".to_string(),
+                    message: msg,
+                    partition: None,
+                    event_index: 0,
+                    timestamp_ns: None,
+                })
+            })?;
+        Self::new_internal(factory.shared, factory.monitors, 0, true)
+    }
+
+    fn new_internal(
+        shared: Arc<SharedMonitorMeta>,
+        monitors_meta: Arc<Vec<PerMonitorMeta>>,
+        meta_idx: usize,
+        fail_immediately: bool,
+    ) -> Result<Self, Box<MonitorError>> {
+        let machine_id = monitors_meta[meta_idx].machine_id;
+        let mdef = &shared.code.machines[machine_id as usize];
+        let mut fields = Vec::with_capacity(mdef.fields.len());
+        for f in &mdef.fields {
+            let ty = &shared.code.types[f.ty as usize];
+            fields.push(MonValue::default_for_type(
+                ty,
+                &shared.code,
+                &shared.registry,
+            ));
+        }
+        let start_state = mdef.start_state;
+        let strings = shared.code.make_interner();
+
+        let mut mon = Self {
+            shared,
+            monitors_meta,
+            meta_idx,
+            strings,
+            machine_ids: FxHashMap::default(),
+            next_machine_id: 1,
+            fields,
+            state: start_state,
+            init_error: None,
+        };
+
+        if let Err(msg) = mon.run_start_entry() {
+            let err = Box::new(MonitorError {
+                monitor: mon.name().to_string(),
+                state: mon.current_state().to_string(),
+                event: "<entry>".to_string(),
+                message: msg,
+                partition: None,
+                event_index: 0,
+                timestamp_ns: None,
+            });
+            if fail_immediately {
+                return Err(err);
+            }
+            mon.init_error = Some(err);
+        }
+
+        Ok(mon)
+    }
+
+    #[inline]
+    fn machine_id(&self) -> u32 {
+        self.monitors_meta[self.meta_idx].machine_id
+    }
+
+    #[inline]
+    fn machine_def(&self) -> &p_vm::code::CodeMachine {
+        &self.shared.code.machines[self.machine_id() as usize]
+    }
+
+    fn run_start_entry(&mut self) -> Result<(), String> {
+        let start_state = self.state;
+        let mut frames = Vec::new();
+        let mut cont = TransitionCont::None;
+        self.enter_state(start_state, MonValue::Null, &mut frames, &mut cont)?;
+        if !frames.is_empty() {
+            self.run_frames(frames, cont)?;
+        }
+        Ok(())
+    }
+
+    fn make_frame_with_optional_payload(
+        &self,
+        func_id: FuncId,
+        payload: MonValue,
+        return_dst: Option<Reg>,
+    ) -> Result<CallFrame, String> {
+        let fun = self
+            .shared
+            .code
+            .funs
+            .get(func_id as usize)
+            .ok_or_else(|| format!("invalid func_id {func_id}"))?;
+        let mut regs = vec![MonValue::Null; fun.num_regs as usize];
+        if fun.num_params >= 1 && !regs.is_empty() {
+            regs[0] = payload;
+        }
+        Ok(CallFrame {
+            func_id,
+            pc: 0,
+            regs,
+            return_dst,
+        })
+    }
+
+    fn enter_state(
+        &mut self,
+        target_state: u32,
+        payload: MonValue,
+        frames: &mut Vec<CallFrame>,
+        cont: &mut TransitionCont,
+    ) -> Result<(), String> {
+        self.state = target_state;
+        *cont = TransitionCont::None;
+        let entry_fn = self.machine_def().states[target_state as usize].entry;
+        if let Some(efid) = entry_fn {
+            frames.push(self.make_frame_with_optional_payload(efid, payload, None)?);
+        }
+        Ok(())
+    }
+
+    fn begin_goto_transition(
+        &mut self,
+        target_state: u32,
+        transition_fn: Option<FuncId>,
+        payload: MonValue,
+        already_exiting: bool,
+        frames: &mut Vec<CallFrame>,
+        cont: &mut TransitionCont,
+    ) -> Result<(), String> {
+        let mdef = self.machine_def();
+        if (target_state as usize) >= mdef.states.len() {
+            return Err(format!(
+                "invalid target state {target_state} for monitor '{}'",
+                mdef.name
+            ));
+        }
+        let exit_fn = mdef.states[self.state as usize].exit;
+
+        if !already_exiting && let Some(xfid) = exit_fn {
+            *cont = TransitionCont::AfterExit {
+                target: target_state,
+                transition_fn,
+                payload,
+            };
+            frames.push(self.make_frame_with_optional_payload(xfid, MonValue::Null, None)?);
+            return Ok(());
+        }
+
+        if let Some(tfid) = transition_fn {
+            *cont = TransitionCont::AfterTransitionFn {
+                target: target_state,
+                payload: payload.clone(),
+            };
+            frames.push(self.make_frame_with_optional_payload(tfid, payload, None)?);
+            return Ok(());
+        }
+
+        self.enter_state(target_state, payload, frames, cont)
+    }
+
+    fn dispatch_event_in_state(
+        &mut self,
+        event_id: u32,
+        payload: MonValue,
+        frames: &mut Vec<CallFrame>,
+        cont: &mut TransitionCont,
+    ) -> Result<(), String> {
+        let action = self.machine_def().states[self.state as usize]
+            .handlers
+            .get(&event_id)
+            .cloned();
+
+        match action {
+            Some(StateActionCode::Ignore) => {
+                *cont = TransitionCont::None;
+                Ok(())
+            }
+            Some(StateActionCode::Defer) => Err(format!(
+                "monitor '{}' cannot defer event '{}'",
+                self.machine_def().name,
+                self.shared.code.event_name(event_id)
+            )),
+            Some(StateActionCode::Do { handler }) => {
+                *cont = TransitionCont::None;
+                frames.push(self.make_frame_with_optional_payload(handler, payload, None)?);
+                Ok(())
+            }
+            Some(StateActionCode::Goto {
+                target,
+                transition_fn,
+            }) => self.begin_goto_transition(target, transition_fn, payload, false, frames, cont),
+            None => Err(format!(
+                "unhandled event '{}' in state '{}' of monitor '{}'",
+                self.shared.code.event_name(event_id),
+                self.current_state(),
+                self.name()
+            )),
+        }
+    }
+
+    fn run_frames(
+        &mut self,
+        mut frames: Vec<CallFrame>,
+        mut cont: TransitionCont,
+    ) -> Result<(), String> {
+        let mut budget = self.shared.max_instructions_per_event;
+        loop {
+            while let Some(frame) = frames.last_mut() {
+                if budget == 0 {
+                    return Err("instruction budget exceeded in monitor handler".to_string());
+                }
+                budget -= 1;
+
+                let func_id = frame.func_id;
+                let pc = frame.pc;
+                let fun = &self.shared.code.funs[func_id as usize];
+                if (pc as usize) >= fun.instructions.len() {
+                    let _ = frames.pop();
+                    continue;
+                }
+
+                let instr = fun.instructions[pc as usize].clone();
+                frame.pc = pc + 1;
+
+                match instr {
+                    Instr::LoadConst(dst, cidx) => {
+                        frame.regs[dst as usize] =
+                            MonValue::from_const(self.shared.code.consts[cidx as usize]);
+                    }
+                    Instr::LoadDefault(dst, ty_idx) => {
+                        let ty = &self.shared.code.types[ty_idx as usize];
+                        frame.regs[dst as usize] = MonValue::default_for_type(
+                            ty,
+                            &self.shared.code,
+                            &self.shared.registry,
+                        );
+                    }
+                    Instr::Move(dst, src) => {
+                        frame.regs[dst as usize] = frame.regs[src as usize].clone();
+                    }
+                    Instr::LoadField(dst, slot) => {
+                        frame.regs[dst as usize] = self.fields[slot as usize].clone();
+                    }
+                    Instr::StoreField(slot, src) => {
+                        self.fields[slot as usize] = frame.regs[src as usize].clone();
+                    }
+                    Instr::LoadThis(dst) => {
+                        frame.regs[dst as usize] = MonValue::Machine(MachineInstanceId(0));
+                    }
+                    Instr::LoadParam(dst, slot) => {
+                        let v = self
+                            .shared
+                            .param_values
+                            .get(slot as usize)
+                            .copied()
+                            .map(MonValue::from_const)
+                            .unwrap_or(MonValue::Null);
+                        frame.regs[dst as usize] = v;
+                    }
+                    Instr::Neg(dst, src) => {
+                        let res = match &frame.regs[src as usize] {
+                            MonValue::Int(i) => MonValue::Int(i.wrapping_neg()),
+                            MonValue::Float(bits) => MonValue::float(-f64::from_bits(*bits)),
+                            other => {
+                                return Err(format!("cannot negate value tag {}", other.tag()));
+                            }
+                        };
+                        frame.regs[dst as usize] = res;
+                    }
+                    Instr::Not(dst, src) => {
+                        let b = frame.regs[src as usize].as_bool()?;
+                        frame.regs[dst as usize] = MonValue::Bool(!b);
+                    }
+                    Instr::Add(dst, l, r) => {
+                        let res = match (&frame.regs[l as usize], &frame.regs[r as usize]) {
+                            (MonValue::Int(a), MonValue::Int(b)) => {
+                                MonValue::Int(a.wrapping_add(*b))
+                            }
+                            (MonValue::Float(a), MonValue::Float(b)) => {
+                                MonValue::float(f64::from_bits(*a) + f64::from_bits(*b))
+                            }
+                            (MonValue::Str(a), MonValue::Str(b)) => {
+                                let mut s = String::with_capacity(
+                                    self.strings.get(*a).len() + self.strings.get(*b).len(),
+                                );
+                                s.push_str(self.strings.get(*a));
+                                s.push_str(self.strings.get(*b));
+                                MonValue::Str(self.strings.intern(&s))
+                            }
+                            (a, b) => {
+                                return Err(format!(
+                                    "invalid operands for '+': tag {} and tag {}",
+                                    a.tag(),
+                                    b.tag()
+                                ));
+                            }
+                        };
+                        frame.regs[dst as usize] = res;
+                    }
+                    Instr::Sub(dst, l, r) => {
+                        let res = match (&frame.regs[l as usize], &frame.regs[r as usize]) {
+                            (MonValue::Int(a), MonValue::Int(b)) => {
+                                MonValue::Int(a.wrapping_sub(*b))
+                            }
+                            (MonValue::Float(a), MonValue::Float(b)) => {
+                                MonValue::float(f64::from_bits(*a) - f64::from_bits(*b))
+                            }
+                            (a, b) => {
+                                return Err(format!(
+                                    "invalid operands for '-': tag {} and tag {}",
+                                    a.tag(),
+                                    b.tag()
+                                ));
+                            }
+                        };
+                        frame.regs[dst as usize] = res;
+                    }
+                    Instr::Mul(dst, l, r) => {
+                        let res = match (&frame.regs[l as usize], &frame.regs[r as usize]) {
+                            (MonValue::Int(a), MonValue::Int(b)) => {
+                                MonValue::Int(a.wrapping_mul(*b))
+                            }
+                            (MonValue::Float(a), MonValue::Float(b)) => {
+                                MonValue::float(f64::from_bits(*a) * f64::from_bits(*b))
+                            }
+                            (a, b) => {
+                                return Err(format!(
+                                    "invalid operands for '*': tag {} and tag {}",
+                                    a.tag(),
+                                    b.tag()
+                                ));
+                            }
+                        };
+                        frame.regs[dst as usize] = res;
+                    }
+                    Instr::Div(dst, l, r) => {
+                        let res = match (&frame.regs[l as usize], &frame.regs[r as usize]) {
+                            (MonValue::Int(a), MonValue::Int(b)) => {
+                                if *b == 0 {
+                                    return Err("integer division by zero".into());
+                                }
+                                MonValue::Int(a.wrapping_div(*b))
+                            }
+                            (MonValue::Float(a), MonValue::Float(b)) => {
+                                MonValue::float(f64::from_bits(*a) / f64::from_bits(*b))
+                            }
+                            (a, b) => {
+                                return Err(format!(
+                                    "invalid operands for '/': tag {} and tag {}",
+                                    a.tag(),
+                                    b.tag()
+                                ));
+                            }
+                        };
+                        frame.regs[dst as usize] = res;
+                    }
+                    Instr::Mod(dst, l, r) => {
+                        let res = match (&frame.regs[l as usize], &frame.regs[r as usize]) {
+                            (MonValue::Int(a), MonValue::Int(b)) => {
+                                if *b == 0 {
+                                    return Err("integer modulo by zero".into());
+                                }
+                                MonValue::Int(a.wrapping_rem(*b))
+                            }
+                            (MonValue::Float(a), MonValue::Float(b)) => {
+                                MonValue::float(f64::from_bits(*a) % f64::from_bits(*b))
+                            }
+                            (a, b) => {
+                                return Err(format!(
+                                    "invalid operands for '%': tag {} and tag {}",
+                                    a.tag(),
+                                    b.tag()
+                                ));
+                            }
+                        };
+                        frame.regs[dst as usize] = res;
+                    }
+                    Instr::Lt(dst, l, r) => {
+                        let ord = compare_ordered(
+                            &frame.regs[l as usize],
+                            &frame.regs[r as usize],
+                            &self.strings,
+                        )?;
+                        frame.regs[dst as usize] = MonValue::Bool(ord == Some(Ordering::Less));
+                    }
+                    Instr::Le(dst, l, r) => {
+                        let ord = compare_ordered(
+                            &frame.regs[l as usize],
+                            &frame.regs[r as usize],
+                            &self.strings,
+                        )?;
+                        frame.regs[dst as usize] =
+                            MonValue::Bool(matches!(ord, Some(Ordering::Less | Ordering::Equal)));
+                    }
+                    Instr::Gt(dst, l, r) => {
+                        let ord = compare_ordered(
+                            &frame.regs[l as usize],
+                            &frame.regs[r as usize],
+                            &self.strings,
+                        )?;
+                        frame.regs[dst as usize] = MonValue::Bool(ord == Some(Ordering::Greater));
+                    }
+                    Instr::Ge(dst, l, r) => {
+                        let ord = compare_ordered(
+                            &frame.regs[l as usize],
+                            &frame.regs[r as usize],
+                            &self.strings,
+                        )?;
+                        frame.regs[dst as usize] = MonValue::Bool(matches!(
+                            ord,
+                            Some(Ordering::Greater | Ordering::Equal)
+                        ));
+                    }
+                    Instr::Eq(dst, l, r) => {
+                        let eq = frame.regs[l as usize] == frame.regs[r as usize];
+                        frame.regs[dst as usize] = MonValue::Bool(eq);
+                    }
+                    Instr::Ne(dst, l, r) => {
+                        let ne = frame.regs[l as usize] != frame.regs[r as usize];
+                        frame.regs[dst as usize] = MonValue::Bool(ne);
+                    }
+                    Instr::In(dst, elem, coll) => {
+                        let ok = frame.regs[coll as usize]
+                            .container_contains(&frame.regs[elem as usize])?;
+                        frame.regs[dst as usize] = MonValue::Bool(ok);
+                    }
+                    Instr::CastAs(dst, src, ty_idx) => {
+                        let val = frame.regs[src as usize].clone();
+                        let target_ty = &self.shared.code.types[ty_idx as usize];
+                        if !self.value_matches_type(&val, target_ty) {
+                            return Err(format!("invalid 'as' cast to {target_ty:?}"));
+                        }
+                        frame.regs[dst as usize] = val;
+                    }
+                    Instr::CoerceTo(dst, src, ty_idx) => {
+                        let val = frame.regs[src as usize].clone();
+                        let target_ty = &self.shared.code.types[ty_idx as usize];
+                        let coerced = self.coerce_value(val, target_ty)?;
+                        frame.regs[dst as usize] = coerced;
+                    }
+                    Instr::MakeTuple(dst, base, count) => {
+                        let start = base as usize;
+                        let end = start + count as usize;
+                        let elems = frame.regs[start..end].to_vec();
+                        frame.regs[dst as usize] = MonValue::tuple(elems);
+                    }
+                    Instr::TupleGet(dst, tup, idx) => {
+                        let v = frame.regs[tup as usize].tuple_get(idx as usize)?.clone();
+                        frame.regs[dst as usize] = v;
+                    }
+                    Instr::TupleSet(tup, idx, val) => {
+                        let v = frame.regs[val as usize].clone();
+                        frame.regs[tup as usize].tuple_set(idx as usize, v)?;
+                    }
+                    Instr::IndexGet(dst, coll, idx) => {
+                        let v = frame.regs[coll as usize].index_get(&frame.regs[idx as usize])?;
+                        frame.regs[dst as usize] = v;
+                    }
+                    Instr::IndexSet(coll, idx, val) => {
+                        let k = frame.regs[idx as usize].clone();
+                        let v = frame.regs[val as usize].clone();
+                        frame.regs[coll as usize].index_set(k, v)?;
+                    }
+                    Instr::SeqInsert(seq, idx, val) => {
+                        let i = frame.regs[idx as usize].as_i64()?;
+                        let v = frame.regs[val as usize].clone();
+                        frame.regs[seq as usize].seq_insert(i, v)?;
+                    }
+                    Instr::SetAdd(set, val) => {
+                        let v = frame.regs[val as usize].clone();
+                        frame.regs[set as usize].set_add(v)?;
+                    }
+                    Instr::MapInsert(map, key, val) => {
+                        let k = frame.regs[key as usize].clone();
+                        let v = frame.regs[val as usize].clone();
+                        frame.regs[map as usize].map_insert_new(k, v)?;
+                    }
+                    Instr::Remove(coll, key) => {
+                        let k = frame.regs[key as usize].clone();
+                        frame.regs[coll as usize].container_remove(&k)?;
+                    }
+                    Instr::Keys(dst, map) => {
+                        let ks = frame.regs[map as usize].map_keys()?;
+                        frame.regs[dst as usize] = ks;
+                    }
+                    Instr::Values(dst, map) => {
+                        let vs = frame.regs[map as usize].map_values()?;
+                        frame.regs[dst as usize] = vs;
+                    }
+                    Instr::Sizeof(dst, coll) => {
+                        let len = frame.regs[coll as usize].container_len()?;
+                        frame.regs[dst as usize] = MonValue::Int(len as i64);
+                    }
+                    Instr::Format(dst, tmpl_id, base, count) => {
+                        let start = base as usize;
+                        let end = start + count as usize;
+                        let args = &frame.regs[start..end];
+                        let formatted = format_p_string(
+                            self.strings.get(tmpl_id),
+                            args,
+                            &self.strings,
+                            &self.shared.code,
+                        )?;
+                        let sid = self.strings.intern(&formatted);
+                        frame.regs[dst as usize] = MonValue::Str(sid);
+                    }
+                    Instr::Jump(target_pc) => {
+                        frame.pc = target_pc;
+                    }
+                    Instr::JumpIfFalse(cond, target_pc) => {
+                        if !frame.regs[cond as usize].as_bool()? {
+                            frame.pc = target_pc;
+                        }
+                    }
+                    Instr::JumpIfTrue(cond, target_pc) => {
+                        if frame.regs[cond as usize].as_bool()? {
+                            frame.pc = target_pc;
+                        }
+                    }
+                    Instr::Call(dst, callee_id, base, count) => {
+                        let start = base as usize;
+                        let end = start + count as usize;
+                        let args = frame.regs[start..end].to_vec();
+                        let callee = self
+                            .shared
+                            .code
+                            .funs
+                            .get(callee_id as usize)
+                            .ok_or_else(|| format!("invalid callee func_id {callee_id}"))?;
+                        if callee.is_foreign {
+                            let vm_args: Vec<Value> =
+                                args.iter().map(MonValue::to_vm_value).collect();
+                            let vm_res = self
+                                .shared
+                                .registry
+                                .call_fn(callee.name.as_str(), &vm_args)
+                                .map_err(vm_err_to_string)?;
+                            frame.regs[dst as usize] = MonValue::from_vm_value(&vm_res);
+                        } else {
+                            if frames.len() >= MAX_CALL_DEPTH {
+                                return Err("maximum call depth exceeded".into());
+                            }
+                            let mut regs = vec![MonValue::Null; callee.num_regs as usize];
+                            for (i, arg) in args.into_iter().enumerate() {
+                                if i < regs.len() {
+                                    regs[i] = arg;
+                                }
+                            }
+                            frames.push(CallFrame {
+                                func_id: callee_id,
+                                pc: 0,
+                                regs,
+                                return_dst: Some(dst),
+                            });
+                        }
+                    }
+                    Instr::Return(opt_reg) => {
+                        let ret_val = opt_reg
+                            .map(|r| frame.regs[r as usize].clone())
+                            .unwrap_or(MonValue::Null);
+                        let popped = frames.pop().unwrap();
+                        if let Some(caller) = frames.last_mut()
+                            && let Some(dst) = popped.return_dst
+                        {
+                            caller.regs[dst as usize] = ret_val;
+                        }
+                    }
+                    Instr::Raise(ev_reg, opt_payload) => {
+                        let ev_val = frame.regs[ev_reg as usize].clone();
+                        let payload = opt_payload
+                            .map(|r| frame.regs[r as usize].clone())
+                            .unwrap_or(MonValue::Null);
+                        let ev_id = match ev_val {
+                            MonValue::Null | MonValue::Event(CODE_EVENT_NULL) => {
+                                return Err("cannot raise null event".into());
+                            }
+                            MonValue::Event(id) => id,
+                            other => {
+                                return Err(format!(
+                                    "raise requires an event, found tag {}",
+                                    other.tag()
+                                ));
+                            }
+                        };
+                        frames.clear();
+                        cont = TransitionCont::None;
+                        self.dispatch_event_in_state(ev_id, payload, &mut frames, &mut cont)?;
+                    }
+                    Instr::Goto(target_state, opt_payload) => {
+                        let payload = opt_payload
+                            .map(|r| frame.regs[r as usize].clone())
+                            .unwrap_or(MonValue::Null);
+                        let already_exiting = matches!(cont, TransitionCont::AfterExit { .. });
+                        frames.clear();
+                        cont = TransitionCont::None;
+                        self.begin_goto_transition(
+                            target_state,
+                            None,
+                            payload,
+                            already_exiting,
+                            &mut frames,
+                            &mut cont,
+                        )?;
+                    }
+                    Instr::Assert(cond_reg, opt_msg) => {
+                        let ok = frame.regs[cond_reg as usize].as_bool()?;
+                        if !ok {
+                            let message = opt_msg
+                                .map(|r| {
+                                    frame.regs[r as usize]
+                                        .format_display(&self.strings, &self.shared.code)
+                                })
+                                .unwrap_or_else(|| "assertion failed".to_string());
+                            return Err(message);
+                        }
+                    }
+                    Instr::Assume(cond_reg, opt_msg) => {
+                        let ok = frame.regs[cond_reg as usize].as_bool()?;
+                        if !ok {
+                            let message = match opt_msg {
+                                Some(r) => format!(
+                                    "assumption failed: {}",
+                                    frame.regs[r as usize]
+                                        .format_display(&self.strings, &self.shared.code)
+                                ),
+                                None => "assumption failed".to_string(),
+                            };
+                            return Err(message);
+                        }
+                    }
+                    Instr::Print(_) => {}
+                    Instr::Create(..)
+                    | Instr::Send(..)
+                    | Instr::Announce(..)
+                    | Instr::Receive(..)
+                    | Instr::Nondet(..)
+                    | Instr::Choose(..) => {
+                        return Err(format!(
+                            "monitor '{}' cannot execute actor/nondet instruction {:?}",
+                            self.name(),
+                            instr
+                        ));
+                    }
+                }
+            }
+
+            match std::mem::replace(&mut cont, TransitionCont::None) {
+                TransitionCont::None => return Ok(()),
+                TransitionCont::AfterExit {
+                    target,
+                    transition_fn,
+                    payload,
+                } => {
+                    if let Some(tfid) = transition_fn {
+                        cont = TransitionCont::AfterTransitionFn {
+                            target,
+                            payload: payload.clone(),
+                        };
+                        frames.push(self.make_frame_with_optional_payload(tfid, payload, None)?);
+                    } else {
+                        self.enter_state(target, payload, &mut frames, &mut cont)?;
+                    }
+                }
+                TransitionCont::AfterTransitionFn { target, payload } => {
+                    self.enter_state(target, payload, &mut frames, &mut cont)?;
+                }
+            }
+        }
+    }
+
+    fn value_matches_type(&self, val: &MonValue, ty: &PType) -> bool {
+        match ty {
+            PType::Any | PType::Error => true,
+            PType::Data => !value_contains_machine(val),
+            PType::Null => matches!(val, MonValue::Null),
+            PType::Bool => matches!(val, MonValue::Bool(_)),
+            PType::Int => matches!(val, MonValue::Int(_)),
+            PType::Float => matches!(val, MonValue::Float(_)),
+            PType::String => matches!(val, MonValue::Str(_)),
+            PType::Event | PType::EventInstance(_) => {
+                matches!(val, MonValue::Null | MonValue::Event(_))
+            }
+            PType::Enum(eid) => matches!(val, MonValue::Enum(e, _) if *e == eid.0),
+            PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
+                matches!(val, MonValue::Null | MonValue::Machine(_))
+            }
+            PType::Seq(elem_ty) => {
+                matches!(val, MonValue::Seq(arc) if arc.iter().all(|v| self.value_matches_type(v, elem_ty)))
+            }
+            PType::Set(elem_ty) => {
+                matches!(val, MonValue::Set(arc) if arc.iter().all(|v| self.value_matches_type(v, elem_ty)))
+            }
+            PType::Map(k_ty, v_ty) => {
+                matches!(val, MonValue::Map(arc) if arc.iter().all(|(k, v)| self.value_matches_type(k, k_ty) && self.value_matches_type(v, v_ty)))
+            }
+            PType::Tuple(ts) => {
+                matches!(val, MonValue::Tuple(arc) if arc.len() == ts.len() && arc.iter().zip(ts).all(|(v, t)| self.value_matches_type(v, t)))
+            }
+            PType::NamedTuple(fs) => {
+                matches!(val, MonValue::Tuple(arc) if arc.len() == fs.len() && arc.iter().zip(fs).all(|(v, (_, t))| self.value_matches_type(v, t)))
+            }
+            PType::Foreign(fid) => match val {
+                MonValue::Null => true,
+                MonValue::Foreign(fb) => self
+                    .shared
+                    .code
+                    .foreign_types
+                    .get(fid.0 as usize)
+                    .is_some_and(|n| n.as_str() == fb.0.type_name()),
+                _ => false,
+            },
+            PType::Option(inner) => {
+                matches!(val, MonValue::Null) || self.value_matches_type(val, inner)
+            }
+        }
+    }
+
+    fn coerce_value(&self, val: MonValue, target_ty: &PType) -> Result<MonValue, String> {
+        match target_ty {
+            PType::Int => match val {
+                MonValue::Int(i) => Ok(MonValue::Int(i)),
+                MonValue::Float(bits) => Ok(MonValue::Int(f64::from_bits(bits) as i64)),
+                MonValue::Enum(_, v) => Ok(MonValue::Int(v as i64)),
+                other => Err(format!("cannot coerce value tag {} to int", other.tag())),
+            },
+            PType::Float => match val {
+                MonValue::Float(bits) => Ok(MonValue::Float(bits)),
+                MonValue::Int(i) => Ok(MonValue::float(i as f64)),
+                other => Err(format!("cannot coerce value tag {} to float", other.tag())),
+            },
+            PType::Enum(eid) => match val {
+                MonValue::Enum(e, v) if e == eid.0 => Ok(MonValue::Enum(e, v)),
+                MonValue::Int(i) => {
+                    let v =
+                        i32::try_from(i).map_err(|_| format!("int {i} out of range for enum"))?;
+                    let enum_def = self
+                        .shared
+                        .code
+                        .enums
+                        .get(eid.0 as usize)
+                        .ok_or_else(|| format!("invalid enum id {}", eid.0))?;
+                    if !enum_def.contains_value(v) {
+                        return Err(format!(
+                            "integer {v} is not a valid element of enum '{}'",
+                            enum_def.name
+                        ));
+                    }
+                    Ok(MonValue::Enum(eid.0, v))
+                }
+                other => Err(format!("cannot coerce value tag {} to enum", other.tag())),
+            },
+            PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
+                if self.value_matches_type(&val, target_ty) {
+                    Ok(val)
+                } else {
+                    Err(format!("illegal permission coercion to {target_ty:?}"))
+                }
+            }
+            _ => Err(format!("unsupported 'to' coercion target {target_ty:?}")),
+        }
+    }
+
+    // ---- JSON payload decoding into `MonValue` ----
+
+    fn intern_machine_id(&mut self, name: &str) -> MachineInstanceId {
+        if let Some(&id) = self.machine_ids.get(name) {
+            return id;
+        }
+        let id = MachineInstanceId(self.next_machine_id);
+        self.next_machine_id += 1;
+        self.machine_ids.insert(name.to_string(), id);
+        id
+    }
+
+    fn decode_json_value(
+        &mut self,
+        json: &serde_json::Value,
+        ty: &PType,
+    ) -> Result<MonValue, String> {
+        match ty {
+            PType::Null => Ok(MonValue::Null),
+            PType::Bool => json
+                .as_bool()
+                .map(MonValue::Bool)
+                .ok_or_else(|| format!("expected JSON bool, found {json}")),
+            PType::Int => {
+                if let Some(i) = json.as_i64() {
+                    Ok(MonValue::Int(i))
+                } else if let Some(u) = json.as_u64() {
+                    i64::try_from(u)
+                        .map(MonValue::Int)
+                        .map_err(|_| format!("integer {u} overflows i64"))
+                } else if let Some(f) = json.as_f64()
+                    && f.is_finite()
+                    && f.fract() == 0.0
+                {
+                    Ok(MonValue::Int(f as i64))
+                } else {
+                    Err(format!("expected JSON int, found {json}"))
+                }
+            }
+            PType::Float => {
+                if let Some(f) = json.as_f64() {
+                    Ok(MonValue::float(f))
+                } else if let Some(i) = json.as_i64() {
+                    Ok(MonValue::float(i as f64))
+                } else if let Some(u) = json.as_u64() {
+                    Ok(MonValue::float(u as f64))
+                } else {
+                    Err(format!("expected JSON float, found {json}"))
+                }
+            }
+            PType::String => match json {
+                serde_json::Value::String(s) => Ok(MonValue::Str(self.strings.intern(s))),
+                serde_json::Value::Null => Ok(MonValue::Str(EMPTY_STR_ID)),
+                _ => Err(format!("expected JSON string, found {json}")),
+            },
+            PType::Enum(eid) => {
+                let enum_def = self
+                    .shared
+                    .code
+                    .enums
+                    .get(eid.0 as usize)
+                    .ok_or_else(|| format!("invalid enum id {}", eid.0))?;
+                match json {
+                    serde_json::Value::Null => Ok(MonValue::Enum(eid.0, enum_def.default_value)),
+                    serde_json::Value::String(name) => {
+                        if let Some((_, val)) =
+                            enum_def.elements.iter().find(|(n, _)| n.as_str() == name)
+                        {
+                            Ok(MonValue::Enum(eid.0, *val))
+                        } else if let Ok(v) = name.parse::<i32>()
+                            && enum_def.contains_value(v)
+                        {
+                            Ok(MonValue::Enum(eid.0, v))
+                        } else {
+                            Err(format!(
+                                "unknown element '{name}' for enum '{}'",
+                                enum_def.name
+                            ))
+                        }
+                    }
+                    serde_json::Value::Number(num) => {
+                        let i = num
+                            .as_i64()
+                            .ok_or_else(|| format!("expected integer enum value, found {json}"))?;
+                        let v = i32::try_from(i)
+                            .map_err(|_| format!("enum value {i} out of i32 range"))?;
+                        if !enum_def.contains_value(v) {
+                            return Err(format!(
+                                "integer {v} is not a valid element of enum '{}'",
+                                enum_def.name
+                            ));
+                        }
+                        Ok(MonValue::Enum(eid.0, v))
+                    }
+                    _ => Err(format!(
+                        "expected string or integer for enum '{}', found {json}",
+                        enum_def.name
+                    )),
+                }
+            }
+            PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
+                match json {
+                    serde_json::Value::Null => Ok(MonValue::Null),
+                    serde_json::Value::Number(n) => {
+                        let id = n
+                            .as_u64()
+                            .and_then(|u| u32::try_from(u).ok())
+                            .ok_or_else(|| format!("invalid machine id number {n}"))?;
+                        Ok(MonValue::Machine(MachineInstanceId(id)))
+                    }
+                    serde_json::Value::String(s) => {
+                        Ok(MonValue::Machine(self.intern_machine_id(s)))
+                    }
+                    _ => Err(format!("expected machine id string/int/null, found {json}")),
+                }
+            }
+            PType::Event | PType::EventInstance(_) => match json {
+                serde_json::Value::Null => Ok(MonValue::Null),
+                serde_json::Value::String(s) => {
+                    let Some(&eid) = self.shared.event_by_name.get(s.as_str()) else {
+                        return Err(format!("unknown P event name '{s}'"));
+                    };
+                    Ok(MonValue::Event(eid))
+                }
+                serde_json::Value::Number(n) => {
+                    let id = n
+                        .as_u64()
+                        .and_then(|u| u32::try_from(u).ok())
+                        .ok_or_else(|| format!("invalid event id number {n}"))?;
+                    Ok(MonValue::Event(id))
+                }
+                _ => Err(format!("expected event name/id/null, found {json}")),
+            },
+            PType::Seq(elem_ty) => {
+                let arr = json
+                    .as_array()
+                    .ok_or_else(|| format!("expected JSON array for seq, found {json}"))?;
+                let mut elems = Vec::with_capacity(arr.len());
+                for item in arr {
+                    elems.push(self.decode_json_value(item, elem_ty)?);
+                }
+                Ok(MonValue::seq(elems))
+            }
+            PType::Set(elem_ty) => {
+                let arr = json
+                    .as_array()
+                    .ok_or_else(|| format!("expected JSON array for set, found {json}"))?;
+                let mut elems = Vec::with_capacity(arr.len());
+                for item in arr {
+                    elems.push(self.decode_json_value(item, elem_ty)?);
+                }
+                Ok(MonValue::set_from_iter(elems))
+            }
+            PType::Map(k_ty, v_ty) => match json {
+                serde_json::Value::Object(obj) => {
+                    let mut pairs = Vec::with_capacity(obj.len());
+                    for (k_str, v_json) in obj {
+                        let k = self.decode_map_key_str(k_str, k_ty)?;
+                        let v = self.decode_json_value(v_json, v_ty)?;
+                        pairs.push((k, v));
+                    }
+                    Ok(MonValue::map_from_iter(pairs))
+                }
+                serde_json::Value::Array(arr) => {
+                    let mut pairs = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        match entry {
+                            serde_json::Value::Array(pair) if pair.len() == 2 => {
+                                let k = self.decode_json_value(&pair[0], k_ty)?;
+                                let v = self.decode_json_value(&pair[1], v_ty)?;
+                                pairs.push((k, v));
+                            }
+                            serde_json::Value::Object(obj)
+                                if obj.contains_key("key") && obj.contains_key("value") =>
+                            {
+                                let k = self.decode_json_value(&obj["key"], k_ty)?;
+                                let v = self.decode_json_value(&obj["value"], v_ty)?;
+                                pairs.push((k, v));
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "expected [key, value] pair in map array, found {entry}"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(MonValue::map_from_iter(pairs))
+                }
+                _ => Err(format!(
+                    "expected JSON object or array of [k, v] pairs for map, found {json}"
+                )),
+            },
+            PType::NamedTuple(fields) => match json {
+                serde_json::Value::Object(obj) => {
+                    let mut elems = Vec::with_capacity(fields.len());
+                    for (fname, fty) in fields {
+                        if let Some(fval) = obj.get(fname.as_str()) {
+                            elems.push(self.decode_json_value(fval, fty)?);
+                        } else {
+                            elems.push(MonValue::default_for_type(
+                                fty,
+                                &self.shared.code,
+                                &self.shared.registry,
+                            ));
+                        }
+                    }
+                    Ok(MonValue::tuple(elems))
+                }
+                serde_json::Value::Array(arr) => {
+                    if arr.len() != fields.len() {
+                        return Err(format!(
+                            "named tuple arity mismatch: expected {}, found {}",
+                            fields.len(),
+                            arr.len()
+                        ));
+                    }
+                    let mut elems = Vec::with_capacity(fields.len());
+                    for (item, (_, fty)) in arr.iter().zip(fields.iter()) {
+                        elems.push(self.decode_json_value(item, fty)?);
+                    }
+                    Ok(MonValue::tuple(elems))
+                }
+                _ => Err(format!(
+                    "expected JSON object or array for named tuple, found {json}"
+                )),
+            },
+            PType::Tuple(elem_tys) => {
+                let arr = json
+                    .as_array()
+                    .ok_or_else(|| format!("expected JSON array for tuple, found {json}"))?;
+                if arr.len() != elem_tys.len() {
+                    return Err(format!(
+                        "tuple arity mismatch: expected {}, found {}",
+                        elem_tys.len(),
+                        arr.len()
+                    ));
+                }
+                let mut elems = Vec::with_capacity(elem_tys.len());
+                for (item, ety) in arr.iter().zip(elem_tys.iter()) {
+                    elems.push(self.decode_json_value(item, ety)?);
+                }
+                Ok(MonValue::tuple(elems))
+            }
+            PType::Option(inner) => {
+                if json.is_null() {
+                    Ok(MonValue::Null)
+                } else {
+                    self.decode_json_value(json, inner)
+                }
+            }
+            PType::Any | PType::Data | PType::Error => Ok(self.decode_json_dynamic(json)),
+            PType::Foreign(_) => {
+                if json.is_null() {
+                    Ok(MonValue::default_for_type(
+                        ty,
+                        &self.shared.code,
+                        &self.shared.registry,
+                    ))
+                } else {
+                    Ok(self.decode_json_dynamic(json))
+                }
+            }
+        }
+    }
+
+    fn decode_map_key_str(&mut self, key: &str, k_ty: &PType) -> Result<MonValue, String> {
+        match k_ty {
+            PType::String | PType::Any | PType::Data => Ok(MonValue::Str(self.strings.intern(key))),
+            PType::Int => key
+                .trim()
+                .parse::<i64>()
+                .map(MonValue::Int)
+                .map_err(|_| format!("invalid int map key '{key}'")),
+            PType::Float => key
+                .trim()
+                .parse::<f64>()
+                .map(MonValue::float)
+                .map_err(|_| format!("invalid float map key '{key}'")),
+            PType::Bool => match key.trim() {
+                "true" => Ok(MonValue::Bool(true)),
+                "false" => Ok(MonValue::Bool(false)),
+                _ => Err(format!("invalid bool map key '{key}'")),
+            },
+            PType::Enum(_) => {
+                self.decode_json_value(&serde_json::Value::String(key.to_string()), k_ty)
+            }
+            PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
+                Ok(MonValue::Machine(self.intern_machine_id(key)))
+            }
+            PType::Event | PType::EventInstance(_) => {
+                self.decode_json_value(&serde_json::Value::String(key.to_string()), k_ty)
+            }
+            _ => {
+                let parsed: serde_json::Value = serde_json::from_str(key)
+                    .map_err(|e| format!("failed to parse structured map key '{key}': {e}"))?;
+                self.decode_json_value(&parsed, k_ty)
+            }
+        }
+    }
+
+    fn decode_json_dynamic(&mut self, json: &serde_json::Value) -> MonValue {
+        match json {
+            serde_json::Value::Null => MonValue::Null,
+            serde_json::Value::Bool(b) => MonValue::Bool(*b),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    MonValue::Int(i)
+                } else if let Some(u) = n.as_u64()
+                    && let Ok(i) = i64::try_from(u)
+                {
+                    MonValue::Int(i)
+                } else {
+                    MonValue::float(n.as_f64().unwrap_or(0.0))
+                }
+            }
+            serde_json::Value::String(s) => MonValue::Str(self.strings.intern(s)),
+            serde_json::Value::Array(arr) => {
+                MonValue::seq(arr.iter().map(|v| self.decode_json_dynamic(v)).collect())
+            }
+            serde_json::Value::Object(obj) => {
+                let pairs: Vec<(MonValue, MonValue)> = obj
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            MonValue::Str(self.strings.intern(k)),
+                            self.decode_json_dynamic(v),
+                        )
+                    })
+                    .collect();
+                MonValue::map_from_iter(pairs)
+            }
+        }
+    }
+}
+
+impl Monitor for VmMonitor {
+    fn name(&self) -> &str {
+        self.machine_def().name.as_str()
+    }
+
+    fn is_scenario(&self) -> bool {
+        self.machine_def().kind == MachineKind::Scenario
+    }
+
+    fn observes(&self, event_name: &str) -> bool {
+        self.monitors_meta[self.meta_idx]
+            .observed_names
+            .contains(event_name)
+    }
+
+    fn on_event(
+        &mut self,
+        record: &EventRecord,
+        event_index: usize,
+    ) -> Result<(), Box<MonitorError>> {
+        if let Some(mut init_err) = self.init_error.take() {
+            init_err.partition = record.key.clone();
+            init_err.event_index = event_index;
+            init_err.timestamp_ns = record.timestamp_ns;
+            return Err(init_err);
+        }
+
+        let Some(&event_id) = self.shared.event_by_name.get(record.event.as_str()) else {
+            return Ok(());
+        };
+        if !self.machine_def().observes.contains(&event_id) {
+            return Ok(());
+        }
+
+        let payload_ty_idx = self.shared.code.events[event_id as usize].payload_ty;
+        let payload_ty = self.shared.code.types[payload_ty_idx as usize].clone();
+        let payload = self
+            .decode_json_value(&record.payload, &payload_ty)
+            .map_err(|msg| {
+                Box::new(MonitorError {
+                    monitor: self.name().to_string(),
+                    state: self.current_state().to_string(),
+                    event: record.event.clone(),
+                    message: format!("payload decode error for '{}': {msg}", record.event),
+                    partition: record.key.clone(),
+                    event_index,
+                    timestamp_ns: record.timestamp_ns,
+                })
+            })?;
+
+        let mut frames = Vec::new();
+        let mut cont = TransitionCont::None;
+
+        if let Err(msg) = self.dispatch_event_in_state(event_id, payload, &mut frames, &mut cont) {
+            return Err(Box::new(MonitorError {
+                monitor: self.name().to_string(),
+                state: self.current_state().to_string(),
+                event: record.event.clone(),
+                message: msg,
+                partition: record.key.clone(),
+                event_index,
+                timestamp_ns: record.timestamp_ns,
+            }));
+        }
+
+        if !frames.is_empty()
+            && let Err(msg) = self.run_frames(frames, cont)
+        {
+            return Err(Box::new(MonitorError {
+                monitor: self.name().to_string(),
+                state: self.current_state().to_string(),
+                event: record.event.clone(),
+                message: msg,
+                partition: record.key.clone(),
+                event_index,
+                timestamp_ns: record.timestamp_ns,
+            }));
+        }
+
+        Ok(())
+    }
+
+    fn finish(&self, partition: Option<&str>) -> Vec<MonitorVerdict> {
+        let part = partition.map(str::to_string);
+        let state_def = &self.machine_def().states[self.state as usize];
+        let monitor = self.name().to_string();
+        let state = state_def.name.to_string();
+
+        if self.is_scenario() {
+            if state_def.temperature == Temperature::Cold {
+                vec![MonitorVerdict::ScenarioSatisfied {
+                    monitor,
+                    state,
+                    partition: part,
+                }]
+            } else {
+                vec![MonitorVerdict::ScenarioUnsatisfied {
+                    monitor,
+                    state,
+                    partition: part,
+                }]
+            }
+        } else if state_def.temperature == Temperature::Hot {
+            vec![MonitorVerdict::HotAtEnd {
+                monitor,
+                state,
+                partition: part,
+            }]
+        } else {
+            vec![MonitorVerdict::Ok { monitor, state }]
+        }
+    }
+
+    fn current_state(&self) -> &str {
+        self.machine_def().states[self.state as usize].name.as_str()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers matching `p_vm::runtime` semantics 1:1
+// ---------------------------------------------------------------------------
+
+fn compare_ordered(
+    lhs: &MonValue,
+    rhs: &MonValue,
+    strings: &StringInterner,
+) -> Result<Option<Ordering>, String> {
+    match (lhs, rhs) {
+        (MonValue::Int(a), MonValue::Int(b)) => Ok(Some(a.cmp(b))),
+        (MonValue::Float(a), MonValue::Float(b)) => {
+            Ok(f64::from_bits(*a).partial_cmp(&f64::from_bits(*b)))
+        }
+        (MonValue::Str(a), MonValue::Str(b)) => Ok(Some(strings.get(*a).cmp(strings.get(*b)))),
+        (a, b) => Err(format!(
+            "invalid ordered comparison between tag {} and tag {}",
+            a.tag(),
+            b.tag()
+        )),
+    }
+}
+
+fn value_contains_machine(val: &MonValue) -> bool {
+    match val {
+        MonValue::Machine(_) => true,
+        MonValue::Seq(arc) | MonValue::Set(arc) | MonValue::Tuple(arc) => {
+            arc.iter().any(value_contains_machine)
+        }
+        MonValue::Map(arc) => arc
+            .iter()
+            .any(|(k, v)| value_contains_machine(k) || value_contains_machine(v)),
+        _ => false,
+    }
+}
+
+fn format_p_string(
+    template: &str,
+    args: &[MonValue],
+    strings: &StringInterner,
+    code: &Code,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    out.push('{');
+                    continue;
+                }
+                let mut placeholder = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        closed = true;
+                        break;
+                    }
+                    placeholder.push(c);
+                }
+                if !closed {
+                    return Err(format!("unterminated '{{' in format string '{template}'"));
+                }
+                let idx_str = placeholder.split(':').next().unwrap_or("").trim();
+                let idx: usize = idx_str.parse().map_err(|_| {
+                    format!("invalid placeholder '{{{placeholder}}}' in format string")
+                })?;
+                let val = args.get(idx).ok_or_else(|| {
+                    format!(
+                        "format placeholder index {idx} out of range for {} arg(s)",
+                        args.len()
+                    )
+                })?;
+                out.push_str(&val.format_display(strings, code));
+            }
+            '}' => {
+                if chars.peek() == Some(&'}') {
+                    chars.next();
+                    out.push('}');
+                } else {
+                    return Err(format!("unmatched '}}' in format string '{template}'"));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+fn vm_err_to_string(err: VmError) -> String {
+    format!("{err:?}")
+}

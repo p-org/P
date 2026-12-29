@@ -176,9 +176,12 @@ fn parse_plean_args(
 }
 
 fn run_export(args: &[String], host: &mut NativeHost) -> i32 {
+    if args.iter().any(|a| a == "--rust") {
+        return p_driver::run_export_rust_cmd(args, host);
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage: p export --lean [--pproj <path>] [-pf <files...>] [-o <dir>] [--module <Name>] [--json]\n",
+            "Usage:\n  p export --lean [--pproj <path>] [-pf <files...>] [-o <dir>] [--module <Name>] [--json]\n  p export --rust [--pproj <path>] [-pf <files...>] [-o <dir>] [--crate-name <name>] [--machines-only | --monitors-only] [--with-observe <path>] [--json]\n",
         );
         return 0;
     }
@@ -232,12 +235,195 @@ fn run_verify(args: &[String], host: &mut NativeHost) -> i32 {
     if report.ok { 0 } else { 1 }
 }
 
+fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        host.write_stdout(
+            "Usage: p observe [--pproj <path>] [-pf <files...>] [--monitor <name>]... [--input <file>...] [--stdin] [--tcp <addr>] [--max-connections <N>] [--format jsonl|otel|auto] [--sort] [--window-ms <ms>] [-j <workers>] [--fail-fast] [--json]\n",
+        );
+        return 0;
+    }
+
+    let mut pproj: Option<PathBuf> = None;
+    let mut pfiles: Vec<PathBuf> = Vec::new();
+    let mut log_files: Vec<PathBuf> = Vec::new();
+    let mut use_stdin = false;
+    let mut tcp_addr: Option<String> = None;
+    let mut max_connections: Option<usize> = None;
+    let mut json = false;
+    let mut cfg = p_observe_io::ObserveIoConfig::default();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pproj" | "-pp" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --pproj requires a path\n");
+                    return 2;
+                };
+                pproj = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--pfiles" | "-pf" => {
+                i += 1;
+                while i < args.len() && !args[i].starts_with('-') {
+                    pfiles.push(PathBuf::from(&args[i]));
+                    i += 1;
+                }
+            }
+            "--monitor" | "-m" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --monitor requires a monitor name\n");
+                    return 2;
+                };
+                cfg.monitor_names.push(v.clone());
+                i += 2;
+            }
+            "--input" | "-i" => {
+                i += 1;
+                while i < args.len() && !args[i].starts_with('-') {
+                    log_files.push(PathBuf::from(&args[i]));
+                    i += 1;
+                }
+            }
+            "--stdin" => {
+                use_stdin = true;
+                i += 1;
+            }
+            "--tcp" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr(
+                        "error: --tcp requires a bind address (e.g. 127.0.0.1:9000)\n",
+                    );
+                    return 2;
+                };
+                tcp_addr = Some(v.clone());
+                i += 2;
+            }
+            "--max-connections" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --max-connections requires an integer\n");
+                    return 2;
+                };
+                let Ok(n) = v.parse::<usize>() else {
+                    host.write_stderr(&format!("error: invalid --max-connections '{v}'\n"));
+                    return 2;
+                };
+                max_connections = Some(n);
+                i += 2;
+            }
+            "--format" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --format requires jsonl|otel|auto\n");
+                    return 2;
+                };
+                cfg.format = match v.to_ascii_lowercase().as_str() {
+                    "jsonl" => p_observe_io::InputFormat::Jsonl,
+                    "otel" => p_observe_io::InputFormat::Otel,
+                    "auto" => p_observe_io::InputFormat::Auto,
+                    other => {
+                        host.write_stderr(&format!("error: unsupported --format '{other}'\n"));
+                        return 2;
+                    }
+                };
+                i += 2;
+            }
+            "--sort" | "--sort-unsorted" => {
+                cfg.sort_unsorted = true;
+                i += 1;
+            }
+            "--window-ms" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --window-ms requires milliseconds\n");
+                    return 2;
+                };
+                let Ok(ms) = v.parse::<u64>() else {
+                    host.write_stderr(&format!("error: invalid --window-ms '{v}'\n"));
+                    return 2;
+                };
+                cfg.window_ns = Some(ms.saturating_mul(1_000_000));
+                i += 2;
+            }
+            "-j" | "--jobs" | "--workers" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: -j/--workers requires a positive integer\n");
+                    return 2;
+                };
+                let Ok(n) = v.parse::<usize>() else {
+                    host.write_stderr(&format!("error: invalid -j/--workers '{v}'\n"));
+                    return 2;
+                };
+                cfg.workers = n.max(1);
+                i += 2;
+            }
+            "--fail-fast" => {
+                cfg.fail_fast = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other if other.ends_with(".pproj") => {
+                pproj = Some(PathBuf::from(other));
+                i += 1;
+            }
+            other if other.ends_with(".p") => {
+                pfiles.push(PathBuf::from(other));
+                i += 1;
+            }
+            other
+                if other.ends_with(".jsonl")
+                    || other.ends_with(".json")
+                    || other.ends_with(".log") =>
+            {
+                log_files.push(PathBuf::from(other));
+                i += 1;
+            }
+            other => {
+                host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
+                return 2;
+            }
+        }
+    }
+
+    let result = if let Some(addr) = tcp_addr {
+        p_observe_io::observe_p_project_tcp(pproj.as_deref(), &pfiles, &addr, max_connections, &cfg)
+    } else if use_stdin {
+        let stdin = std::io::stdin();
+        p_observe_io::observe_p_project_reader(pproj.as_deref(), &pfiles, stdin.lock(), &cfg)
+    } else {
+        if log_files.is_empty() {
+            host.write_stderr(
+                "error: p observe requires --input <file>, --stdin, or --tcp <addr>\n",
+            );
+            return 2;
+        }
+        p_observe_io::observe_p_project(pproj.as_deref(), &pfiles, &log_files, &cfg)
+    };
+
+    match result {
+        Ok(report) => {
+            if json {
+                host.write_stdout(&format!("{}\n", p_driver::render_observe_json(&report)));
+            } else {
+                host.write_stdout(&p_driver::render_observe_text(&report));
+            }
+            if report.ok { 0 } else { 1 }
+        }
+        Err(err) => {
+            host.write_stderr(&format!("error: {err}\n"));
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut host = NativeHost;
     let code = match args.first().map(String::as_str) {
         Some("export") => run_export(&args[1..], &mut host),
         Some("verify") => run_verify(&args[1..], &mut host),
+        Some("observe") => run_observe(&args[1..], &mut host),
         _ => p_driver::run_cli(args, &mut host),
     };
     std::process::exit(code);

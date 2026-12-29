@@ -2,9 +2,15 @@
 
 use std::sync::Arc;
 
+use p_checker::explicit::auto::{MutationReport, run_auto_with_reduction, run_mutation_check};
+use p_checker::explicit::dpor::{ActorDporReduction, run_source_set_dpor};
+use p_checker::explicit::engine::ExplicitEngine;
+use p_checker::explicit::symmetry::{ChooseSymmetryReduction, CompositeReduction};
+use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
 use p_checker::{
     BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport,
-    CoverageSummary, ProgressEvent, Strategy,
+    CoverageSummary, ExplicitConfig, ExplicitMode, ProgressEvent, StateKeyMode, Strategy,
+    TimelineRepr,
 };
 use p_diag::Severity;
 use p_vm::ForeignRegistry;
@@ -26,6 +32,9 @@ pub struct CheckCliOptions {
     pub test_case: Option<String>,
     pub mode: String,
     pub config: CheckConfig,
+    pub explicit: ExplicitConfig,
+    pub feedback_pct: FeedbackPctConfig,
+    pub mutation: bool,
     pub json: bool,
     pub ndjson: bool,
     pub mermaid: bool,
@@ -41,6 +50,9 @@ impl Default for CheckCliOptions {
             test_case: None,
             mode: "bugfinding".to_string(),
             config: CheckConfig::default(),
+            explicit: ExplicitConfig::default(),
+            feedback_pct: FeedbackPctConfig::default(),
+            mutation: false,
             json: false,
             ndjson: false,
             mermaid: false,
@@ -99,6 +111,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                     return Err("--schedules must be at least 1".to_string());
                 }
                 opts.config.schedules = n;
+                opts.feedback_pct.schedules = n;
                 i += 2;
             }
             "--max-steps" | "-ms" => {
@@ -112,6 +125,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                     return Err("--max-steps must be at least 1".to_string());
                 }
                 opts.config.max_steps = n;
+                opts.feedback_pct.max_steps = n;
                 i += 2;
             }
             "--seed" => {
@@ -122,6 +136,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                     .parse()
                     .map_err(|_| format!("invalid --seed value '{val}'"))?;
                 opts.config.seed = seed;
+                opts.feedback_pct.seed = seed;
                 i += 2;
             }
             "-j" | "--jobs" | "--parallel" => {
@@ -132,6 +147,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                     .parse()
                     .map_err(|_| format!("invalid --jobs value '{val}'"))?;
                 opts.config.workers = n.max(1);
+                opts.explicit.workers = n.max(1);
                 i += 2;
             }
             "--strategy" => {
@@ -146,13 +162,104 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                     .get(i + 1)
                     .ok_or_else(|| "--mode requires a mode name".to_string())?;
                 let lower = val.to_ascii_lowercase();
-                if lower != "bugfinding" {
-                    return Err(format!(
-                        "unsupported --mode '{val}' (supported: bugfinding)"
-                    ));
+                match lower.as_str() {
+                    "bugfinding" | "feedbackpct" => {}
+                    "pex" | "explicit" | "dfs" => {
+                        opts.explicit.mode = ExplicitMode::Dfs;
+                    }
+                    "bfs" => {
+                        opts.explicit.mode = ExplicitMode::Bfs;
+                    }
+                    "iddfs" => {
+                        opts.explicit.mode = ExplicitMode::Iddfs;
+                    }
+                    "auto" => {
+                        opts.explicit.mode = ExplicitMode::Auto;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unsupported --mode '{val}' (supported: bugfinding, pex, bfs, iddfs, auto, feedbackpct)"
+                        ));
+                    }
                 }
                 opts.mode = lower;
                 i += 2;
+            }
+            "--bfs" => {
+                opts.mode = "bfs".to_string();
+                opts.explicit.mode = ExplicitMode::Bfs;
+                i += 1;
+            }
+            "--iddfs" => {
+                opts.mode = "iddfs".to_string();
+                opts.explicit.mode = ExplicitMode::Iddfs;
+                i += 1;
+            }
+            "--exact-state" => {
+                opts.explicit.state_key_mode = StateKeyMode::ExactBytes;
+                i += 1;
+            }
+            "--dpor" => {
+                opts.explicit.enable_dpor = true;
+                if opts.mode == "bugfinding" {
+                    opts.mode = "pex".to_string();
+                    opts.explicit.mode = ExplicitMode::Dfs;
+                }
+                i += 1;
+            }
+            "--symmetry" => {
+                opts.explicit.enable_symmetry = true;
+                if opts.mode == "bugfinding" {
+                    opts.mode = "pex".to_string();
+                    opts.explicit.mode = ExplicitMode::Dfs;
+                }
+                i += 1;
+            }
+            "--expect-bug" => {
+                opts.explicit.expect_bug = true;
+                i += 1;
+            }
+            "--max-states" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-states requires a positive integer".to_string())?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --max-states value '{val}'"))?;
+                opts.explicit.max_states = n.max(1);
+                i += 2;
+            }
+            "--max-depth" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-depth requires a positive integer".to_string())?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --max-depth value '{val}'"))?;
+                opts.explicit.max_depth = n.max(1);
+                i += 2;
+            }
+            "--sch-feedbackpct" => {
+                opts.mode = "feedbackpct".to_string();
+                if let Some(next) = args.get(i + 1)
+                    && let Ok(d) = next.parse::<usize>()
+                {
+                    opts.feedback_pct.priority_switch_points = d;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--timeline" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "--timeline requires pairwise|kgram[:k]|causal|hybrid".to_string()
+                })?;
+                opts.feedback_pct.timeline_repr = parse_timeline_repr(val)?;
+                i += 2;
+            }
+            "--mutation" => {
+                opts.mutation = true;
+                i += 1;
             }
             "--timeout" => {
                 let val = args
@@ -164,7 +271,9 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 if secs < 0.0 || secs.is_nan() {
                     return Err("--timeout must be non-negative".to_string());
                 }
-                opts.config.timeout_ms = Some((secs * 1000.0).round() as u64);
+                let ms = (secs * 1000.0).round() as u64;
+                opts.config.timeout_ms = Some(ms);
+                opts.explicit.timeout_ms = Some(ms);
                 i += 2;
             }
             "--max-queue-size" => {
@@ -175,6 +284,8 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                     .parse()
                     .map_err(|_| format!("invalid --max-queue-size value '{val}'"))?;
                 opts.config.max_queue_size = Some(n);
+                opts.explicit.max_queue_size = Some(n);
+                opts.feedback_pct.max_queue_size = Some(n);
                 i += 2;
             }
             "--liveness-threshold" => {
@@ -216,6 +327,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
             }
             "--no-shrink" => {
                 opts.config.shrink_bug_trace = false;
+                opts.explicit.shrink_bug_trace = false;
                 i += 1;
             }
             "--ignore-foreign-files" => {
@@ -239,6 +351,31 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
     Ok(Some(opts))
 }
 
+fn parse_timeline_repr(raw: &str) -> Result<TimelineRepr, String> {
+    let lower = raw.to_ascii_lowercase();
+    if lower == "pairwise" {
+        return Ok(TimelineRepr::Pairwise);
+    }
+    if lower == "causal" {
+        return Ok(TimelineRepr::Causal);
+    }
+    if lower == "hybrid" {
+        return Ok(TimelineRepr::Hybrid);
+    }
+    if lower == "kgram" {
+        return Ok(TimelineRepr::KGram { k: 3 });
+    }
+    if let Some(k_str) = lower.strip_prefix("kgram:") {
+        let k: usize = k_str
+            .parse()
+            .map_err(|_| format!("invalid kgram value '{raw}'"))?;
+        return Ok(TimelineRepr::KGram { k: k.max(1) });
+    }
+    Err(format!(
+        "unsupported --timeline '{raw}' (supported: pairwise, kgram[:k], causal, hybrid)"
+    ))
+}
+
 const CHECK_HELP: &str = "\
 Usage: p check [OPTIONS] [PROJECT.pproj | FILE.p...]
 
@@ -252,7 +389,16 @@ Options:
   --seed <u64>                   Deterministic base seed (default: 0)
   -j, --jobs, --parallel <N>     Number of parallel worker threads (default: 1)
   --strategy <name>              random | pct[:d] | fairpct[:d] | pos | probabilistic[:p]
-  --mode <name>                  Checking mode (default: bugfinding)
+  --mode <name>                  bugfinding | pex | bfs | iddfs | auto | feedbackpct
+  --bfs / --iddfs                Shortcut for explicit BFS or IDDFS mode
+  --exact-state                  Use exact canonical Box<[u8]> state keys in PEx mode
+  --dpor / --symmetry            Enable Receiver-FIFO Actor DPOR / choose(n) symmetry in PEx
+  --max-states <N>               State cap for PEx/Auto modes (default: 250000)
+  --max-depth <N>                Depth cap for PEx/Auto modes (default: 500)
+  --expect-bug                   Invert pass/fail verdict when reproducing a known bug
+  --sch-feedbackpct [d]          Run Fest feedback-guided PCT scenario coverage
+  --timeline <repr>              pairwise | kgram[:k] | causal | hybrid (default: hybrid)
+  --mutation                     Run bytecode mutation testing on the selected plan
   --timeout <secs>               Maximum checking duration in seconds
   --max-queue-size <N>           Bound per-machine inbox queue length
   --liveness-threshold <N>       Consecutive hot-state steps before liveness violation
@@ -260,7 +406,7 @@ Options:
   --ndjson                       Stream NDJSON progress lines followed by final result
   --mermaid                      Emit Mermaid sequenceDiagram for counterexample trace
   --legacy-output                Write legacy <tc>_0_0.txt, .trace.json, and .coverage.txt
-  -o, --outdir <dir>             Output directory for --legacy-output (default: PCheckerOutput/BugFinding)
+  -o, --outdir <dir>             Output directory for legacy/scenario coverage artifacts
   --strict-lints                 Fail when blocking static lints (L0100+) are present
   --no-shrink                    Disable post-bug counterexample trace shrinking
   --ignore-foreign-files         Ignore non-P foreign files listed in .pproj
@@ -350,34 +496,120 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         }
     };
 
-    // 5. Run BugFindingEngine on each selected plan.
+    // 5. Run selected verification engine on each selected plan.
     let registry = Arc::new(ForeignRegistry::new());
     let mut all_ok = true;
 
     for plan_idx in selected_indices {
-        let mut outcome: CheckOutcome = if opts.ndjson {
-            let mut progress_cb = |ev: ProgressEvent| {
-                host.write_stdout(&format!("{}\n", render_ndjson_progress(&ev)));
-            };
-            BugFindingEngine::check_with_context(
+        if opts.mutation {
+            let mut mcfg = opts.explicit.clone();
+            if opts.mode == "bugfinding" {
+                mcfg.mode = ExplicitMode::Auto;
+            }
+            let report: MutationReport = run_mutation_check(
+                core,
                 Arc::clone(&code),
                 plan_idx,
                 Arc::clone(&registry),
-                Some(core),
-                Some(&compiled.source_map),
-                &opts.config,
-                Some(&mut progress_cb),
-            )
-        } else {
-            BugFindingEngine::check_with_context(
-                Arc::clone(&code),
-                plan_idx,
-                Arc::clone(&registry),
-                Some(core),
-                Some(&compiled.source_map),
-                &opts.config,
+                &mcfg,
                 None,
-            )
+            );
+            if opts.json {
+                let json =
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string());
+                host.write_stdout(&format!("{json}\n"));
+            } else {
+                host.write_stdout(&format!(
+                    "Mutation testing ({}): {}/{} killed ({:.1}%), {} survived\n",
+                    code.plans[plan_idx].name,
+                    report.killed,
+                    report.total_mutants,
+                    report.mutation_score_pct,
+                    report.survived,
+                ));
+            }
+            if report.survived > 0 {
+                all_ok = false;
+            }
+            continue;
+        }
+
+        if opts.mode == "feedbackpct" {
+            let fb = FeedbackPctEngine::run(
+                Arc::clone(&code),
+                plan_idx,
+                Arc::clone(&registry),
+                &opts.feedback_pct,
+            );
+            if let Some(out_dir) = &opts.out_dir {
+                let safe_tc = sanitize_filename(&fb.scenario_report.test_case);
+                let path = format!("{out_dir}/{safe_tc}_scenario_coverage.json");
+                let scen_json = serde_json::to_string_pretty(&fb.scenario_report)
+                    .unwrap_or_else(|_| "{}".to_string());
+                if let Err(e) = host.write_file(&path, &scen_json) {
+                    host.write_stderr(&format!("error: failed to write '{path}': {e}\n"));
+                    return 1;
+                }
+            }
+            let report = match fb.to_check_report() {
+                Ok(r) => r,
+                Err(e) => {
+                    host.write_stderr(&format!("error: failed to build check report: {e}\n"));
+                    return 1;
+                }
+            };
+            if opts.ndjson {
+                host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
+            } else if opts.json {
+                host.write_stdout(&format!("{}\n", render_check_json(&report)));
+            } else {
+                host.write_stdout(&render_check_text(&report, None));
+                host.write_stdout(&format!(
+                    "Fest scenario coverage: {} scenario(s), {} distinct timeline(s)\n",
+                    fb.scenario_report.scenarios.len(),
+                    fb.distinct_timelines
+                ));
+            }
+            if !report.ok {
+                all_ok = false;
+            }
+            continue;
+        }
+
+        let mut outcome: CheckOutcome = match opts.mode.as_str() {
+            "pex" | "explicit" | "dfs" | "bfs" | "iddfs" | "auto" => run_explicit_plan(
+                core,
+                Arc::clone(&code),
+                plan_idx,
+                Arc::clone(&registry),
+                &opts,
+            ),
+            _ => {
+                if opts.ndjson {
+                    let mut progress_cb = |ev: ProgressEvent| {
+                        host.write_stdout(&format!("{}\n", render_ndjson_progress(&ev)));
+                    };
+                    BugFindingEngine::check_with_context(
+                        Arc::clone(&code),
+                        plan_idx,
+                        Arc::clone(&registry),
+                        Some(core),
+                        Some(&compiled.source_map),
+                        &opts.config,
+                        Some(&mut progress_cb),
+                    )
+                } else {
+                    BugFindingEngine::check_with_context(
+                        Arc::clone(&code),
+                        plan_idx,
+                        Arc::clone(&registry),
+                        Some(core),
+                        Some(&compiled.source_map),
+                        &opts.config,
+                        None,
+                    )
+                }
+            }
         };
 
         // 6. Optional `--legacy-output` artifact emission via `host.write_file`.
@@ -436,6 +668,56 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     }
 
     if all_ok { 0 } else { 1 }
+}
+
+fn run_explicit_plan(
+    core: &p_ir::CoreProgram,
+    code: Arc<p_vm::code::Code>,
+    plan_idx: usize,
+    registry: Arc<ForeignRegistry>,
+    opts: &CheckCliOptions,
+) -> CheckOutcome {
+    let cfg = &opts.explicit;
+    let exp = match (cfg.mode, cfg.enable_dpor, cfg.enable_symmetry) {
+        (ExplicitMode::Auto, true, true) => {
+            let mut red = CompositeReduction::new(
+                ActorDporReduction::new(Arc::clone(&code)),
+                ChooseSymmetryReduction::new(Arc::clone(&code)),
+            );
+            run_auto_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+        }
+        (ExplicitMode::Auto, true, false) => {
+            let mut red = ActorDporReduction::new(Arc::clone(&code));
+            run_auto_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+        }
+        (ExplicitMode::Auto, false, true) => {
+            let mut red = ChooseSymmetryReduction::new(Arc::clone(&code));
+            run_auto_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+        }
+        (ExplicitMode::Auto, false, false) => {
+            ExplicitEngine::run(core, code, plan_idx, registry, cfg)
+        }
+        (ExplicitMode::Dfs, true, false) if !cfg.check_liveness => {
+            run_source_set_dpor(core, code, plan_idx, registry, cfg)
+        }
+        (_, true, true) => {
+            let mut red = CompositeReduction::new(
+                ActorDporReduction::new(Arc::clone(&code)),
+                ChooseSymmetryReduction::new(Arc::clone(&code)),
+            );
+            ExplicitEngine::run_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+        }
+        (_, true, false) => {
+            let mut red = ActorDporReduction::new(Arc::clone(&code));
+            ExplicitEngine::run_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+        }
+        (_, false, true) => {
+            let mut red = ChooseSymmetryReduction::new(Arc::clone(&code));
+            ExplicitEngine::run_with_reduction(core, code, plan_idx, registry, cfg, &mut red)
+        }
+        (_, false, false) => ExplicitEngine::run(core, code, plan_idx, registry, cfg),
+    };
+    exp.check
 }
 
 fn select_plans(

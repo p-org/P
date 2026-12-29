@@ -7,6 +7,19 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod codec;
+pub mod engine;
+pub mod sequencer;
+pub mod vm_monitor;
+
+pub use crate::codec::{WireFormat, parse_event_line, parse_jsonl_line, parse_otel_log_line};
+pub use crate::engine::{
+    DEFAULT_BATCH_SIZE, LocalShardBuffer, ObserveEngineConfig, ParallelObserveEngine,
+    ShardDispatcher, shard_for_key,
+};
+pub use crate::sequencer::{KWayMerger, WindowedSequencer};
+pub use crate::vm_monitor::{DEFAULT_MAX_INSTRUCTIONS_PER_EVENT, VmMonitor, VmMonitorFactory};
+
 pub const OBSERVE_SCHEMA_VERSION: u32 = 1;
 
 /// Canonical runtime event record ingested by `PObserve` (wire-compatible with `p-emit` JSONL).

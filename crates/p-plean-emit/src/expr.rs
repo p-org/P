@@ -1222,8 +1222,14 @@ impl<'a> HandlerExprCtx<'a> {
                 PType::Int => {
                     let n = self.emit_val(inner);
                     let tmp = self.fresh_tmp("choose");
-                    self.hoisted.push(format!("assert ({n} > 0)"));
-                    self.hoisted.push(format!("let {tmp} ← choose ({n} - 1)"));
+                    if matches!(inner.kind, HirExprKind::Int(_)) {
+                        self.hoisted.push(format!("assert ((({n}) : Int) > 0)"));
+                        self.hoisted
+                            .push(format!("let {tmp} ← choose ((({n}) : Int) - 1)"));
+                    } else {
+                        self.hoisted.push(format!("assert ({n} > 0)"));
+                        self.hoisted.push(format!("let {tmp} ← choose ({n} - 1)"));
+                    }
                     tmp
                 }
                 PType::Seq(_) => {

@@ -1,0 +1,1403 @@
+//! CI Reduction Soundness Oracle (Gate `V3`) and unit/integration suite for:
+//! - Receiver-FIFO Actor DPOR (`are_independent`, `ActorDporReduction`, `run_source_set_dpor`)
+//! - `choose(n)` value-class symmetry reduction (`ChooseSymmetryReduction`, `CompositeReduction`)
+//! - `Unhashed` write-only field projection verification (`verify_unhashed_projection`)
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use p_checker::explicit::dpor::{ActorDporReduction, are_independent, run_source_set_dpor};
+use p_checker::explicit::engine::ExplicitEngine;
+use p_checker::explicit::symmetry::{ChooseSymmetryReduction, CompositeReduction};
+use p_checker::explicit::unhashed::{
+    summarize_ir_unhashed, summarize_unhashed, verify_ir_code_unhashed_alignment,
+    verify_unhashed_projection,
+};
+use p_checker::{BugCategory, ExplicitConfig, ExplicitMode, NoReduction, Reduction, StateKeyMode};
+use p_ir::{CoreProgram, LowerOptions};
+use p_span::SourceMap;
+use p_vm::code::Code;
+use p_vm::compile::compile_program;
+use p_vm::{ActionKind, ForeignRegistry, MachineInstanceId, SendTarget, TransitionMeta};
+
+fn compile_src(src: &str) -> (CoreProgram, Arc<Code>) {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("test.p", src);
+    let parsed = p_syntax::parse(fid, src);
+    assert!(
+        parsed.errors.is_empty(),
+        "parse errors: {:?}",
+        parsed.errors
+    );
+    let (program, sema_diag) = p_sema::analyze(&sm, &[parsed.file], false);
+    assert!(
+        !sema_diag.has_errors(),
+        "sema errors: {:?}",
+        sema_diag.diagnostics
+    );
+    let (core, ir_diag) = p_ir::lower(&program, &LowerOptions::default());
+    assert!(
+        !ir_diag.has_errors(),
+        "ir errors: {:?}",
+        ir_diag.diagnostics
+    );
+    let code = compile_program(&core).expect("bytecode compilation failed");
+    (core, code)
+}
+
+fn compile_p_dir(rel_dir: &str) -> (CoreProgram, Arc<Code>) {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf();
+    let base = repo_root.join(rel_dir);
+
+    let mut files = Vec::new();
+    for sub in ["PSrc", "PSpec", "PTst"] {
+        let dir = base.join(sub);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("p") {
+                    files.push(p);
+                }
+            }
+        }
+    }
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "no .p files found under {}",
+        base.display()
+    );
+
+    let mut sm = SourceMap::new();
+    let mut parsed_files = Vec::new();
+    for path in files {
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
+        let fid = sm.add_file(path.to_string_lossy().to_string(), src.clone());
+        let parsed = p_syntax::parse(fid, &src);
+        assert!(
+            parsed.errors.is_empty(),
+            "parse errors in {}: {:?}",
+            path.display(),
+            parsed.errors
+        );
+        parsed_files.push(parsed.file);
+    }
+
+    let (program, sema_diag) = p_sema::analyze(&sm, &parsed_files, false);
+    assert!(
+        !sema_diag.has_errors(),
+        "sema errors in {rel_dir}: {:?}",
+        sema_diag.diagnostics
+    );
+    let (core, ir_diag) = p_ir::lower(&program, &LowerOptions::default());
+    assert!(
+        !ir_diag.has_errors(),
+        "ir errors in {rel_dir}: {:?}",
+        ir_diag.diagnostics
+    );
+    let code = compile_program(&core).expect("bytecode compilation failed");
+    (core, code)
+}
+
+fn oracle_config() -> ExplicitConfig {
+    ExplicitConfig {
+        mode: ExplicitMode::Dfs,
+        state_key_mode: StateKeyMode::Hash128,
+        max_states: 50_000,
+        max_depth: 200,
+        check_liveness: false,
+        shrink_bug_trace: false,
+        ..ExplicitConfig::default()
+    }
+}
+
+fn bug_cat(outcome: &p_checker::ExplicitOutcome) -> Option<BugCategory> {
+    outcome.check.report.bug.as_ref().map(|b| b.category)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Independence Relation Unit Tests (`are_independent`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn independence_relation_covers_all_receiver_fifo_cases() {
+    let a1 = MachineInstanceId(1);
+    let a2 = MachineInstanceId(2);
+    let r1 = MachineInstanceId(3);
+    let r2 = MachineInstanceId(4);
+    let child = MachineInstanceId(5);
+
+    // Same actor -> NEVER independent.
+    let t_same_1 = TransitionMeta {
+        actor: a1,
+        kind: ActionKind::Control,
+        sends: vec![],
+        reads_shared_spec: false,
+    };
+    let t_same_2 = TransitionMeta {
+        actor: a1,
+        kind: ActionKind::Control,
+        sends: vec![],
+        reads_shared_spec: false,
+    };
+    assert!(!are_independent(&t_same_1, &t_same_2));
+
+    // Distinct actors, purely local control steps -> independent.
+    let t_local_a1 = TransitionMeta {
+        actor: a1,
+        kind: ActionKind::Control,
+        sends: vec![],
+        reads_shared_spec: false,
+    };
+    let t_local_a2 = TransitionMeta {
+        actor: a2,
+        kind: ActionKind::Control,
+        sends: vec![],
+        reads_shared_spec: false,
+    };
+    assert!(are_independent(&t_local_a1, &t_local_a2));
+
+    // Disjoint sends (a1 -> r1, a2 -> r2) -> independent.
+    let t_send_r1 = TransitionMeta {
+        actor: a1,
+        kind: ActionKind::Control,
+        sends: vec![SendTarget {
+            receiver: r1,
+            event_id: 2,
+        }],
+        reads_shared_spec: false,
+    };
+    let t_send_r2 = TransitionMeta {
+        actor: a2,
+        kind: ActionKind::Control,
+        sends: vec![SendTarget {
+            receiver: r2,
+            event_id: 3,
+        }],
+        reads_shared_spec: false,
+    };
+    assert!(are_independent(&t_send_r1, &t_send_r2));
+
+    // Same-receiver sends (a1 -> r1, a2 -> r1) -> DEPENDENT (receiver-FIFO ordering!).
+    let t_send_r1_from_a2 = TransitionMeta {
+        actor: a2,
+        kind: ActionKind::Control,
+        sends: vec![SendTarget {
+            receiver: r1,
+            event_id: 3,
+        }],
+        reads_shared_spec: false,
+    };
+    assert!(!are_independent(&t_send_r1, &t_send_r1_from_a2));
+    assert!(!are_independent(&t_send_r1_from_a2, &t_send_r1));
+
+    // Send to other actor (a1 -> a2 vs a2 local) -> DEPENDENT (both directions).
+    let t_a1_to_a2 = TransitionMeta {
+        actor: a1,
+        kind: ActionKind::Control,
+        sends: vec![SendTarget {
+            receiver: a2,
+            event_id: 2,
+        }],
+        reads_shared_spec: false,
+    };
+    assert!(!are_independent(&t_a1_to_a2, &t_local_a2));
+    assert!(!are_independent(&t_local_a2, &t_a1_to_a2));
+
+    // Shared spec monitor (`reads_shared_spec == true`) -> DEPENDENT (either or both).
+    let t_spec_a1 = TransitionMeta {
+        actor: a1,
+        kind: ActionKind::Control,
+        sends: vec![],
+        reads_shared_spec: true,
+    };
+    let t_spec_a2 = TransitionMeta {
+        actor: a2,
+        kind: ActionKind::Control,
+        sends: vec![],
+        reads_shared_spec: true,
+    };
+    assert!(!are_independent(&t_spec_a1, &t_spec_a2));
+    assert!(!are_independent(&t_spec_a1, &t_local_a2));
+    assert!(!are_independent(&t_local_a1, &t_spec_a2));
+
+    // `Create { child }`: creating other's actor, sending to child, or concurrent `Create` -> DEPENDENT.
+    let t_create_a2 = TransitionMeta {
+        actor: a1,
+        kind: ActionKind::Create { child: a2 },
+        sends: vec![],
+        reads_shared_spec: false,
+    };
+    assert!(!are_independent(&t_create_a2, &t_local_a2));
+    assert!(!are_independent(&t_local_a2, &t_create_a2));
+
+    let t_create_child = TransitionMeta {
+        actor: a1,
+        kind: ActionKind::Create { child },
+        sends: vec![],
+        reads_shared_spec: false,
+    };
+    let t_send_child = TransitionMeta {
+        actor: a2,
+        kind: ActionKind::Control,
+        sends: vec![SendTarget {
+            receiver: child,
+            event_id: 2,
+        }],
+        reads_shared_spec: false,
+    };
+    let t_create_other = TransitionMeta {
+        actor: a2,
+        kind: ActionKind::Create { child: r1 },
+        sends: vec![],
+        reads_shared_spec: false,
+    };
+    assert!(!are_independent(&t_create_child, &t_send_child));
+    assert!(!are_independent(&t_send_child, &t_create_child));
+    assert!(!are_independent(&t_create_child, &t_create_other));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Mandatory CI Reduction Soundness Oracle (>= 10 diverse multi-actor protocols)
+// ---------------------------------------------------------------------------
+
+struct OracleProtocol {
+    name: &'static str,
+    expect_ok: bool,
+    expect_bug: Option<BugCategory>,
+    src: &'static str,
+}
+
+fn oracle_protocols() -> Vec<OracleProtocol> {
+    vec![
+        // Protocol 1: Subtle cross-actor FIFO send-order bug (bug only when Sender2 arrives before Sender1!)
+        OracleProtocol {
+            name: "cross_actor_send_order_bug",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::AssertionFailure),
+            src: r#"
+                event eFirst;
+                event eSecond;
+
+                machine Receiver {
+                    var seenFirst: bool;
+                    start state Wait {
+                        on eFirst do { seenFirst = true; }
+                        on eSecond do {
+                            assert seenFirst, "eSecond arrived before eFirst!";
+                        }
+                    }
+                }
+
+                machine Sender1 {
+                    start state S {
+                        entry (r: Receiver) { send r, eFirst; }
+                    }
+                }
+
+                machine Sender2 {
+                    start state S {
+                        entry (r: Receiver) { send r, eSecond; }
+                    }
+                }
+
+                machine Main {
+                    start state Init {
+                        entry {
+                            var r: Receiver;
+                            r = new Receiver();
+                            new Sender1(r);
+                            new Sender2(r);
+                        }
+                    }
+                }
+            "#,
+        },
+        // Protocol 2: Passing cross-actor FIFO protocol (order-independent receiver accumulator)
+        OracleProtocol {
+            name: "cross_actor_commutative_pass",
+            expect_ok: true,
+            expect_bug: None,
+            src: r#"
+                event eAdd: int;
+
+                machine Accum {
+                    var total: int;
+                    var count: int;
+                    start state Collect {
+                        on eAdd do (v: int) {
+                            total = total + v;
+                            count = count + 1;
+                            if (count == 2) {
+                                assert total == 30, "sum must be 30";
+                            }
+                        }
+                    }
+                }
+
+                machine SenderA {
+                    start state S {
+                        entry (a: Accum) { send a, eAdd, 10; }
+                    }
+                }
+
+                machine SenderB {
+                    start state S {
+                        entry (a: Accum) { send a, eAdd, 20; }
+                    }
+                }
+
+                machine Main {
+                    start state Init {
+                        entry {
+                            var a: Accum;
+                            a = new Accum();
+                            new SenderA(a);
+                            new SenderB(a);
+                        }
+                    }
+                }
+            "#,
+        },
+        // Protocol 3: Shared spec monitor assertion bug (monitor fails if eCommit precedes ePrepare)
+        OracleProtocol {
+            name: "shared_monitor_order_bug",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::AssertionFailure),
+            src: r#"
+                event ePrepare;
+                event eCommit;
+
+                spec OrderSpec observes ePrepare, eCommit {
+                    var prepared: bool;
+                    start state Watching {
+                        on ePrepare do { prepared = true; }
+                        on eCommit do {
+                            assert prepared, "commit announced before prepare!";
+                        }
+                    }
+                }
+
+                machine WorkerPrepare {
+                    start state S {
+                        entry { announce ePrepare; }
+                    }
+                }
+
+                machine WorkerCommit {
+                    start state S {
+                        entry { announce eCommit; }
+                    }
+                }
+
+                machine Main {
+                    start state Init {
+                        entry {
+                            new WorkerPrepare();
+                            new WorkerCommit();
+                        }
+                    }
+                }
+
+                test tMonitorBug [main = Main]: assert OrderSpec in { Main, WorkerPrepare, WorkerCommit };
+            "#,
+        },
+        // Protocol 4: Passing shared spec monitor protocol (causal prepare -> commit handshake)
+        OracleProtocol {
+            name: "shared_monitor_causal_pass",
+            expect_ok: true,
+            expect_bug: None,
+            src: r#"
+                event ePrepare;
+                event eCommit;
+                event eReady;
+
+                spec OrderSpec observes ePrepare, eCommit {
+                    var prepared: bool;
+                    start state Watching {
+                        on ePrepare do { prepared = true; }
+                        on eCommit do {
+                            assert prepared, "commit must follow prepare";
+                        }
+                    }
+                }
+
+                machine Committer {
+                    start state Wait {
+                        on eReady do { announce eCommit; }
+                    }
+                }
+
+                machine Preparer {
+                    start state S {
+                        entry (c: Committer) {
+                            announce ePrepare;
+                            send c, eReady;
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Init {
+                        entry {
+                            var c: Committer;
+                            c = new Committer();
+                            new Preparer(c);
+                        }
+                    }
+                }
+
+                test tMonitorPass [main = Main]: assert OrderSpec in { Main, Preparer, Committer };
+            "#,
+        },
+        // Protocol 5: Diamond independent actors (passing)
+        OracleProtocol {
+            name: "diamond_independent_actors_pass",
+            expect_ok: true,
+            expect_bug: None,
+            src: r#"
+                event eStep1;
+                event eStep2;
+
+                machine Worker {
+                    var x: int;
+                    start state S {
+                        entry {
+                            x = 1;
+                            send this, eStep1;
+                        }
+                        on eStep1 do {
+                            x = x + 1;
+                            send this, eStep2;
+                        }
+                        on eStep2 do {
+                            assert x == 2;
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Init {
+                        entry {
+                            new Worker();
+                            new Worker();
+                            new Worker();
+                        }
+                    }
+                }
+            "#,
+        },
+        // Protocol 6: Independent actors with injected bug in one worker
+        OracleProtocol {
+            name: "independent_worker_bug",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::AssertionFailure),
+            src: r#"
+                event eStep1;
+                event eStep2;
+
+                machine Worker {
+                    var id: int;
+                    start state S {
+                        entry (i: int) {
+                            id = i;
+                            send this, eStep1;
+                        }
+                        on eStep1 do {
+                            send this, eStep2;
+                        }
+                        on eStep2 do {
+                            assert id != 2, "worker 2 bug";
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Init {
+                        entry {
+                            new Worker(0);
+                            new Worker(1);
+                            new Worker(2);
+                            new Worker(3);
+                        }
+                    }
+                }
+            "#,
+        },
+        // Protocol 7: `choose(n)` branching bug among multiple actors
+        OracleProtocol {
+            name: "choose_n_branching_bug",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::AssertionFailure),
+            src: r#"
+                event eCheck: int;
+
+                machine Checker {
+                    start state Wait {
+                        on eCheck do (v: int) {
+                            assert v != 3, "bad choice 3";
+                        }
+                    }
+                }
+
+                machine Chooser {
+                    start state S {
+                        entry (c: Checker) {
+                            var pick: int;
+                            var dead: int;
+                            dead = choose(4);
+                            pick = choose(5);
+                            send c, eCheck, pick;
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Init {
+                        entry {
+                            var c: Checker;
+                            c = new Checker();
+                            new Chooser(c);
+                            new Chooser(c);
+                        }
+                    }
+                }
+            "#,
+        },
+        // Protocol 8: Multi-actor deadlock bug (blocked `receive` waiting for unsent event on one branch)
+        OracleProtocol {
+            name: "multi_actor_deadlock_bug",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::Deadlock),
+            src: r#"
+                event eReq: Peer;
+                event eResp;
+
+                machine Peer {
+                    start state S {
+                        on eReq do (caller: Peer) {
+                            if ($) {
+                                send caller, eResp;
+                            }
+                        }
+                    }
+                }
+
+                machine Client {
+                    start state S {
+                        entry (p: Peer) {
+                            send p, eReq, this;
+                            receive {
+                                case eResp: {}
+                            }
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Init {
+                        entry {
+                            var p: Peer;
+                            p = new Peer();
+                            new Client(p);
+                        }
+                    }
+                }
+            "#,
+        },
+        // Protocol 9: Write-only `unhashed` counter protocol (passing)
+        OracleProtocol {
+            name: "unhashed_write_only_counter_pass",
+            expect_ok: true,
+            expect_bug: None,
+            src: r#"
+                event eTick;
+
+                machine CounterWorker {
+                    var writeOnlyAudit: int;
+                    var stepsLeft: int;
+                    start state Run {
+                        entry {
+                            stepsLeft = 2;
+                            writeOnlyAudit = 1;
+                            send this, eTick;
+                        }
+                        on eTick do {
+                            writeOnlyAudit = 42;
+                            if (stepsLeft > 0) {
+                                stepsLeft = stepsLeft - 1;
+                                send this, eTick;
+                            }
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Init {
+                        entry {
+                            new CounterWorker();
+                            new CounterWorker();
+                        }
+                    }
+                }
+            "#,
+        },
+        // Protocol 10: `assume false` in Actor A must NOT hide `assert false` in Actor B!
+        OracleProtocol {
+            name: "assume_false_does_not_mask_concurrent_bug",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::AssertionFailure),
+            src: r#"
+                machine Pruner {
+                    start state S {
+                        entry {
+                            assume false;
+                        }
+                    }
+                }
+
+                machine Buggy {
+                    start state S {
+                        entry {
+                            assert false, "buggy actor must still fire";
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Init {
+                        entry {
+                            new Pruner();
+                            new Buggy();
+                        }
+                    }
+                }
+            "#,
+        },
+    ]
+}
+
+#[test]
+fn ci_reduction_soundness_oracle_matches_baseline_on_all_ten_protocols() {
+    let reg = Arc::new(ForeignRegistry::new());
+    let cfg = oracle_config();
+    let protocols = oracle_protocols();
+    assert!(protocols.len() >= 8);
+
+    for proto in &protocols {
+        let (core, code) = compile_src(proto.src);
+
+        // 1. Baseline exhaustive DFS (`NoReduction`)
+        let mut no_red = NoReduction;
+        let baseline = ExplicitEngine::run_with_reduction(
+            &core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&reg),
+            &cfg,
+            &mut no_red,
+        );
+        assert_eq!(
+            baseline.check.report.ok, proto.expect_ok,
+            "[{}] baseline ok mismatch: {:?}",
+            proto.name, baseline.check.report.bug
+        );
+        assert_eq!(
+            bug_cat(&baseline),
+            proto.expect_bug,
+            "[{}] baseline bug category mismatch",
+            proto.name
+        );
+
+        // 2. `ActorDporReduction` inside `ExplicitEngine::run_with_reduction`
+        let mut dpor_red = ActorDporReduction::new(Arc::clone(&code));
+        let dpor_out = ExplicitEngine::run_with_reduction(
+            &core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&reg),
+            &cfg,
+            &mut dpor_red,
+        );
+        assert_eq!(
+            dpor_out.check.report.ok, baseline.check.report.ok,
+            "[{}] ActorDporReduction ok diverged from baseline!",
+            proto.name
+        );
+        assert_eq!(
+            bug_cat(&dpor_out),
+            bug_cat(&baseline),
+            "[{}] ActorDporReduction bug category diverged from baseline!",
+            proto.name
+        );
+
+        // 3. `CompositeReduction<ActorDporReduction, ChooseSymmetryReduction>`
+        let mut composite_red = CompositeReduction::new(
+            ActorDporReduction::new(Arc::clone(&code)),
+            ChooseSymmetryReduction::new(Arc::clone(&code)),
+        );
+        let composite_out = ExplicitEngine::run_with_reduction(
+            &core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&reg),
+            &cfg,
+            &mut composite_red,
+        );
+        assert_eq!(
+            composite_out.check.report.ok, baseline.check.report.ok,
+            "[{}] CompositeReduction ok diverged from baseline!",
+            proto.name
+        );
+        assert_eq!(
+            bug_cat(&composite_out),
+            bug_cat(&baseline),
+            "[{}] CompositeReduction bug category diverged from baseline!",
+            proto.name
+        );
+
+        // 4. Full Dynamic Source-Set / Sleep-Set DPOR (`run_source_set_dpor`)
+        let ss_dpor_out = run_source_set_dpor(&core, Arc::clone(&code), 0, Arc::clone(&reg), &cfg);
+        assert_eq!(
+            ss_dpor_out.check.report.ok, baseline.check.report.ok,
+            "[{}] run_source_set_dpor ok diverged from baseline! (bug: {:?})",
+            proto.name, ss_dpor_out.check.report.bug
+        );
+        assert_eq!(
+            bug_cat(&ss_dpor_out),
+            bug_cat(&baseline),
+            "[{}] run_source_set_dpor bug category diverged from baseline!",
+            proto.name
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Reduction Effectiveness Proofs (DPOR + Choose Symmetry + Composite)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dpor_achieves_exponential_reduction_on_four_independent_workers() {
+    // 4 independent workers, each performing 3 local steps (`entry` -> `e1` -> `e2`).
+    // Naive interleaving explores 4^4 = 256+ states!
+    // Both `ActorDporReduction` and `run_source_set_dpor` collapse this to ~14 states (1 trace).
+    let src = r#"
+        event e1;
+        event e2;
+
+        machine Worker {
+            var stage: int;
+            start state S {
+                entry {
+                    stage = 1;
+                    send this, e1;
+                }
+                on e1 do {
+                    stage = 2;
+                    send this, e2;
+                }
+                on e2 do {
+                    stage = 3;
+                    assert stage == 3;
+                }
+            }
+        }
+
+        machine Main {
+            start state Init {
+                entry {
+                    new Worker();
+                    new Worker();
+                    new Worker();
+                    new Worker();
+                }
+            }
+        }
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let cfg = oracle_config();
+
+    let mut no_red = NoReduction;
+    let naive = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut no_red,
+    );
+    assert!(naive.check.report.ok);
+    assert!(naive.stats.exhaustive_completed);
+    assert!(
+        naive.stats.states_visited >= 250,
+        "expected >= 250 naive states for 4x3 independent workers, got {}",
+        naive.stats.states_visited
+    );
+
+    let mut dpor_red = ActorDporReduction::new(Arc::clone(&code));
+    let dpor = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut dpor_red,
+    );
+    assert!(dpor.check.report.ok);
+    assert!(dpor.stats.exhaustive_completed);
+    assert!(
+        dpor_red.pruned_count() > 0,
+        "ActorDporReduction should prune actions (naive={}, dpor={})",
+        naive.stats.states_visited,
+        dpor.stats.states_visited
+    );
+    assert!(
+        dpor.stats.states_visited < naive.stats.states_visited / 10,
+        "ActorDporReduction should achieve >10x state reduction (naive={}, dpor={})",
+        naive.stats.states_visited,
+        dpor.stats.states_visited
+    );
+
+    let ss_dpor = run_source_set_dpor(&core, Arc::clone(&code), 0, Arc::clone(&reg), &cfg);
+    assert!(ss_dpor.check.report.ok);
+    assert!(ss_dpor.stats.exhaustive_completed);
+    assert!(
+        ss_dpor.stats.dpor_pruned_actions > 0,
+        "run_source_set_dpor should prune actions"
+    );
+    assert!(
+        ss_dpor.stats.states_visited < naive.stats.states_visited / 10,
+        "run_source_set_dpor should achieve >10x state reduction (naive={}, ss_dpor={})",
+        naive.stats.states_visited,
+        ss_dpor.stats.states_visited
+    );
+
+    // Now inject a bug into worker #3 and verify BOTH reductions still find it!
+    let buggy_src = r#"
+        event e1;
+        event e2;
+
+        machine Worker {
+            var id: int;
+            start state S {
+                entry (i: int) {
+                    id = i;
+                    send this, e1;
+                }
+                on e1 do {
+                    send this, e2;
+                }
+                on e2 do {
+                    assert id != 3, "injected worker 3 bug";
+                }
+            }
+        }
+
+        machine Main {
+            start state Init {
+                entry {
+                    new Worker(0);
+                    new Worker(1);
+                    new Worker(2);
+                    new Worker(3);
+                }
+            }
+        }
+    "#;
+    let (b_core, b_code) = compile_src(buggy_src);
+    let mut b_dpor_red = ActorDporReduction::new(Arc::clone(&b_code));
+    let b_dpor = ExplicitEngine::run_with_reduction(
+        &b_core,
+        Arc::clone(&b_code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut b_dpor_red,
+    );
+    assert!(!b_dpor.check.report.ok);
+    assert_eq!(bug_cat(&b_dpor), Some(BugCategory::AssertionFailure));
+
+    let b_ss = run_source_set_dpor(&b_core, Arc::clone(&b_code), 0, Arc::clone(&reg), &cfg);
+    assert!(!b_ss.check.report.ok);
+    assert_eq!(bug_cat(&b_ss), Some(BugCategory::AssertionFailure));
+}
+
+#[test]
+fn choose_symmetry_prunes_dead_choose5_and_preserves_live_choose5_bug() {
+    let dead_src = r#"
+        machine Main {
+            var writeOnly: int;
+            start state S {
+                entry {
+                    var dead1: int;
+                    dead1 = choose(5);
+                    writeOnly = choose(5);
+                }
+            }
+        }
+    "#;
+    let (d_core, d_code) = compile_src(dead_src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let mut cfg = oracle_config();
+    cfg.enable_symmetry = true;
+    cfg.enable_dpor = false;
+
+    let mut no_red = NoReduction;
+    let naive = ExplicitEngine::run_with_reduction(
+        &d_core,
+        Arc::clone(&d_code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut no_red,
+    );
+    assert!(naive.check.report.ok);
+
+    let mut sym_red = ChooseSymmetryReduction::new(Arc::clone(&d_code));
+    assert_eq!(
+        sym_red.dead_choose_site_count(),
+        2,
+        "both dead local and write-only unhashed choose(5) sites should be detected as dead"
+    );
+    let sym = ExplicitEngine::run_with_reduction(
+        &d_core,
+        Arc::clone(&d_code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut sym_red,
+    );
+    assert!(sym.check.report.ok);
+    assert!(sym.stats.exhaustive_completed);
+    assert!(
+        sym.stats.symmetry_pruned_actions >= 8,
+        "expected >= 8 pruned actions across two dead choose(5) sites, got {}",
+        sym.stats.symmetry_pruned_actions
+    );
+    assert!(
+        sym.stats.transitions_explored < naive.stats.transitions_explored,
+        "symmetry must explore strictly fewer transitions (naive={}, sym={})",
+        naive.stats.transitions_explored,
+        sym.stats.transitions_explored
+    );
+
+    // Live `choose(5)` bug on branch 4 MUST NOT be pruned!
+    let live_bug_src = r#"
+        machine Main {
+            start state S {
+                entry {
+                    var pick: int;
+                    pick = choose(5);
+                    assert pick != 4, "live choose(5) bug on choice 4";
+                }
+            }
+        }
+    "#;
+    let (l_core, l_code) = compile_src(live_bug_src);
+    let mut live_sym_red = ChooseSymmetryReduction::new(Arc::clone(&l_code));
+    assert_eq!(live_sym_red.dead_choose_site_count(), 0);
+    let live_sym = ExplicitEngine::run_with_reduction(
+        &l_core,
+        Arc::clone(&l_code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut live_sym_red,
+    );
+    assert!(!live_sym.check.report.ok);
+    assert_eq!(bug_cat(&live_sym), Some(BugCategory::AssertionFailure));
+    assert_eq!(live_sym_red.pruned_count(), 0);
+}
+
+#[test]
+fn composite_dpor_plus_symmetry_stacks_both_reductions() {
+    // 4 independent workers, each performing a dead `choose(4)` before finishing.
+    let src = r#"
+        machine Worker {
+            var done: bool;
+            start state S {
+                entry {
+                    var unused: int;
+                    unused = choose(4);
+                    done = true;
+                }
+            }
+        }
+
+        machine Main {
+            start state Init {
+                entry {
+                    new Worker();
+                    new Worker();
+                    new Worker();
+                    new Worker();
+                }
+            }
+        }
+    "#;
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let cfg = oracle_config();
+
+    let mut no_red = NoReduction;
+    let naive = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut no_red,
+    );
+    assert!(naive.check.report.ok);
+
+    let mut comp = CompositeReduction::new(
+        ActorDporReduction::new(Arc::clone(&code)),
+        ChooseSymmetryReduction::new(Arc::clone(&code)),
+    );
+    let reduced = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut comp,
+    );
+    assert!(reduced.check.report.ok);
+    assert!(reduced.stats.exhaustive_completed);
+    assert!(comp.first.pruned_count() > 0, "DPOR component must prune");
+    assert!(
+        comp.second.pruned_count() > 0,
+        "Symmetry component must prune"
+    );
+    assert!(
+        reduced.stats.transitions_explored < naive.stats.transitions_explored / 5,
+        "composite reduction must strongly reduce transitions (naive={}, reduced={})",
+        naive.stats.transitions_explored,
+        reduced.stats.transitions_explored
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. `Unhashed` Projection Verification & State-Space Collapse
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unhashed_projection_verifies_tutorials_and_collapses_write_only_counter() {
+    // 1. Verify real multi-file tutorial projects (`Tutorial/1_ClientServer` and `Tutorial/6_Raft`).
+    for tutorial in ["Tutorial/1_ClientServer", "Tutorial/6_Raft"] {
+        let (core, code) = compile_p_dir(tutorial);
+        verify_ir_code_unhashed_alignment(&core, &code)
+            .unwrap_or_else(|errs| panic!("IR/Code unhashed drift in {tutorial}: {errs:?}"));
+        let summary = verify_unhashed_projection(&code).unwrap_or_else(|errs| {
+            panic!("verify_unhashed_projection failed on {tutorial}: {errs:?}")
+        });
+        assert_eq!(summary, summarize_unhashed(&code));
+        assert_eq!(summary, summarize_ir_unhashed(&core));
+    }
+
+    // 2. Custom protocol with a write-only counter field assigned N distinct values via `choose(8)`:
+    //    - `verify_unhashed_projection` confirms `writeOnlyCounter` is unhashed and never read.
+    //    - In `ExplicitEngine` (`StateKeyMode::Hash128`), all 8 distinct counter values collapse
+    //      into a SINGLE post-choice state (whereas `ExactBytes` keeps all 8 distinct states)!
+    let src = r#"
+        event eFinish;
+
+        machine Main {
+            var writeOnlyCounter: int;
+            start state S {
+                entry {
+                    var n: int;
+                    n = choose(8);
+                    writeOnlyCounter = n;
+                    send this, eFinish;
+                }
+                on eFinish do {}
+            }
+        }
+    "#;
+    let (core, code) = compile_src(src);
+    verify_ir_code_unhashed_alignment(&core, &code).expect("alignment ok");
+    let summary = verify_unhashed_projection(&code).expect("unhashed projection must be sound");
+    assert_eq!(summary.unhashed_fields, 1);
+    assert_eq!(
+        summary.per_machine,
+        vec![("Main".to_string(), vec!["writeOnlyCounter".to_string()])]
+    );
+
+    let reg = Arc::new(ForeignRegistry::new());
+    let hash128_out = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            state_key_mode: StateKeyMode::Hash128,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    let exact_out = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            state_key_mode: StateKeyMode::ExactBytes,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(hash128_out.check.report.ok);
+    assert!(exact_out.check.report.ok);
+    // Hash128 collapses all 8 `writeOnlyCounter = n` states into 1 post-choose state (+1 quiescence = 4 total),
+    // while ExactBytes keeps all 8 distinct values (2 + 8 + 8 = 18 states)!
+    assert!(
+        hash128_out.stats.states_visited < exact_out.stats.states_visited,
+        "unhashed field slicing must collapse N counter states (hash128={}, exact={})",
+        hash128_out.stats.states_visited,
+        exact_out.stats.states_visited
+    );
+    assert_eq!(
+        exact_out.stats.states_visited - hash128_out.stats.states_visited,
+        14,
+        "expected 7 collapsed post-choose states + 7 collapsed quiescent states"
+    );
+
+    // 3. Negative soundness check: if a READ field is falsely marked `unhashed`, verifier MUST fail!
+    let read_src = r#"
+        machine Main {
+            var liveField: int;
+            start state S {
+                entry {
+                    liveField = 1;
+                    assert liveField == 1;
+                }
+            }
+        }
+    "#;
+    let (_r_core, r_code) = compile_src(read_src);
+    let mut tampered = (*r_code).clone();
+    tampered.unhashed[0][0] = true;
+    let err = verify_unhashed_projection(&tampered)
+        .expect_err("tampered unhashed mask on a read field MUST be rejected");
+    assert!(
+        err.iter()
+            .any(|msg| msg.contains("liveField") && msg.contains("LoadField")),
+        "expected LoadField diagnostic mentioning liveField, got: {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Deep Soundness Stress Tests (C3 Ignoring Problem, Deep Race, `on null` Race)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cyclic_local_actor_does_not_mask_concurrent_bug() {
+    // Classic Peled C3 ignoring-problem stress test:
+    // `Spinner` loops infinitely (`eSpin -> eSpin`); `Buggy` fails `assert false`.
+    // Every reduction MUST still discover `Buggy`'s assertion failure!
+    let src = r#"
+        event eSpin;
+
+        machine Spinner {
+            start state Loop {
+                entry { send this, eSpin; }
+                on eSpin do { send this, eSpin; }
+            }
+        }
+
+        machine Buggy {
+            start state Fail {
+                entry { assert false, "must not be ignored behind Spinner cycle"; }
+            }
+        }
+
+        machine Main {
+            start state Init {
+                entry {
+                    new Spinner();
+                    new Buggy();
+                }
+            }
+        }
+    "#;
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let cfg = oracle_config();
+
+    let mut dpor_red = ActorDporReduction::new(Arc::clone(&code));
+    let dpor_out = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut dpor_red,
+    );
+    assert!(!dpor_out.check.report.ok);
+    assert_eq!(bug_cat(&dpor_out), Some(BugCategory::AssertionFailure));
+
+    let ss_out = run_source_set_dpor(&core, Arc::clone(&code), 0, Arc::clone(&reg), &cfg);
+    assert!(!ss_out.check.report.ok);
+    assert_eq!(bug_cat(&ss_out), Some(BugCategory::AssertionFailure));
+}
+
+#[test]
+fn deep_dynamic_dpor_backtracks_across_independent_prefix_to_catch_fifo_race() {
+    // Sender1 and Sender2 each execute 2 independent local steps before racing on Receiver's FIFO queue.
+    // Bug only fires when Sender2's `eSecond` arrives BEFORE Sender1's `eFirst`.
+    let src = r#"
+        event eLocal1;
+        event eLocal2;
+        event eFirst;
+        event eSecond;
+
+        machine Receiver {
+            var gotFirst: bool;
+            start state Wait {
+                on eFirst do { gotFirst = true; }
+                on eSecond do {
+                    assert gotFirst, "deep FIFO race: eSecond preceded eFirst";
+                }
+            }
+        }
+
+        machine Sender1 {
+            var target: Receiver;
+            start state S {
+                entry (r: Receiver) {
+                    target = r;
+                    send this, eLocal1;
+                }
+                on eLocal1 do { send this, eLocal2; }
+                on eLocal2 do { send target, eFirst; }
+            }
+        }
+
+        machine Sender2 {
+            var target: Receiver;
+            start state S {
+                entry (r: Receiver) {
+                    target = r;
+                    send this, eLocal1;
+                }
+                on eLocal1 do { send this, eLocal2; }
+                on eLocal2 do { send target, eSecond; }
+            }
+        }
+
+        machine Main {
+            start state Init {
+                entry {
+                    var r: Receiver;
+                    r = new Receiver();
+                    new Sender1(r);
+                    new Sender2(r);
+                }
+            }
+        }
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let cfg = oracle_config();
+
+    let mut no_red = NoReduction;
+    let baseline = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut no_red,
+    );
+    assert!(!baseline.check.report.ok);
+    assert_eq!(bug_cat(&baseline), Some(BugCategory::AssertionFailure));
+
+    let ss_out = run_source_set_dpor(&core, Arc::clone(&code), 0, Arc::clone(&reg), &cfg);
+    assert!(!ss_out.check.report.ok);
+    assert_eq!(bug_cat(&ss_out), Some(BugCategory::AssertionFailure));
+    assert!(
+        ss_out.stats.dpor_pruned_actions > 0,
+        "source-set DPOR should prune redundant local interleavings while catching the deep race"
+    );
+}
+
+#[test]
+fn on_null_vs_send_race_is_preserved_by_all_reductions() {
+    // Receiver has `on null` that sets `timedOut = true` and moves to `TimedOut`,
+    // where arriving `eMsg` triggers `assert false`.
+    let src = r#"
+        event eMsg;
+
+        machine NullReceiver {
+            start state Ready {
+                on eMsg do {}
+                on null goto TimedOut;
+            }
+            state TimedOut {
+                on eMsg do {
+                    assert false, "eMsg arrived after on-null timeout!";
+                }
+            }
+        }
+
+        machine Sender {
+            start state S {
+                entry (r: NullReceiver) {
+                    send r, eMsg;
+                }
+            }
+        }
+
+        machine Main {
+            start state Init {
+                entry {
+                    var r: NullReceiver;
+                    r = new NullReceiver();
+                    new Sender(r);
+                }
+            }
+        }
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let cfg = oracle_config();
+
+    let mut no_red = NoReduction;
+    let baseline = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut no_red,
+    );
+    assert!(!baseline.check.report.ok);
+    assert_eq!(bug_cat(&baseline), Some(BugCategory::AssertionFailure));
+
+    let mut dpor_red = ActorDporReduction::new(Arc::clone(&code));
+    let dpor_out = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut dpor_red,
+    );
+    assert!(!dpor_out.check.report.ok);
+    assert_eq!(bug_cat(&dpor_out), Some(BugCategory::AssertionFailure));
+
+    let ss_out = run_source_set_dpor(&core, Arc::clone(&code), 0, Arc::clone(&reg), &cfg);
+    assert!(!ss_out.check.report.ok);
+    assert_eq!(bug_cat(&ss_out), Some(BugCategory::AssertionFailure));
+}

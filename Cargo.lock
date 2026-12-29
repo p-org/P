@@ -103,6 +103,8 @@ version = "4.0.0-alpha.1"
 dependencies = [
  "p-backend-plean",
  "p-driver",
+ "p-foreign-abi",
+ "p-lsp",
  "p-observe-io",
 ]
 
@@ -143,6 +145,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "p-foreign-abi"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-checker",
+ "p-diag",
+ "p-driver",
+ "p-ir",
+ "p-project",
+ "p-sema",
+ "p-syntax",
+ "p-vm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "p-ir"
 version = "4.0.0-alpha.1"
 dependencies = [
@@ -164,6 +182,24 @@ dependencies = [
  "p-span",
  "p-syntax",
  "rustc-hash",
+]
+
+[[package]]
+name = "p-lsp"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-driver",
+ "p-ir",
+ "p-lint",
+ "p-project",
+ "p-sema",
+ "p-span",
+ "p-syntax",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "smol_str",
 ]
 
 [[package]]

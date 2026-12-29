@@ -10,6 +10,7 @@ pub mod hash;
 pub mod meta;
 pub mod replay;
 pub mod runtime;
+pub mod transport_bag;
 pub mod value;
 
 pub use crate::foreign::{ForeignRegistry, ForeignType, PForeignValue};

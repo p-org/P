@@ -2,11 +2,13 @@
 //! Zero-I/O, trivia-preserving lexer, error-recovering parser, AST, and typo suggestions for P.
 
 pub mod ast;
+pub mod fmt;
 pub mod lexer;
 pub mod parser;
 pub mod suggest;
 pub mod token;
 
+pub use fmt::{FormatOptions, format_p};
 pub use lexer::{LexOutput, lex};
 pub use parser::{ParseOutput, parse};
 pub use suggest::did_you_mean;

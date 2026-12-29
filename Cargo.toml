@@ -16,6 +16,8 @@ members = [
     "crates/p-observe-core",
     "crates/p-observe-io",
     "crates/p-emit",
+    "crates/p-foreign-abi",
+    "crates/p-lsp",
     "crates/p-driver",
     "crates/p-cli",
 ]
@@ -43,6 +45,8 @@ p-checker = { path = "crates/p-checker" }
 p-observe-core = { path = "crates/p-observe-core" }
 p-observe-io = { path = "crates/p-observe-io" }
 p-emit = { path = "crates/p-emit" }
+p-foreign-abi = { path = "crates/p-foreign-abi" }
+p-lsp = { path = "crates/p-lsp" }
 p-driver = { path = "crates/p-driver" }
 roxmltree = "0.21"
 rustc-hash = "2"

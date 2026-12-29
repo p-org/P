@@ -1,0 +1,22 @@
+[package]
+name = "p-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "LSP 3.17 JSON-RPC language server for P 4.0 powered by p-sema::SemanticIndex, p-lint, and p-syntax::fmt"
+
+[dependencies]
+p-span.workspace = true
+p-diag.workspace = true
+p-syntax.workspace = true
+p-project.workspace = true
+p-sema.workspace = true
+p-ir.workspace = true
+p-lint.workspace = true
+p-driver.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true

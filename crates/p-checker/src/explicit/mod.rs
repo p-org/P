@@ -5,6 +5,7 @@ pub mod auto;
 pub mod dpor;
 pub mod engine;
 pub mod liveness;
+pub mod scalarset;
 pub mod symmetry;
 pub mod unhashed;
 

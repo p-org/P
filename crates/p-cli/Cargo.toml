@@ -15,3 +15,5 @@ path = "src/main.rs"
 p-driver.workspace = true
 p-backend-plean.workspace = true
 p-observe-io.workspace = true
+p-lsp.workspace = true
+p-foreign-abi.workspace = true

@@ -4,25 +4,28 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use p_diag::Diagnostic;
 use p_ir::CoreProgram;
 use p_ir::p_sema::hir::{
-    HirExpr, HirExprKind, HirInvariant, HirInvariantGroup, HirProofBlock, IsTarget,
+    HirExpr, HirExprKind, HirInvariant, HirInvariantGroup, HirProofBlock, HirStmt, IsTarget,
+    VarRole,
 };
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, EventId, InvariantGroupKind, MachineId, VarId};
+use p_ir::p_sema::{BinOp, EventId, InvariantGroupKind, MachineId, QuantKind, VarId};
 use p_span::Span;
 
 use crate::expr::{PureMeta, SpecExprCtx};
 use crate::types::{TypeRegistry, sanitize_ident};
 use crate::writer::LeanWriter;
 
-/// Emits `function` declarations for all `pure` declarations, foreign global functions,
-/// and singleton `spec` monitor references used in specifications.
+/// Emits `function` declarations for all `pure` declarations, global `param`s (`H12`),
+/// foreign global functions, and singleton `spec` monitor references used in specifications.
 pub(crate) fn emit_functions(
     w: &mut LeanWriter<'_>,
     core: &CoreProgram,
     types: &TypeRegistry,
     pures: &PureMeta,
+    diags: &mut Vec<Diagnostic>,
 ) -> bool {
     let mut emitted = false;
 
@@ -33,6 +36,18 @@ pub(crate) fn emit_functions(
             w.writeln(&format!("function {m_name}_ref : PLean.MachineRef"));
             emitted = true;
         }
+    }
+
+    // Global `param` constants (`VarRole::GlobalParam`) lowered as uninterpreted Lean `function`s (`H12`).
+    for v in &core.vars {
+        if v.role != VarRole::GlobalParam {
+            continue;
+        }
+        let vname = sanitize_ident(&v.name);
+        let vty = types.format_ptype(core, &v.ty, false);
+        w.span_marker(format!("param:{vname}"), v.span);
+        w.writeln(&format!("function {vname} : {vty}"));
+        emitted = true;
     }
 
     // `pure` declarations in deterministic declaration order.
@@ -46,13 +61,31 @@ pub(crate) fn emit_functions(
         let is_state_dep = pures.state_dep_pures.contains(&p.id);
         let is_prop = pures.prop_pures.contains(&p.id);
 
+        // Alpha-rename parameters colliding with the state binder `s` or earlier params (`H9`).
+        let mut used_param_names = BTreeSet::new();
+        if is_state_dep {
+            used_param_names.insert("s".to_string());
+        }
+        let mut param_renames = BTreeMap::new();
         let mut binders = Vec::with_capacity(p.params.len() + usize::from(is_state_dep));
         if is_state_dep {
             binders.push("(s : GW)".to_string());
         }
         for &vid in &p.params {
             if let Some(v) = core.vars.get(vid.0 as usize) {
-                let vn = sanitize_ident(&v.name);
+                let base = sanitize_ident(&v.name);
+                let vn = if used_param_names.insert(base.clone()) {
+                    base
+                } else {
+                    let mut cand = format!("{base}_");
+                    let mut n = 1usize;
+                    while !used_param_names.insert(cand.clone()) {
+                        cand = format!("{base}_{n}");
+                        n += 1;
+                    }
+                    param_renames.insert(vid, cand.clone());
+                    cand
+                };
                 let vt = types.format_ptype(core, &v.ty, false);
                 binders.push(format!("({vn} : {vt})"));
             }
@@ -72,11 +105,12 @@ pub(crate) fn emit_functions(
 
         if let Some(body) = &p.body {
             let sb = if is_state_dep { Some("s") } else { None };
-            let mut sc = SpecExprCtx::new(core, types, pures, sb, false);
+            let mut sc = SpecExprCtx::new(core, types, pures, diags, sb, false)
+                .with_var_renames(param_renames);
             let body_str = if is_prop {
                 sc.emit_prop(body)
             } else if matches!(p.ret, PType::Bool) {
-                format!("decide ({})", sc.emit_prop(body))
+                sc.emit_bool_val(body)
             } else {
                 sc.emit_val(body)
             };
@@ -98,9 +132,21 @@ pub(crate) fn emit_functions(
         let fname = sanitize_ident(&f.name);
         w.span_marker(format!("fun:{fname}"), f.span);
         let mut binders = Vec::with_capacity(f.params.len());
+        let mut used = BTreeSet::new();
         for &vid in &f.params {
             if let Some(v) = core.vars.get(vid.0 as usize) {
-                let vn = sanitize_ident(&v.name);
+                let base = sanitize_ident(&v.name);
+                let vn = if used.insert(base.clone()) {
+                    base
+                } else {
+                    let mut cand = format!("{base}_");
+                    let mut n = 1usize;
+                    while !used.insert(cand.clone()) {
+                        cand = format!("{base}_{n}");
+                        n += 1;
+                    }
+                    cand
+                };
                 let vt = types.format_ptype(core, &v.ty, false);
                 binders.push(format!("({vn} : {vt})"));
             }
@@ -126,6 +172,7 @@ pub(crate) fn emit_axioms(
     core: &CoreProgram,
     types: &mut TypeRegistry,
     pures: &PureMeta,
+    diags: &mut Vec<Diagnostic>,
 ) -> bool {
     let mut emitted = false;
     for (idx, ax) in core.verif.axioms.iter().enumerate() {
@@ -135,7 +182,7 @@ pub(crate) fn emit_axioms(
         };
         w.span_marker(format!("paxiom:{name}"), ax.span);
         // PLean axioms are stateless (`state_binder = None`).
-        let mut sc = SpecExprCtx::new(core, types, pures, None, false);
+        let mut sc = SpecExprCtx::new(core, types, pures, diags, None, false);
         let body = sc.emit_prop(&ax.body);
         w.writeln(&format!("paxiom {name} : {body}"));
         emitted = true;
@@ -155,11 +202,12 @@ pub(crate) fn emit_inits(
     core: &CoreProgram,
     types: &TypeRegistry,
     pures: &PureMeta,
+    diags: &mut Vec<Diagnostic>,
 ) -> bool {
     let mut emitted = false;
     for (idx, ic) in core.verif.inits.iter().enumerate() {
         w.span_marker(format!("init:{idx}"), ic.span);
-        let mut sc = SpecExprCtx::new(core, types, pures, Some("s"), false);
+        let mut sc = SpecExprCtx::new(core, types, pures, diags, Some("s"), false);
         let body = sc.emit_prop(&ic.body);
         w.writeln(&format!("init-holds ({body})"));
         emitted = true;
@@ -214,12 +262,22 @@ pub(crate) fn emit_invariants_and_proofs(
     types: &mut TypeRegistry,
     pures: &PureMeta,
     auto_machine_kind_invariants: bool,
+    diags: &mut Vec<Diagnostic>,
 ) {
-    // Identify standalone invariant names referenced as `prove` targets so we wrap them
-    // in a `Theorem <name> { ... }` (required by PLean `Verify.lean:265`).
+    // Identify standalone invariant names referenced as `prove` targets or covered by `prove *`
+    // or programs with no non-`default` Proof directives (`C3`), so we wrap them in a
+    // `Theorem <name> { ... }` (required by PLean `#pverify` `allTargets`).
     let mut proved_names: BTreeSet<String> = BTreeSet::new();
+    let mut has_prove_all = false;
+    let mut has_non_default_proof = false;
     for pb in &core.verif.proofs {
         for item in &pb.items {
+            if !item.prove_default {
+                has_non_default_proof = true;
+            }
+            if item.prove_all {
+                has_prove_all = true;
+            }
             for t in &item.targets {
                 proved_names.insert(sanitize_ident(t));
             }
@@ -228,6 +286,7 @@ pub(crate) fn emit_invariants_and_proofs(
             }
         }
     }
+    let wrap_all_standalone = has_prove_all || !has_non_default_proof;
 
     // Build deterministic source-span ordered list of top-level verification items.
     enum VerifItem<'a> {
@@ -270,7 +329,7 @@ pub(crate) fn emit_invariants_and_proofs(
                     if let Some(inv) = core.verif.invariants.get(iid.0 as usize) {
                         let iname = sanitize_ident(&inv.name);
                         w.span_marker(format!("invariant:{iname}"), inv.span);
-                        let mut sc = SpecExprCtx::new(core, types, pures, Some("s"), false);
+                        let mut sc = SpecExprCtx::new(core, types, pures, diags, Some("s"), false);
                         let body = sc.emit_prop(&inv.body);
                         w.writeln(&format!("invariant {iname} : {body}"));
                         member_to_group.insert(format!("{gname}_{iname}"), gname.clone());
@@ -287,9 +346,9 @@ pub(crate) fn emit_invariants_and_proofs(
             }
             VerifItem::Standalone(inv) => {
                 let iname = sanitize_ident(&inv.name);
-                let mut sc = SpecExprCtx::new(core, types, pures, Some("s"), false);
+                let mut sc = SpecExprCtx::new(core, types, pures, diags, Some("s"), false);
                 let body = sc.emit_prop(&inv.body);
-                if proved_names.contains(&iname) {
+                if proved_names.contains(&iname) || wrap_all_standalone {
                     let inner_name = types.claim_unique_name(&format!("{iname}_prop"));
                     w.span_marker(format!("invariant:{iname}"), inv.span);
                     w.writeln(&format!("Theorem {iname} {{"));
@@ -322,7 +381,9 @@ pub(crate) fn emit_invariants_and_proofs(
         None
     };
 
-    // Emit `Proof` blocks in deterministic source-span order, omitting redundant `prove default;`.
+    // Emit `Proof` blocks in deterministic source-span order, omitting redundant `prove default;`,
+    // merging premises across clauses targeting the same group (`M5`), and synthesizing a `Proof`
+    // block when no non-`default` directives exist (`C3`).
     emit_proofs(
         w,
         core,
@@ -330,6 +391,7 @@ pub(crate) fn emit_invariants_and_proofs(
         &declared_group_set,
         &member_to_group,
         auto_group.as_deref(),
+        has_non_default_proof,
     );
 }
 
@@ -364,11 +426,17 @@ fn emit_auto_machine_kind_invariants(
                         let m_name = sanitize_ident(&m.name);
                         let inv_name =
                             types.claim_unique_name(&format!("auto_kind_{ev_name}_{f_clean}"));
+                        // Guard with `≠ null` if any send site may pass a nullable value (`H4`).
+                        let prop = if event_field_maybe_null_at_send(core, ev.id, Some(fname)) {
+                            format!(
+                                "∀ e : {ev_name}, inflight e s → e.{f_clean} ≠ PLean.MachineRef.null → is_{m_name} e.{f_clean} s"
+                            )
+                        } else {
+                            format!("∀ e : {ev_name}, inflight e s → is_{m_name} e.{f_clean} s")
+                        };
                         synth.push(SynthKindInv {
                             name: inv_name,
-                            prop: format!(
-                                "∀ e : {ev_name}, inflight e s → is_{m_name} e.{f_clean} s"
-                            ),
+                            prop,
                         });
                     }
                 }
@@ -379,11 +447,18 @@ fn emit_auto_machine_kind_invariants(
                 {
                     let m_name = sanitize_ident(&m.name);
                     let inv_name = types.claim_unique_name(&format!("auto_kind_{ev_name}_payload"));
+                    let prop = if event_field_maybe_null_at_send(core, ev.id, None) {
+                        format!(
+                            "∀ e : {ev_name}, inflight e s → ({ev_name}_payload_of e) ≠ PLean.MachineRef.null → is_{m_name} ({ev_name}_payload_of e) s"
+                        )
+                    } else {
+                        format!(
+                            "∀ e : {ev_name}, inflight e s → is_{m_name} ({ev_name}_payload_of e) s"
+                        )
+                    };
                     synth.push(SynthKindInv {
                         name: inv_name,
-                        prop: format!(
-                            "∀ e : {ev_name}, inflight e s → is_{m_name} ({ev_name}_payload_of e) s"
-                        ),
+                        prop,
                     });
                 }
             }
@@ -407,16 +482,30 @@ fn emit_auto_machine_kind_invariants(
                         let tm_name = sanitize_ident(&tm.name);
                         let inv_name =
                             types.claim_unique_name(&format!("auto_kind_{m_name}_{v_name}"));
+                        // Default machine reference fields start at `PLean.MachineRef.null` unless
+                        // `init-holds` explicitly constrains them to be non-null (`H4`).
+                        let prop = if init_holds_establishes_non_null_field(
+                            core,
+                            m.id,
+                            vid,
+                            *target_mid,
+                        ) {
+                            format!("∀ m : {m_name}, is_{tm_name} m.{v_name} s")
+                        } else {
+                            format!(
+                                "∀ m : {m_name}, m.{v_name} ≠ PLean.MachineRef.null → is_{tm_name} m.{v_name} s"
+                            )
+                        };
                         synth.push(SynthKindInv {
                             name: inv_name,
-                            prop: format!("∀ m : {m_name}, is_{tm_name} m.{v_name} s"),
+                            prop,
                         });
                     }
                 }
                 PType::Set(inner) => {
                     if let PType::NamedMachine(target_mid) = inner.as_ref()
                         && let Some(tm) = core.machines.get(target_mid.0 as usize)
-                        && !has_existing_machine_field_kind_inv(core, m.id, vid, *target_mid)
+                        && !has_existing_machine_set_field_kind_inv(core, m.id, vid, *target_mid)
                     {
                         let tm_name = sanitize_ident(&tm.name);
                         let inv_name =
@@ -454,6 +543,148 @@ fn emit_auto_machine_kind_invariants(
     Some(grp_name)
 }
 
+/// Returns `true` if any `send` / `raise` / `announce` of `ev_id` in the program passes a
+/// possibly-nullable expression (anything other than `this` or `new`) for `field_opt` (`H4`).
+fn event_field_maybe_null_at_send(
+    core: &CoreProgram,
+    ev_id: EventId,
+    field_opt: Option<&str>,
+) -> bool {
+    core.funs
+        .iter()
+        .any(|f| stmts_send_nullable_event_field(&f.body, ev_id, field_opt))
+}
+
+fn stmts_send_nullable_event_field(
+    stmts: &[HirStmt],
+    ev_id: EventId,
+    field_opt: Option<&str>,
+) -> bool {
+    stmts
+        .iter()
+        .any(|s| stmt_sends_nullable_event_field(s, ev_id, field_opt))
+}
+
+fn stmt_sends_nullable_event_field(
+    stmt: &HirStmt,
+    ev_id: EventId,
+    field_opt: Option<&str>,
+) -> bool {
+    match stmt {
+        HirStmt::Send { event, args, .. }
+        | HirStmt::Raise { event, args, .. }
+        | HirStmt::Announce { event, args, .. } => {
+            if matches!(event.kind, HirExprKind::EventRef(eid) if eid == ev_id)
+                && let Some(p) = args.first()
+            {
+                return payload_field_maybe_null(p, field_opt);
+            }
+            false
+        }
+        HirStmt::Block(stmts, _) => stmts_send_nullable_event_field(stmts, ev_id, field_opt),
+        HirStmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            stmt_sends_nullable_event_field(then_branch, ev_id, field_opt)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| stmt_sends_nullable_event_field(e, ev_id, field_opt))
+        }
+        HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => {
+            stmt_sends_nullable_event_field(body, ev_id, field_opt)
+        }
+        _ => false,
+    }
+}
+
+fn payload_field_maybe_null(payload: &HirExpr, field_opt: Option<&str>) -> bool {
+    let field_expr = match field_opt {
+        Some(fname) => match &payload.kind {
+            HirExprKind::NamedTuple(fields) => {
+                match fields.iter().find(|(n, _)| n.as_str() == fname) {
+                    Some((_, e)) => e,
+                    None => return true,
+                }
+            }
+            _ => return true,
+        },
+        None => payload,
+    };
+    !matches!(
+        field_expr.kind,
+        HirExprKind::This(_) | HirExprKind::New { .. }
+    )
+}
+
+/// Returns `true` if `core.verif.inits` explicitly constrains `owner_machine.field_var` to be
+/// non-null (either `m.field != null` or `m.field is Target`) (`H4`).
+fn init_holds_establishes_non_null_field(
+    core: &CoreProgram,
+    owner_machine: MachineId,
+    field_var: VarId,
+    target_machine: MachineId,
+) -> bool {
+    core.verif.inits.iter().any(|ic| {
+        expr_establishes_non_null_machine_field(&ic.body, owner_machine, field_var, target_machine)
+    })
+}
+
+fn expr_establishes_non_null_machine_field(
+    e: &HirExpr,
+    owner_machine: MachineId,
+    field_var: VarId,
+    target_machine: MachineId,
+) -> bool {
+    match &e.kind {
+        HirExprKind::Quant {
+            kind: QuantKind::Forall,
+            body,
+            ..
+        } => {
+            expr_establishes_non_null_machine_field(body, owner_machine, field_var, target_machine)
+        }
+        HirExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            expr_establishes_non_null_machine_field(lhs, owner_machine, field_var, target_machine)
+                || expr_establishes_non_null_machine_field(
+                    rhs,
+                    owner_machine,
+                    field_var,
+                    target_machine,
+                )
+        }
+        HirExprKind::Binary {
+            op: BinOp::Ne,
+            lhs,
+            rhs,
+        } => {
+            let is_field = |x: &HirExpr| {
+                matches!(
+                    &x.kind,
+                    HirExprKind::MachineFieldAccess { machine, var, .. }
+                        if *machine == owner_machine && *var == field_var
+                )
+            };
+            (is_field(lhs) && matches!(rhs.kind, HirExprKind::Null))
+                || (is_field(rhs) && matches!(lhs.kind, HirExprKind::Null))
+        }
+        HirExprKind::Is {
+            expr,
+            target: IsTarget::Machine(mid),
+        } if *mid == target_machine => matches!(
+            &expr.kind,
+            HirExprKind::MachineFieldAccess { machine, var, .. }
+                if *machine == owner_machine && *var == field_var
+        ),
+        _ => false,
+    }
+}
+
 fn has_existing_event_field_kind_inv(
     core: &CoreProgram,
     ev_id: EventId,
@@ -484,11 +715,19 @@ fn expr_has_event_field_is(
     target_machine: MachineId,
 ) -> bool {
     match &e.kind {
-        HirExprKind::Quant { body, .. } => {
-            expr_has_event_field_is(body, ev_id, field, target_machine)
-        }
+        HirExprKind::Quant {
+            kind: QuantKind::Forall,
+            body,
+            ..
+        } => expr_has_event_field_is(body, ev_id, field, target_machine),
+        // Only inspect consequents (RHS of `Implies`), never antecedents (`H4`).
         HirExprKind::Binary {
-            op: BinOp::Implies | BinOp::And,
+            op: BinOp::Implies,
+            rhs,
+            ..
+        } => expr_has_event_field_is(rhs, ev_id, field, target_machine),
+        HirExprKind::Binary {
+            op: BinOp::And,
             lhs,
             rhs,
         } => {
@@ -530,11 +769,19 @@ fn expr_has_machine_field_is(
     target_machine: MachineId,
 ) -> bool {
     match &e.kind {
-        HirExprKind::Quant { body, .. } => {
-            expr_has_machine_field_is(body, owner_machine, field_var, target_machine)
-        }
+        HirExprKind::Quant {
+            kind: QuantKind::Forall,
+            body,
+            ..
+        } => expr_has_machine_field_is(body, owner_machine, field_var, target_machine),
+        // Only inspect consequents (RHS of `Implies`), never antecedents (`H4`).
         HirExprKind::Binary {
-            op: BinOp::Implies | BinOp::And,
+            op: BinOp::Implies,
+            rhs,
+            ..
+        } => expr_has_machine_field_is(rhs, owner_machine, field_var, target_machine),
+        HirExprKind::Binary {
+            op: BinOp::And,
             lhs,
             rhs,
         } => {
@@ -553,6 +800,117 @@ fn expr_has_machine_field_is(
     }
 }
 
+/// Detects existing `∀ m r, r ∈ m.field → is_Target r s` invariants for `set[Target]` fields (`H4`).
+fn has_existing_machine_set_field_kind_inv(
+    core: &CoreProgram,
+    owner_machine: MachineId,
+    field_var: VarId,
+    target_machine: MachineId,
+) -> bool {
+    let mut member_vars = BTreeSet::new();
+    core.verif.invariants.iter().any(|inv| {
+        member_vars.clear();
+        expr_has_machine_set_field_is(
+            &inv.body,
+            owner_machine,
+            field_var,
+            target_machine,
+            &member_vars,
+        )
+    })
+}
+
+fn collect_set_membership_vars(
+    e: &HirExpr,
+    owner_machine: MachineId,
+    field_var: VarId,
+    out: &mut BTreeSet<VarId>,
+) {
+    match &e.kind {
+        HirExprKind::Binary {
+            op: BinOp::In,
+            lhs,
+            rhs,
+        } => {
+            if let HirExprKind::Var(vid) = lhs.kind
+                && matches!(
+                    &rhs.kind,
+                    HirExprKind::MachineFieldAccess { machine, var, .. }
+                        if *machine == owner_machine && *var == field_var
+                )
+            {
+                out.insert(vid);
+            }
+        }
+        HirExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            collect_set_membership_vars(lhs, owner_machine, field_var, out);
+            collect_set_membership_vars(rhs, owner_machine, field_var, out);
+        }
+        _ => {}
+    }
+}
+
+fn expr_has_machine_set_field_is(
+    e: &HirExpr,
+    owner_machine: MachineId,
+    field_var: VarId,
+    target_machine: MachineId,
+    member_vars: &BTreeSet<VarId>,
+) -> bool {
+    match &e.kind {
+        HirExprKind::Quant {
+            kind: QuantKind::Forall,
+            body,
+            ..
+        } => expr_has_machine_set_field_is(
+            body,
+            owner_machine,
+            field_var,
+            target_machine,
+            member_vars,
+        ),
+        HirExprKind::Binary {
+            op: BinOp::Implies,
+            lhs,
+            rhs,
+        } => {
+            let mut next_vars = member_vars.clone();
+            collect_set_membership_vars(lhs, owner_machine, field_var, &mut next_vars);
+            expr_has_machine_set_field_is(rhs, owner_machine, field_var, target_machine, &next_vars)
+        }
+        HirExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            expr_has_machine_set_field_is(
+                lhs,
+                owner_machine,
+                field_var,
+                target_machine,
+                member_vars,
+            ) || expr_has_machine_set_field_is(
+                rhs,
+                owner_machine,
+                field_var,
+                target_machine,
+                member_vars,
+            )
+        }
+        HirExprKind::Is {
+            expr,
+            target: IsTarget::Machine(mid),
+        } if *mid == target_machine => {
+            matches!(expr.kind, HirExprKind::Var(vid) if member_vars.contains(&vid))
+        }
+        _ => false,
+    }
+}
+
 type SpanSortKey = (u32, u32, u8, u32);
 
 fn emit_proofs(
@@ -562,6 +920,7 @@ fn emit_proofs(
     declared_group_set: &BTreeSet<String>,
     member_to_group: &BTreeMap<String, String>,
     auto_group: Option<&str>,
+    has_non_default_proof: bool,
 ) {
     let mut proof_blocks: Vec<(SpanSortKey, &HirProofBlock)> = core
         .verif
@@ -571,11 +930,14 @@ fn emit_proofs(
         .collect();
     proof_blocks.sort_by_key(|(k, _)| *k);
 
-    let mut already_proved: BTreeSet<String> = BTreeSet::new();
-    let mut emitted_any_proof = false;
+    // Pass 1: collect target first-occurrence positions and merge `using` premises across
+    // multiple clauses / `Proof` blocks targeting the same group (`M5`).
+    let mut target_first_block: BTreeMap<String, usize> = BTreeMap::new();
+    let mut block_targets: Vec<Vec<String>> = vec![Vec::new(); proof_blocks.len()];
+    let mut merged_premises: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut merged_premises_seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    for (_, pb) in proof_blocks {
-        let mut directives: Vec<String> = Vec::new();
+    for (block_idx, (_, pb)) in proof_blocks.iter().enumerate() {
         for item in &pb.items {
             // Contract 3: omit redundant `prove default;`.
             if item.prove_default {
@@ -587,15 +949,6 @@ fn emit_proofs(
                 .filter_map(|n| resolve_group(n, declared_group_set, member_to_group))
                 .collect();
 
-            if item.prove_all {
-                for g in declared_groups {
-                    if !excludes.contains(g) && already_proved.insert(g.clone()) {
-                        directives.push(format!("prove {g} ;"));
-                    }
-                }
-                continue;
-            }
-
             let raw_premises: Vec<String> = if item.premises_all {
                 declared_groups.to_vec()
             } else {
@@ -605,28 +958,54 @@ fn emit_proofs(
                     .collect()
             };
 
-            for raw_tgt in &item.targets {
-                let Some(tgt) = resolve_group(raw_tgt, declared_group_set, member_to_group) else {
-                    continue;
-                };
-                if tgt == "default" || !already_proved.insert(tgt.clone()) {
-                    continue;
+            let targets: Vec<String> = if item.prove_all {
+                declared_groups
+                    .iter()
+                    .filter(|g| !excludes.contains(*g))
+                    .cloned()
+                    .collect()
+            } else {
+                item.targets
+                    .iter()
+                    .filter_map(|raw_tgt| {
+                        let tgt = resolve_group(raw_tgt, declared_group_set, member_to_group)?;
+                        if tgt == "default" { None } else { Some(tgt) }
+                    })
+                    .collect()
+            };
+
+            for tgt in targets {
+                if !target_first_block.contains_key(&tgt) {
+                    target_first_block.insert(tgt.clone(), block_idx);
+                    block_targets[block_idx].push(tgt.clone());
                 }
-                let mut seen_p = BTreeSet::new();
-                let mut premises = Vec::new();
+                let seen_p = merged_premises_seen.entry(tgt.clone()).or_default();
+                let prems = merged_premises.entry(tgt.clone()).or_default();
                 for p in &raw_premises {
-                    if p != "default" && p != &tgt && !excludes.contains(p) && seen_p.insert(p) {
-                        premises.push(p.clone());
+                    if p != "default"
+                        && p != &tgt
+                        && !excludes.contains(p)
+                        && seen_p.insert(p.clone())
+                    {
+                        prems.push(p.clone());
                     }
-                }
-                if premises.is_empty() {
-                    directives.push(format!("prove {tgt} ;"));
-                } else {
-                    directives.push(format!("prove {tgt} using {} ;", premises.join(", ")));
                 }
             }
         }
+    }
 
+    // Pass 2: emit each `Proof` block with merged premises.
+    let mut emitted_any_proof = false;
+    for (block_idx, (_, pb)) in proof_blocks.iter().enumerate() {
+        let mut directives: Vec<String> = Vec::new();
+        for tgt in &block_targets[block_idx] {
+            let premises = merged_premises.get(tgt).map(Vec::as_slice).unwrap_or(&[]);
+            if premises.is_empty() {
+                directives.push(format!("prove {tgt} ;"));
+            } else {
+                directives.push(format!("prove {tgt} using {} ;", premises.join(", ")));
+            }
+        }
         if directives.is_empty() {
             continue;
         }
@@ -651,9 +1030,29 @@ fn emit_proofs(
         emitted_any_proof = true;
     }
 
-    if emitted_any_proof
+    // `C3`: When there are no non-`default` proof directives and declared groups exist (including
+    // wrapped standalone invariants), emit a `Proof` block proving every declared group so
+    // `invariant bad : false;` is never vacuously skipped by `#pverify`.
+    if !has_non_default_proof && !declared_groups.is_empty() {
+        let mut directives: Vec<String> = Vec::new();
+        for g in declared_groups {
+            if !target_first_block.contains_key(g) {
+                directives.push(format!("prove {g} ;"));
+            }
+        }
+        if !directives.is_empty() {
+            w.blank();
+            w.writeln("Proof {");
+            w.indent();
+            for d in directives {
+                w.writeln(&d);
+            }
+            w.dedent();
+            w.writeln("}");
+        }
+    } else if emitted_any_proof
         && let Some(ag) = auto_group
-        && already_proved.insert(ag.to_string())
+        && !target_first_block.contains_key(ag)
     {
         w.blank();
         w.writeln("Proof {");

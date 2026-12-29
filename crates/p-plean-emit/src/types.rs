@@ -76,6 +76,11 @@ impl TypeRegistry {
                 used_names.insert(sanitize_ident(&f.name));
             }
         }
+        for v in &core.vars {
+            if v.role == p_ir::p_sema::hir::VarRole::GlobalParam {
+                used_names.insert(sanitize_ident(&v.name));
+            }
+        }
 
         let mut reg = Self {
             named_tuples: Vec::new(),
@@ -93,12 +98,17 @@ impl TypeRegistry {
             reg.collect_type(core, &ev.payload, Some(&hint));
         }
 
-        // 2. Machine fields in deterministic order.
+        // 2. Machine fields & global parameters in deterministic order.
         for m in &core.machines {
             for &vid in &m.fields {
                 if let Some(v) = core.vars.get(vid.0 as usize) {
                     reg.collect_type(core, &v.ty, None);
                 }
+            }
+        }
+        for v in &core.vars {
+            if v.role == p_ir::p_sema::hir::VarRole::GlobalParam {
+                reg.collect_type(core, &v.ty, None);
             }
         }
 
@@ -551,8 +561,12 @@ impl TypeRegistry {
             }
             PType::Enum(eid) => {
                 if let Some(en) = core.enums.get(eid.0 as usize) {
-                    if let Some((first, _)) = en.elements.first() {
-                        return format!("{}.{}", sanitize_ident(&en.name), sanitize_ident(first));
+                    if let Some((min_name, _)) = en.elements.iter().min_by_key(|(_, val)| *val) {
+                        return format!(
+                            "{}.{}",
+                            sanitize_ident(&en.name),
+                            sanitize_ident(min_name)
+                        );
                     }
                     return format!("(default : {})", sanitize_ident(&en.name));
                 }
@@ -654,6 +668,35 @@ pub(crate) fn is_extensional_container(ty: &PType) -> bool {
     matches!(ty, PType::Set(_) | PType::Map(_, _))
 }
 
+/// Returns `true` if `ty` is or transitively contains a `PSet` or `PMap`.
+pub(crate) fn contains_extensional_container(ty: &PType) -> bool {
+    match ty {
+        PType::Set(_) | PType::Map(_, _) => true,
+        PType::Option(inner) | PType::Seq(inner) => contains_extensional_container(inner),
+        PType::Tuple(elems) => elems.iter().any(contains_extensional_container),
+        PType::NamedTuple(fields) => fields
+            .iter()
+            .any(|(_, fty)| contains_extensional_container(fty)),
+        _ => false,
+    }
+}
+
+/// Returns `true` if structural equality on `ty` would compare a nested `PSet` or `PMap` by
+/// update history rather than extensionally (`(set[T], U)`, `seq[set[T]]`, `option[map[K, V]]`,
+/// `set[set[T]]`, `map[K, set[V]]`, `map[set[K], V]`, etc.).
+pub(crate) fn has_nested_extensional_container(ty: &PType) -> bool {
+    match ty {
+        PType::Set(elem) => contains_extensional_container(elem),
+        PType::Map(k, v) => contains_extensional_container(k) || contains_extensional_container(v),
+        PType::Option(inner) | PType::Seq(inner) => contains_extensional_container(inner),
+        PType::Tuple(elems) => elems.iter().any(contains_extensional_container),
+        PType::NamedTuple(fields) => fields
+            .iter()
+            .any(|(_, fty)| contains_extensional_container(fty)),
+        _ => false,
+    }
+}
+
 /// Sanitizes a P identifier into a valid Lean 4 identifier that does not collide with
 /// Lean 4 / PLean reserved keywords.
 pub(crate) fn sanitize_ident(raw: &str) -> String {
@@ -700,17 +743,29 @@ pub fn sanitize_module_name(raw: &str) -> String {
 fn is_lean_keyword(s: &str) -> bool {
     matches!(
         s,
+        // Lean 4 language keywords & core syntax
         "abbrev"
+            | "attribute"
             | "axiom"
+            | "break"
             | "by"
+            | "calc"
+            | "catch"
             | "class"
+            | "continue"
+            | "decide"
             | "def"
             | "deriving"
             | "do"
+            | "elab"
             | "else"
             | "end"
             | "example"
+            | "exists"
+            | "export"
+            | "finally"
             | "for"
+            | "forall"
             | "from"
             | "fun"
             | "have"
@@ -719,28 +774,72 @@ fn is_lean_keyword(s: &str) -> bool {
             | "in"
             | "inductive"
             | "instance"
+            | "lemma"
             | "let"
+            | "local"
             | "macro"
             | "match"
             | "mut"
+            | "mutual"
             | "namespace"
+            | "nomatch"
             | "noncomputable"
             | "opaque"
             | "open"
             | "partial"
             | "private"
             | "protected"
+            | "pure"
             | "return"
+            | "scoped"
             | "section"
+            | "set_option"
             | "show"
+            | "sorry"
             | "structure"
             | "syntax"
             | "then"
             | "theorem"
+            | "throw"
+            | "try"
             | "universe"
+            | "unsafe"
             | "variable"
             | "where"
             | "while"
             | "with"
+            // Lean core sorts & PLean built-in type/module constants
+            | "Prop"
+            | "Type"
+            | "Sort"
+            | "PLean"
+            | "PSet"
+            | "PMap"
+            // PLean DSL keywords & `#gen_module`-reserved identifiers
+            | "pmodule"
+            | "paxiom"
+            | "pinstance"
+            | "pnew"
+            | "function"
+            | "system"
+            | "observes"
+            | "done_with"
+            | "decreasing"
+            | "new_sends"
+            | "ref"
+            | "GW"
+            | "HM"
+            | "prog"
+            | "InitConditions"
+            | "AllInv"
+            | "NoHalt"
+            | "Transient"
+            | "Waiting"
+            | "safe"
+            | "safe_fifo"
+            | "hs"
+            | "pref"
+            | "suff"
+            | "exit"
     )
 }

@@ -653,3 +653,513 @@ class TestP4CheckToFixAndCodeFixers:
         assert FixerService._normalize_error_for_spiral("anything", code="E0103") == "UNDEFINED_REF:E0103"
         assert FixerService._normalize_error_for_spiral("anything", code="E0201") == "TYPE_MISMATCH"
 
+
+# ═══════════════════════════════════════════════════════════════════════
+# 6. DF-6b Deep Fix Regressions (FA6-18 through FA6-22)
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestDF6bDeepFixRegressions:
+
+    def test_add_ignore_to_all_states_three_state_machine_no_corruption(self, tmp_path):
+        """FA6-20: Patching >= 2 states must not corrupt offsets across states."""
+        from core.compilation.checker_fixers import PCheckerErrorFixer
+
+        src = """event ePing;
+event eOld;
+event eCancel;
+
+machine MultiState {
+    start state Init {
+        entry {}
+    }
+
+    state Running {
+        on ePing do {}
+    }
+
+    state Stopping {
+        ignore eOld;
+    }
+}
+"""
+        fixer = PCheckerErrorFixer(str(tmp_path), {"PSrc/MultiState.p": src})
+        patched = fixer._add_ignore_to_all_states(src, "MultiState", "eCancel", None)
+
+        # Braces remain balanced and every state header is intact
+        assert patched.count("{") == patched.count("}")
+        assert "start state Init {" in patched
+        assert "state Running {" in patched
+        assert "state Stopping {" in patched
+
+        # All three states handle eCancel cleanly (Init & Running get new ignore, Stopping extends existing)
+        init_block = patched.split("start state Init {")[1].split("state Running {")[0]
+        running_block = patched.split("state Running {")[1].split("state Stopping {")[0]
+        stopping_block = patched.split("state Stopping {")[1]
+
+        assert "ignore eCancel;" in init_block
+        assert "entry {}" in init_block
+        assert "ignore eCancel;" in running_block
+        assert "on ePing do {}" in running_block
+        assert "ignore eOld, eCancel;" in stopping_block
+
+        # Single-line state also patched cleanly inside braces
+        one_line = "machine One { start state Idle {} state Busy { entry {} } }\n"
+        patched_one = fixer._add_ignore_to_all_states(one_line, "One", "eCancel", None)
+        assert patched_one.count("{") == patched_one.count("}")
+        assert patched_one.count("ignore eCancel;") == 2
+
+        # If Rust `p` binary is present, verify the patched 3-state machine compiles cleanly!
+        rust_p = _find_rust_p_binary()
+        if rust_p is not None:
+            p_file = tmp_path / "MultiState.p"
+            p_file.write_text(patched, encoding="utf-8")
+            with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
+                res = compile_utils.try_compile_json(str(p_file))
+            assert res.success is True, f"Patched 3-state machine failed to compile: {res.errors}"
+
+    def test_fix_bug_handles_none_machine_and_event_without_attribute_error(self, tmp_path):
+        """FA6-19: peasy-ai-fix-bug and _get_manual_fix_guidance must not crash on None machine/event."""
+        from types import SimpleNamespace
+        from ui.mcp.contracts import with_metadata
+        from ui.mcp.tools.fixing import (
+            FixBuggyProgramParams,
+            _get_manual_fix_guidance,
+            register_fixing_tools,
+        )
+        from core.compilation.checker_error_parser import CheckerError, TraceAnalysis
+        from core.compilation.checker_fixers import PCheckerErrorFixer
+
+        # Direct manual guidance test for both test-driver-bug and regular branches with None fields
+        for is_driver in (False, True):
+            err = CheckerError(
+                category=CheckerErrorCategory.UNHANDLED_EVENT,
+                message="unhandled event with missing metadata",
+                machine_type=None,
+                machine_state=None,
+                event_name=None,
+                is_test_driver_bug=is_driver,
+            )
+            guidance = _get_manual_fix_guidance(TraceAnalysis(err, 0, {}, [], []))
+            assert guidance["category"] == "unhandled_event"
+            assert isinstance(guidance["example_fix"], str) and len(guidance["example_fix"]) > 0
+            assert "None" not in guidance["example_fix"]
+
+        # Direct PCheckerErrorFixer test with None fields must return None cleanly
+        cfixer = PCheckerErrorFixer(str(tmp_path), {"PSrc/M.p": "machine M { start state S {} }"})
+        for cat in (CheckerErrorCategory.NULL_TARGET, CheckerErrorCategory.UNHANDLED_EVENT):
+            err = CheckerError(category=cat, message="err", machine_type=None, event_name=None)
+            assert cfixer.fix(TraceAnalysis(err, 0, {}, [], [])) is None
+
+        # Full peasy-ai-fix-bug MCP tool call with failing_machine=None and event=None
+        report_payload = {
+            "schema_version": 1,
+            "ok": False,
+            "test_case": "tcNullMeta",
+            "mode": "bugfinding",
+            "schedules_explored": 5,
+            "bugs_found": 1,
+            "lints": [],
+            "bug": {
+                "category": "unhandled_event",
+                "message": "Unhandled event with null machine and event metadata",
+                "failing_machine": None,
+                "state": None,
+                "event": None,
+                "sender": "TestDriver(0)",
+                "shrunk_steps": 0,
+                "original_steps": 1,
+                "shrunk_trace_summary": [],
+            },
+            "coverage": None,
+            "scenarios": None,
+        }
+        checker_utils.persist_check_report(str(tmp_path), "tcNullMeta", report_payload)
+
+        class _DummyMCP:
+            def tool(self, *args, **kwargs):
+                return lambda fn: fn
+
+        services = {"compilation": CompilationService()}
+        tools = register_fixing_tools(
+            _DummyMCP(),
+            lambda: services,
+            lambda name, payload, **kw: with_metadata(tool_name=name, payload=payload),
+        )
+        with patch("ui.mcp.tools.fixing.validate_project_path", return_value=tmp_path):
+            resp = tools["fix_buggy_program"](
+                FixBuggyProgramParams(project_path=str(tmp_path), test_name="tcNullMeta")
+            )
+
+        assert resp["success"] is True
+        assert resp["fixed"] is False
+        assert resp["requires_manual_fix"] is True
+        assert "manual_fix_guidance" in resp
+        assert "eSetupMachineComponents" in resp["manual_fix_guidance"]["example_fix"]
+
+    def test_fixer_iteratively_parses_stdout_json_with_non_empty_stderr(self, tmp_path):
+        """FA6-21: Non-empty stderr must not break CompileReport v1 JSON parsing in fix_iteratively."""
+        from types import SimpleNamespace
+        from core.services.compilation import CompilationResult as SvcCompileResult
+        from core.services.fixer import FixerService, FixResult
+
+        (tmp_path / "PSrc").mkdir(parents=True)
+        (tmp_path / "PSrc" / "Server.p").write_text("machine Server { start state S {} }\n", encoding="utf-8")
+
+        err_json = (FIXTURES_DIR / "compile_err.json").read_text(encoding="utf-8")
+        compile_calls = [
+            SvcCompileResult(
+                success=False,
+                stdout=err_json,
+                stderr="warning: rust runtime telemetry enabled\n",
+                return_code=1,
+            ),
+            SvcCompileResult(
+                success=True,
+                stdout=(FIXTURES_DIR / "compile_ok.json").read_text(encoding="utf-8"),
+                stderr="",
+                return_code=0,
+            ),
+        ]
+
+        comp = CompilationService()
+        fixer = FixerService(compilation_service=comp)
+        captured_errors = []
+
+        def fake_fix_compile(project_path, error, user_guidance=None):
+            captured_errors.append(error)
+            return FixResult(success=True, fixed=True)
+
+        with patch.object(comp, "compile", side_effect=compile_calls), \
+             patch.object(fixer, "fix_compilation_error", side_effect=fake_fix_compile):
+            res = fixer.fix_iteratively(str(tmp_path), max_iterations=3)
+
+        assert res["success"] is True
+        assert len(captured_errors) == 1
+        assert captured_errors[0].code == "E0201"
+        assert "expected 'int', found 'bool'" in captured_errors[0].message
+
+    def test_checker_error_parser_synthesizes_lint_error_and_handles_all_trace_steps(self):
+        """FA6-21 & FA6-22: Blocking lints surface real diagnostics; announce/raise/monitor_transition parsed."""
+        from core.compilation.checker_error_parser import EventInfo
+
+        lint_report = {
+            "schema_version": 1,
+            "ok": False,
+            "test_case": "tcLintBlocked",
+            "mode": "bugfinding",
+            "schedules_explored": 0,
+            "bugs_found": 0,
+            "lints": [
+                {
+                    "severity": "error",
+                    "code": "L0101",
+                    "message": "dead state 'Orphan' in machine 'Server'",
+                    "span": {"file": "PSrc/Server.p", "line": 27, "col": 5, "end_line": 27, "end_col": 18},
+                    "help": "Remove unreachable state 'Orphan' or add a transition to it.",
+                }
+            ],
+            "bug": None,
+            "coverage": None,
+            "scenarios": None,
+        }
+
+        parser = PCheckerErrorParser()
+        err = parser.parse(lint_report)
+        assert err.message != "No bug reported in CheckReport"
+        assert "L0101" in err.message
+        assert "Orphan" in err.message
+        assert "PSrc/Server.p" in err.message
+        assert err.span is not None
+        assert err.span["file"] == "PSrc/Server.p"
+        assert err.span["line"] == 27
+        assert any("Remove unreachable state" in s for s in err.suggested_fixes)
+
+        analysis = parser.analyze(lint_report)
+        assert analysis.error.message == err.message
+        assert analysis.error.span == err.span
+
+        # Trace steps without non-existent `sender` field: announce, raise, monitor_transition, receive
+        ev_announce = EventInfo.from_step({
+            "step": 1, "kind": "announce", "machine": "Node(1)", "event": "eCommit", "payload": "7"
+        })
+        assert ev_announce is not None
+        assert ev_announce.event_name == "eCommit"
+        assert ev_announce.sender == "Node(1)"
+        assert ev_announce.receiver is None
+
+        ev_raise = EventInfo.from_step({
+            "step": 2, "kind": "raise", "machine": "Node(1)", "event": "eLocal"
+        })
+        assert ev_raise is not None
+        assert ev_raise.event_name == "eLocal"
+        assert ev_raise.sender == "Node(1)"
+        assert ev_raise.receiver == "Node(1)"
+
+        ev_mon = EventInfo.from_step({
+            "step": 3, "kind": "monitor_transition", "machine": "Safety(0)",
+            "state": "Checked", "event": "eCommit", "detail": "from Init"
+        })
+        assert ev_mon is not None
+        assert ev_mon.event_name == "eCommit"
+        assert ev_mon.receiver == "Safety(0)"
+        assert ev_mon.sender is None
+
+        ev_recv = EventInfo.from_step({
+            "step": 4, "kind": "receive", "machine": "Server(2)",
+            "event": "eReq", "detail": "from Client(1)"
+        })
+        assert ev_recv is not None
+        assert ev_recv.sender == "Client(1)"
+        assert ev_recv.receiver == "Server(2)"
+
+    def test_pchecker_mode_passing_fix_and_empty_failed_tests_no_crash(self):
+        """FA6-18: Passing fix (no entry in trace_logs) and empty failed_tests must not raise KeyError/IndexError."""
+        from contextlib import nullcontext
+        from core.modes import pchecker_mode
+
+        mode = object.__new__(pchecker_mode.PCheckerMode)
+        state = pchecker_mode.PCheckerState(
+            results={"tcOnly": False},
+            trace_dicts={"tcOnly": {"ok": False}},
+            trace_logs={"tcOnly": '{"schema_version": 1, "ok": false, "bug": {"category": "deadlock", "message": "dl"}}'},
+        )
+        state.interactive_mode_active = True
+        im_state = pchecker_mode.InteractiveModeState(
+            current_stage=pchecker_mode.Stages.COMPILE_FIX_PASSED,
+            current_test_name="tcOnly",
+            tmp_project_dir="/tmp/fake_proj",
+            new_project_state={"PSrc/M.p": "machine M {}"},
+        )
+
+        # After fix, tcOnly passes -> P 4.0 try_pchecker returns empty trace_dicts and empty trace_logs!
+        with patch.object(pchecker_mode.checker_utils, "try_pchecker", return_value=({"tcOnly": True}, {}, {})), \
+             patch.object(pchecker_mode.st, "spinner", return_value=nullcontext()), \
+             patch.object(pchecker_mode.st, "rerun") as mock_rerun:
+            mode.run_pchecker_on_fix(state, im_state)
+
+        assert mock_rerun.called
+        assert im_state.current_stage == pchecker_mode.Stages.PCHECKER_PASSED
+        assert im_state.previous_test_name == "tcOnly"
+        assert im_state.current_test_name == ""
+        assert im_state.tests_to_fix == []
+        assert state.interactive_mode_active is False
+
+        # Calling initialize_interactive_mode with empty failed_tests also exits cleanly
+        mode.initialize_interactive_mode(state, [], {})
+        assert state.interactive_mode_active is False
+
+    def test_pipelines_subprocess_and_checker_utils_determinism_and_discover_tests(self, tmp_path):
+        """FA6-18 & FA6-22: pipelines.subprocess exists; deterministic seed; discover_tests --json & _tcUnderscore."""
+        import zlib
+        from core.modes import pipelines
+
+        assert hasattr(pipelines, "subprocess")
+        assert hasattr(pipelines, "shutil")
+
+        # Deterministic seed: numeric string/int -> exact int; non-numeric -> crc32 across processes
+        assert checker_utils._normalize_seed(42) == 42
+        assert checker_utils._normalize_seed("12345") == 12345
+        expected_crc = zlib.crc32(b"default-seed") & 0xFFFFFFFF
+        assert checker_utils._normalize_seed("default-seed") == expected_crc
+
+        # Verify across different PYTHONHASHSEED subprocesses
+        env1 = {**os.environ, "PYTHONHASHSEED": "1", "PYTHONPATH": str(PROJECT_ROOT / "src")}
+        env2 = {**os.environ, "PYTHONHASHSEED": "99999", "PYTHONPATH": str(PROJECT_ROOT / "src")}
+        code_snippet = "from utils import checker_utils; print(checker_utils._normalize_seed('stable-seed'))"
+        out1 = subprocess.check_output([sys.executable, "-c", code_snippet], env=env1, text=True).strip()
+        out2 = subprocess.check_output([sys.executable, "-c", code_snippet], env=env2, text=True).strip()
+        assert out1 == out2 == str(zlib.crc32(b"stable-seed") & 0xFFFFFFFF)
+
+        # discover_tests passes --json, rejects non-zero exit, and supports _tcUnderscore in text fallback
+        seen_cmds = []
+
+        def fake_list_json(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"schema_version": 1, "tests": ["_tcUnderscore", "tcAlpha"]}).encode(), stderr=b""
+            )
+
+        with patch.object(EnvironmentDetector, "_find_p_compiler", return_value="/usr/local/bin/p"), \
+             patch("utils.checker_utils.subprocess.run", side_effect=fake_list_json):
+            tests = checker_utils.discover_tests(str(tmp_path))
+        assert seen_cmds[-1] == ["/usr/local/bin/p", "check", "--list-tests", "--json"]
+        assert tests == ["_tcUnderscore", "tcAlpha"]
+
+        # Non-zero exit must return [] even if stdout has words starting with letters
+        with patch.object(EnvironmentDetector, "_find_p_compiler", return_value="/usr/local/bin/p"), \
+             patch("utils.checker_utils.subprocess.run", return_value=subprocess.CompletedProcess([], 1, stdout=b"Error: compile failed\n", stderr=b"")):
+            assert checker_utils.discover_tests(str(tmp_path)) == []
+
+        # Text fallback accepts `_tcUnderscore`
+        with patch.object(EnvironmentDetector, "_find_p_compiler", return_value="/usr/local/bin/p"), \
+             patch("utils.checker_utils.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=b"_tcUnderscore\ntcRegular\n123ignored\n", stderr=b"")):
+            assert checker_utils.discover_tests(str(tmp_path)) == ["_tcUnderscore", "tcRegular"]
+
+    def test_error_fixers_undefined_type_tuple_syntax_and_test_decl_fix(self, tmp_path):
+        """FA6-22: _fix_undefined_type emits valid P typedef, single-field tuple value gets trailing comma (not type), and _fix_test_declaration sets changed=True."""
+        from core.compilation.error_fixers import PErrorFixer
+        from core.compilation.error_parser import PCompilerError
+
+        fixer = PErrorFixer()
+        code_ty = "machine M { var c: tMissing; start state S { entry {} } }\n"
+        err_ty = PCompilerError(
+            file="M.p", line=1, column=20, error_type=ErrorType.SEMANTIC,
+            category=ErrorCategory.UNDEFINED_TYPE, message="undefined type 'tMissing'",
+            raw_message="E0104", code="E0104",
+        )
+        fix_ty = fixer.fix(err_ty, code_ty)
+        assert fix_ty is not None
+        assert "type tMissing = (placeholder: int);" in fix_ty.fixed_code
+
+        # Single-field tuple VALUE gets trailing comma, whereas TYPE annotation is never corrupted
+        code_val = (
+            "type tWrap = (x: int);\n"
+            "machine M {\n"
+            "  start state S {\n"
+            "    entry {\n"
+            "      var v: tWrap;\n"
+            "      v = (x = 1);\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        )
+        err_val = PCompilerError(
+            file="M.p", line=6, column=11, error_type=ErrorType.PARSE,
+            category=ErrorCategory.SYNTAX_ERROR, message="expected ','",
+            raw_message="E0010", code="E0010",
+        )
+        fix_val = fixer.fix(err_val, code_val)
+        assert fix_val is not None
+        assert "v = (x = 1,);" in fix_val.fixed_code
+        assert "type tWrap = (x: int);" in fix_val.fixed_code
+
+        # Live Rust `p compile --json` accepts BOTH the generated typedef AND the fixed tuple value!
+        rust_p = _find_rust_p_binary()
+        if rust_p is not None:
+            p_file = tmp_path / "M.p"
+            p_file.write_text(fix_ty.fixed_code, encoding="utf-8")
+            p_val_file = tmp_path / "MVal.p"
+            p_val_file.write_text(fix_val.fixed_code, encoding="utf-8")
+            with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
+                res_ty = compile_utils.try_compile_json(str(p_file))
+                res_val = compile_utils.try_compile_json(str(p_val_file))
+            assert res_ty.success is True, f"Generated placeholder typedef failed to compile: {res_ty.errors}"
+            assert res_val.success is True, f"Fixed single-field tuple value failed to compile: {res_val.errors}"
+
+        # _fix_test_declaration fixes single-operand `union {A, B}` and returns a CodeFix (changed=True)
+        bad_test = "test tcOne [main=Driver]: assert Safety in (union { Server, Driver });\n"
+        err_test = PCompilerError(
+            file="Tests.p", line=1, column=1, error_type=ErrorType.PARSE,
+            category=ErrorCategory.SYNTAX_ERROR, message="expected ','", raw_message="E0010", code="E0010",
+        )
+        fix_test = fixer._fix_test_declaration(err_test, bad_test)
+        assert fix_test is not None
+        assert "assert Safety in ({ Server, Driver });" in fix_test.fixed_code
+
+        # Valid 2-operand union is NOT modified
+        valid_test = "test tcTwo [main=Driver]: union { Server }, { Driver };\n"
+        assert fixer._fix_test_declaration(err_test, valid_test) is None
+
+    def test_compilation_non_json_returncode_and_recursive_get_project_files(self, tmp_path):
+        """FA6-22: Non-JSON compile fallback requires returncode == 0; get_project_files globs **/*.p."""
+        fake_fail = subprocess.CompletedProcess(
+            args=["p", "compile", "--json"],
+            returncode=1,
+            stdout="step 1 succeeded, step 2 failed\n",
+            stderr="fatal error",
+        )
+        svc = CompilationService()
+        with patch.object(EnvironmentDetector, "_find_p_compiler", return_value="/usr/local/bin/p"), \
+             patch("core.services.compilation.subprocess.run", return_value=fake_fail):
+            res = svc.compile(str(tmp_path))
+        assert res.success is False
+
+        # Recursive glob covers root, standard folders, and nested subdirectories, skipping .peasyai/
+        (tmp_path / "Root.p").write_text("event eRoot;\n", encoding="utf-8")
+        (tmp_path / "PSrc" / "Sub").mkdir(parents=True)
+        (tmp_path / "PSrc" / "Sub" / "Nested.p").write_text("machine Nested { start state S {} }\n", encoding="utf-8")
+        (tmp_path / ".peasyai" / "cache").mkdir(parents=True)
+        (tmp_path / ".peasyai" / "cache" / "Ignored.p").write_text("event eIgnored;\n", encoding="utf-8")
+
+        files = svc.get_project_files(str(tmp_path))
+        assert "Root.p" in files
+        assert "PSrc/Sub/Nested.p" in files
+        assert ".peasyai/cache/Ignored.p" not in files
+
+    def test_fixer_attempt_history_structured_key_vacuous_announce_and_step_guidance(self, tmp_path):
+        """FA6-22: Compile history key match, structured checker key, announce vacuous check, guidance problem."""
+        from core.services.compilation import ParsedError
+        from core.services.fixer import FixerService, FixResult
+        from core.services.base import ResourceLoader
+        from core.workflow.p_steps import FixCheckerErrorsStep
+        from core.workflow.steps import StepStatus
+
+        (tmp_path / "PSrc").mkdir(parents=True)
+        (tmp_path / "PSpec").mkdir(parents=True)
+        server_p = tmp_path / "PSrc" / "Server.p"
+        server_p.write_text(
+            "event eCommit;\nmachine Server { start state S { entry { announce eCommit; } } }\n",
+            encoding="utf-8",
+        )
+        spec_p = tmp_path / "PSpec" / "Safety.p"
+        spec_p.write_text(
+            "spec Safety observes eCommit { start state Init { on eCommit do {} } }\n",
+            encoding="utf-8",
+        )
+
+        comp = CompilationService()
+        resources = ResourceLoader(PROJECT_ROOT / "resources")
+        fixer = FixerService(compilation_service=comp, resource_loader=resources)
+
+        # 1. Consistent compile error_key retrieves previous attempts even when error.file_path is relative
+        err = ParsedError(file_path="PSrc/Server.p", line_number=1, column_number=1, message="type mismatch")
+        resolved = fixer._resolve_error_file_path(str(tmp_path), err.file_path)
+        key = fixer._compile_error_key(resolved, err)
+        fixer.tracker.add_attempt(key, "Attempt 1: tried casting")
+
+        msgs = fixer._build_compile_fix_messages(
+            err, server_p.read_text(encoding="utf-8"), str(tmp_path), None, error_key=key
+        )
+        assert any("Attempt 1: tried casting" in m.content for m in msgs)
+        # Also works when error_key is omitted (resolves consistently)
+        msgs_default = fixer._build_compile_fix_messages(
+            err, server_p.read_text(encoding="utf-8"), str(tmp_path), None
+        )
+        assert any("Attempt 1: tried casting" in m.content for m in msgs_default)
+
+        # 2. Structured checker error key is invariant to schedules_explored / original_steps
+        rep_a = json.dumps({
+            "schema_version": 1, "ok": False, "test_case": "tc1", "schedules_explored": 12,
+            "bug": {"category": "unhandled_event", "failing_machine": "Server(1)", "state": "Wait", "event": "eCancel", "message": "Unhandled eCancel"},
+        })
+        rep_b = json.dumps({
+            "schema_version": 1, "ok": False, "test_case": "tc1", "schedules_explored": 999,
+            "bug": {"category": "unhandled_event", "failing_machine": "Server(1)", "state": "Wait", "event": "eCancel", "message": "Unhandled eCancel"},
+        })
+        assert fixer._checker_error_key(str(tmp_path), rep_a) == fixer._checker_error_key(str(tmp_path), rep_b)
+
+        # 3. Vacuous pass detector recognizes `announce eCommit` as a valid emitter (no false warning)
+        proj_files = comp.get_project_files(str(tmp_path))
+        assert fixer._check_vacuous_pass(str(tmp_path), proj_files) is None
+
+        # 4. FixCheckerErrorsStep surfaces guidance_request['problem']
+        class _GuidanceFixer:
+            def fix_checker_error(self, project_path, trace_log, user_guidance=None):
+                return FixResult(
+                    success=False,
+                    fixed=False,
+                    needs_guidance=True,
+                    guidance_request={"problem": "Specific deadlock root cause in Server"},
+                )
+
+        step = FixCheckerErrorsStep(_GuidanceFixer())
+        step_res = step.execute({
+            "project_path": str(tmp_path),
+            "checker_success": False,
+            "checker_trace_logs": {"tc1": rep_a},
+        })
+        assert step_res.status == StepStatus.WAITING_FOR_HUMAN
+        assert step_res.needs_human is True
+        assert step_res.human_prompt == "Specific deadlock root cause in Server"
+
+

@@ -14,14 +14,14 @@ pub use crate::check::{CheckCliOptions, parse_check_args, run_check_cmd};
 pub use crate::compile::{
     CompileOptions, CompileOutput, CompileReport, build_compile_report,
     build_compile_report_with_lints, compile, compile_report_json, compile_report_json_with_lints,
-    run_compile_cmd,
+    discover_foreign_rs_files, run_compile_cmd,
 };
 pub use crate::host::{Host, HostProjectFs, MemHost};
 pub use crate::observe::{render_observe_json, render_observe_text};
 pub use crate::report::{
     LegacyCheckArtifacts, render_check_json, render_check_text, render_legacy_outputs,
     render_legacy_outputs_with_strategy, render_mermaid_sequence, render_ndjson_final,
-    render_ndjson_progress,
+    render_ndjson_progress, sanitize_mermaid_label,
 };
 pub use p_plean_emit::EmitOptions as PLeanEmitOptions;
 pub use p_rust_emit::{EmittedRust, RustEmitOptions};
@@ -100,7 +100,7 @@ pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 i += 1;
             }
             "--pproj" | "-pp" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr("error: --pproj requires a path argument\n");
                     return 2;
                 };
@@ -109,13 +109,20 @@ pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             }
             "--pfiles" | "-pf" => {
                 i += 1;
+                let before = compile_opts.pfiles.len();
                 while i < args.len() && !args[i].starts_with('-') {
                     compile_opts.pfiles.push(args[i].clone());
                     i += 1;
                 }
+                if compile_opts.pfiles.len() == before {
+                    host.write_stderr(
+                        "error: -pf/--pfiles requires at least one file or directory path\n",
+                    );
+                    return 2;
+                }
             }
             "-o" | "--out-dir" | "--outdir" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr("error: -o/--out-dir requires a directory path\n");
                     return 2;
                 };
@@ -123,7 +130,7 @@ pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 i += 2;
             }
             "--crate-name" | "--module" | "-pn" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr("error: --crate-name requires a name\n");
                     return 2;
                 };
@@ -132,7 +139,7 @@ pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 i += 2;
             }
             "--with-observe" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr("error: --with-observe requires a p-observe-core path\n");
                     return 2;
                 };
@@ -232,20 +239,43 @@ pub fn run_merge_scenario_coverage_cmd(args: &[String], host: &mut dyn Host) -> 
 
     let mut json = false;
     let mut inputs = Vec::new();
+    let mut literal_only = false;
     for arg in args {
-        match arg.as_str() {
-            "--json" => json = true,
-            other if other.starts_with('-') => {
-                host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
-                return 2;
+        if !literal_only {
+            match arg.as_str() {
+                "--" => {
+                    literal_only = true;
+                    continue;
+                }
+                "--json" => {
+                    json = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
+                    return 2;
+                }
+                _ => {}
             }
-            other => inputs.push(other.to_string()),
         }
+        inputs.push(arg.clone());
+    }
+
+    if inputs.is_empty() {
+        host.write_stderr(
+            "error: p merge-scenario-coverage requires at least one file or directory path\n",
+        );
+        return 2;
     }
 
     let mut json_paths = Vec::new();
+    let mut visited_dirs = std::collections::BTreeSet::new();
     for input in &inputs {
-        collect_scenario_json_files(host, input, false, &mut json_paths);
+        if !host.exists(input) && !host.is_dir(input) {
+            host.write_stderr(&format!("error: path '{input}' does not exist\n"));
+            return 1;
+        }
+        collect_scenario_json_files(host, input, false, &mut visited_dirs, &mut json_paths);
     }
     json_paths.sort();
 
@@ -282,11 +312,21 @@ pub fn run_merge_scenario_coverage_cmd(args: &[String], host: &mut dyn Host) -> 
     0
 }
 
-fn collect_scenario_json_files(host: &dyn Host, path: &str, from_dir: bool, out: &mut Vec<String>) {
+fn collect_scenario_json_files(
+    host: &dyn Host,
+    path: &str,
+    from_dir: bool,
+    visited_dirs: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
     if host.is_dir(path) {
+        let canon = host.canonicalize(path).unwrap_or_else(|_| path.to_string());
+        if !visited_dirs.insert(canon) {
+            return;
+        }
         if let Ok(entries) = host.read_dir(path) {
             for entry in entries {
-                collect_scenario_json_files(host, &entry, true, out);
+                collect_scenario_json_files(host, &entry, true, visited_dirs, out);
             }
         }
     } else if path.ends_with("_scenario_coverage.json") || (!from_dir && path.ends_with(".json")) {
@@ -305,55 +345,80 @@ pub fn run_fmt_cmd(args: &[String], host: &mut dyn Host) -> i32 {
 
     let mut check_only = false;
     let mut fmt_opts = p_syntax::FormatOptions::default();
-    let mut inputs: Vec<String> = Vec::new();
+    let mut raw_paths: Vec<String> = Vec::new();
+    let mut literal_only = false;
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--check" => {
-                check_only = true;
-                i += 1;
-            }
-            "--indent" => {
-                let Some(v) = args.get(i + 1) else {
-                    host.write_stderr("error: --indent requires a positive integer\n");
-                    return 2;
-                };
-                let Ok(n) = v.parse::<usize>() else {
-                    host.write_stderr(&format!("error: invalid --indent '{v}'\n"));
-                    return 2;
-                };
-                if n == 0 {
-                    host.write_stderr("error: --indent must be at least 1\n");
+        if !literal_only {
+            match args[i].as_str() {
+                "--" => {
+                    literal_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--check" => {
+                    check_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--indent" => {
+                    let Some(v) = args.get(i + 1) else {
+                        host.write_stderr("error: --indent requires a positive integer\n");
+                        return 2;
+                    };
+                    let Ok(n) = v.parse::<usize>() else {
+                        host.write_stderr(&format!("error: invalid --indent '{v}'\n"));
+                        return 2;
+                    };
+                    if n == 0 {
+                        host.write_stderr("error: --indent must be at least 1\n");
+                        return 2;
+                    }
+                    fmt_opts.indent_width = n;
+                    i += 2;
+                    continue;
+                }
+                "--max-width" => {
+                    let Some(v) = args.get(i + 1) else {
+                        host.write_stderr("error: --max-width requires a positive integer\n");
+                        return 2;
+                    };
+                    let Ok(n) = v.parse::<usize>() else {
+                        host.write_stderr(&format!("error: invalid --max-width '{v}'\n"));
+                        return 2;
+                    };
+                    if n == 0 {
+                        host.write_stderr("error: --max-width must be at least 1\n");
+                        return 2;
+                    }
+                    fmt_opts.max_width = n;
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
                     return 2;
                 }
-                fmt_opts.indent_width = n;
-                i += 2;
-            }
-            "--max-width" => {
-                let Some(v) = args.get(i + 1) else {
-                    host.write_stderr("error: --max-width requires a positive integer\n");
-                    return 2;
-                };
-                let Ok(n) = v.parse::<usize>() else {
-                    host.write_stderr(&format!("error: invalid --max-width '{v}'\n"));
-                    return 2;
-                };
-                if n == 0 {
-                    host.write_stderr("error: --max-width must be at least 1\n");
-                    return 2;
-                }
-                fmt_opts.max_width = n;
-                i += 2;
-            }
-            other if other.starts_with('-') => {
-                host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
-                return 2;
-            }
-            path => {
-                collect_p_files(host, path, &mut inputs);
-                i += 1;
+                _ => {}
             }
         }
+        raw_paths.push(args[i].clone());
+        i += 1;
+    }
+
+    if raw_paths.is_empty() {
+        host.write_stderr("error: p fmt requires at least one .p file or directory\n");
+        return 2;
+    }
+
+    let mut inputs: Vec<String> = Vec::new();
+    let mut visited_dirs = std::collections::BTreeSet::new();
+    for path in &raw_paths {
+        if !host.exists(path) && !host.is_dir(path) {
+            host.write_stderr(&format!("error: path '{path}' does not exist\n"));
+            return 1;
+        }
+        collect_p_files(host, path, &mut visited_dirs, &mut inputs);
     }
 
     if inputs.is_empty() {
@@ -416,11 +481,20 @@ pub fn run_fmt_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     0
 }
 
-fn collect_p_files(host: &dyn Host, path: &str, out: &mut Vec<String>) {
+fn collect_p_files(
+    host: &dyn Host,
+    path: &str,
+    visited_dirs: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
     if host.is_dir(path) {
+        let canon = host.canonicalize(path).unwrap_or_else(|_| path.to_string());
+        if !visited_dirs.insert(canon) {
+            return;
+        }
         if let Ok(entries) = host.read_dir(path) {
             for entry in entries {
-                collect_p_files(host, &entry, out);
+                collect_p_files(host, &entry, visited_dirs, out);
             }
         }
     } else if path.ends_with(".p") {
@@ -428,13 +502,13 @@ fn collect_p_files(host: &dyn Host, path: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Pure helper used by `p-cli` for `p fmt --stdin [--check] [--indent N] [--max-width N]`.
-pub fn format_p_stdin(src: &str, args: &[String], host: &mut dyn Host) -> i32 {
+/// Parses and validates `p fmt --stdin` CLI arguments prior to reading stdin.
+/// Returns `Ok(None)` if `-h`/`--help` was requested.
+pub fn parse_fmt_stdin_args(
+    args: &[String],
+) -> Result<Option<(bool, p_syntax::FormatOptions)>, String> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        host.write_stdout(
-            "Usage: p fmt [--check] [--stdin] [--indent <N>] [--max-width <N>] <FILE.p | DIR...>\n",
-        );
-        return 0;
+        return Ok(None);
     }
     let mut check_only = false;
     let mut fmt_opts = p_syntax::FormatOptions::default();
@@ -447,43 +521,52 @@ pub fn format_p_stdin(src: &str, args: &[String], host: &mut dyn Host) -> i32 {
                 i += 1;
             }
             "--indent" => {
-                let Some(v) = args.get(i + 1) else {
-                    host.write_stderr("error: --indent requires a positive integer\n");
-                    return 2;
-                };
-                let Ok(n) = v.parse::<usize>() else {
-                    host.write_stderr(&format!("error: invalid --indent '{v}'\n"));
-                    return 2;
-                };
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--indent requires a positive integer".to_string())?;
+                let n: usize = v.parse().map_err(|_| format!("invalid --indent '{v}'"))?;
                 if n == 0 {
-                    host.write_stderr("error: --indent must be at least 1\n");
-                    return 2;
+                    return Err("--indent must be at least 1".to_string());
                 }
                 fmt_opts.indent_width = n;
                 i += 2;
             }
             "--max-width" => {
-                let Some(v) = args.get(i + 1) else {
-                    host.write_stderr("error: --max-width requires a positive integer\n");
-                    return 2;
-                };
-                let Ok(n) = v.parse::<usize>() else {
-                    host.write_stderr(&format!("error: invalid --max-width '{v}'\n"));
-                    return 2;
-                };
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-width requires a positive integer".to_string())?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-width '{v}'"))?;
                 if n == 0 {
-                    host.write_stderr("error: --max-width must be at least 1\n");
-                    return 2;
+                    return Err("--max-width must be at least 1".to_string());
                 }
                 fmt_opts.max_width = n;
                 i += 2;
             }
             other => {
-                host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
-                return 2;
+                return Err(format!("unrecognized option '{other}'"));
             }
         }
     }
+    Ok(Some((check_only, fmt_opts)))
+}
+
+/// Pure helper used by `p-cli` for `p fmt --stdin [--check] [--indent N] [--max-width N]`.
+pub fn format_p_stdin(src: &str, args: &[String], host: &mut dyn Host) -> i32 {
+    let (check_only, fmt_opts) = match parse_fmt_stdin_args(args) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            host.write_stdout(
+                "Usage: p fmt [--check] [--stdin] [--indent <N>] [--max-width <N>] <FILE.p | DIR...>\n",
+            );
+            return 0;
+        }
+        Err(msg) => {
+            host.write_stderr(&format!("error: {msg}\n"));
+            return 2;
+        }
+    };
     match p_syntax::format_p(src, &fmt_opts) {
         Ok(formatted) => {
             if check_only {

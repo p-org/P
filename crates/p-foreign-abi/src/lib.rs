@@ -5,16 +5,17 @@ pub mod runner;
 pub mod sdk;
 
 pub use p_checker::{
-    BugFindingEngine, CheckConfig, CheckOutcome, CheckReport, ExplicitConfig, ExplicitMode,
-    ExplicitOutcome, StateKeyMode,
+    BugCategory, BugFindingEngine, CheckConfig, CheckOutcome, CheckReport, ExplicitConfig,
+    ExplicitMode, ExplicitOutcome, StateKeyMode,
 };
+pub use p_vm::value::StringInterner;
 pub use p_vm::{ForeignRegistry, ForeignType, PForeignValue, Value, VmError};
 pub use serde_json;
 
 pub use crate::runner::{
     ForeignRunRequest, ForeignRunResult, PreparedRunnerCrate, compute_content_hash,
-    prepare_isolated_runner_crate, resolve_cache_dir, resolve_cache_dir_with_env,
-    run_with_foreign_rs,
+    escape_toml_string, has_register_foreign_fn, prepare_isolated_runner_crate, resolve_cache_dir,
+    resolve_cache_dir_with_env, run_with_foreign_rs,
 };
 pub use crate::sdk::{
     ForeignCheckHarness, ForeignSdkBuilder, PortableForeign, PortableValue, args, canonical,

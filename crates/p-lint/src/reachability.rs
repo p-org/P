@@ -6,6 +6,7 @@ use p_ir::p_sema::hir::{
     EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, HirLValue, HirLValueKind,
     HirStateAction, HirStmt, MachineId, StateId,
 };
+use p_ir::p_sema::ty::PType;
 use p_ir::{CoreProgram, IrMachine};
 use p_span::Span;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -15,11 +16,7 @@ use crate::util::{action_span, machine_kind_label, stmt_span};
 /// Runs `L0101` (dead states) and `L0103` (unreachable handlers & post-terminator dead code).
 pub(crate) fn check(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
     let emissions = collect_event_emissions(core);
-    let is_closed_program = core.plans.iter().any(|p| p.base_test.is_some())
-        || core
-            .machines
-            .iter()
-            .any(|m| m.kind == MachineKind::Machine && m.name == "Main");
+    let closed_machines = compute_closed_machines(core, &emissions);
 
     for machine in &core.machines {
         let (reachable_states, reachable_funs) = compute_reachable(machine, core);
@@ -60,19 +57,80 @@ pub(crate) fn check(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
             &reachable_states,
             &reachable_funs,
             &emissions,
-            is_closed_program,
+            closed_machines.contains(&machine.id),
             diags,
         );
     }
 
-    // L0103: Unreachable statements following unconditional goto / raise / return / break / continue.
+    // L0103: Unreachable statements following unconditional goto / raise / return / break /
+    // continue / assert false / assume false / all-terminating receive.
     let mut reported_dead_stmts: FxHashSet<Span> = FxHashSet::default();
     for fun in &core.funs {
         if fun.is_foreign {
             continue;
         }
-        check_block_unreachable(&fun.body, &mut reported_dead_stmts, diags);
+        check_block_unreachable(&fun.body, core, &mut reported_dead_stmts, diags);
     }
+}
+
+/// Determines which machines participate in a closed test system where never-emitted events are
+/// provably dead. `implementation` modules, interface-based libraries, verification-only models,
+/// and passive machines merely named `Main` without an active closed driver are treated as open.
+fn compute_closed_machines(
+    core: &CoreProgram,
+    emissions: &EventEmissionSummary,
+) -> FxHashSet<MachineId> {
+    let mut closed = FxHashSet::default();
+
+    let has_explicit_test = core.plans.iter().any(|p| p.base_test.is_some());
+    if has_explicit_test {
+        for plan in &core.plans {
+            if plan.base_test.is_none() {
+                continue;
+            }
+            if let Some(main_id) = plan.main {
+                closed.insert(main_id);
+            }
+            for &mid in plan.interface_def.values() {
+                closed.insert(mid);
+            }
+        }
+        return closed;
+    }
+
+    // Open `implementation` modules, explicit interface libraries, and verification-only modules
+    // receive external events from their host/environment and are never closed test programs.
+    if !core.impls.is_empty() {
+        return closed;
+    }
+    if core.interfaces.iter().any(|i| i.implicit_machine.is_none()) {
+        return closed;
+    }
+    let has_verif_decls = !core.verif.invariants.is_empty()
+        || !core.verif.groups.is_empty()
+        || !core.verif.inits.is_empty()
+        || !core.verif.axioms.is_empty()
+        || !core.verif.proofs.is_empty()
+        || !core.pures.is_empty();
+    if has_verif_decls {
+        return closed;
+    }
+
+    // Fallback for standalone single-file test scripts with a self-contained zero-arg `Main`
+    // driver that actively creates machines or emits events.
+    let has_active_main_driver = core.machines.iter().any(|m| {
+        m.kind == MachineKind::Machine
+            && m.name == "Main"
+            && m.payload == PType::Null
+            && (!m.creates.is_empty() || emissions.machine_initiates(m.id))
+    });
+    if has_active_main_driver {
+        for m in &core.machines {
+            closed.insert(m.id);
+        }
+    }
+
+    closed
 }
 
 /// Computes reachable states and reachable functions for `machine` via BFS from `start_state`,
@@ -416,6 +474,7 @@ struct EventEmissionSummary {
     has_dynamic_emission: bool,
     raised_by_machine: FxHashMap<MachineId, FxHashSet<EventId>>,
     machine_has_dynamic_raise: FxHashSet<MachineId>,
+    initiating_machines: FxHashSet<MachineId>,
 }
 
 impl EventEmissionSummary {
@@ -430,21 +489,96 @@ impl EventEmissionSummary {
             .is_some_and(|s| s.contains(&ev))
             || (self.machine_has_dynamic_raise.contains(&mid) && self.expr_referenced.contains(&ev))
     }
+
+    fn machine_initiates(&self, mid: MachineId) -> bool {
+        self.initiating_machines.contains(&mid)
+    }
+}
+
+#[derive(Default)]
+struct PerFunEmission {
+    raised: FxHashSet<EventId>,
+    dynamic_raise: bool,
+    initiates: bool,
+    callees: FxHashSet<FunId>,
 }
 
 fn collect_event_emissions(core: &CoreProgram) -> EventEmissionSummary {
     let mut summary = EventEmissionSummary::default();
+    let n = core.funs.len();
+    let mut per_fun: Vec<PerFunEmission> = (0..n).map(|_| PerFunEmission::default()).collect();
+
     for fun in &core.funs {
+        let f_idx = fun.id.0 as usize;
+        if f_idx >= n {
+            continue;
+        }
         for stmt in &fun.body {
-            collect_emissions_in_stmt(stmt, fun.owner, &mut summary);
+            collect_emissions_in_stmt(stmt, &mut per_fun[f_idx], &mut summary);
         }
     }
+
+    // Interprocedural fixed-point propagation over the call graph (including global helpers and
+    // receive case handlers) so `raise e` inside a global helper propagates to calling machines.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f_idx in 0..n {
+            let callees: Vec<FunId> = per_fun[f_idx].callees.iter().copied().collect();
+            for callee in callees {
+                let c_idx = callee.0 as usize;
+                if c_idx >= n || c_idx == f_idx {
+                    continue;
+                }
+                let callee_raised: Vec<EventId> = per_fun[c_idx].raised.iter().copied().collect();
+                let callee_dyn = per_fun[c_idx].dynamic_raise;
+                let callee_init = per_fun[c_idx].initiates;
+                let caller = &mut per_fun[f_idx];
+                for ev in callee_raised {
+                    if caller.raised.insert(ev) {
+                        changed = true;
+                    }
+                }
+                if callee_dyn && !caller.dynamic_raise {
+                    caller.dynamic_raise = true;
+                    changed = true;
+                }
+                if callee_init && !caller.initiates {
+                    caller.initiates = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    for fun in &core.funs {
+        let f_idx = fun.id.0 as usize;
+        if f_idx >= n {
+            continue;
+        }
+        if let Some(mid) = fun.owner {
+            if !per_fun[f_idx].raised.is_empty() {
+                summary
+                    .raised_by_machine
+                    .entry(mid)
+                    .or_default()
+                    .extend(per_fun[f_idx].raised.iter().copied());
+            }
+            if per_fun[f_idx].dynamic_raise {
+                summary.machine_has_dynamic_raise.insert(mid);
+            }
+            if per_fun[f_idx].initiates {
+                summary.initiating_machines.insert(mid);
+            }
+        }
+    }
+
     summary
 }
 
 fn collect_emissions_in_stmt(
     stmt: &HirStmt,
-    owner: Option<MachineId>,
+    fun_em: &mut PerFunEmission,
     summary: &mut EventEmissionSummary,
 ) {
     match stmt {
@@ -454,52 +588,47 @@ fn collect_emissions_in_stmt(
             args,
             ..
         } => {
+            fun_em.initiates = true;
             if let HirExprKind::EventRef(eid) = event.kind {
                 summary.directly_emitted.insert(eid);
             } else {
                 summary.has_dynamic_emission = true;
             }
-            collect_event_refs_in_expr(target, summary);
-            collect_event_refs_in_expr(event, summary);
+            collect_event_refs_in_expr(target, fun_em, summary);
+            collect_event_refs_in_expr(event, fun_em, summary);
             for a in args {
-                collect_event_refs_in_expr(a, summary);
+                collect_event_refs_in_expr(a, fun_em, summary);
             }
         }
         HirStmt::Announce { event, args, .. } => {
+            fun_em.initiates = true;
             if let HirExprKind::EventRef(eid) = event.kind {
                 summary.directly_emitted.insert(eid);
             } else {
                 summary.has_dynamic_emission = true;
             }
-            collect_event_refs_in_expr(event, summary);
+            collect_event_refs_in_expr(event, fun_em, summary);
             for a in args {
-                collect_event_refs_in_expr(a, summary);
+                collect_event_refs_in_expr(a, fun_em, summary);
             }
         }
         HirStmt::Raise { event, args, .. } => {
+            fun_em.initiates = true;
             if let HirExprKind::EventRef(eid) = event.kind {
                 summary.directly_emitted.insert(eid);
-                if let Some(mid) = owner {
-                    summary
-                        .raised_by_machine
-                        .entry(mid)
-                        .or_default()
-                        .insert(eid);
-                }
+                fun_em.raised.insert(eid);
             } else {
                 summary.has_dynamic_emission = true;
-                if let Some(mid) = owner {
-                    summary.machine_has_dynamic_raise.insert(mid);
-                }
+                fun_em.dynamic_raise = true;
             }
-            collect_event_refs_in_expr(event, summary);
+            collect_event_refs_in_expr(event, fun_em, summary);
             for a in args {
-                collect_event_refs_in_expr(a, summary);
+                collect_event_refs_in_expr(a, fun_em, summary);
             }
         }
         HirStmt::Block(stmts, _) => {
             for s in stmts {
-                collect_emissions_in_stmt(s, owner, summary);
+                collect_emissions_in_stmt(s, fun_em, summary);
             }
         }
         HirStmt::If {
@@ -508,80 +637,116 @@ fn collect_emissions_in_stmt(
             else_branch,
             ..
         } => {
-            collect_event_refs_in_expr(cond, summary);
-            collect_emissions_in_stmt(then_branch, owner, summary);
+            collect_event_refs_in_expr(cond, fun_em, summary);
+            collect_emissions_in_stmt(then_branch, fun_em, summary);
             if let Some(eb) = else_branch {
-                collect_emissions_in_stmt(eb, owner, summary);
+                collect_emissions_in_stmt(eb, fun_em, summary);
             }
         }
         HirStmt::While { cond, body, .. } => {
-            collect_event_refs_in_expr(cond, summary);
-            collect_emissions_in_stmt(body, owner, summary);
+            collect_event_refs_in_expr(cond, fun_em, summary);
+            collect_emissions_in_stmt(body, fun_em, summary);
         }
         HirStmt::Foreach {
             collection, body, ..
         } => {
-            collect_event_refs_in_expr(collection, summary);
-            collect_emissions_in_stmt(body, owner, summary);
+            collect_event_refs_in_expr(collection, fun_em, summary);
+            collect_emissions_in_stmt(body, fun_em, summary);
         }
         HirStmt::Assign { lhs, rhs, .. } => {
-            collect_event_refs_in_lvalue(lhs, summary);
-            collect_event_refs_in_expr(rhs, summary);
+            collect_event_refs_in_lvalue(lhs, fun_em, summary);
+            collect_event_refs_in_expr(rhs, fun_em, summary);
         }
         HirStmt::Insert {
             lhs, index, value, ..
         } => {
-            collect_event_refs_in_lvalue(lhs, summary);
-            collect_event_refs_in_expr(index, summary);
-            collect_event_refs_in_expr(value, summary);
+            collect_event_refs_in_lvalue(lhs, fun_em, summary);
+            collect_event_refs_in_expr(index, fun_em, summary);
+            collect_event_refs_in_expr(value, fun_em, summary);
         }
         HirStmt::Add { lhs, value, .. } => {
-            collect_event_refs_in_lvalue(lhs, summary);
-            collect_event_refs_in_expr(value, summary);
+            collect_event_refs_in_lvalue(lhs, fun_em, summary);
+            collect_event_refs_in_expr(value, fun_em, summary);
         }
         HirStmt::Remove { lhs, key, .. } => {
-            collect_event_refs_in_lvalue(lhs, summary);
-            collect_event_refs_in_expr(key, summary);
+            collect_event_refs_in_lvalue(lhs, fun_em, summary);
+            collect_event_refs_in_expr(key, fun_em, summary);
         }
         HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
-            collect_event_refs_in_expr(cond, summary);
+            collect_event_refs_in_expr(cond, fun_em, summary);
             if let Some(m) = msg {
-                collect_event_refs_in_expr(m, summary);
+                collect_event_refs_in_expr(m, fun_em, summary);
             }
         }
-        HirStmt::Print { msg, .. } => collect_event_refs_in_expr(msg, summary),
-        HirStmt::Return { value: Some(v), .. } => collect_event_refs_in_expr(v, summary),
-        HirStmt::Ctor { args, .. } | HirStmt::FunCall { args, .. } | HirStmt::Goto { args, .. } => {
+        HirStmt::Print { msg, .. } => collect_event_refs_in_expr(msg, fun_em, summary),
+        HirStmt::Return { value: Some(v), .. } => collect_event_refs_in_expr(v, fun_em, summary),
+        HirStmt::Ctor { args, .. } => {
+            fun_em.initiates = true;
             for a in args {
-                collect_event_refs_in_expr(a, summary);
+                collect_event_refs_in_expr(a, fun_em, summary);
+            }
+        }
+        HirStmt::FunCall { fun, args, .. } => {
+            fun_em.callees.insert(*fun);
+            for a in args {
+                collect_event_refs_in_expr(a, fun_em, summary);
+            }
+        }
+        HirStmt::Goto { args, .. } => {
+            for a in args {
+                collect_event_refs_in_expr(a, fun_em, summary);
+            }
+        }
+        HirStmt::Receive { cases, .. } => {
+            for case in cases {
+                fun_em.callees.insert(case.handler);
             }
         }
         HirStmt::Return { value: None, .. }
         | HirStmt::Break(_)
         | HirStmt::Continue(_)
-        | HirStmt::Receive { .. }
         | HirStmt::Empty(_)
         | HirStmt::Error(_) => {}
     }
 }
 
-fn collect_event_refs_in_lvalue(lv: &HirLValue, summary: &mut EventEmissionSummary) {
+fn collect_event_refs_in_lvalue(
+    lv: &HirLValue,
+    fun_em: &mut PerFunEmission,
+    summary: &mut EventEmissionSummary,
+) {
     match &lv.kind {
         HirLValueKind::Index(base, idx) => {
-            collect_event_refs_in_lvalue(base, summary);
-            collect_event_refs_in_expr(idx, summary);
+            collect_event_refs_in_lvalue(base, fun_em, summary);
+            collect_event_refs_in_expr(idx, fun_em, summary);
         }
         HirLValueKind::NamedField(base, _, _) | HirLValueKind::TupleIndex(base, _) => {
-            collect_event_refs_in_lvalue(base, summary);
+            collect_event_refs_in_lvalue(base, fun_em, summary);
         }
         HirLValueKind::Var(_) | HirLValueKind::Error => {}
     }
 }
 
-fn collect_event_refs_in_expr(expr: &HirExpr, summary: &mut EventEmissionSummary) {
+fn collect_event_refs_in_expr(
+    expr: &HirExpr,
+    fun_em: &mut PerFunEmission,
+    summary: &mut EventEmissionSummary,
+) {
     match &expr.kind {
         HirExprKind::EventRef(eid) => {
             summary.expr_referenced.insert(*eid);
+        }
+        HirExprKind::Call { fun, args } => {
+            fun_em.callees.insert(*fun);
+            for e in args {
+                collect_event_refs_in_expr(e, fun_em, summary);
+            }
+        }
+        HirExprKind::New { args, .. } => {
+            fun_em.initiates = true;
+            for e in args {
+                collect_event_refs_in_expr(e, fun_em, summary);
+            }
         }
         HirExprKind::Unary { expr: inner, .. }
         | HirExprKind::FieldAccess { base: inner, .. }
@@ -599,7 +764,7 @@ fn collect_event_refs_in_expr(expr: &HirExpr, summary: &mut EventEmissionSummary
         | HirExprKind::Is { expr: inner, .. }
         | HirExprKind::NewSends { body: inner, .. }
         | HirExprKind::Quant { body: inner, .. } => {
-            collect_event_refs_in_expr(inner, summary);
+            collect_event_refs_in_expr(inner, fun_em, summary);
         }
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {
@@ -610,24 +775,22 @@ fn collect_event_refs_in_expr(expr: &HirExpr, summary: &mut EventEmissionSummary
             expr: lhs,
             target: rhs,
         } => {
-            collect_event_refs_in_expr(lhs, summary);
-            collect_event_refs_in_expr(rhs, summary);
+            collect_event_refs_in_expr(lhs, fun_em, summary);
+            collect_event_refs_in_expr(rhs, fun_em, summary);
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {
             for e in es {
-                collect_event_refs_in_expr(e, summary);
+                collect_event_refs_in_expr(e, fun_em, summary);
             }
         }
         HirExprKind::NamedTuple(fs) => {
             for (_, e) in fs {
-                collect_event_refs_in_expr(e, summary);
+                collect_event_refs_in_expr(e, fun_em, summary);
             }
         }
-        HirExprKind::Choose(Some(inner)) => collect_event_refs_in_expr(inner, summary),
+        HirExprKind::Choose(Some(inner)) => collect_event_refs_in_expr(inner, fun_em, summary),
         _ => {}
     }
 }
@@ -822,6 +985,7 @@ fn check_receive_cases_in_stmt(
 
 fn check_block_unreachable(
     stmts: &[HirStmt],
+    core: &CoreProgram,
     reported: &mut FxHashSet<Span>,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<(&'static str, Span)> {
@@ -851,13 +1015,14 @@ fn check_block_unreachable(
             }
             break;
         }
-        terminator = check_stmt_unreachable(stmt, reported, diags);
+        terminator = check_stmt_unreachable(stmt, core, reported, diags);
     }
     terminator
 }
 
 fn check_stmt_unreachable(
     stmt: &HirStmt,
+    core: &CoreProgram,
     reported: &mut FxHashSet<Span>,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<(&'static str, Span)> {
@@ -867,17 +1032,36 @@ fn check_stmt_unreachable(
         HirStmt::Return { span, .. } => Some(("return", *span)),
         HirStmt::Break(span) => Some(("break", *span)),
         HirStmt::Continue(span) => Some(("continue", *span)),
-        HirStmt::Block(inner, _) => check_block_unreachable(inner, reported, diags),
+        HirStmt::Assert { cond, span, .. } if matches!(cond.kind, HirExprKind::Bool(false)) => {
+            Some(("assert false", *span))
+        }
+        HirStmt::Assume { cond, span, .. } if matches!(cond.kind, HirExprKind::Bool(false)) => {
+            Some(("assume false", *span))
+        }
+        HirStmt::Receive { cases, span } => {
+            if !cases.is_empty()
+                && cases.iter().all(|c| {
+                    core.funs
+                        .get(c.handler.0 as usize)
+                        .is_some_and(|f| block_unconditionally_terminates(&f.body, core, 0))
+                })
+            {
+                Some(("receive", *span))
+            } else {
+                None
+            }
+        }
+        HirStmt::Block(inner, _) => check_block_unreachable(inner, core, reported, diags),
         HirStmt::If {
             then_branch,
             else_branch,
             span,
             ..
         } => {
-            let then_term = check_stmt_unreachable(then_branch, reported, diags);
+            let then_term = check_stmt_unreachable(then_branch, core, reported, diags);
             let else_term = else_branch
                 .as_deref()
-                .and_then(|eb| check_stmt_unreachable(eb, reported, diags));
+                .and_then(|eb| check_stmt_unreachable(eb, core, reported, diags));
             if then_term.is_some() && else_term.is_some() {
                 Some(("if/else", *span))
             } else {
@@ -885,9 +1069,49 @@ fn check_stmt_unreachable(
             }
         }
         HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => {
-            let _ = check_stmt_unreachable(body, reported, diags);
+            let _ = check_stmt_unreachable(body, core, reported, diags);
             None
         }
         _ => None,
+    }
+}
+
+fn block_unconditionally_terminates(stmts: &[HirStmt], core: &CoreProgram, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    stmts
+        .iter()
+        .any(|s| stmt_unconditionally_terminates(s, core, depth))
+}
+
+fn stmt_unconditionally_terminates(stmt: &HirStmt, core: &CoreProgram, depth: usize) -> bool {
+    match stmt {
+        HirStmt::Goto { .. }
+        | HirStmt::Raise { .. }
+        | HirStmt::Return { .. }
+        | HirStmt::Break(_)
+        | HirStmt::Continue(_) => true,
+        HirStmt::Assert { cond, .. } | HirStmt::Assume { cond, .. } => {
+            matches!(cond.kind, HirExprKind::Bool(false))
+        }
+        HirStmt::Block(inner, _) => block_unconditionally_terminates(inner, core, depth),
+        HirStmt::If {
+            then_branch,
+            else_branch: Some(eb),
+            ..
+        } => {
+            stmt_unconditionally_terminates(then_branch, core, depth)
+                && stmt_unconditionally_terminates(eb, core, depth)
+        }
+        HirStmt::Receive { cases, .. } => {
+            !cases.is_empty()
+                && cases.iter().all(|c| {
+                    core.funs
+                        .get(c.handler.0 as usize)
+                        .is_some_and(|f| block_unconditionally_terminates(&f.body, core, depth + 1))
+                })
+        }
+        _ => false,
     }
 }

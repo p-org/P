@@ -85,11 +85,9 @@ impl OverlayHost {
         if let Some(text) = self.overlays.get(&norm) {
             return Some(text);
         }
-        if let Ok(canon_pb) = std::fs::canonicalize(path) {
-            let canon = normalize_path(&canon_pb.to_string_lossy());
-            if let Some(text) = self.overlays.get(&canon) {
-                return Some(text);
-            }
+        let canon = canonical_or_normalized(&norm);
+        if let Some(text) = self.overlays.get(&canon) {
+            return Some(text);
         }
         None
     }
@@ -99,13 +97,8 @@ impl OverlayHost {
         if self.overlay_dirs.contains(&norm) {
             return true;
         }
-        if let Ok(canon_pb) = std::fs::canonicalize(path) {
-            let canon = normalize_path(&canon_pb.to_string_lossy());
-            if self.overlay_dirs.contains(&canon) {
-                return true;
-            }
-        }
-        false
+        let canon = canonical_or_normalized(&norm);
+        self.overlay_dirs.contains(&canon)
     }
 }
 
@@ -179,7 +172,7 @@ impl Host for OverlayHost {
             return Ok(normalize_path(&canon.to_string_lossy()));
         }
         if self.exists(path) {
-            return Ok(normalize_path(path));
+            return Ok(canonical_or_normalized(path));
         }
         Err(format!("path does not exist: {path}"))
     }
@@ -232,31 +225,32 @@ impl WorkspaceState {
         );
     }
 
+    /// Applies LSP content changes to an open document (or opens it if a full-text change arrives).
+    ///
+    /// Returns `false` when incremental (`range.is_some()`) changes arrive for an unopened URI.
     pub fn change_document(
         &mut self,
         uri: &str,
         version: i64,
         changes: &[TextDocumentContentChangeEvent],
-    ) {
+    ) -> bool {
         if let Some(doc) = self.open_docs.get_mut(uri) {
             doc.version = version;
             for change in changes {
-                match change.range {
-                    None => {
-                        doc.text = change.text.clone();
-                    }
-                    Some(range) => {
-                        let sf = SourceFile::new(FileId(0), doc.path.clone(), doc.text.clone());
-                        let start = position_to_offset(&sf, range.start) as usize;
-                        let end = position_to_offset(&sf, range.end) as usize;
-                        let start = start.min(doc.text.len());
-                        let end = end.clamp(start, doc.text.len());
-                        doc.text.replace_range(start..end, &change.text);
-                    }
+                apply_content_change(doc, change);
+            }
+            true
+        } else if let Some(full_idx) = changes.iter().rposition(|c| c.range.is_none()) {
+            self.open_document(uri.to_string(), version, changes[full_idx].text.clone());
+            if let Some(doc) = self.open_docs.get_mut(uri) {
+                for change in &changes[full_idx + 1..] {
+                    apply_content_change(doc, change);
                 }
             }
-        } else if let Some(last) = changes.last() {
-            self.open_document(uri.to_string(), version, last.text.clone());
+            true
+        } else {
+            // Incremental `didChange` on an unopened URI has no base text; ignore cleanly.
+            false
         }
     }
 
@@ -269,11 +263,20 @@ impl WorkspaceState {
     }
 
     pub fn close_document(&mut self, uri: &str) {
-        if let Some(doc) = self.open_docs.remove(uri) {
+        if self.open_docs.remove(uri).is_some() {
+            self.rebuild_path_to_uri();
+        }
+    }
+
+    fn rebuild_path_to_uri(&mut self) {
+        self.path_to_uri.clear();
+        let mut docs: Vec<&OpenDoc> = self.open_docs.values().collect();
+        docs.sort_by(|a, b| a.uri.cmp(&b.uri));
+        for doc in docs {
             let norm = normalize_path(&doc.path);
             let canon = canonical_or_normalized(&norm);
-            self.path_to_uri.remove(&norm);
-            self.path_to_uri.remove(&canon);
+            self.path_to_uri.insert(norm, doc.uri.clone());
+            self.path_to_uri.insert(canon, doc.uri.clone());
         }
     }
 
@@ -478,12 +481,68 @@ impl WorkspaceState {
     }
 }
 
+fn apply_content_change(doc: &mut OpenDoc, change: &TextDocumentContentChangeEvent) {
+    match change.range {
+        None => {
+            doc.text = change.text.clone();
+        }
+        Some(range) => {
+            let sf = SourceFile::new(FileId(0), doc.path.clone(), doc.text.clone());
+            let mut start = (position_to_offset(&sf, range.start) as usize).min(doc.text.len());
+            while start > 0 && !doc.text.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end =
+                (position_to_offset(&sf, range.end) as usize).clamp(start, doc.text.len());
+            while end > start && !doc.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            doc.text.replace_range(start..end, &change.text);
+        }
+    }
+}
+
 pub fn canonical_or_normalized(path: &str) -> String {
     if let Ok(canon) = std::fs::canonicalize(path) {
-        normalize_path(&canon.to_string_lossy())
-    } else {
-        normalize_path(path)
+        return normalize_path(&canon.to_string_lossy());
     }
+    let norm = normalize_path(path);
+    let mut tail: Vec<&str> = Vec::new();
+    let mut cur = norm.as_str();
+    while let Some((parent, name)) = split_last_segment(cur) {
+        tail.push(name);
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut joined = normalize_path(&canon_parent.to_string_lossy());
+            for seg in tail.iter().rev() {
+                if !joined.ends_with('/') {
+                    joined.push('/');
+                }
+                joined.push_str(seg);
+            }
+            return normalize_path(&joined);
+        }
+        if parent == "/" || parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    norm
+}
+
+fn split_last_segment(path: &str) -> Option<(&str, &str)> {
+    let trimmed = path.trim_end_matches('/');
+    let (parent, name) = trimmed.rsplit_once('/')?;
+    if name.is_empty() {
+        return None;
+    }
+    let parent_dir = if parent.is_empty() && trimmed.starts_with('/') {
+        "/"
+    } else if parent.is_empty() {
+        return None;
+    } else {
+        parent
+    };
+    Some((parent_dir, name))
 }
 
 fn parent_of(path: &str) -> Option<&str> {

@@ -104,20 +104,28 @@ fn parse_plean_args(
             "--pproj" | "-pp" => {
                 let val = args
                     .get(i + 1)
+                    .filter(|v| !v.starts_with('-'))
                     .ok_or_else(|| "--pproj requires a path argument".to_string())?;
                 compile_opts.pproj = Some(val.clone());
                 i += 2;
             }
             "--pfiles" | "-pf" => {
                 i += 1;
+                let before = compile_opts.pfiles.len();
                 while i < args.len() && !args[i].starts_with('-') {
                     compile_opts.pfiles.push(args[i].clone());
                     i += 1;
+                }
+                if compile_opts.pfiles.len() == before {
+                    return Err(
+                        "-pf/--pfiles requires at least one file or directory path".to_string()
+                    );
                 }
             }
             "-o" | "--out-dir" | "--outdir" => {
                 let val = args
                     .get(i + 1)
+                    .filter(|v| !v.starts_with('-'))
                     .ok_or_else(|| "-o/--out-dir requires a directory path".to_string())?;
                 backend_opts.out_dir = PathBuf::from(val);
                 i += 2;
@@ -125,6 +133,7 @@ fn parse_plean_args(
             "--module" | "-pn" => {
                 let val = args
                     .get(i + 1)
+                    .filter(|v| !v.starts_with('-'))
                     .ok_or_else(|| "--module requires a module name".to_string())?;
                 backend_opts.module_name = Some(val.clone());
                 compile_opts.project_name = Some(val.clone());
@@ -133,6 +142,7 @@ fn parse_plean_args(
             "--plean-root" => {
                 let val = args
                     .get(i + 1)
+                    .filter(|v| !v.starts_with('-'))
                     .ok_or_else(|| "--plean-root requires a directory path".to_string())?;
                 backend_opts.plean_root = PathBuf::from(val);
                 i += 2;
@@ -256,7 +266,7 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--pproj" | "-pp" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr("error: --pproj requires a path\n");
                     return 2;
                 };
@@ -265,13 +275,20 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
             }
             "--pfiles" | "-pf" => {
                 i += 1;
+                let before = pfiles.len();
                 while i < args.len() && !args[i].starts_with('-') {
                     pfiles.push(PathBuf::from(&args[i]));
                     i += 1;
                 }
+                if pfiles.len() == before {
+                    host.write_stderr(
+                        "error: -pf/--pfiles requires at least one file or directory path\n",
+                    );
+                    return 2;
+                }
             }
             "--monitor" | "-m" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr("error: --monitor requires a monitor name\n");
                     return 2;
                 };
@@ -280,9 +297,14 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
             }
             "--input" | "-i" => {
                 i += 1;
+                let before = log_files.len();
                 while i < args.len() && !args[i].starts_with('-') {
                     log_files.push(PathBuf::from(&args[i]));
                     i += 1;
+                }
+                if log_files.len() == before {
+                    host.write_stderr("error: --input/-i requires at least one log file path\n");
+                    return 2;
                 }
             }
             "--stdin" => {
@@ -290,7 +312,7 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
                 i += 1;
             }
             "--tcp" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr(
                         "error: --tcp requires a bind address (e.g. 127.0.0.1:9000)\n",
                     );
@@ -420,9 +442,15 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
 fn run_lsp(args: &[String], host: &mut NativeHost) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage: p lsp\n\nStarts the P 4.0 LSP 3.17 language server over stdio.\n",
+            "Usage: p lsp [--stdio]\n\nStarts the P 4.0 LSP 3.17 language server over stdio.\n",
         );
         return 0;
+    }
+    for arg in args {
+        if arg != "--stdio" {
+            host.write_stderr(&format!("error: unrecognized option '{arg}' for p lsp\n"));
+            return 2;
+        }
     }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -440,6 +468,11 @@ fn run_fmt(args: &[String], host: &mut NativeHost) -> i32 {
         return p_driver::run_fmt_cmd(args, host);
     }
     if args.iter().any(|a| a == "--stdin") {
+        // Validate flags BEFORE blocking on stdin EOF (`FA6-14`).
+        if let Err(msg) = p_driver::parse_fmt_stdin_args(args) {
+            host.write_stderr(&format!("error: {msg}\n"));
+            return 2;
+        }
         let mut buf = String::new();
         if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
             host.write_stderr(&format!("error: failed to read stdin: {err}\n"));
@@ -450,106 +483,223 @@ fn run_fmt(args: &[String], host: &mut NativeHost) -> i32 {
     p_driver::run_fmt_cmd(args, host)
 }
 
+/// Returns true if `flag` consumes a single following option-value argument in `p check`.
+fn is_check_single_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--pproj"
+            | "-pp"
+            | "-tc"
+            | "--testcase"
+            | "--test-case"
+            | "-s"
+            | "--schedules"
+            | "-i"
+            | "--iterations"
+            | "--max-steps"
+            | "-ms"
+            | "--seed"
+            | "-j"
+            | "--jobs"
+            | "--parallel"
+            | "--strategy"
+            | "--mode"
+            | "--transport"
+            | "--max-states"
+            | "--max-depth"
+            | "--timeline"
+            | "--timeout"
+            | "--max-queue-size"
+            | "--liveness-threshold"
+            | "-o"
+            | "--outdir"
+            | "--out-dir"
+            | "--foreign-cache-dir"
+    )
+}
+
 fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         return p_driver::run_check_cmd(&["--help".to_string()], host);
     }
-    let uses_foreign = args.iter().any(|a| {
-        a == "--allow-foreign"
-            || a == "--foreign-rs"
-            || a == "--foreign-cache-dir"
-            || a.ends_with(".rs")
-    });
-    if !uses_foreign {
-        return p_driver::run_check_cmd(args, host);
-    }
 
-    // Detect whether any `.rs` files (or `--foreign-rs` arguments) are actually present.
-    // If none are provided (e.g., `p check --allow-foreign -j 2 foo.p` or
-    // `p check --allow-foreign --foreign-cache-dir /tmp/x foo.p`), strip the foreign-only
-    // flags cleanly and delegate to `p_driver::run_check_cmd` so every pure flag (`-j`,
-    // `--mode`, `--dpor`, etc.) continues to work!
-    let has_foreign_rs = args
-        .iter()
-        .any(|a| a == "--foreign-rs" || a.ends_with(".rs"));
-    if !has_foreign_rs {
-        let mut filtered: Vec<String> = Vec::with_capacity(args.len());
-        let mut i = 0usize;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--allow-foreign" => {
-                    i += 1;
-                }
-                "--foreign-cache-dir" => {
-                    if i + 1 >= args.len() {
-                        host.write_stderr("error: --foreign-cache-dir requires a directory path\n");
-                        return 2;
-                    }
-                    i += 2;
-                }
-                _ => {
-                    filtered.push(args[i].clone());
-                    i += 1;
-                }
-            }
-        }
-        return p_driver::run_check_cmd(&filtered, host);
-    }
+    // Parse once knowing value-taking options so `-o out.rs` or `-tc test.rs` never falsely
+    // triggers the foreign runner (`FA6-12`).
+    let mut allow_foreign = false;
+    let mut foreign_cache_dir: Option<PathBuf> = None;
+    let mut cli_foreign_rs: Vec<PathBuf> = Vec::new();
+    let mut pproj_path: Option<String> = None;
+    let mut ignore_foreign_files = false;
+    let mut filtered_pure_args: Vec<String> = Vec::with_capacity(args.len());
 
-    let mut foreign_opts = p_foreign_abi::ForeignRunnerOptions::default();
-    let mut req = p_foreign_abi::ForeignRunRequest::default();
-    let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
+        let tok = args[i].as_str();
+        match tok {
             "--allow-foreign" => {
-                foreign_opts.allow_foreign = true;
+                allow_foreign = true;
                 i += 1;
             }
             "--foreign-cache-dir" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr("error: --foreign-cache-dir requires a directory path\n");
                     return 2;
                 };
-                foreign_opts.cache_dir = Some(PathBuf::from(v));
+                foreign_cache_dir = Some(PathBuf::from(v));
                 i += 2;
             }
             "--foreign-rs" => {
                 i += 1;
+                let before = cli_foreign_rs.len();
                 while i < args.len() && !args[i].starts_with('-') {
-                    req.foreign_rs_files.push(PathBuf::from(&args[i]));
+                    cli_foreign_rs.push(PathBuf::from(&args[i]));
+                    i += 1;
+                }
+                if cli_foreign_rs.len() == before {
+                    host.write_stderr("error: --foreign-rs requires at least one .rs file path\n");
+                    return 2;
+                }
+            }
+            "--ignore-foreign-files" => {
+                ignore_foreign_files = true;
+                filtered_pure_args.push(args[i].clone());
+                i += 1;
+            }
+            "--pproj" | "-pp" => {
+                filtered_pure_args.push(args[i].clone());
+                if let Some(v) = args.get(i + 1) {
+                    if !v.starts_with('-') {
+                        pproj_path = Some(v.clone());
+                    }
+                    filtered_pure_args.push(v.clone());
+                    i += 2;
+                } else {
                     i += 1;
                 }
             }
-            "--pproj" | "-pp" => {
-                let Some(v) = args.get(i + 1) else {
-                    host.write_stderr("error: --pproj requires a path\n");
-                    return 2;
-                };
-                req.pproj = Some(PathBuf::from(v));
-                i += 2;
-            }
             "--pfiles" | "-pf" => {
+                filtered_pure_args.push(args[i].clone());
                 i += 1;
                 while i < args.len() && !args[i].starts_with('-') {
                     if args[i].ends_with(".rs") {
-                        req.foreign_rs_files.push(PathBuf::from(&args[i]));
+                        cli_foreign_rs.push(PathBuf::from(&args[i]));
                     } else {
-                        req.p_files.push(PathBuf::from(&args[i]));
+                        filtered_pure_args.push(args[i].clone());
                     }
                     i += 1;
                 }
             }
+            "--sch-feedbackpct" => {
+                filtered_pure_args.push(args[i].clone());
+                if let Some(next) = args.get(i + 1)
+                    && next.parse::<usize>().is_ok()
+                {
+                    filtered_pure_args.push(next.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            flag if is_check_single_value_flag(flag) => {
+                filtered_pure_args.push(args[i].clone());
+                if let Some(v) = args.get(i + 1) {
+                    filtered_pure_args.push(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            other if !other.starts_with('-') && other.ends_with(".pproj") => {
+                pproj_path = Some(other.to_string());
+                filtered_pure_args.push(args[i].clone());
+                i += 1;
+            }
+            other if !other.starts_with('-') && other.ends_with(".rs") => {
+                cli_foreign_rs.push(PathBuf::from(other));
+                i += 1;
+            }
+            _ => {
+                filtered_pure_args.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    // Discover `.rs` foreign files declared inside a `.pproj` when not explicitly ignoring foreign
+    // files (and when `--allow-foreign` is set or `.rs` files exist in the project).
+    let mut pproj_foreign_rs: Vec<PathBuf> = Vec::new();
+    if !ignore_foreign_files && let Some(ref pproj) = pproj_path {
+        for rs in p_driver::discover_foreign_rs_files(host, pproj) {
+            let pb = PathBuf::from(rs);
+            if !cli_foreign_rs.contains(&pb) {
+                pproj_foreign_rs.push(pb);
+            }
+        }
+    }
+
+    let mut all_foreign_rs = cli_foreign_rs;
+    all_foreign_rs.extend(pproj_foreign_rs);
+
+    // If no `.rs` foreign files exist anywhere, run the full pure `p-driver` checker (preserving
+    // all pure flags such as `-j`, `--mode`, `--dpor`, `--mermaid`, etc.).
+    if all_foreign_rs.is_empty() {
+        return p_driver::run_check_cmd(&filtered_pure_args, host);
+    }
+
+    let foreign_opts = p_foreign_abi::ForeignRunnerOptions {
+        allow_foreign,
+        cache_dir: foreign_cache_dir,
+    };
+    // Enforce default-deny `--allow-foreign` BEFORE rejecting unsupported foreign-mode flags!
+    if let Err(err) = p_foreign_abi::require_allow_foreign(&foreign_opts) {
+        host.write_stderr(&format!("error: {err}\n"));
+        return 1;
+    }
+
+    let mut req = p_foreign_abi::ForeignRunRequest {
+        foreign_rs_files: all_foreign_rs,
+        ..p_foreign_abi::ForeignRunRequest::default()
+    };
+    let mut json = false;
+    let mut j = 0usize;
+    while j < filtered_pure_args.len() {
+        match filtered_pure_args[j].as_str() {
+            "--pproj" | "-pp" => {
+                let Some(v) = filtered_pure_args
+                    .get(j + 1)
+                    .filter(|s| !s.starts_with('-'))
+                else {
+                    host.write_stderr("error: --pproj requires a path\n");
+                    return 2;
+                };
+                req.pproj = Some(PathBuf::from(v));
+                j += 2;
+            }
+            "--pfiles" | "-pf" => {
+                j += 1;
+                let before = req.p_files.len();
+                while j < filtered_pure_args.len() && !filtered_pure_args[j].starts_with('-') {
+                    req.p_files.push(PathBuf::from(&filtered_pure_args[j]));
+                    j += 1;
+                }
+                if req.p_files.len() == before && req.foreign_rs_files.is_empty() {
+                    host.write_stderr("error: -pf/--pfiles requires at least one path\n");
+                    return 2;
+                }
+            }
             "-tc" | "--testcase" | "--test-case" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = filtered_pure_args
+                    .get(j + 1)
+                    .filter(|s| !s.starts_with('-'))
+                else {
                     host.write_stderr("error: -tc/--testcase requires a test case name\n");
                     return 2;
                 };
                 req.test_case = Some(v.clone());
-                i += 2;
+                j += 2;
             }
             "-s" | "--schedules" | "-i" | "--iterations" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = filtered_pure_args.get(j + 1) else {
                     host.write_stderr("error: -s/--schedules requires a positive integer\n");
                     return 2;
                 };
@@ -557,11 +707,15 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                     host.write_stderr(&format!("error: invalid --schedules '{v}'\n"));
                     return 2;
                 };
-                req.schedules = n.max(1);
-                i += 2;
+                if n == 0 {
+                    host.write_stderr("error: --schedules must be at least 1\n");
+                    return 2;
+                }
+                req.schedules = n;
+                j += 2;
             }
             "--max-steps" | "-ms" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = filtered_pure_args.get(j + 1) else {
                     host.write_stderr("error: --max-steps requires a positive integer\n");
                     return 2;
                 };
@@ -569,11 +723,15 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                     host.write_stderr(&format!("error: invalid --max-steps '{v}'\n"));
                     return 2;
                 };
-                req.max_steps = n.max(1);
-                i += 2;
+                if n == 0 {
+                    host.write_stderr("error: --max-steps must be at least 1\n");
+                    return 2;
+                }
+                req.max_steps = n;
+                j += 2;
             }
             "--seed" => {
-                let Some(v) = args.get(i + 1) else {
+                let Some(v) = filtered_pure_args.get(j + 1) else {
                     host.write_stderr("error: --seed requires a u64 integer\n");
                     return 2;
                 };
@@ -582,57 +740,27 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                     return 2;
                 };
                 req.seed = n;
-                i += 2;
+                j += 2;
             }
             "--json" => {
                 json = true;
-                i += 1;
+                j += 1;
             }
-            other if other.ends_with(".pproj") => {
+            other if !other.starts_with('-') && other.ends_with(".pproj") => {
                 req.pproj = Some(PathBuf::from(other));
-                i += 1;
+                j += 1;
             }
-            other if other.ends_with(".p") => {
+            other if !other.starts_with('-') && other.ends_with(".p") => {
                 req.p_files.push(PathBuf::from(other));
-                i += 1;
-            }
-            other if other.ends_with(".rs") => {
-                req.foreign_rs_files.push(PathBuf::from(other));
-                i += 1;
+                j += 1;
             }
             other => {
                 host.write_stderr(&format!(
-                    "error: unrecognized option '{other}' for foreign Rust check\n"
+                    "error: unsupported option '{other}' for foreign Rust check\n"
                 ));
                 return 2;
             }
         }
-    }
-
-    if let Err(err) = p_foreign_abi::require_allow_foreign(&foreign_opts) {
-        host.write_stderr(&format!("error: {err}\n"));
-        return 1;
-    }
-    if req.foreign_rs_files.is_empty() {
-        // `--foreign-rs` was passed with zero `.rs` files: delegate to pure `p check` after
-        // stripping foreign-only flags.
-        let mut filtered: Vec<String> = Vec::with_capacity(args.len());
-        let mut j = 0usize;
-        while j < args.len() {
-            match args[j].as_str() {
-                "--allow-foreign" | "--foreign-rs" => {
-                    j += 1;
-                }
-                "--foreign-cache-dir" => {
-                    j += 2;
-                }
-                _ => {
-                    filtered.push(args[j].clone());
-                    j += 1;
-                }
-            }
-        }
-        return p_driver::run_check_cmd(&filtered, host);
     }
 
     match p_foreign_abi::run_with_foreign_rs(&req, &foreign_opts) {

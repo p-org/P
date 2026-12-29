@@ -739,3 +739,143 @@ end SpaceMod
     let auto_lean = fs::read_to_string(&ws.entry_file_path).unwrap();
     assert!(auto_lean.contains("#gen_module M6_DistributedLock"));
 }
+
+#[test]
+fn fa4_backend_soundness_rejects_undeclared_axioms_and_module_mismatch() {
+    let protocol_lean = "\
+import PLean
+open PLean Std.WP
+pmodule SoundMod
+  event ePing
+  -- @p-span PSrc/M.p:3:1
+  machine M {
+    -- @p-span PSrc/M.p:4:3
+    start state S {
+      -- @p-span PSrc/M.p:5:5
+      on ePing { assert true }
+    }
+  }
+end SoundMod
+";
+
+    // 1. Undeclared Lean axiom (`axiom cheat : False`) in `.safe assumes:` MUST fail report.ok.
+    let cheat_txt = "\
+#pverify SoundMod: 1 obligations, 1 proved (0 trusting the solver), 0 failed (10 ms, 1 at a time)
+  ✓ M.S.ePing_safe (5 ms) [norm]
+  SoundMod.safe assumes: paxiom `declared_ok`, `cheat`
+";
+    let cheat_rep = build_verify_report(
+        "SoundMod",
+        false,
+        Some(cheat_txt),
+        "",
+        protocol_lean,
+        true,
+        true,
+    );
+    assert!(
+        !cheat_rep.ok,
+        "undeclared Lean axiom `cheat` must force report.ok = false"
+    );
+    assert!(
+        cheat_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("undeclared Lean axiom `cheat`")),
+        "expected undeclared axiom diagnostic: {:?}",
+        cheat_rep.diagnostics
+    );
+
+    // 2. Declared paxiom + pinstance without undeclared axioms MUST pass.
+    let declared_txt = "\
+#pverify SoundMod: 1 obligations, 1 proved (0 trusting the solver), 0 failed (10 ms, 1 at a time)
+  ✓ M.S.ePing_safe (5 ms) [norm]
+  SoundMod.safe assumes: paxiom `declared_ok`, pinstance `Foreign_inhabited`
+";
+    let declared_rep = build_verify_report(
+        "SoundMod",
+        false,
+        Some(declared_txt),
+        "",
+        protocol_lean,
+        true,
+        true,
+    );
+    assert!(
+        declared_rep.ok,
+        "declared paxiom/pinstance should be accepted: {:?}",
+        declared_rep.diagnostics
+    );
+
+    // 3. Companion Verify.lean running `#pverify OtherMod` instead of `#pverify SoundMod` MUST fail.
+    let wrong_mod_txt = "\
+#pverify OtherMod: 1 obligations, 1 proved (0 trusting the solver), 0 failed
+  ✓ M.S.ePing_safe (5 ms) [norm]
+";
+    let wrong_mod_rep = build_verify_report(
+        "SoundMod",
+        false,
+        Some(wrong_mod_txt),
+        "",
+        protocol_lean,
+        true,
+        true,
+    );
+    assert!(
+        !wrong_mod_rep.ok,
+        "module name mismatch must force report.ok = false"
+    );
+
+    // 4. Lean stdout fallback counterexample lines with `info: AutoVerify.lean:5:0:       ...`
+    //    must preserve counterexample body lines, and Windows-style `C:\\...` paths must parse.
+    let stdout_cex = "\
+info: AutoVerify.lean:5:0: #pverify SoundMod: 1 obligations, 0 proved (0 trusting the solver), 1 failed
+info: AutoVerify.lean:5:0:   ✗ [counterexample] M.S.ePing_safe (12 ms)
+info: AutoVerify.lean:5:0:       assertion can fail in state S
+error: C:\\work\\Protocol.lean:10:4: type mismatch
+";
+    let cex_rep = build_verify_report(
+        "SoundMod",
+        true,
+        None,
+        stdout_cex,
+        protocol_lean,
+        false,
+        false,
+    );
+    assert!(!cex_rep.ok);
+    assert_eq!(cex_rep.obligations.len(), 1);
+    assert!(
+        cex_rep.obligations[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("assertion can fail in state S"),
+        "stdout fallback must preserve counterexample lines: {:?}",
+        cex_rep.obligations[0]
+    );
+    assert!(
+        cex_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.message == "type mismatch"
+                && d.span.as_ref().is_some_and(|s| s.file == "PSrc/M.p")),
+        "Windows colon path error line should back-map to PSrc/M.p: {:?}",
+        cex_rep.diagnostics
+    );
+
+    // 5. `declaration uses 'sorry'` warning in Lean stdout MUST fail report.ok.
+    let sorry_rep = build_verify_report(
+        "SoundMod",
+        false,
+        Some(declared_txt),
+        "warning: Verify.lean:3:0: declaration uses 'sorry'\n",
+        protocol_lean,
+        true,
+        true,
+    );
+    assert!(
+        !sorry_rep.ok,
+        "Lean sorry warning in companion proof must force report.ok = false"
+    );
+}

@@ -49,8 +49,54 @@ pub fn run_auto_with_context(
     sm: Option<&SourceMap>,
     config: &ExplicitConfig,
 ) -> ExplicitOutcome {
-    let mut no_red = NoReduction;
-    run_auto_with_reduction_and_context(core, code, plan_idx, registry, sm, config, &mut no_red)
+    let has_queue_bound = config.max_queue_size.is_some();
+    match (config.enable_dpor, config.enable_symmetry) {
+        (true, true) => {
+            let mut red = crate::explicit::symmetry::CompositeReduction::new(
+                crate::explicit::dpor::ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
+                    .with_queue_bound(has_queue_bound),
+                crate::explicit::symmetry::ChooseSymmetryReduction::for_plan(
+                    Arc::clone(&code),
+                    plan_idx,
+                ),
+            );
+            let mut out = run_auto_with_reduction_and_context(
+                core, code, plan_idx, registry, sm, config, &mut red,
+            );
+            out.stats.dpor_pruned_actions = red.first.pruned_count();
+            out.stats.symmetry_pruned_actions = red.second.pruned_count();
+            out
+        }
+        (true, false) => {
+            let mut red =
+                crate::explicit::dpor::ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
+                    .with_queue_bound(has_queue_bound);
+            run_auto_with_reduction_and_context(
+                core, code, plan_idx, registry, sm, config, &mut red,
+            )
+        }
+        (false, true) => {
+            let mut red = crate::explicit::symmetry::ChooseSymmetryReduction::for_plan(
+                Arc::clone(&code),
+                plan_idx,
+            );
+            run_auto_with_reduction_and_context(
+                core, code, plan_idx, registry, sm, config, &mut red,
+            )
+        }
+        (false, false) => {
+            let mut no_red = NoReduction;
+            run_auto_with_reduction_and_context(
+                core,
+                code,
+                plan_idx,
+                registry,
+                sm,
+                config,
+                &mut no_red,
+            )
+        }
+    }
 }
 
 /// Runs hybrid `Auto` mode with a caller-supplied [`Reduction`]:
@@ -178,6 +224,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
             timeout_ms: remaining_ms,
             max_queue_size: config.max_queue_size,
             liveness_temperature_threshold: None,
+            check_liveness: config.check_liveness,
             run_lints: false,
             fail_on_blocking_lints: false,
             shrink_bug_trace: config.shrink_bug_trace,
@@ -336,7 +383,9 @@ fn collect_mutants(code: &Code) -> Vec<CandidateMutant> {
                         ),
                     });
                 }
-                Instr::JumpIfTrue(cond, target) => {
+                Instr::JumpIfTrue(cond, target)
+                    if !is_assert_guard_jump(&fun.instructions, pc, cond, target) =>
+                {
                     out.push(CandidateMutant {
                         operator: MutationOperator::FlipBranch,
                         func_idx,
@@ -418,10 +467,50 @@ fn collect_mutants(code: &Code) -> Vec<CandidateMutant> {
     out
 }
 
-/// Returns `true` if the instruction immediately following `pc` is `Instr::Assert(reg, _)`
-/// testing `dst`, so `InvertCompare` avoids flipping assertion predicates themselves.
+/// Returns `true` if `Instr::JumpIfTrue(cond, target)` at `pc` is `p-vm`'s short-circuit guard
+/// around an `assert cond, msg;` or `assume cond, msg;` block (whose final instruction at
+/// `target - 1` is `Instr::Assert(cond, _)` or `Instr::Assume(cond, _)`).
+fn is_assert_guard_jump(instructions: &[Instr], pc: usize, cond: u16, target: u32) -> bool {
+    let t = target as usize;
+    t > pc + 1
+        && t <= instructions.len()
+        && matches!(
+            instructions[t - 1],
+            Instr::Assert(r, _) | Instr::Assume(r, _) if r == cond
+        )
+}
+
+/// Returns `true` if `dst` written at `pc` flows straight into an `Instr::Assert(reg, _)` or
+/// `Instr::Assume(reg, _)` — either directly (scanning past any intervening message-construction
+/// instructions like `LoadConst`, `LoadField`, `Format`, `Move`, or string `Add`) OR via `p-vm`'s
+/// short-circuit `JumpIfTrue(reg, after)` guard around `assert expr, msg;`.
 fn feeds_direct_assert(instructions: &[Instr], pc: usize, dst: u16) -> bool {
-    matches!(instructions.get(pc + 1), Some(Instr::Assert(r, _)) if *r == dst)
+    let mut cur_reg = dst;
+    for (offset, instr) in instructions.iter().skip(pc + 1).enumerate() {
+        let cur_pc = pc + 1 + offset;
+        match *instr {
+            Instr::Assert(r, _) | Instr::Assume(r, _) if r == cur_reg => return true,
+            Instr::JumpIfTrue(r, target)
+                if r == cur_reg && is_assert_guard_jump(instructions, cur_pc, r, target) =>
+            {
+                return true;
+            }
+            Instr::Move(d, s) if s == cur_reg => {
+                cur_reg = d;
+            }
+            Instr::LoadConst(d, _)
+            | Instr::LoadDefault(d, _)
+            | Instr::LoadField(d, _)
+            | Instr::LoadThis(d)
+            | Instr::LoadParam(d, _)
+            | Instr::Format(d, _, _, _)
+            | Instr::Move(d, _)
+            | Instr::Add(d, _, _)
+                if d != cur_reg => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Applies clean bytecode mutations one at a time to `code`, runs the checker (`ExplicitEngine`

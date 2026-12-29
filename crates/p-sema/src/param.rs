@@ -73,8 +73,10 @@ pub fn eval_simple_expr(
                 (BinOp::Le, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a <= b)),
                 (BinOp::Gt, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a > b)),
                 (BinOp::Ge, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a >= b)),
-                (BinOp::Eq, a, b) => Ok(ConstVal::Bool(a == b)),
-                (BinOp::Ne, a, b) => Ok(ConstVal::Bool(a != b)),
+                (BinOp::Eq, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a == b)),
+                (BinOp::Eq, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a == b)),
+                (BinOp::Ne, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a != b)),
+                (BinOp::Ne, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a != b)),
                 (BinOp::And, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a && b)),
                 (BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a || b)),
                 (BinOp::Implies, ConstVal::Bool(a), ConstVal::Bool(b)) => {
@@ -317,19 +319,38 @@ pub fn check_parametric_tests(
             param_domains.push((binding.name.name.clone(), vals));
         }
 
-        // Validate `twise` value.
+        // Validate `twise` value (use declared count when all params resolved to avoid cascade).
+        let effective_param_count = if param_domains.len() == test_ast.params.len() {
+            param_domains.len()
+        } else {
+            test_ast.params.len()
+        };
         let twise_k = match test_ast.twise {
             None => None,
-            Some(TWise::Pairwise) => Some(2usize),
-            Some(TWise::Wise(k)) => {
-                let ku = k as usize;
-                if ku == 0 || (!param_domains.is_empty() && ku > param_domains.len()) {
+            Some(TWise::Pairwise) => {
+                if effective_param_count < 2 {
                     diag.report(
                         Diagnostic::error(
                             test_ast.span,
                             format!(
-                                "invalid twise value {k} for {} parameter(s)",
-                                param_domains.len()
+                                "pairwise testing requires at least 2 parameters, found {effective_param_count}"
+                            ),
+                        )
+                        .with_code(codes::E_TWISE_ERROR),
+                    )?;
+                    None
+                } else {
+                    Some(2usize)
+                }
+            }
+            Some(TWise::Wise(k)) => {
+                let ku = k as usize;
+                if ku == 0 || ku > effective_param_count {
+                    diag.report(
+                        Diagnostic::error(
+                            test_ast.span,
+                            format!(
+                                "invalid twise value {k} for {effective_param_count} parameter(s)"
                             ),
                         )
                         .with_code(codes::E_TWISE_ERROR),
@@ -357,6 +378,25 @@ pub fn check_parametric_tests(
                 Err(msg) => {
                     diag.report(
                         Diagnostic::error(test_ast.span, msg).with_code(codes::E_PARAM_ERROR),
+                    )?;
+                }
+            }
+        } else if let Some(assume_expr) = &test_ast.assume {
+            let empty_store = BTreeMap::new();
+            match eval_simple_expr(&empty_store, assume_expr) {
+                Ok(ConstVal::Bool(_)) => {}
+                Ok(_) => {
+                    diag.report(
+                        Diagnostic::error(
+                            assume_expr.span(),
+                            "test assume clause must evaluate to bool",
+                        )
+                        .with_code(codes::E_PARAM_ERROR),
+                    )?;
+                }
+                Err(msg) => {
+                    diag.report(
+                        Diagnostic::error(assume_expr.span(), msg).with_code(codes::E_PARAM_ERROR),
                     )?;
                 }
             }

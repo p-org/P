@@ -682,7 +682,7 @@ fn fest_eval_scenario_suites_compile_and_exercise_feedback_pct() {
 
     let fb_cfg = FeedbackPctConfig {
         schedules: 10,
-        max_steps: 500,
+        max_steps: 2000,
         seed: 42,
         priority_switch_points: 3,
         timeline_repr: TimelineRepr::Hybrid,

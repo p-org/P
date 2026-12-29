@@ -4,11 +4,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, LabelStyle, Severity, codes};
-use p_sema::hir::{EVENT_HALT, EVENT_NULL, FunId, MachineId, Program, VarRole};
+use p_sema::hir::{
+    EVENT_HALT, EVENT_NULL, FunId, FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind,
+    HirStmt, MachineId, Program, PureId, VarId, VarRole,
+};
 use p_sema::ty::{PType, format_type};
 use p_sema::{InvariantGroupKind, MachineKind, SymbolRef, Temperature};
 use p_span::{FileId, SourceFile, Span};
-use p_syntax::ast::{MachineDecl, TopDecl};
+use p_syntax::ast::{
+    EventRef, FunBody, HandlerRef, MachineDecl, ProgramFile, RecvCase, StateItem, Stmt, TopDecl,
+};
 use p_syntax::{FormatOptions, TokenKind, did_you_mean, format_p, lex, parse};
 
 use crate::analysis::{AnalysisSnapshot, WorkspaceState};
@@ -529,6 +534,8 @@ pub fn rename(
     }
 
     let old_name = symbol_name(prog, canon);
+    check_rename_conflict(prog, canon, new_name)?;
+
     let spans = collect_symbol_spans(prog, canon, true);
     if spans.is_empty() {
         return Ok(None);
@@ -560,6 +567,945 @@ pub fn rename(
     }
 
     Ok(Some(WorkspaceEdit { changes }))
+}
+
+fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Result<(), String> {
+    if symbol_name(prog, sym) == Some(new_name) {
+        return Ok(());
+    }
+
+    match sym {
+        SymbolRef::TypeDef(_)
+        | SymbolRef::ForeignType(_)
+        | SymbolRef::Enum(_)
+        | SymbolRef::EventSet(_)
+        | SymbolRef::Interface(_) => {
+            check_type_ns_conflict(prog, new_name, sym)?;
+        }
+        SymbolRef::Machine(mid) => {
+            check_type_ns_conflict(prog, new_name, sym)?;
+            if check_global_value_ns_conflict(prog, new_name, sym).is_err()
+                && verif_exprs_reference_sym(prog, SymbolRef::Machine(mid))
+            {
+                return Err(format!(
+                    "renaming machine '{}' to '{new_name}' would be shadowed by an existing global value in verification expressions",
+                    prog.machines[mid.0 as usize].name
+                ));
+            }
+        }
+        SymbolRef::Event(_) | SymbolRef::EnumElem(_, _) => {
+            check_global_value_ns_conflict(prog, new_name, sym)?;
+            check_global_value_capture_in_inner_scopes(prog, sym, new_name)?;
+        }
+        SymbolRef::State(mid, sid) => {
+            let m = &prog.machines[mid.0 as usize];
+            if m.state_by_name
+                .get(new_name)
+                .is_some_and(|&other| other != sid)
+            {
+                return Err(format!(
+                    "state '{new_name}' already exists in {} '{}'",
+                    machine_kind_str(m.kind),
+                    m.name
+                ));
+            }
+        }
+        SymbolRef::Fun(fid) => {
+            let f = &prog.funs[fid.0 as usize];
+            if let Some(mid) = f.owner {
+                let m = &prog.machines[mid.0 as usize];
+                if m.fun_by_name
+                    .get(new_name)
+                    .is_some_and(|&other| other != fid)
+                {
+                    return Err(format!(
+                        "method '{new_name}' already exists in {} '{}'",
+                        machine_kind_str(m.kind),
+                        m.name
+                    ));
+                }
+                if prog.global_fun_by_name.contains_key(new_name)
+                    || prog.pure_by_name.contains_key(new_name)
+                {
+                    return Err(format!(
+                        "renaming method '{}' to '{new_name}' would shadow global function '{new_name}' inside '{}'",
+                        f.name, m.name
+                    ));
+                }
+            } else {
+                check_global_fun_ns_conflict(prog, new_name, sym)?;
+                for m in &prog.machines {
+                    if m.fun_by_name.contains_key(new_name)
+                        && m.funs
+                            .iter()
+                            .any(|&mfid| prog.funs[mfid.0 as usize].callees.contains(&fid))
+                    {
+                        return Err(format!(
+                            "renaming global function '{}' to '{new_name}' would be shadowed by method '{new_name}' in '{}'",
+                            f.name, m.name
+                        ));
+                    }
+                }
+            }
+        }
+        SymbolRef::Pure(_) => {
+            check_global_fun_ns_conflict(prog, new_name, sym)?;
+        }
+        SymbolRef::Var(vid) => {
+            let v = &prog.vars[vid.0 as usize];
+            match v.role {
+                VarRole::GlobalParam => {
+                    check_global_value_ns_conflict(prog, new_name, sym)?;
+                    check_global_value_capture_in_inner_scopes(prog, sym, new_name)?;
+                }
+                VarRole::Field => {
+                    if let Some(mid) = v.owner_machine {
+                        let m = &prog.machines[mid.0 as usize];
+                        if m.var_by_name
+                            .get(new_name)
+                            .is_some_and(|&other| other != vid)
+                        {
+                            return Err(format!(
+                                "field '{new_name}' already exists in {} '{}'",
+                                machine_kind_str(m.kind),
+                                m.name
+                            ));
+                        }
+                        check_global_value_ns_conflict(prog, new_name, sym)?;
+                        for &mfid in &m.funs {
+                            if fun_declares_var_named(prog, mfid, new_name, Some(vid)) {
+                                return Err(format!(
+                                    "renaming field '{}' to '{new_name}' would be captured by a local variable or parameter '{new_name}' in '{}'",
+                                    v.name, m.name
+                                ));
+                            }
+                        }
+                    }
+                }
+                VarRole::Param | VarRole::Local => {
+                    if let Some(fid) = find_owning_fun(prog, vid) {
+                        if fun_declares_var_named(prog, fid, new_name, Some(vid)) {
+                            return Err(format!(
+                                "variable or parameter '{new_name}' is already declared in the same function scope"
+                            ));
+                        }
+                        // Check nested `receive` case scopes inside this function.
+                        let mut nested = Vec::new();
+                        collect_nested_receive_funs(prog, fid, &mut nested);
+                        for rfid in nested {
+                            if fun_declares_var_named(prog, rfid, new_name, Some(vid)) {
+                                return Err(format!(
+                                    "renaming '{}' to '{new_name}' would be shadowed by a variable or parameter '{new_name}' in a nested receive handler",
+                                    v.name
+                                ));
+                            }
+                        }
+                        // Check enclosing outer function scopes when `fid` is a `receive` case handler.
+                        let mut cur = fid;
+                        while prog.funs[cur.0 as usize].role == FunRole::ReceiveHandler {
+                            let Some(parent_fid) = find_enclosing_fun_of_receive(prog, cur) else {
+                                break;
+                            };
+                            if fun_declares_var_named(prog, parent_fid, new_name, Some(vid)) {
+                                return Err(format!(
+                                    "renaming '{}' to '{new_name}' would shadow enclosing variable or parameter '{new_name}'",
+                                    v.name
+                                ));
+                            }
+                            cur = parent_fid;
+                        }
+                        // Check enclosing machine fields.
+                        if let Some(mid) = prog.funs[fid.0 as usize].owner {
+                            let m = &prog.machines[mid.0 as usize];
+                            if m.var_by_name.contains_key(new_name) {
+                                return Err(format!(
+                                    "renaming '{}' to '{new_name}' would shadow field '{new_name}' of {} '{}'",
+                                    v.name,
+                                    machine_kind_str(m.kind),
+                                    m.name
+                                ));
+                            }
+                        }
+                        // Check enclosing global value namespace.
+                        check_global_value_ns_conflict(prog, new_name, sym)?;
+                    } else if let Some(pid) = find_owning_pure(prog, vid) {
+                        let p = &prog.pures[pid.0 as usize];
+                        if p.params
+                            .iter()
+                            .any(|&pvid| pvid != vid && prog.vars[pvid.0 as usize].name == new_name)
+                        {
+                            return Err(format!(
+                                "parameter '{new_name}' already exists in pure function '{}'",
+                                p.name
+                            ));
+                        }
+                        if let Some(body) = &p.body {
+                            let mut qvars = Vec::new();
+                            collect_expr_quant_binders(body, &mut qvars);
+                            if qvars.iter().any(|&qvid| {
+                                qvid != vid && prog.vars[qvid.0 as usize].name == new_name
+                            }) {
+                                return Err(format!(
+                                    "renaming parameter '{}' to '{new_name}' conflicts with quantifier binder '{new_name}' in pure function '{}'",
+                                    v.name, p.name
+                                ));
+                            }
+                        }
+                        check_global_value_ns_conflict(prog, new_name, sym)?;
+                    }
+                }
+                VarRole::QuantBinder => {
+                    check_global_value_ns_conflict(prog, new_name, sym)?;
+                    check_quant_binder_rename_conflict(prog, vid, new_name)?;
+                }
+            }
+        }
+        SymbolRef::Module(id) => {
+            if prog
+                .module_by_name
+                .get(new_name)
+                .is_some_and(|&other| other != id)
+            {
+                return Err(format!("module '{new_name}' already exists"));
+            }
+        }
+        SymbolRef::Test(id) => {
+            if prog
+                .test_by_name
+                .get(new_name)
+                .is_some_and(|&other| other != id)
+            {
+                return Err(format!("test '{new_name}' already exists"));
+            }
+        }
+        SymbolRef::Impl(id) => {
+            if prog
+                .impl_by_name
+                .get(new_name)
+                .is_some_and(|&other| other != id)
+            {
+                return Err(format!("implementation '{new_name}' already exists"));
+            }
+        }
+        SymbolRef::Invariant(id) => {
+            if prog
+                .verif
+                .invariants
+                .iter()
+                .any(|inv| inv.id != id && inv.name == new_name)
+                || prog.verif.groups.iter().any(|g| g.name == new_name)
+            {
+                return Err(format!(
+                    "verification invariant or group '{new_name}' already exists"
+                ));
+            }
+        }
+        SymbolRef::Group(id) => {
+            if prog
+                .verif
+                .groups
+                .iter()
+                .any(|g| g.id != id && g.name == new_name)
+                || prog.verif.invariants.iter().any(|inv| inv.name == new_name)
+            {
+                return Err(format!(
+                    "verification invariant or group '{new_name}' already exists"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_type_ns_conflict(prog: &Program, new_name: &str, ignore: SymbolRef) -> Result<(), String> {
+    if let Some(&id) = prog.typedef_by_name.get(new_name)
+        && ignore != SymbolRef::TypeDef(id)
+    {
+        return Err(format!("type '{new_name}' is already declared"));
+    }
+    if let Some(&id) = prog.foreign_type_by_name.get(new_name)
+        && ignore != SymbolRef::ForeignType(id)
+    {
+        return Err(format!("foreign type '{new_name}' is already declared"));
+    }
+    if let Some(&id) = prog.enum_by_name.get(new_name)
+        && ignore != SymbolRef::Enum(id)
+    {
+        return Err(format!("enum '{new_name}' is already declared"));
+    }
+    if let Some(&id) = prog.event_set_by_name.get(new_name)
+        && ignore != SymbolRef::EventSet(id)
+    {
+        return Err(format!("eventset '{new_name}' is already declared"));
+    }
+    if let Some(&id) = prog.interface_by_name.get(new_name) {
+        let is_own_implicit = matches!(
+            ignore,
+            SymbolRef::Machine(mid) if prog.machines[mid.0 as usize].implicit_interface == Some(id)
+        );
+        if ignore != SymbolRef::Interface(id) && !is_own_implicit {
+            return Err(format!("interface '{new_name}' is already declared"));
+        }
+    }
+    if let Some(&id) = prog.machine_by_name.get(new_name)
+        && ignore != SymbolRef::Machine(id)
+    {
+        return Err(format!("machine '{new_name}' is already declared"));
+    }
+    Ok(())
+}
+
+fn check_global_value_ns_conflict(
+    prog: &Program,
+    new_name: &str,
+    ignore: SymbolRef,
+) -> Result<(), String> {
+    if let Some(&id) = prog.event_by_name.get(new_name)
+        && ignore != SymbolRef::Event(id)
+    {
+        return Err(format!("event '{new_name}' is already declared"));
+    }
+    if let Some(&(eid, elem_id)) = prog.enum_elem_by_name.get(new_name)
+        && ignore != SymbolRef::EnumElem(eid, elem_id)
+    {
+        return Err(format!("enum element '{new_name}' is already declared"));
+    }
+    if let Some(&vid) = prog.global_param_by_name.get(new_name)
+        && ignore != SymbolRef::Var(vid)
+    {
+        return Err(format!("global param '{new_name}' is already declared"));
+    }
+    Ok(())
+}
+
+fn check_global_fun_ns_conflict(
+    prog: &Program,
+    new_name: &str,
+    ignore: SymbolRef,
+) -> Result<(), String> {
+    if let Some(&id) = prog.global_fun_by_name.get(new_name)
+        && ignore != SymbolRef::Fun(id)
+    {
+        return Err(format!("global function '{new_name}' is already declared"));
+    }
+    if let Some(&id) = prog.pure_by_name.get(new_name)
+        && ignore != SymbolRef::Pure(id)
+    {
+        return Err(format!("pure function '{new_name}' is already declared"));
+    }
+    Ok(())
+}
+
+fn find_owning_fun(prog: &Program, vid: VarId) -> Option<FunId> {
+    prog.funs
+        .iter()
+        .find(|f| f.params.contains(&vid) || f.locals.contains(&vid) || f.ret_var == Some(vid))
+        .map(|f| f.id)
+}
+
+fn find_owning_pure(prog: &Program, vid: VarId) -> Option<PureId> {
+    prog.pures
+        .iter()
+        .find(|p| p.params.contains(&vid))
+        .map(|p| p.id)
+}
+
+fn fun_declares_var_named(
+    prog: &Program,
+    fid: FunId,
+    name: &str,
+    exclude_vid: Option<VarId>,
+) -> bool {
+    let f = &prog.funs[fid.0 as usize];
+    for &vid in f
+        .params
+        .iter()
+        .chain(f.locals.iter())
+        .chain(f.ret_var.iter())
+    {
+        if Some(vid) != exclude_vid && prog.vars[vid.0 as usize].name == name {
+            return true;
+        }
+    }
+    let mut qvars = Vec::new();
+    for e in f.requires.iter().chain(f.ensures.iter()) {
+        collect_expr_quant_binders(e, &mut qvars);
+    }
+    for s in &f.body {
+        collect_stmt_quant_binders(s, &mut qvars);
+    }
+    qvars
+        .iter()
+        .any(|&vid| Some(vid) != exclude_vid && prog.vars[vid.0 as usize].name == name)
+}
+
+fn collect_nested_receive_funs(prog: &Program, fid: FunId, out: &mut Vec<FunId>) {
+    fn walk_stmt(prog: &Program, stmt: &HirStmt, out: &mut Vec<FunId>) {
+        match stmt {
+            HirStmt::Receive { cases, .. } => {
+                for c in cases {
+                    if !out.contains(&c.handler) {
+                        out.push(c.handler);
+                        collect_nested_receive_funs(prog, c.handler, out);
+                    }
+                }
+            }
+            HirStmt::Block(stmts, _) => {
+                for s in stmts {
+                    walk_stmt(prog, s, out);
+                }
+            }
+            HirStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                walk_stmt(prog, then_branch, out);
+                if let Some(eb) = else_branch {
+                    walk_stmt(prog, eb, out);
+                }
+            }
+            HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => {
+                walk_stmt(prog, body, out);
+            }
+            _ => {}
+        }
+    }
+
+    for s in &prog.funs[fid.0 as usize].body {
+        walk_stmt(prog, s, out);
+    }
+}
+
+fn find_enclosing_fun_of_receive(prog: &Program, target_rfid: FunId) -> Option<FunId> {
+    fn stmt_has_direct_recv(stmt: &HirStmt, target: FunId) -> bool {
+        match stmt {
+            HirStmt::Receive { cases, .. } => cases.iter().any(|c| c.handler == target),
+            HirStmt::Block(stmts, _) => stmts.iter().any(|s| stmt_has_direct_recv(s, target)),
+            HirStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                stmt_has_direct_recv(then_branch, target)
+                    || else_branch
+                        .as_deref()
+                        .is_some_and(|eb| stmt_has_direct_recv(eb, target))
+            }
+            HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => {
+                stmt_has_direct_recv(body, target)
+            }
+            _ => false,
+        }
+    }
+
+    prog.funs
+        .iter()
+        .find(|f| f.body.iter().any(|s| stmt_has_direct_recv(s, target_rfid)))
+        .map(|f| f.id)
+}
+
+fn collect_stmt_quant_binders(stmt: &HirStmt, out: &mut Vec<VarId>) {
+    match stmt {
+        HirStmt::Block(stmts, _) => {
+            for s in stmts {
+                collect_stmt_quant_binders(s, out);
+            }
+        }
+        HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
+            collect_expr_quant_binders(cond, out);
+            if let Some(m) = msg {
+                collect_expr_quant_binders(m, out);
+            }
+        }
+        HirStmt::Print { msg, .. } => collect_expr_quant_binders(msg, out),
+        HirStmt::Return { value: Some(v), .. } => collect_expr_quant_binders(v, out),
+        HirStmt::Assign { lhs, rhs, .. } => {
+            collect_lvalue_quant_binders(lhs, out);
+            collect_expr_quant_binders(rhs, out);
+        }
+        HirStmt::Insert {
+            lhs, index, value, ..
+        } => {
+            collect_lvalue_quant_binders(lhs, out);
+            collect_expr_quant_binders(index, out);
+            collect_expr_quant_binders(value, out);
+        }
+        HirStmt::Add { lhs, value, .. } => {
+            collect_lvalue_quant_binders(lhs, out);
+            collect_expr_quant_binders(value, out);
+        }
+        HirStmt::Remove { lhs, key, .. } => {
+            collect_lvalue_quant_binders(lhs, out);
+            collect_expr_quant_binders(key, out);
+        }
+        HirStmt::While {
+            cond,
+            invariants,
+            done_with,
+            decreasing,
+            body,
+            ..
+        } => {
+            collect_expr_quant_binders(cond, out);
+            for inv in invariants {
+                collect_expr_quant_binders(&inv.body, out);
+            }
+            if let Some(e) = done_with {
+                collect_expr_quant_binders(e, out);
+            }
+            if let Some(e) = decreasing {
+                collect_expr_quant_binders(e, out);
+            }
+            collect_stmt_quant_binders(body, out);
+        }
+        HirStmt::Foreach {
+            collection,
+            invariants,
+            body,
+            ..
+        } => {
+            collect_expr_quant_binders(collection, out);
+            for inv in invariants {
+                collect_expr_quant_binders(&inv.body, out);
+            }
+            collect_stmt_quant_binders(body, out);
+        }
+        HirStmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_expr_quant_binders(cond, out);
+            collect_stmt_quant_binders(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_stmt_quant_binders(eb, out);
+            }
+        }
+        HirStmt::Ctor { args, .. } | HirStmt::FunCall { args, .. } | HirStmt::Goto { args, .. } => {
+            for a in args {
+                collect_expr_quant_binders(a, out);
+            }
+        }
+        HirStmt::Raise { event, args, .. } | HirStmt::Announce { event, args, .. } => {
+            collect_expr_quant_binders(event, out);
+            for a in args {
+                collect_expr_quant_binders(a, out);
+            }
+        }
+        HirStmt::Send {
+            target,
+            event,
+            args,
+            ..
+        } => {
+            collect_expr_quant_binders(target, out);
+            collect_expr_quant_binders(event, out);
+            for a in args {
+                collect_expr_quant_binders(a, out);
+            }
+        }
+        HirStmt::Return { value: None, .. }
+        | HirStmt::Break(_)
+        | HirStmt::Continue(_)
+        | HirStmt::Receive { .. }
+        | HirStmt::Empty(_)
+        | HirStmt::Error(_) => {}
+    }
+}
+
+fn collect_lvalue_quant_binders(lv: &HirLValue, out: &mut Vec<VarId>) {
+    match &lv.kind {
+        HirLValueKind::Index(base, idx) => {
+            collect_lvalue_quant_binders(base, out);
+            collect_expr_quant_binders(idx, out);
+        }
+        HirLValueKind::NamedField(base, _, _) | HirLValueKind::TupleIndex(base, _) => {
+            collect_lvalue_quant_binders(base, out);
+        }
+        HirLValueKind::Var(_) | HirLValueKind::Error => {}
+    }
+}
+
+fn collect_expr_quant_binders(expr: &HirExpr, out: &mut Vec<VarId>) {
+    match &expr.kind {
+        HirExprKind::Quant { binders, body, .. } => {
+            out.extend_from_slice(binders);
+            collect_expr_quant_binders(body, out);
+        }
+        HirExprKind::NewSends { binder, body } => {
+            out.push(*binder);
+            collect_expr_quant_binders(body, out);
+        }
+        HirExprKind::Unary { expr: inner, .. }
+        | HirExprKind::FieldAccess { base: inner, .. }
+        | HirExprKind::MachineFieldAccess { base: inner, .. }
+        | HirExprKind::EventPayloadAccess { base: inner, .. }
+        | HirExprKind::TupleAccess { base: inner, .. }
+        | HirExprKind::Keys(inner)
+        | HirExprKind::Values(inner)
+        | HirExprKind::Sizeof(inner)
+        | HirExprKind::Cast { expr: inner, .. }
+        | HirExprKind::Inflight(inner)
+        | HirExprKind::Sent(inner)
+        | HirExprKind::Received(inner)
+        | HirExprKind::StateOf(inner)
+        | HirExprKind::Is { expr: inner, .. } => collect_expr_quant_binders(inner, out),
+        HirExprKind::Binary { lhs, rhs, .. }
+        | HirExprKind::Index {
+            base: lhs,
+            index: rhs,
+        }
+        | HirExprKind::Targets {
+            expr: lhs,
+            target: rhs,
+        } => {
+            collect_expr_quant_binders(lhs, out);
+            collect_expr_quant_binders(rhs, out);
+        }
+        HirExprKind::Tuple(es)
+        | HirExprKind::Format { args: es, .. }
+        | HirExprKind::New { args: es, .. }
+        | HirExprKind::Call { args: es, .. }
+        | HirExprKind::PureCall { args: es, .. } => {
+            for e in es {
+                collect_expr_quant_binders(e, out);
+            }
+        }
+        HirExprKind::NamedTuple(fs) => {
+            for (_, e) in fs {
+                collect_expr_quant_binders(e, out);
+            }
+        }
+        HirExprKind::Choose(Some(inner)) => collect_expr_quant_binders(inner, out),
+        _ => {}
+    }
+}
+
+fn check_global_value_capture_in_inner_scopes(
+    prog: &Program,
+    sym: SymbolRef,
+    new_name: &str,
+) -> Result<(), String> {
+    for f in &prog.funs {
+        if !fun_references_sym(f, sym) {
+            continue;
+        }
+        if fun_declares_var_named(prog, f.id, new_name, None) {
+            return Err(format!(
+                "renaming to '{new_name}' would be shadowed by local variable or parameter '{new_name}' in '{}'",
+                f.name
+            ));
+        }
+        if let Some(mid) = f.owner
+            && prog.machines[mid.0 as usize]
+                .var_by_name
+                .contains_key(new_name)
+        {
+            return Err(format!(
+                "renaming to '{new_name}' would be shadowed by field '{new_name}' in '{}'",
+                prog.machines[mid.0 as usize].name
+            ));
+        }
+    }
+    for p in &prog.pures {
+        if let Some(body) = &p.body
+            && expr_references_sym(body, sym)
+        {
+            let mut qvars = Vec::new();
+            collect_expr_quant_binders(body, &mut qvars);
+            if p.params
+                .iter()
+                .chain(qvars.iter())
+                .any(|&vid| prog.vars[vid.0 as usize].name == new_name)
+            {
+                return Err(format!(
+                    "renaming to '{new_name}' would be shadowed by parameter or binder '{new_name}' in pure function '{}'",
+                    p.name
+                ));
+            }
+        }
+    }
+    for e in prog
+        .verif
+        .invariants
+        .iter()
+        .map(|i| &i.body)
+        .chain(prog.verif.axioms.iter().map(|a| &a.body))
+        .chain(prog.verif.inits.iter().map(|i| &i.body))
+    {
+        if expr_references_sym(e, sym) {
+            let mut qvars = Vec::new();
+            collect_expr_quant_binders(e, &mut qvars);
+            if qvars
+                .iter()
+                .any(|&vid| prog.vars[vid.0 as usize].name == new_name)
+            {
+                return Err(format!(
+                    "renaming to '{new_name}' would be shadowed by quantifier binder '{new_name}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_quant_binder_rename_conflict(
+    prog: &Program,
+    vid: VarId,
+    new_name: &str,
+) -> Result<(), String> {
+    for f in &prog.funs {
+        let mut qvars = Vec::new();
+        for e in f.requires.iter().chain(f.ensures.iter()) {
+            collect_expr_quant_binders(e, &mut qvars);
+        }
+        for s in &f.body {
+            collect_stmt_quant_binders(s, &mut qvars);
+        }
+        if qvars.contains(&vid) {
+            if fun_declares_var_named(prog, f.id, new_name, Some(vid)) {
+                return Err(format!(
+                    "renaming quantifier binder to '{new_name}' conflicts with variable '{new_name}' in '{}'",
+                    f.name
+                ));
+            }
+            if let Some(mid) = f.owner
+                && prog.machines[mid.0 as usize]
+                    .var_by_name
+                    .contains_key(new_name)
+            {
+                return Err(format!(
+                    "renaming quantifier binder to '{new_name}' shadows field '{new_name}' in '{}'",
+                    prog.machines[mid.0 as usize].name
+                ));
+            }
+        }
+    }
+    for p in &prog.pures {
+        if let Some(body) = &p.body {
+            let mut qvars = Vec::new();
+            collect_expr_quant_binders(body, &mut qvars);
+            if qvars.contains(&vid)
+                && p.params
+                    .iter()
+                    .chain(qvars.iter())
+                    .any(|&other| other != vid && prog.vars[other.0 as usize].name == new_name)
+            {
+                return Err(format!(
+                    "renaming quantifier binder to '{new_name}' conflicts with parameter or binder in pure function '{}'",
+                    p.name
+                ));
+            }
+        }
+    }
+    for e in prog
+        .verif
+        .invariants
+        .iter()
+        .map(|i| &i.body)
+        .chain(prog.verif.axioms.iter().map(|a| &a.body))
+        .chain(prog.verif.inits.iter().map(|i| &i.body))
+    {
+        let mut qvars = Vec::new();
+        collect_expr_quant_binders(e, &mut qvars);
+        if qvars.contains(&vid)
+            && qvars
+                .iter()
+                .any(|&other| other != vid && prog.vars[other.0 as usize].name == new_name)
+        {
+            return Err(format!(
+                "renaming quantifier binder to '{new_name}' conflicts with another binder '{new_name}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verif_exprs_reference_sym(prog: &Program, sym: SymbolRef) -> bool {
+    prog.verif
+        .invariants
+        .iter()
+        .map(|i| &i.body)
+        .chain(prog.verif.axioms.iter().map(|a| &a.body))
+        .chain(prog.verif.inits.iter().map(|i| &i.body))
+        .any(|e| expr_references_sym(e, sym))
+}
+
+fn fun_references_sym(f: &p_sema::hir::HirFun, sym: SymbolRef) -> bool {
+    f.requires
+        .iter()
+        .chain(f.ensures.iter())
+        .any(|e| expr_references_sym(e, sym))
+        || f.body.iter().any(|s| stmt_references_sym(s, sym))
+}
+
+fn stmt_references_sym(stmt: &HirStmt, sym: SymbolRef) -> bool {
+    match stmt {
+        HirStmt::Block(stmts, _) => stmts.iter().any(|s| stmt_references_sym(s, sym)),
+        HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
+            expr_references_sym(cond, sym)
+                || msg.as_ref().is_some_and(|m| expr_references_sym(m, sym))
+        }
+        HirStmt::Print { msg, .. } => expr_references_sym(msg, sym),
+        HirStmt::Return { value: Some(v), .. } => expr_references_sym(v, sym),
+        HirStmt::Assign { lhs, rhs, .. } => {
+            lvalue_references_sym(lhs, sym) || expr_references_sym(rhs, sym)
+        }
+        HirStmt::Insert {
+            lhs, index, value, ..
+        } => {
+            lvalue_references_sym(lhs, sym)
+                || expr_references_sym(index, sym)
+                || expr_references_sym(value, sym)
+        }
+        HirStmt::Add { lhs, value, .. } => {
+            lvalue_references_sym(lhs, sym) || expr_references_sym(value, sym)
+        }
+        HirStmt::Remove { lhs, key, .. } => {
+            lvalue_references_sym(lhs, sym) || expr_references_sym(key, sym)
+        }
+        HirStmt::While {
+            cond,
+            invariants,
+            done_with,
+            decreasing,
+            body,
+            ..
+        } => {
+            expr_references_sym(cond, sym)
+                || invariants
+                    .iter()
+                    .any(|inv| expr_references_sym(&inv.body, sym))
+                || done_with
+                    .as_ref()
+                    .is_some_and(|e| expr_references_sym(e, sym))
+                || decreasing
+                    .as_ref()
+                    .is_some_and(|e| expr_references_sym(e, sym))
+                || stmt_references_sym(body, sym)
+        }
+        HirStmt::Foreach {
+            item,
+            collection,
+            invariants,
+            body,
+            ..
+        } => {
+            sym == SymbolRef::Var(*item)
+                || expr_references_sym(collection, sym)
+                || invariants
+                    .iter()
+                    .any(|inv| expr_references_sym(&inv.body, sym))
+                || stmt_references_sym(body, sym)
+        }
+        HirStmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_references_sym(cond, sym)
+                || stmt_references_sym(then_branch, sym)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|eb| stmt_references_sym(eb, sym))
+        }
+        HirStmt::Ctor { args, .. } | HirStmt::FunCall { args, .. } | HirStmt::Goto { args, .. } => {
+            args.iter().any(|a| expr_references_sym(a, sym))
+        }
+        HirStmt::Raise { event, args, .. } | HirStmt::Announce { event, args, .. } => {
+            expr_references_sym(event, sym) || args.iter().any(|a| expr_references_sym(a, sym))
+        }
+        HirStmt::Send {
+            target,
+            event,
+            args,
+            ..
+        } => {
+            expr_references_sym(target, sym)
+                || expr_references_sym(event, sym)
+                || args.iter().any(|a| expr_references_sym(a, sym))
+        }
+        HirStmt::Receive { cases, .. } => cases
+            .iter()
+            .any(|c| matches!(sym, SymbolRef::Event(eid) if c.events.contains(&eid))),
+        HirStmt::Return { value: None, .. }
+        | HirStmt::Break(_)
+        | HirStmt::Continue(_)
+        | HirStmt::Empty(_)
+        | HirStmt::Error(_) => false,
+    }
+}
+
+fn lvalue_references_sym(lv: &HirLValue, sym: SymbolRef) -> bool {
+    match &lv.kind {
+        HirLValueKind::Var(vid) => sym == SymbolRef::Var(*vid),
+        HirLValueKind::Index(base, idx) => {
+            lvalue_references_sym(base, sym) || expr_references_sym(idx, sym)
+        }
+        HirLValueKind::NamedField(base, _, _) | HirLValueKind::TupleIndex(base, _) => {
+            lvalue_references_sym(base, sym)
+        }
+        HirLValueKind::Error => false,
+    }
+}
+
+fn expr_references_sym(expr: &HirExpr, sym: SymbolRef) -> bool {
+    match &expr.kind {
+        HirExprKind::Var(vid) => sym == SymbolRef::Var(*vid),
+        HirExprKind::EventRef(eid) => sym == SymbolRef::Event(*eid),
+        HirExprKind::EnumElem(eid, elid) => sym == SymbolRef::EnumElem(*eid, *elid),
+        HirExprKind::SpecRef(mid) => sym == SymbolRef::Machine(*mid),
+        HirExprKind::Unary { expr: inner, .. }
+        | HirExprKind::FieldAccess { base: inner, .. }
+        | HirExprKind::MachineFieldAccess { base: inner, .. }
+        | HirExprKind::EventPayloadAccess { base: inner, .. }
+        | HirExprKind::TupleAccess { base: inner, .. }
+        | HirExprKind::Keys(inner)
+        | HirExprKind::Values(inner)
+        | HirExprKind::Sizeof(inner)
+        | HirExprKind::Cast { expr: inner, .. }
+        | HirExprKind::Inflight(inner)
+        | HirExprKind::Sent(inner)
+        | HirExprKind::Received(inner)
+        | HirExprKind::StateOf(inner)
+        | HirExprKind::NewSends { body: inner, .. }
+        | HirExprKind::Quant { body: inner, .. } => expr_references_sym(inner, sym),
+        HirExprKind::Is {
+            expr: inner,
+            target,
+        } => {
+            let target_matches = match (target, sym) {
+                (p_sema::hir::IsTarget::Event(eid), SymbolRef::Event(s)) => *eid == s,
+                (p_sema::hir::IsTarget::Machine(mid), SymbolRef::Machine(s)) => *mid == s,
+                (p_sema::hir::IsTarget::State(mid, sid), SymbolRef::State(sm, ss)) => {
+                    *mid == sm && *sid == ss
+                }
+                _ => false,
+            };
+            target_matches || expr_references_sym(inner, sym)
+        }
+        HirExprKind::Binary { lhs, rhs, .. }
+        | HirExprKind::Index {
+            base: lhs,
+            index: rhs,
+        }
+        | HirExprKind::Targets {
+            expr: lhs,
+            target: rhs,
+        } => expr_references_sym(lhs, sym) || expr_references_sym(rhs, sym),
+        HirExprKind::Tuple(es)
+        | HirExprKind::Format { args: es, .. }
+        | HirExprKind::New { args: es, .. }
+        | HirExprKind::Call { args: es, .. }
+        | HirExprKind::PureCall { args: es, .. } => es.iter().any(|e| expr_references_sym(e, sym)),
+        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_references_sym(e, sym)),
+        HirExprKind::Choose(Some(inner)) => expr_references_sym(inner, sym),
+        _ => false,
+    }
 }
 
 /// Validates that `ident` is a legal non-keyword P identifier.
@@ -733,9 +1679,10 @@ fn suggest_typo_for_diag(snap: &AnalysisSnapshot, diag: &Diagnostic) -> Option<(
         return Some((typo.to_string(), cand.to_string()));
     }
 
-    // 2. Compute suggestion via `p_syntax::did_you_mean` over `Program` declarations.
+    // 2. Compute suggestion via `p_syntax::did_you_mean` over scoped `Program` declarations.
     let prog = snap.program.as_ref()?;
     let code = diag.code?;
+    let scope = find_enclosing_scope_at(sf, sp.start, prog);
     let candidates: Vec<&str> = match code {
         codes::E_UNDEF_EVENT => prog
             .events
@@ -745,8 +1692,16 @@ fn suggest_typo_for_diag(snap: &AnalysisSnapshot, diag: &Diagnostic) -> Option<(
             .collect(),
         codes::E_UNDEF_VAR => {
             let mut c: Vec<&str> = Vec::new();
-            for v in &prog.vars {
-                c.push(v.name.as_str());
+            for local in &scope.locals {
+                c.push(local.as_str());
+            }
+            if let Some(mid) = scope.machine {
+                for &vid in &prog.machines[mid.0 as usize].vars {
+                    c.push(prog.vars[vid.0 as usize].name.as_str());
+                }
+            }
+            for &vid in &prog.global_params {
+                c.push(prog.vars[vid.0 as usize].name.as_str());
             }
             for e in &prog.events {
                 if !e.is_builtin {
@@ -758,8 +1713,10 @@ fn suggest_typo_for_diag(snap: &AnalysisSnapshot, diag: &Diagnostic) -> Option<(
                     c.push(el.name.as_str());
                 }
             }
-            for m in &prog.machines {
-                c.push(m.name.as_str());
+            if scope.in_verif_top_decl {
+                for m in &prog.machines {
+                    c.push(m.name.as_str());
+                }
             }
             c
         }
@@ -777,20 +1734,29 @@ fn suggest_typo_for_diag(snap: &AnalysisSnapshot, diag: &Diagnostic) -> Option<(
             c
         }
         codes::E_UNDEF_FUN => {
-            let mut c: Vec<&str> = prog
-                .funs
-                .iter()
-                .filter(|f| !f.is_anon && !f.name.is_empty())
-                .map(|f| f.name.as_str())
-                .collect();
+            let mut c: Vec<&str> = prog.global_fun_by_name.keys().map(|k| k.as_str()).collect();
             c.extend(prog.pures.iter().map(|p| p.name.as_str()));
+            if let Some(mid) = scope.machine {
+                c.extend(
+                    prog.machines[mid.0 as usize]
+                        .fun_by_name
+                        .keys()
+                        .map(|k| k.as_str()),
+                );
+            }
             c
         }
         codes::E_UNDEF_STATE => {
             let mut c = Vec::new();
-            for m in &prog.machines {
-                for st in &m.states {
+            if let Some(mid) = scope.machine {
+                for st in &prog.machines[mid.0 as usize].states {
                     c.push(st.name.as_str());
+                }
+            } else if scope.in_verif_top_decl {
+                for m in &prog.machines {
+                    for st in &m.states {
+                        c.push(st.name.as_str());
+                    }
                 }
             }
             c
@@ -803,6 +1769,153 @@ fn suggest_typo_for_diag(snap: &AnalysisSnapshot, diag: &Diagnostic) -> Option<(
 
     let cand = did_you_mean(typo, candidates)?;
     Some((typo.to_string(), cand.to_string()))
+}
+
+#[derive(Default)]
+struct EnclosingScope {
+    machine: Option<MachineId>,
+    locals: Vec<String>,
+    in_verif_top_decl: bool,
+}
+
+fn find_enclosing_scope_at(sf: &SourceFile, offset: u32, prog: &Program) -> EnclosingScope {
+    let parsed = parse(sf.id, &sf.text);
+    let mut scope = EnclosingScope::default();
+
+    for decl in &parsed.file.decls {
+        match decl {
+            TopDecl::Machine(m) if span_contains(m.span, offset) => {
+                scope.machine = prog.machine_by_name.get(&m.name.name).copied();
+                for f in &m.funs {
+                    if span_contains(f.span, offset) {
+                        collect_fun_decl_locals(f, offset, &mut scope.locals);
+                        return scope;
+                    }
+                }
+                for st in &m.states {
+                    if span_contains(st.span, offset) {
+                        for item in &st.items {
+                            match item {
+                                StateItem::Entry(HandlerRef::Anon(a), _)
+                                | StateItem::Exit(HandlerRef::Anon(a), _)
+                                | StateItem::OnDo {
+                                    handler: HandlerRef::Anon(a),
+                                    ..
+                                }
+                                | StateItem::OnGoto {
+                                    handler: Some(HandlerRef::Anon(a)),
+                                    ..
+                                } if span_contains(a.span, offset) => {
+                                    collect_anon_handler_locals(a, offset, &mut scope.locals);
+                                    return scope;
+                                }
+                                _ => {}
+                            }
+                        }
+                        return scope;
+                    }
+                }
+                return scope;
+            }
+            TopDecl::Fun(f) if span_contains(f.span, offset) => {
+                collect_fun_decl_locals(f, offset, &mut scope.locals);
+                return scope;
+            }
+            TopDecl::Pure(p) if span_contains(p.span, offset) => {
+                for param in &p.params {
+                    scope.locals.push(param.name.as_str().to_string());
+                }
+                return scope;
+            }
+            TopDecl::Invariant(inv) if span_contains(inv.span, offset) => {
+                scope.in_verif_top_decl = true;
+                return scope;
+            }
+            TopDecl::InvariantGroup(g) if span_contains(g.span, offset) => {
+                scope.in_verif_top_decl = true;
+                return scope;
+            }
+            TopDecl::Axiom(a) if span_contains(a.span, offset) => {
+                scope.in_verif_top_decl = true;
+                return scope;
+            }
+            TopDecl::InitCondition(ic) if span_contains(ic.span, offset) => {
+                scope.in_verif_top_decl = true;
+                return scope;
+            }
+            _ => {}
+        }
+    }
+
+    scope
+}
+
+fn span_contains(sp: Span, offset: u32) -> bool {
+    !sp.is_dummy() && sp.start <= offset && offset <= sp.end
+}
+
+fn collect_fun_decl_locals(f: &p_syntax::ast::FunDecl, offset: u32, out: &mut Vec<String>) {
+    for p in &f.params {
+        out.push(p.name.as_str().to_string());
+    }
+    if let Some(rp) = &f.ret_param {
+        out.push(rp.name.as_str().to_string());
+    }
+    if let Some(body) = &f.body {
+        collect_fun_body_locals(body, offset, out);
+    }
+}
+
+fn collect_anon_handler_locals(a: &p_syntax::ast::AnonHandler, offset: u32, out: &mut Vec<String>) {
+    if let Some(p) = &a.param {
+        out.push(p.name.as_str().to_string());
+    }
+    collect_fun_body_locals(&a.body, offset, out);
+}
+
+fn collect_fun_body_locals(body: &FunBody, offset: u32, out: &mut Vec<String>) {
+    for vd in &body.vars {
+        for name in &vd.names {
+            out.push(name.as_str().to_string());
+        }
+    }
+    for stmt in &body.stmts {
+        collect_stmt_nested_locals(stmt, offset, out);
+    }
+}
+
+fn collect_stmt_nested_locals(stmt: &Stmt, offset: u32, out: &mut Vec<String>) {
+    if !span_contains(stmt.span(), offset) {
+        return;
+    }
+    match stmt {
+        Stmt::Block(stmts, _) => {
+            for s in stmts {
+                collect_stmt_nested_locals(s, offset, out);
+            }
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_stmt_nested_locals(then_branch, offset, out);
+            if let Some(eb) = else_branch {
+                collect_stmt_nested_locals(eb, offset, out);
+            }
+        }
+        Stmt::While { body, .. } | Stmt::Foreach { body, .. } => {
+            collect_stmt_nested_locals(body, offset, out);
+        }
+        Stmt::Receive { cases, .. } => {
+            for c in cases {
+                if span_contains(c.span, offset) {
+                    collect_anon_handler_locals(&c.handler, offset, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_did_you_mean(text: &str) -> Option<&str> {
@@ -869,18 +1982,31 @@ fn build_l0102_actions(
             }
         }
     } else if diag.message.contains("no accepting cold state") {
-        // Insert an accepting `cold state Done {}` before the closing `}` of the scenario.
+        // Insert an accepting `cold state <fresh> {}` before the closing `}` of the scenario.
         let parsed = parse(sf.id, &sf.text);
         for decl in &parsed.file.decls {
             if let TopDecl::Machine(m) = decl
                 && m.name.span == sp
                 && m.span.end > m.span.start
             {
+                let existing: BTreeSet<&str> = m.states.iter().map(|s| s.name.as_str()).collect();
+                let mut state_name = "Done".to_string();
+                if existing.contains(state_name.as_str()) {
+                    let mut suffix = 1usize;
+                    loop {
+                        let cand = format!("Done{suffix}");
+                        if !existing.contains(cand.as_str()) {
+                            state_name = cand;
+                            break;
+                        }
+                        suffix += 1;
+                    }
+                }
                 let insert_off = m.span.end.saturating_sub(1);
                 let pos = offset_to_position(sf, insert_off);
                 actions.push(make_single_edit_action(
                     format!(
-                        "Add accepting `cold state` to scenario '{}'",
+                        "Add accepting `cold state {state_name}` to scenario '{}'",
                         m.name.as_str()
                     ),
                     uri,
@@ -888,7 +2014,7 @@ fn build_l0102_actions(
                         start: pos,
                         end: pos,
                     },
-                    "\n    cold state Done {}\n".to_string(),
+                    format!("\n    cold state {state_name} {{}}\n"),
                     true,
                     lsp_diag,
                 ));
@@ -934,7 +2060,7 @@ fn build_l0101_actions(
         lsp_diag.clone(),
     ));
 
-    let commented = comment_out_block(sf.slice(full_state_span));
+    let commented = comment_out_block(sf, full_state_span);
     actions.push(make_single_edit_action(
         format!("Comment out unreachable state '{state_name}'"),
         uri,
@@ -953,27 +2079,26 @@ fn build_l0103_actions(
     lsp_diag: Option<LspDiagnostic>,
     actions: &mut Vec<CodeAction>,
 ) {
+    let parsed = parse(sf.id, &sf.text);
+    let ev_name = extract_first_single_quoted(&diag.message);
+
     // Case 1: Monitor handler event missing from `observes` list.
     if diag.message.contains("is not in its observes set")
-        && let Some(ev_name) = extract_first_single_quoted(&diag.message)
+        && let Some(ev) = ev_name
     {
-        let parsed = parse(sf.id, &sf.text);
         for decl in &parsed.file.decls {
             if let TopDecl::Machine(m) = decl
                 && m.span.start <= sp.start
                 && sp.end <= m.span.end
             {
                 let (insert_off, insert_text) = if let Some(last_obs) = m.observes.last() {
-                    (last_obs.span().end, format!(", {ev_name}"))
+                    (last_obs.span().end, format!(", {ev}"))
                 } else {
-                    (m.name.span.end, format!(" observes {ev_name}"))
+                    (m.name.span.end, format!(" observes {ev}"))
                 };
                 let pos = offset_to_position(sf, insert_off);
                 actions.push(make_single_edit_action(
-                    format!(
-                        "Add '{ev_name}' to `observes` clause of '{}'",
-                        m.name.as_str()
-                    ),
+                    format!("Add '{ev}' to `observes` clause of '{}'", m.name.as_str()),
                     uri,
                     Range {
                         start: pos,
@@ -988,39 +2113,265 @@ fn build_l0103_actions(
         }
     }
 
-    // Case 2: Remove or comment out the unreachable handler / dead statement.
+    // Case 2: Unreachable post-terminator statement.
     let target_range = Range {
         start: offset_to_position(sf, sp.start),
         end: offset_to_position(sf, sp.end),
     };
-    let is_stmt = diag.message.contains("unreachable statement");
-    let remove_title = if is_stmt {
-        "Remove unreachable statement".to_string()
-    } else {
-        "Remove unreachable handler".to_string()
-    };
-    let comment_title = if is_stmt {
-        "Comment out unreachable statement".to_string()
-    } else {
-        "Comment out unreachable handler".to_string()
-    };
+    if diag.message.contains("unreachable statement") {
+        actions.push(make_single_edit_action(
+            "Remove unreachable statement".to_string(),
+            uri,
+            target_range,
+            String::new(),
+            true,
+            lsp_diag.clone(),
+        ));
+        actions.push(make_single_edit_action(
+            "Comment out unreachable statement".to_string(),
+            uri,
+            target_range,
+            comment_out_block(sf, sp),
+            false,
+            lsp_diag,
+        ));
+        return;
+    }
 
+    // Case 3: State-level handler (`on ... do`, `on ... goto`, `defer ...`, `ignore ...`).
+    if let Some(events) = find_state_item_events_at(&parsed.file, sp) {
+        if events.len() > 1 {
+            if let Some(ev) = ev_name
+                && let Some(rem_sp) = remove_event_from_list_span(sf.id, events, ev)
+            {
+                let rem_range = Range {
+                    start: offset_to_position(sf, rem_sp.start),
+                    end: offset_to_position(sf, rem_sp.end),
+                };
+                actions.push(make_single_edit_action(
+                    format!("Remove unreachable event '{ev}' from handler"),
+                    uri,
+                    rem_range,
+                    String::new(),
+                    false,
+                    lsp_diag,
+                ));
+            }
+            return;
+        }
+        actions.push(make_single_edit_action(
+            "Remove unreachable handler".to_string(),
+            uri,
+            target_range,
+            String::new(),
+            false,
+            lsp_diag.clone(),
+        ));
+        actions.push(make_single_edit_action(
+            "Comment out unreachable handler".to_string(),
+            uri,
+            target_range,
+            comment_out_block(sf, sp),
+            false,
+            lsp_diag,
+        ));
+        return;
+    }
+
+    // Case 4: `receive { case ... }` case handler.
+    if let Some((total_cases, recv_case)) = find_recv_case_at(&parsed.file, sp) {
+        if recv_case.events.len() > 1 {
+            if let Some(ev) = ev_name
+                && let Some(rem_sp) = remove_event_from_list_span(sf.id, &recv_case.events, ev)
+            {
+                let rem_range = Range {
+                    start: offset_to_position(sf, rem_sp.start),
+                    end: offset_to_position(sf, rem_sp.end),
+                };
+                actions.push(make_single_edit_action(
+                    format!("Remove unreachable event '{ev}' from receive case"),
+                    uri,
+                    rem_range,
+                    String::new(),
+                    false,
+                    lsp_diag,
+                ));
+            }
+            return;
+        }
+        // Only offer deleting/commenting a receive case if at least one other case remains
+        // so we NEVER emit a syntactically invalid empty `receive { }`.
+        if total_cases > 1 {
+            actions.push(make_single_edit_action(
+                "Remove unreachable receive case".to_string(),
+                uri,
+                target_range,
+                String::new(),
+                false,
+                lsp_diag.clone(),
+            ));
+            actions.push(make_single_edit_action(
+                "Comment out unreachable receive case".to_string(),
+                uri,
+                target_range,
+                comment_out_block(sf, sp),
+                false,
+                lsp_diag,
+            ));
+        }
+        return;
+    }
+
+    // Fallback if AST node was not matched directly.
     actions.push(make_single_edit_action(
-        remove_title,
+        "Remove unreachable handler".to_string(),
         uri,
         target_range,
         String::new(),
-        is_stmt,
+        false,
         lsp_diag.clone(),
     ));
     actions.push(make_single_edit_action(
-        comment_title,
+        "Comment out unreachable handler".to_string(),
         uri,
         target_range,
-        comment_out_block(sf.slice(sp)),
+        comment_out_block(sf, sp),
         false,
         lsp_diag,
     ));
+}
+
+fn find_state_item_events_at(file: &ProgramFile, sp: Span) -> Option<&[EventRef]> {
+    for decl in &file.decls {
+        if let TopDecl::Machine(m) = decl
+            && m.span.start <= sp.start
+            && sp.end <= m.span.end
+        {
+            for st in &m.states {
+                for item in &st.items {
+                    match item {
+                        StateItem::Defer(events, item_sp)
+                        | StateItem::Ignore(events, item_sp)
+                        | StateItem::OnDo {
+                            events,
+                            span: item_sp,
+                            ..
+                        }
+                        | StateItem::OnGoto {
+                            events,
+                            span: item_sp,
+                            ..
+                        } if *item_sp == sp => {
+                            return Some(events.as_slice());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_recv_case_at(file: &ProgramFile, sp: Span) -> Option<(usize, &RecvCase)> {
+    fn walk_body(body: &FunBody, sp: Span) -> Option<(usize, &RecvCase)> {
+        for stmt in &body.stmts {
+            if let Some(found) = walk_stmt(stmt, sp) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn walk_stmt(stmt: &Stmt, sp: Span) -> Option<(usize, &RecvCase)> {
+        match stmt {
+            Stmt::Receive { cases, .. } => {
+                for c in cases {
+                    if c.span == sp {
+                        return Some((cases.len(), c));
+                    }
+                    if let Some(found) = walk_body(&c.handler.body, sp) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            Stmt::Block(stmts, _) => stmts.iter().find_map(|s| walk_stmt(s, sp)),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => walk_stmt(then_branch, sp)
+                .or_else(|| else_branch.as_deref().and_then(|eb| walk_stmt(eb, sp))),
+            Stmt::While { body, .. } | Stmt::Foreach { body, .. } => walk_stmt(body, sp),
+            _ => None,
+        }
+    }
+
+    for decl in &file.decls {
+        match decl {
+            TopDecl::Fun(f) => {
+                if let Some(body) = &f.body
+                    && let Some(found) = walk_body(body, sp)
+                {
+                    return Some(found);
+                }
+            }
+            TopDecl::Machine(m) => {
+                for f in &m.funs {
+                    if let Some(body) = &f.body
+                        && let Some(found) = walk_body(body, sp)
+                    {
+                        return Some(found);
+                    }
+                }
+                for st in &m.states {
+                    for item in &st.items {
+                        let anon = match item {
+                            StateItem::Entry(HandlerRef::Anon(a), _)
+                            | StateItem::Exit(HandlerRef::Anon(a), _)
+                            | StateItem::OnDo {
+                                handler: HandlerRef::Anon(a),
+                                ..
+                            }
+                            | StateItem::OnGoto {
+                                handler: Some(HandlerRef::Anon(a)),
+                                ..
+                            } => Some(a),
+                            _ => None,
+                        };
+                        if let Some(a) = anon
+                            && let Some(found) = walk_body(&a.body, sp)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn remove_event_from_list_span(fid: FileId, events: &[EventRef], ev_name: &str) -> Option<Span> {
+    if events.len() < 2 {
+        return None;
+    }
+    let idx = events.iter().position(|e| e.name() == ev_name)?;
+    if idx + 1 < events.len() {
+        Some(Span::new(
+            fid,
+            events[idx].span().start,
+            events[idx + 1].span().start,
+        ))
+    } else {
+        Some(Span::new(
+            fid,
+            events[idx - 1].span().end,
+            events[idx].span().end,
+        ))
+    }
 }
 
 fn extract_first_single_quoted(msg: &str) -> Option<&str> {
@@ -1031,7 +2382,28 @@ fn extract_first_single_quoted(msg: &str) -> Option<&str> {
     if val.is_empty() { None } else { Some(val) }
 }
 
-fn comment_out_block(snippet: &str) -> String {
+fn comment_out_block(sf: &SourceFile, sp: Span) -> String {
+    let snippet = sf.slice(sp);
+    let end = (sp.end as usize).min(sf.text.len());
+    let rest = &sf.text[end..];
+    let rest_of_line = match rest.find(['\r', '\n']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    let has_trailing = !rest_of_line.trim().is_empty();
+
+    if has_trailing {
+        if !snippet.contains("*/") {
+            return format!("/* {snippet} */");
+        }
+        let line_commented = snippet
+            .lines()
+            .map(|l| format!("// {l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return format!("{line_commented}\n");
+    }
+
     snippet
         .lines()
         .map(|l| format!("// {l}"))

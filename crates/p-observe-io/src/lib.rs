@@ -36,6 +36,13 @@ impl From<InputFormat> for WireFormat {
     }
 }
 
+/// Default maximum byte length of a single JSONL / OTel input line (16 MiB) guarding against
+/// unbounded memory growth on hostile or malformed streams lacking newline delimiters.
+pub const DEFAULT_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of concurrent live TCP client reader threads accepted simultaneously.
+const DEFAULT_MAX_CONCURRENT_TCP_CONNECTIONS: usize = 256;
+
 /// Configuration for `p-observe-io` file, reader, and TCP observation adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObserveIoConfig {
@@ -53,6 +60,8 @@ pub struct ObserveIoConfig {
     pub format: InputFormat,
     /// Optional subset of monitor names to run (empty = all `spec`/`scenario` monitors).
     pub monitor_names: Vec<String>,
+    /// Maximum allowed byte length per input line across file, stdin, and TCP readers.
+    pub max_line_bytes: usize,
 }
 
 impl Default for ObserveIoConfig {
@@ -65,6 +74,7 @@ impl Default for ObserveIoConfig {
             fail_fast: false,
             format: InputFormat::Auto,
             monitor_names: Vec::new(),
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
         }
     }
 }
@@ -173,13 +183,104 @@ pub fn compile_p_project_to_factory(
 }
 
 // ---------------------------------------------------------------------------
+// Timeout-safe, DoS-bounded byte-level line reader (`BoundedLineReader`)
+// ---------------------------------------------------------------------------
+
+enum LineRead {
+    Line(String),
+    Eof,
+    TimedOut,
+}
+
+/// Byte-level line reader with a persistent accumulator buffer that:
+/// - NEVER discards partial bytes on `WouldBlock` / `TimedOut` (split TCP frames survive timeouts),
+/// - retries cleanly on `ErrorKind::Interrupted` (`EINTR`), and
+/// - enforces a strict `max_line_bytes` cap before allocating beyond the limit.
+struct BoundedLineReader<R: BufRead> {
+    reader: R,
+    acc: Vec<u8>,
+    max_line_bytes: usize,
+}
+
+impl<R: BufRead> BoundedLineReader<R> {
+    fn new(reader: R, max_line_bytes: usize) -> Self {
+        Self {
+            reader,
+            acc: Vec::new(),
+            max_line_bytes: max_line_bytes.max(1),
+        }
+    }
+
+    fn read_next_line(&mut self) -> Result<LineRead, String> {
+        loop {
+            match self.reader.fill_buf() {
+                Ok([]) => {
+                    if self.acc.is_empty() {
+                        return Ok(LineRead::Eof);
+                    }
+                    let raw = std::mem::take(&mut self.acc);
+                    let line = String::from_utf8(raw)
+                        .map_err(|e| format!("invalid UTF-8 in input line: {e}"))?;
+                    return Ok(LineRead::Line(line));
+                }
+                Ok(available) => {
+                    if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                        let take_len = nl_pos + 1;
+                        if self.acc.len().saturating_add(take_len) > self.max_line_bytes {
+                            self.acc.clear();
+                            self.reader.consume(take_len);
+                            return Err(format!(
+                                "line exceeds maximum allowed size of {} bytes",
+                                self.max_line_bytes
+                            ));
+                        }
+                        self.acc.extend_from_slice(&available[..take_len]);
+                        self.reader.consume(take_len);
+                        let raw = std::mem::take(&mut self.acc);
+                        let line = String::from_utf8(raw)
+                            .map_err(|e| format!("invalid UTF-8 in input line: {e}"))?;
+                        return Ok(LineRead::Line(line));
+                    } else {
+                        let chunk_len = available.len();
+                        if self.acc.len().saturating_add(chunk_len) > self.max_line_bytes {
+                            self.acc.clear();
+                            self.reader.consume(chunk_len);
+                            return Err(format!(
+                                "line exceeds maximum allowed size of {} bytes",
+                                self.max_line_bytes
+                            ));
+                        }
+                        self.acc.extend_from_slice(available);
+                        self.reader.consume(chunk_len);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    // Preserve `self.acc` across socket read timeouts so split lines reassemble.
+                    return Ok(LineRead::TimedOut);
+                }
+                Err(e) => {
+                    return Err(format!("read error: {e}"));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Streaming `BufRead` line-to-EventRecord iterator
 // ---------------------------------------------------------------------------
 
 struct ReaderEventIter<R: BufRead> {
-    reader: R,
+    reader: BoundedLineReader<R>,
     format: WireFormat,
-    line_buf: String,
     line_num: usize,
     pending: std::vec::IntoIter<EventRecord>,
     error: Arc<Mutex<Option<String>>>,
@@ -190,13 +291,13 @@ impl<R: BufRead> ReaderEventIter<R> {
     fn new(
         reader: R,
         format: WireFormat,
+        max_line_bytes: usize,
         label: String,
         error: Arc<Mutex<Option<String>>>,
     ) -> Self {
         Self {
-            reader,
+            reader: BoundedLineReader::new(reader, max_line_bytes),
             format,
-            line_buf: String::new(),
             line_num: 0,
             pending: Vec::new().into_iter(),
             error,
@@ -223,12 +324,12 @@ impl<R: BufRead> Iterator for ReaderEventIter<R> {
             if self.error.lock().unwrap().is_some() {
                 return None;
             }
-            self.line_buf.clear();
-            match self.reader.read_line(&mut self.line_buf) {
-                Ok(0) => return None,
-                Ok(_) => {
+            match self.reader.read_next_line() {
+                Ok(LineRead::Eof) => return None,
+                Ok(LineRead::TimedOut) => continue,
+                Ok(LineRead::Line(line)) => {
                     self.line_num += 1;
-                    match parse_event_line(&self.line_buf, self.format) {
+                    match parse_event_line(&line, self.format) {
                         Ok(recs) => {
                             self.pending = recs.into_iter();
                         }
@@ -239,7 +340,7 @@ impl<R: BufRead> Iterator for ReaderEventIter<R> {
                     }
                 }
                 Err(e) => {
-                    self.set_error(format!("{}: read error: {e}", self.label));
+                    self.set_error(format!("{}: {e}", self.label));
                     return None;
                 }
             }
@@ -267,6 +368,7 @@ where
     let iter = ReaderEventIter::new(
         reader,
         config.format.into(),
+        config.max_line_bytes,
         "<stream>".to_string(),
         Arc::clone(&err_slot),
     );
@@ -279,11 +381,12 @@ where
 
 /// Observes one or more JSONL / OTel log files in parallel.
 ///
-/// - When `paths.len() > 1` and inputs are already sorted (`!sort_unsorted && window_ns.is_none()`),
-///   streams all files through an $O(N \log K)$ [`KWayMerger`] into the parallel engine.
-/// - When `paths.len() > 1` and reordering is enabled (`sort_unsorted` or `window_ns`), parses
-///   multiple files concurrently on scoped reader threads and dispatches batches directly to the
-///   key-partitioned worker shards.
+/// - When `paths.len() > 1` and offline total-sort is disabled (`!sort_unsorted`), streams all
+///   files in timestamp-paced $O(N \log K)$ order via [`KWayMerger`] into the parallel engine
+///   (so when `window_ns` is enabled, no fast file can race ahead of the reorder window and
+///   drop another file's earlier events).
+/// - When `paths.len() > 1` and `sort_unsorted` is enabled, parses multiple files concurrently
+///   on scoped reader threads and dispatches batches directly to key-partitioned worker shards.
 pub fn observe_jsonl_files<F>(
     paths: &[PathBuf],
     factory: F,
@@ -305,9 +408,12 @@ where
     }
 
     let wire_fmt: WireFormat = config.format.into();
+    let max_line_bytes = config.max_line_bytes;
 
-    // Multi-file sorted merge path: lazy O(K) memory k-way merge -> parallel sharded workers.
-    if !config.sort_unsorted && config.window_ns.is_none() {
+    // Multi-file sorted & windowed path: timestamp-paced O(K) memory k-way merge -> parallel
+    // sharded workers. Pacing files through `KWayMerger` when `window_ns.is_some()` guarantees
+    // no fast file can outrun `window_ns` ahead of slower files.
+    if !config.sort_unsorted {
         let err_slot = Arc::new(Mutex::new(None));
         let mut streams = Vec::with_capacity(paths.len());
         for path in paths {
@@ -316,6 +422,7 @@ where
             streams.push(ReaderEventIter::new(
                 BufReader::new(file),
                 wire_fmt,
+                max_line_bytes,
                 path.display().to_string(),
                 Arc::clone(&err_slot),
             ));
@@ -329,7 +436,7 @@ where
         return Ok(report);
     }
 
-    // Multi-file unsorted/windowed path: parse files in parallel into key-partitioned workers.
+    // Multi-file offline total-sort path: parse files in parallel into key-partitioned workers.
     let engine = ParallelObserveEngine::new(factory, config.to_engine_config());
     engine.observe_with_parallel_feeder(|dispatcher| {
         let err_slot: Mutex<Option<String>> = Mutex::new(None);
@@ -363,17 +470,17 @@ where
                                 break;
                             }
                         };
-                        let mut reader = BufReader::new(file);
-                        let mut line = String::new();
+                        let mut reader =
+                            BoundedLineReader::new(BufReader::new(file), max_line_bytes);
                         let mut line_num = 0usize;
                         loop {
                             if buf.should_stop() || err_ref.lock().unwrap().is_some() {
                                 break;
                             }
-                            line.clear();
-                            match reader.read_line(&mut line) {
-                                Ok(0) => break,
-                                Ok(_) => {
+                            match reader.read_next_line() {
+                                Ok(LineRead::Eof) => break,
+                                Ok(LineRead::TimedOut) => continue,
+                                Ok(LineRead::Line(line)) => {
                                     line_num += 1;
                                     match parse_event_line(&line, wire_fmt) {
                                         Ok(recs) => {
@@ -396,7 +503,7 @@ where
                                 Err(e) => {
                                     let mut g = err_ref.lock().unwrap();
                                     if g.is_none() {
-                                        *g = Some(format!("{}: read error: {e}", path.display()));
+                                        *g = Some(format!("{}: {e}", path.display()));
                                     }
                                     break;
                                 }
@@ -436,8 +543,9 @@ where
 
 /// Observes newline-delimited JSONL/OTel event streams from a pre-bound [`TcpListener`].
 ///
-/// Accepts up to `max_connections` clients (each handled concurrently on a scoped reader thread)
-/// and shuts down cleanly once all accepted connections reach EOF.
+/// Accepts up to `max_connections` clients (each handled concurrently on a bounded pool of
+/// scoped reader threads with finished threads reaped promptly) and shuts down cleanly once
+/// all accepted connections reach EOF.
 pub fn observe_tcp_listener_bound<F>(
     listener: TcpListener,
     max_connections: Option<usize>,
@@ -453,6 +561,7 @@ where
 
     let wire_fmt: WireFormat = config.format.into();
     let fail_fast = config.fail_fast;
+    let max_line_bytes = config.max_line_bytes;
     let engine = ParallelObserveEngine::new(factory, config.to_engine_config());
 
     engine.observe_with_parallel_feeder(|dispatcher| {
@@ -460,8 +569,21 @@ where
         let mut accepted = 0usize;
 
         std::thread::scope(|scope| {
-            let mut handles = Vec::new();
+            let mut handles: Vec<std::thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+            let reap_finished = |handles: &mut Vec<std::thread::ScopedJoinHandle<'_, ()>>| {
+                let mut i = 0;
+                while i < handles.len() {
+                    if handles[i].is_finished() {
+                        let h = handles.swap_remove(i);
+                        h.join().expect("p-observe TCP reader thread panicked");
+                    } else {
+                        i += 1;
+                    }
+                }
+            };
+
             loop {
+                reap_finished(&mut handles);
                 if let Some(max_c) = max_connections
                     && accepted >= max_c
                 {
@@ -469,6 +591,10 @@ where
                 }
                 if dispatcher.should_stop() || err_slot.lock().unwrap().is_some() {
                     break;
+                }
+                if handles.len() >= DEFAULT_MAX_CONCURRENT_TCP_CONNECTIONS {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
                 }
                 match listener.accept() {
                     Ok((stream, peer)) => {
@@ -479,17 +605,22 @@ where
                         let err_ref = &err_slot;
                         handles.push(scope.spawn(move || {
                             let mut buf = disp.local_buffer();
-                            let mut reader = BufReader::new(stream);
-                            let mut line = String::new();
+                            let mut reader =
+                                BoundedLineReader::new(BufReader::new(stream), max_line_bytes);
                             let mut line_num = 0usize;
                             loop {
                                 if buf.should_stop() || err_ref.lock().unwrap().is_some() {
                                     break;
                                 }
-                                line.clear();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) => break,
-                                    Ok(_) => {
+                                match reader.read_next_line() {
+                                    Ok(LineRead::Eof) => break,
+                                    Ok(LineRead::TimedOut) => {
+                                        if fail_fast {
+                                            buf.flush();
+                                        }
+                                        continue;
+                                    }
+                                    Ok(LineRead::Line(line)) => {
                                         line_num += 1;
                                         match parse_event_line(&line, wire_fmt) {
                                             Ok(recs) => {
@@ -511,22 +642,10 @@ where
                                             }
                                         }
                                     }
-                                    Err(e)
-                                        if matches!(
-                                            e.kind(),
-                                            std::io::ErrorKind::WouldBlock
-                                                | std::io::ErrorKind::TimedOut
-                                        ) =>
-                                    {
-                                        if fail_fast {
-                                            buf.flush();
-                                        }
-                                        continue;
-                                    }
                                     Err(e) => {
                                         let mut g = err_ref.lock().unwrap();
                                         if g.is_none() {
-                                            *g = Some(format!("tcp({peer}) read error: {e}"));
+                                            *g = Some(format!("tcp({peer}): {e}"));
                                         }
                                         break;
                                     }
@@ -534,6 +653,9 @@ where
                             }
                             buf.flush();
                         }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        continue;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(10));

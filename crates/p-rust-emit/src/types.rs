@@ -55,6 +55,7 @@ pub(crate) struct EnumVariantMeta {
 
 #[derive(Debug, Clone)]
 pub(crate) struct EnumMeta {
+    pub(crate) orig_name: SmolStr,
     pub(crate) rust_name: String,
     pub(crate) variants: Vec<EnumVariantMeta>,
 }
@@ -70,8 +71,56 @@ pub(crate) struct EventMeta {
     pub(crate) is_boxed: bool,
 }
 
+const RESERVED_TYPE_NAMES: &[&str] = &[
+    "MachineId",
+    "Event",
+    "Effect",
+    "StepError",
+    "PFloat",
+    "PAny",
+    "PDisplay",
+    "Default",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "Clone",
+    "Copy",
+    "Debug",
+    "Display",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "Hash",
+    "Send",
+    "Sync",
+    "Sized",
+    "Drop",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "Iterator",
+    "IntoIterator",
+    "Ok",
+    "Err",
+    "Some",
+    "None",
+    "Option",
+    "Result",
+    "Vec",
+    "String",
+    "BTreeMap",
+    "BTreeSet",
+    "VecDeque",
+    "Box",
+    "p_format",
+    "p_observe_decode",
+];
+
 /// Deterministic type & symbol registry shared across `types.rs`, `machines.rs`, and `monitors.rs`.
 pub(crate) struct RustTypeRegistry {
+    pub(crate) foreign_orig_names: Vec<SmolStr>,
     pub(crate) foreign_names: Vec<String>,
     pub(crate) enum_metas: Vec<EnumMeta>,
     /// Indexed by `EventId.0`; `None` for built-in `null` and stripped `ghost` events.
@@ -81,13 +130,14 @@ pub(crate) struct RustTypeRegistry {
     /// Type aliases for events or machine init payloads that share an identical named-tuple struct.
     pub(crate) payload_aliases: Vec<(String, String)>,
     tuple_to_name: BTreeMap<Vec<(SmolStr, NormType)>, String>,
+    /// All positional tuple arities (`>= 1`) referenced in the program (minimum `1..=6`).
+    pub(crate) tuple_arities: BTreeSet<usize>,
     pub(crate) machine_names: BTreeMap<MachineId, String>,
     pub(crate) state_names: BTreeMap<(MachineId, StateId), String>,
     pub(crate) global_fun_names: BTreeMap<FunId, String>,
     pub(crate) pure_fun_names: BTreeMap<PureId, String>,
     pub(crate) global_param_names: BTreeMap<VarId, String>,
     pub(crate) global_param_defaults: BTreeMap<VarId, ConstVal>,
-    pub(crate) event_is_ord: bool,
     used_type_names: BTreeSet<String>,
     next_record_id: usize,
 }
@@ -95,41 +145,30 @@ pub(crate) struct RustTypeRegistry {
 impl RustTypeRegistry {
     pub(crate) fn build(core: &CoreProgram) -> Self {
         let mut used_type_names = BTreeSet::new();
-        for reserved in [
-            "MachineId",
-            "Event",
-            "Effect",
-            "StepError",
-            "PAny",
-            "PDisplay",
-            "Option",
-            "Result",
-            "Vec",
-            "String",
-            "BTreeMap",
-            "BTreeSet",
-            "VecDeque",
-            "Box",
-            "p_format",
-            "p_observe_decode",
-        ] {
+        for &reserved in RESERVED_TYPE_NAMES {
             used_type_names.insert(reserved.to_string());
         }
 
+        let mut tuple_arities = BTreeSet::new();
+        for arity in 1..=6usize {
+            tuple_arities.insert(arity);
+        }
+
         let mut reg = Self {
+            foreign_orig_names: Vec::with_capacity(core.foreign_types.len()),
             foreign_names: Vec::with_capacity(core.foreign_types.len()),
             enum_metas: Vec::with_capacity(core.enums.len()),
             event_metas: vec![None; core.events.len()],
             named_tuples: Vec::new(),
             payload_aliases: Vec::new(),
             tuple_to_name: BTreeMap::new(),
+            tuple_arities,
             machine_names: BTreeMap::new(),
             state_names: BTreeMap::new(),
             global_fun_names: BTreeMap::new(),
             pure_fun_names: BTreeMap::new(),
             global_param_names: BTreeMap::new(),
             global_param_defaults: BTreeMap::new(),
-            event_is_ord: true,
             used_type_names,
             next_record_id: 0,
         };
@@ -137,6 +176,7 @@ impl RustTypeRegistry {
         // 1. Foreign types
         for ft in &core.foreign_types {
             let name = reg.claim_type_name(&to_upper_ident(ft));
+            reg.foreign_orig_names.push(ft.clone());
             reg.foreign_names.push(name);
         }
 
@@ -165,17 +205,48 @@ impl RustTypeRegistry {
                 });
             }
             reg.enum_metas.push(EnumMeta {
+                orig_name: en.name.clone(),
                 rust_name,
                 variants,
             });
         }
 
-        // 3. Machine & state names (deterministic order)
+        // 3. Machine & state names (deterministic order; reserve prelude + derived enum names)
         let mut used_machine_names = BTreeSet::new();
+        for &reserved in RESERVED_TYPE_NAMES {
+            used_machine_names.insert(reserved.to_string());
+        }
         for m in &core.machines {
             let base = to_upper_ident(&m.name);
-            let mname = claim_unique(&mut used_machine_names, &base);
-            reg.machine_names.insert(m.id, mname);
+            let mut cand = base.clone();
+            let mut idx = 1usize;
+            let derived_names = |n: &str| -> Vec<String> {
+                match m.kind {
+                    p_ir::p_sema::MachineKind::Machine => vec![
+                        n.to_string(),
+                        format!("{n}State"),
+                        format!("{n}Goto"),
+                        format!("{n}Flow"),
+                    ],
+                    _ => vec![
+                        format!("{n}Monitor"),
+                        format!("{n}State"),
+                        format!("{n}MonitorGoto"),
+                        format!("{n}MonitorFlow"),
+                    ],
+                }
+            };
+            while derived_names(&cand)
+                .iter()
+                .any(|d| used_machine_names.contains(d))
+            {
+                cand = format!("{base}_{idx}");
+                idx += 1;
+            }
+            for d in derived_names(&cand) {
+                used_machine_names.insert(d);
+            }
+            reg.machine_names.insert(m.id, cand);
 
             let mut used_state_names = BTreeSet::new();
             for st in &m.states {
@@ -217,8 +288,9 @@ impl RustTypeRegistry {
             reg.pure_fun_names.insert(p.id, pname);
         }
 
-        // 6. Events (skip built-in `null` and all `ghost` events)
+        // 6. Events (skip built-in `null` and all `ghost` events; reserve `Null` and `Halt`)
         let mut used_event_variants = BTreeSet::new();
+        used_event_variants.insert("Null".to_string());
         used_event_variants.insert("Halt".to_string());
         for ev in &core.events {
             if ev.id == EVENT_HALT {
@@ -320,7 +392,7 @@ impl RustTypeRegistry {
 
         for p in &core.pures {
             if let Some(body) = &p.body
-                && crate::expr::expr_uses_verif_only(body)
+                && crate::expr::expr_uses_ghost_or_verif(core, body)
             {
                 continue;
             }
@@ -334,13 +406,6 @@ impl RustTypeRegistry {
                 reg.collect_expr(core, body);
             }
         }
-
-        // Determine if `Event` can derive `Eq, PartialOrd, Ord, Hash`.
-        reg.event_is_ord = reg
-            .event_metas
-            .iter()
-            .flatten()
-            .all(|ev| norm_supports_ord_without_event(&ev.payload));
 
         reg
     }
@@ -383,8 +448,13 @@ impl RustTypeRegistry {
                 }
             }
             HirStmt::Assert { cond, msg, .. } => {
+                if crate::expr::expr_uses_ghost_or_verif(core, cond) {
+                    return;
+                }
                 self.collect_expr(core, cond);
-                if let Some(m) = msg {
+                if let Some(m) = msg
+                    && !crate::expr::expr_uses_ghost_or_verif(core, m)
+                {
                     self.collect_expr(core, m);
                 }
             }
@@ -572,6 +642,9 @@ impl RustTypeRegistry {
                 self.register_norm(v, None);
             }
             NormType::Tuple(ts) => {
+                if !ts.is_empty() {
+                    self.tuple_arities.insert(ts.len());
+                }
                 for t in ts {
                     self.register_norm(t, None);
                 }
@@ -633,7 +706,14 @@ impl RustTypeRegistry {
         let NormType::NamedTuple(fields) = normalize_type(ty) else {
             return None;
         };
-        let name = self.tuple_to_name.get(&fields)?;
+        self.named_tuple_def_norm(&fields)
+    }
+
+    pub(crate) fn named_tuple_def_norm(
+        &self,
+        fields: &[(SmolStr, NormType)],
+    ) -> Option<&NamedTupleDef> {
+        let name = self.tuple_to_name.get(fields)?;
         self.named_tuples.iter().find(|d| d.name == *name)
     }
 
@@ -643,7 +723,7 @@ impl RustTypeRegistry {
             NormType::Unit => "()".to_string(),
             NormType::Bool => "bool".to_string(),
             NormType::Int => "i64".to_string(),
-            NormType::Float => "f64".to_string(),
+            NormType::Float => format!("{prefix}PFloat"),
             NormType::String => "String".to_string(),
             NormType::Any => format!("{prefix}PAny"),
             NormType::MachineRef => format!("{prefix}MachineId"),
@@ -665,9 +745,14 @@ impl RustTypeRegistry {
                 format!("{prefix}{name}")
             }
             NormType::Option(inner) => {
-                format!("Option<{}>", self.format_norm_type(inner, qualify))
+                format!(
+                    "std::option::Option<{}>",
+                    self.format_norm_type(inner, qualify)
+                )
             }
-            NormType::Seq(inner) => format!("Vec<{}>", self.format_norm_type(inner, qualify)),
+            NormType::Seq(inner) => {
+                format!("std::vec::Vec<{}>", self.format_norm_type(inner, qualify))
+            }
             NormType::Set(inner) => format!(
                 "std::collections::BTreeSet<{}>",
                 self.format_norm_type(inner, qualify)
@@ -722,53 +807,36 @@ impl RustTypeRegistry {
         self.is_copy_norm(&normalize_type(ty))
     }
 
-    pub(crate) fn is_ord_norm(&self, norm: &NormType) -> bool {
-        match norm {
-            NormType::Float | NormType::Any => false,
-            NormType::EventMsg => self.event_is_ord,
-            NormType::Unit
-            | NormType::Bool
-            | NormType::Int
-            | NormType::String
-            | NormType::MachineRef
-            | NormType::Enum(_)
-            | NormType::Foreign(_) => true,
-            NormType::Option(inner) | NormType::Seq(inner) | NormType::Set(inner) => {
-                self.is_ord_norm(inner)
-            }
-            NormType::Map(k, v) => self.is_ord_norm(k) && self.is_ord_norm(v),
-            NormType::Tuple(ts) => ts.iter().all(|t| self.is_ord_norm(t)),
-            NormType::NamedTuple(fs) => fs.iter().all(|(_, t)| self.is_ord_norm(t)),
-        }
-    }
-
     pub(crate) fn default_expr_norm(&self, norm: &NormType, qualify: bool) -> String {
         let prefix = if qualify { "crate::types::" } else { "" };
         match norm {
             NormType::Unit => "()".to_string(),
             NormType::Bool => "false".to_string(),
             NormType::Int => "0i64".to_string(),
-            NormType::Float => "0.0f64".to_string(),
+            NormType::Float => format!("{prefix}PFloat(0.0_f64)"),
             NormType::String => "String::new()".to_string(),
             NormType::Any => format!("{prefix}PAny::Null"),
             NormType::MachineRef => format!("{prefix}MachineId(0)"),
-            NormType::EventMsg => format!("{prefix}Event::Halt"),
+            NormType::EventMsg => format!("{prefix}Event::Null"),
             NormType::Enum(eid) => {
                 if let Some(en) = self.enum_metas.get(eid.0 as usize) {
-                    format!("{prefix}{}::default()", en.rust_name)
+                    format!(
+                        "<{prefix}{} as std::default::Default>::default()",
+                        en.rust_name
+                    )
                 } else {
                     "0i64".to_string()
                 }
             }
             NormType::Foreign(fid) => {
                 if let Some(name) = self.foreign_names.get(*fid as usize) {
-                    format!("{prefix}{name}::default()")
+                    format!("<{prefix}{name} as std::default::Default>::default()")
                 } else {
                     "String::new()".to_string()
                 }
             }
-            NormType::Option(_) => "None".to_string(),
-            NormType::Seq(_) => "Vec::new()".to_string(),
+            NormType::Option(_) => "std::option::Option::None".to_string(),
+            NormType::Seq(_) => "std::vec::Vec::new()".to_string(),
             NormType::Set(_) => "std::collections::BTreeSet::new()".to_string(),
             NormType::Map(_, _) => "std::collections::BTreeMap::new()".to_string(),
             NormType::Tuple(ts) => {
@@ -786,7 +854,7 @@ impl RustTypeRegistry {
             }
             NormType::NamedTuple(fs) => {
                 if let Some(name) = self.tuple_to_name.get(fs) {
-                    format!("{prefix}{name}::default()")
+                    format!("<{prefix}{name} as std::default::Default>::default()")
                 } else {
                     "()".to_string()
                 }
@@ -853,27 +921,6 @@ fn norm_directly_contains_event(norm: &NormType) -> bool {
     }
 }
 
-fn norm_supports_ord_without_event(norm: &NormType) -> bool {
-    match norm {
-        NormType::Float | NormType::Any | NormType::EventMsg => false,
-        NormType::Unit
-        | NormType::Bool
-        | NormType::Int
-        | NormType::String
-        | NormType::MachineRef
-        | NormType::Enum(_)
-        | NormType::Foreign(_) => true,
-        NormType::Option(inner) | NormType::Seq(inner) | NormType::Set(inner) => {
-            norm_supports_ord_without_event(inner)
-        }
-        NormType::Map(k, v) => {
-            norm_supports_ord_without_event(k) && norm_supports_ord_without_event(v)
-        }
-        NormType::Tuple(ts) => ts.iter().all(norm_supports_ord_without_event),
-        NormType::NamedTuple(fs) => fs.iter().all(|(_, t)| norm_supports_ord_without_event(t)),
-    }
-}
-
 pub(crate) fn lvalue_is_ghost(core: &CoreProgram, lv: &HirLValue) -> bool {
     match &lv.kind {
         HirLValueKind::Var(vid) => core.vars.get(vid.0 as usize).is_some_and(|v| v.is_ghost),
@@ -920,35 +967,11 @@ pub(crate) fn emit_types_rs(
     });
     w.blank();
 
-    // PAny
-    w.writeln("/// Dynamic value representation for P `any` / `data` types.");
-    w.writeln("#[derive(Debug, Clone, PartialEq, Default)]");
-    w.block("pub enum PAny", |w| {
-        w.writeln("#[default]");
-        w.writeln("Null,");
-        w.writeln("Bool(bool),");
-        w.writeln("Int(i64),");
-        w.writeln("Float(f64),");
-        w.writeln("String(String),");
-        w.writeln("Machine(MachineId),");
-    });
-    w.blank();
-    w.block("impl fmt::Display for PAny", |w| {
-        w.block(
-            "fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result",
-            |w| {
-                w.block("match self", |w| {
-                    w.writeln("Self::Null => write!(f, \"null\"),");
-                    w.writeln("Self::Bool(b) => write!(f, \"{b}\"),");
-                    w.writeln("Self::Int(i) => write!(f, \"{i}\"),");
-                    w.writeln("Self::Float(v) => write!(f, \"{v}\"),");
-                    w.writeln("Self::String(s) => write!(f, \"{s}\"),");
-                    w.writeln("Self::Machine(m) => write!(f, \"{m}\"),");
-                });
-            },
-        );
-    });
-    w.blank();
+    // PFloat (canonicalized IEEE-754 f64 with total Eq + Ord + Hash matching p-vm)
+    emit_pfloat(&mut w);
+
+    // PAny (full structural dynamic value with Eq + Ord + Hash)
+    emit_pany(&mut w);
 
     // StepError
     w.writeln("/// Error returned by Sans-I/O machine steps and compiled native monitors.");
@@ -1005,7 +1028,7 @@ pub(crate) fn emit_types_rs(
         w.blank();
     }
 
-    // Enums
+    // Enums (`#[default]` on minimum numeric value, matching p-vm)
     for en in &reg.enum_metas {
         if en.variants.is_empty() {
             w.writeln("#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]");
@@ -1013,11 +1036,18 @@ pub(crate) fn emit_types_rs(
             w.blank();
             continue;
         }
+        let default_idx = en
+            .variants
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, v)| v.value)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
         w.writeln("#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]");
         w.writeln("#[repr(i64)]");
         w.block(&format!("pub enum {}", en.rust_name), |w| {
             for (idx, v) in en.variants.iter().enumerate() {
-                if idx == 0 {
+                if idx == default_idx {
                     w.writeln("#[default]");
                 }
                 w.writeln(&format!("{} = {},", v.rust_name, v.value));
@@ -1029,21 +1059,30 @@ pub(crate) fn emit_types_rs(
                 w.writeln("self as i64");
             });
             w.blank();
-            w.block("pub fn from_i64(v: i64) -> Option<Self>", |w| {
-                w.block("match v", |w| {
-                    for v in &en.variants {
-                        w.writeln(&format!("{} => Some(Self::{}),", v.value, v.rust_name));
-                    }
-                    w.writeln("_ => None,");
-                });
-            });
+            w.block(
+                "pub fn from_i64(v: i64) -> std::option::Option<Self>",
+                |w| {
+                    w.block("match v", |w| {
+                        for v in &en.variants {
+                            w.writeln(&format!(
+                                "{} => std::option::Option::Some(Self::{}),",
+                                v.value, v.rust_name
+                            ));
+                        }
+                        w.writeln("_ => std::option::Option::None,");
+                    });
+                },
+            );
         });
         w.blank();
-        w.block(&format!("impl From<{}> for i64", en.rust_name), |w| {
-            w.block(&format!("fn from(v: {}) -> Self", en.rust_name), |w| {
-                w.writeln("v as i64");
-            });
-        });
+        w.block(
+            &format!("impl std::convert::From<{}> for i64", en.rust_name),
+            |w| {
+                w.block(&format!("fn from(v: {}) -> Self", en.rust_name), |w| {
+                    w.writeln("v as i64");
+                });
+            },
+        );
         w.blank();
         w.block(&format!("impl fmt::Display for {}", en.rust_name), |w| {
             w.block(
@@ -1056,14 +1095,9 @@ pub(crate) fn emit_types_rs(
         w.blank();
     }
 
-    // Named-tuple structs (topologically sorted)
+    // Named-tuple structs (topologically sorted; all types are Eq + Ord + Hash)
     for nt in &reg.named_tuples {
-        let all_ord = nt.fields.iter().all(|(_, _, ty)| reg.is_ord_norm(ty));
-        if all_ord {
-            w.writeln("#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]");
-        } else {
-            w.writeln("#[derive(Debug, Clone, PartialEq, Default)]");
-        }
+        w.writeln("#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]");
         w.block(&format!("pub struct {}", nt.name), |w| {
             for (_, rname, fty) in &nt.fields {
                 w.writeln(&format!(
@@ -1081,13 +1115,11 @@ pub(crate) fn emit_types_rs(
         w.blank();
     }
 
-    // Event enum
-    if reg.event_is_ord {
-        w.writeln("#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]");
-    } else {
-        w.writeln("#[derive(Debug, Clone, PartialEq)]");
-    }
+    // Event enum (`Null` is `#[default]`, never `Halt`)
+    w.writeln("#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]");
     w.block("pub enum Event", |w| {
+        w.writeln("#[default]");
+        w.writeln("Null,");
         w.writeln("Halt,");
         for ev in reg.event_metas.iter().flatten() {
             if ev.is_halt {
@@ -1111,15 +1143,10 @@ pub(crate) fn emit_types_rs(
         }
     });
     w.blank();
-    w.block("impl Default for Event", |w| {
-        w.block("fn default() -> Self", |w| {
-            w.writeln("Self::Halt");
-        });
-    });
-    w.blank();
     w.block("impl Event", |w| {
         w.block("pub fn event_name(&self) -> &'static str", |w| {
             w.block("match self", |w| {
+                w.writeln("Self::Null => \"null\",");
                 w.writeln("Self::Halt => \"halt\",");
                 for ev in reg.event_metas.iter().flatten() {
                     if ev.is_halt {
@@ -1134,6 +1161,64 @@ pub(crate) fn emit_types_rs(
                 }
             });
         });
+        w.blank();
+        w.block(
+            "pub fn with_payload(self, __p_tmp_payload: PAny) -> std::result::Result<Self, StepError>",
+            |w| {
+                w.block("match self", |w| {
+                    w.writeln(
+                        "Self::Null => std::result::Result::Err(StepError::InvalidOperation(\"cannot attach payload to null event\".to_string())),",
+                    );
+                    w.writeln(
+                        "Self::Halt => std::result::Result::Err(StepError::InvalidOperation(\"event 'halt' does not accept a payload\".to_string())),",
+                    );
+                    let mut tmp_counter = 0usize;
+                    for ev in reg.event_metas.iter().flatten() {
+                        if ev.is_halt {
+                            continue;
+                        }
+                        if ev.is_unit {
+                            w.block(&format!("Self::{} =>", ev.variant_name), |w| {
+                                w.block("if matches!(__p_tmp_payload, PAny::Null)", |w| {
+                                    w.writeln(&format!(
+                                        "std::result::Result::Ok(Self::{})",
+                                        ev.variant_name
+                                    ));
+                                });
+                                w.block("else", |w| {
+                                    w.writeln(&format!(
+                                        "std::result::Result::Err(StepError::InvalidOperation(\"event '{}' does not accept a payload\".to_string()))",
+                                        ev.orig_name.as_str()
+                                    ));
+                                });
+                            });
+                        } else {
+                            let converted = crate::expr::emit_checked_from_any_payload(
+                                reg,
+                                false,
+                                "__p_tmp_payload".to_string(),
+                                &ev.payload_ptype,
+                                &mut tmp_counter,
+                            );
+                            w.block(&format!("Self::{}(_) =>", ev.variant_name), |w| {
+                                w.writeln(&format!("let __p_tmp_v = {converted};"));
+                                if ev.is_boxed {
+                                    w.writeln(&format!(
+                                        "std::result::Result::Ok(Self::{}(Box::new(__p_tmp_v)))",
+                                        ev.variant_name
+                                    ));
+                                } else {
+                                    w.writeln(&format!(
+                                        "std::result::Result::Ok(Self::{}(__p_tmp_v))",
+                                        ev.variant_name
+                                    ));
+                                }
+                            });
+                        }
+                    }
+                });
+            },
+        );
     });
     w.blank();
     w.block("impl fmt::Display for Event", |w| {
@@ -1148,11 +1233,11 @@ pub(crate) fn emit_types_rs(
 
     // Effect enum
     w.writeln("/// Sans-I/O effect emitted by deterministic state machine transitions.");
-    w.writeln("#[derive(Debug, Clone, PartialEq)]");
+    w.writeln("#[derive(Debug, Clone, PartialEq, Eq)]");
     w.block("pub enum Effect", |w| {
         w.writeln("Send { target: MachineId, event: Event },");
         w.writeln("Announce { event: Event },");
-        w.writeln("Create { machine_type: &'static str, payload: Option<String> },");
+        w.writeln("Create { id: MachineId, machine_type: &'static str, payload: std::option::Option<String> },");
         w.writeln("Print(String),");
         w.writeln("Halt,");
     });
@@ -1196,9 +1281,9 @@ pub(crate) fn emit_types_rs(
                         "if end > start && end < bytes.len() && bytes[end] == b'}'",
                         |w| {
                             w.block(
-                                "if let Ok(idx) = template[start..end].parse::<usize>()",
+                                "if let std::result::Result::Ok(idx) = template[start..end].parse::<usize>()",
                                 |w| {
-                                    w.block("if let Some(arg) = args.get(idx)", |w| {
+                                    w.block("if let std::option::Option::Some(arg) = args.get(idx)", |w| {
                                         w.writeln("out.push_str(arg);");
                                         w.writeln("i = end + 1;");
                                         w.writeln("continue;");
@@ -1244,10 +1329,10 @@ pub(crate) fn emit_types_rs(
         w.blank();
     }
 
-    // Pure functions (skip verification-only pures)
+    // Pure functions (skip ghost/verification-only pures)
     for p in &core.pures {
         if let Some(body) = &p.body
-            && crate::expr::expr_uses_verif_only(body)
+            && crate::expr::expr_uses_ghost_or_verif(core, body)
         {
             continue;
         }
@@ -1269,155 +1354,420 @@ pub(crate) fn emit_types_rs(
     w.finish()
 }
 
+fn emit_pfloat(w: &mut RustWriter) {
+    w.writeln(
+        "/// Canonicalized IEEE-754 floating-point wrapper implementing total `Eq + Ord + Hash`",
+    );
+    w.writeln(
+        "/// (`-0.0 == +0.0`, `NaN == NaN`) while preserving IEEE `<`/`<=`/`>`/`>=` helpers.",
+    );
+    w.writeln("#[derive(Debug, Clone, Copy, Default)]");
+    w.writeln("pub struct PFloat(pub f64);");
+    w.blank();
+    w.block("impl PFloat", |w| {
+        w.writeln("pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;");
+        w.blank();
+        w.block("pub fn new(v: f64) -> Self", |w| {
+            w.writeln("if v.is_nan() { Self(f64::from_bits(Self::CANONICAL_NAN_BITS)) } else if v == 0.0 { Self(0.0) } else { Self(v) }");
+        });
+        w.blank();
+        w.block("pub fn canonical_bits(self) -> u64", |w| {
+            w.writeln("if self.0.is_nan() { Self::CANONICAL_NAN_BITS } else if self.0 == 0.0 { 0 } else { self.0.to_bits() }");
+        });
+        w.blank();
+        w.block("pub fn canonical_f64(self) -> f64", |w| {
+            w.writeln("f64::from_bits(self.canonical_bits())");
+        });
+        w.blank();
+        w.writeln("pub fn ieee_lt(self, other: Self) -> bool { self.0 < other.0 }");
+        w.writeln("pub fn ieee_le(self, other: Self) -> bool { self.0 <= other.0 }");
+        w.writeln("pub fn ieee_gt(self, other: Self) -> bool { self.0 > other.0 }");
+        w.writeln("pub fn ieee_ge(self, other: Self) -> bool { self.0 >= other.0 }");
+        w.writeln("pub fn abs(self) -> f64 { self.0.abs() }");
+    });
+    w.blank();
+    w.block("impl PartialEq for PFloat", |w| {
+        w.writeln("fn eq(&self, other: &Self) -> bool { self.canonical_bits() == other.canonical_bits() }");
+    });
+    w.writeln("impl Eq for PFloat {}");
+    w.block("impl PartialEq<f64> for PFloat", |w| {
+        w.writeln("fn eq(&self, other: &f64) -> bool { self.canonical_bits() == Self::new(*other).canonical_bits() }");
+    });
+    w.block("impl Ord for PFloat", |w| {
+        w.writeln("fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.canonical_f64().total_cmp(&other.canonical_f64()) }");
+    });
+    w.block("impl PartialOrd for PFloat", |w| {
+        w.writeln("fn partial_cmp(&self, other: &Self) -> std::option::Option<std::cmp::Ordering> { std::option::Option::Some(self.cmp(other)) }");
+    });
+    w.block("impl std::hash::Hash for PFloat", |w| {
+        w.writeln("fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.canonical_bits().hash(state); }");
+    });
+    w.block("impl fmt::Display for PFloat", |w| {
+        w.writeln("fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"{}\", self.canonical_f64()) }");
+    });
+    w.block("impl std::convert::From<f64> for PFloat", |w| {
+        w.writeln("fn from(v: f64) -> Self { Self::new(v) }");
+    });
+    w.block("impl std::convert::From<PFloat> for f64", |w| {
+        w.writeln("fn from(v: PFloat) -> Self { v.0 }");
+    });
+    w.block("impl std::ops::Neg for PFloat", |w| {
+        w.writeln("type Output = Self;");
+        w.writeln("fn neg(self) -> Self { Self::new(-self.0) }");
+    });
+    for (trait_name, method, op) in [
+        ("Add", "add", "+"),
+        ("Sub", "sub", "-"),
+        ("Mul", "mul", "*"),
+        ("Div", "div", "/"),
+        ("Rem", "rem", "%"),
+    ] {
+        w.block(&format!("impl std::ops::{trait_name} for PFloat"), |w| {
+            w.writeln("type Output = Self;");
+            w.writeln(&format!(
+                "fn {method}(self, rhs: Self) -> Self {{ Self::new(self.0 {op} rhs.0) }}"
+            ));
+        });
+        w.block(
+            &format!("impl std::ops::{trait_name}<f64> for PFloat"),
+            |w| {
+                w.writeln("type Output = f64;");
+                w.writeln(&format!(
+                    "fn {method}(self, rhs: f64) -> f64 {{ self.0 {op} rhs }}"
+                ));
+            },
+        );
+    }
+    w.blank();
+}
+
+fn emit_pany(w: &mut RustWriter) {
+    w.writeln("/// Dynamic value representation for P `any` / `data` types.");
+    w.writeln("#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]");
+    w.block("pub enum PAny", |w| {
+        w.writeln("#[default]");
+        w.writeln("Null,");
+        w.writeln("Bool(bool),");
+        w.writeln("Int(i64),");
+        w.writeln("Float(PFloat),");
+        w.writeln("String(String),");
+        w.writeln("Machine(MachineId),");
+        w.writeln("Enum(&'static str, i64),");
+        w.writeln("Event(Box<Event>),");
+        w.writeln("Foreign(&'static str, String),");
+        w.writeln("Seq(std::vec::Vec<PAny>),");
+        w.writeln("Set(BTreeSet<PAny>),");
+        w.writeln("Map(BTreeMap<PAny, PAny>),");
+        w.writeln("Tuple(std::vec::Vec<PAny>),");
+        w.writeln("NamedTuple(std::vec::Vec<(&'static str, PAny)>),");
+    });
+    w.blank();
+    w.block("impl PAny", |w| {
+        w.block("pub fn contains_machine(&self) -> bool", |w| {
+            w.block("match self", |w| {
+                w.writeln("Self::Machine(_) | Self::Foreign(_, _) => true,");
+                w.writeln("Self::Seq(xs) | Self::Tuple(xs) => xs.iter().any(Self::contains_machine),");
+                w.writeln("Self::Set(xs) => xs.iter().any(Self::contains_machine),");
+                w.writeln("Self::Map(m) => m.iter().any(|(k, v)| k.contains_machine() || v.contains_machine()),");
+                w.writeln("Self::NamedTuple(fs) => fs.iter().any(|(_, v)| v.contains_machine()),");
+                w.writeln("_ => false,");
+            });
+        });
+    });
+    w.blank();
+    w.block("impl fmt::Display for PAny", |w| {
+        w.block(
+            "fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result",
+            |w| {
+                w.block("match self", |w| {
+                    w.writeln("Self::Null => write!(f, \"null\"),");
+                    w.writeln("Self::Bool(b) => write!(f, \"{b}\"),");
+                    w.writeln("Self::Int(i) => write!(f, \"{i}\"),");
+                    w.writeln("Self::Float(v) => write!(f, \"{v}\"),");
+                    w.writeln("Self::String(s) => write!(f, \"{s}\"),");
+                    w.writeln("Self::Machine(m) => write!(f, \"{m}\"),");
+                    w.writeln("Self::Enum(en, v) => write!(f, \"{en}({v})\"),");
+                    w.writeln("Self::Event(ev) => write!(f, \"{ev}\"),");
+                    w.writeln("Self::Foreign(_, s) => write!(f, \"{s}\"),");
+                    w.writeln("Self::Seq(xs) => write!(f, \"{xs:?}\"),");
+                    w.writeln("Self::Set(xs) => write!(f, \"{xs:?}\"),");
+                    w.writeln("Self::Map(m) => write!(f, \"{m:?}\"),");
+                    w.writeln("Self::Tuple(xs) => write!(f, \"{xs:?}\"),");
+                    w.writeln("Self::NamedTuple(fs) => write!(f, \"{fs:?}\"),");
+                });
+            },
+        );
+    });
+    w.blank();
+}
+
 fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
     w.writeln("#[cfg(feature = \"p-observe\")]");
     w.block("pub mod p_observe_decode", |w| {
         w.writeln("use super::*;");
         w.blank();
         w.block("pub trait FromJsonVal: Sized", |w| {
-            w.writeln("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>;");
+            w.writeln("fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>;");
+            w.block(
+                "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("let parsed: serde_json::Value = serde_json::from_str(k).map_err(|e| format!(\"failed to parse structured map key '{k}': {e}\"))?;");
+                    w.writeln("Self::from_json_val(&parsed)");
+                },
+            );
+        });
+        w.blank();
+        w.block("fn hash_machine_str(s: &str) -> u64", |w| {
+            w.block("if let std::result::Result::Ok(u) = s.trim().parse::<u64>()", |w| {
+                w.writeln("return u;");
+            });
+            w.writeln("let mut h: u64 = 0xcbf29ce484222325;");
+            w.block("for b in s.as_bytes()", |w| {
+                w.writeln("h ^= *b as u64;");
+                w.writeln("h = h.wrapping_mul(0x100000001b3);");
+            });
+            w.writeln("if h == 0 { 1 } else { h }");
         });
         w.blank();
         w.block("impl FromJsonVal for ()", |w| {
-            w.block("fn from_json_val(_v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.writeln("Ok(())");
-            });
+            w.block(
+                "fn from_json_val(_v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("std::result::Result::Ok(())");
+                },
+            );
         });
         w.blank();
         w.block("impl FromJsonVal for bool", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.writeln("v.as_bool().ok_or_else(|| format!(\"expected bool, got {v}\"))");
-            });
+            w.block(
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("v.as_bool().ok_or_else(|| format!(\"expected bool, got {v}\"))");
+                },
+            );
+            w.block(
+                "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
+                |w| {
+                    w.block("match k.trim()", |w| {
+                        w.writeln("\"true\" => std::result::Result::Ok(true),");
+                        w.writeln("\"false\" => std::result::Result::Ok(false),");
+                        w.writeln("_ => std::result::Result::Err(format!(\"invalid bool map key '{k}'\")),");
+                    });
+                },
+            );
         });
         w.blank();
         w.block("impl FromJsonVal for i64", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.block("if let Some(i) = v.as_i64()", |w| {
-                    w.writeln("return Ok(i);");
-                });
-                w.block("if let Some(s) = v.as_str()", |w| {
-                    w.block("if let Ok(i) = s.parse::<i64>()", |w| {
-                        w.writeln("return Ok(i);");
+            w.block(
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.block("if let std::option::Option::Some(i) = v.as_i64()", |w| {
+                        w.writeln("return std::result::Result::Ok(i);");
                     });
-                });
-                w.writeln("Err(format!(\"expected i64, got {v}\"))");
-            });
+                    w.block("if let std::option::Option::Some(u) = v.as_u64()", |w| {
+                        w.writeln("return i64::try_from(u).map_err(|_| format!(\"integer {u} overflows i64\"));");
+                    });
+                    w.block(
+                        "if let std::option::Option::Some(f) = v.as_f64() && f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < 9223372036854775808.0",
+                        |w| {
+                            w.writeln("return std::result::Result::Ok(f as i64);");
+                        },
+                    );
+                    w.writeln("std::result::Result::Err(format!(\"expected i64, got {v}\"))");
+                },
+            );
+            w.block(
+                "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("k.trim().parse::<i64>().map_err(|_| format!(\"invalid int map key '{k}'\"))");
+                },
+            );
         });
         w.blank();
-        w.block("impl FromJsonVal for f64", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.writeln("v.as_f64().ok_or_else(|| format!(\"expected f64, got {v}\"))");
-            });
+        w.block("impl FromJsonVal for PFloat", |w| {
+            w.block(
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.block("if let std::option::Option::Some(f) = v.as_f64()", |w| {
+                        w.writeln("return std::result::Result::Ok(PFloat::new(f));");
+                    });
+                    w.block("if let std::option::Option::Some(i) = v.as_i64()", |w| {
+                        w.writeln("return std::result::Result::Ok(PFloat::new(i as f64));");
+                    });
+                    w.block("if let std::option::Option::Some(u) = v.as_u64()", |w| {
+                        w.writeln("return std::result::Result::Ok(PFloat::new(u as f64));");
+                    });
+                    w.writeln("std::result::Result::Err(format!(\"expected float, got {v}\"))");
+                },
+            );
+            w.block(
+                "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("k.trim().parse::<f64>().map(PFloat::new).map_err(|_| format!(\"invalid float map key '{k}'\"))");
+                },
+            );
         });
         w.blank();
         w.block("impl FromJsonVal for String", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.writeln("match v {");
-                w.indent();
-                w.writeln("serde_json::Value::String(s) => Ok(s.clone()),");
-                w.writeln("other => Ok(other.to_string()),");
-                w.dedent();
-                w.writeln("}");
-            });
+            w.block(
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.block("match v", |w| {
+                        w.writeln("serde_json::Value::String(s) => std::result::Result::Ok(s.clone()),");
+                        w.writeln("serde_json::Value::Null => std::result::Result::Ok(String::new()),");
+                        w.writeln("_ => std::result::Result::Err(format!(\"expected JSON string, got {v}\")),");
+                    });
+                },
+            );
+            w.block(
+                "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("std::result::Result::Ok(k.to_string())");
+                },
+            );
         });
         w.blank();
         w.block("impl FromJsonVal for MachineId", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.block("if let Some(u) = v.as_u64()", |w| {
-                    w.writeln("return Ok(MachineId(u));");
-                });
-                w.block("if let Some(i) = v.as_i64()", |w| {
-                    w.writeln("return Ok(MachineId(i as u64));");
-                });
-                w.block("if let Some(s) = v.as_str()", |w| {
-                    w.block("if let Ok(u) = s.parse::<u64>()", |w| {
-                        w.writeln("return Ok(MachineId(u));");
+            w.block(
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.block("if v.is_null()", |w| {
+                        w.writeln("return std::result::Result::Ok(MachineId(0));");
                     });
-                    w.writeln("let mut h: u64 = 0xcbf29ce484222325;");
-                    w.block("for b in s.as_bytes()", |w| {
-                        w.writeln("h ^= *b as u64;");
-                        w.writeln("h = h.wrapping_mul(0x100000001b3);");
+                    w.block("if let std::option::Option::Some(u) = v.as_u64()", |w| {
+                        w.writeln("return std::result::Result::Ok(MachineId(u));");
                     });
-                    w.writeln("return Ok(MachineId(h));");
-                });
-                w.block("if v.is_null()", |w| {
-                    w.writeln("return Ok(MachineId(0));");
-                });
-                w.writeln("Err(format!(\"expected MachineId, got {v}\"))");
-            });
+                    w.block("if let std::option::Option::Some(i) = v.as_i64() && i >= 0", |w| {
+                        w.writeln("return std::result::Result::Ok(MachineId(i as u64));");
+                    });
+                    w.block("if let std::option::Option::Some(s) = v.as_str()", |w| {
+                        w.writeln("return std::result::Result::Ok(MachineId(hash_machine_str(s)));");
+                    });
+                    w.writeln("std::result::Result::Err(format!(\"expected MachineId, got {v}\"))");
+                },
+            );
+            w.block(
+                "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("std::result::Result::Ok(MachineId(hash_machine_str(k)))");
+                },
+            );
         });
         w.blank();
         w.block("impl FromJsonVal for PAny", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.block("match v", |w| {
-                    w.writeln("serde_json::Value::Null => Ok(PAny::Null),");
-                    w.writeln("serde_json::Value::Bool(b) => Ok(PAny::Bool(*b)),");
-                    w.writeln("serde_json::Value::Number(n) => {");
-                    w.indent();
-                    w.writeln("if let Some(i) = n.as_i64() { Ok(PAny::Int(i)) }");
-                    w.writeln("else { Ok(PAny::Float(n.as_f64().unwrap_or(0.0))) }");
-                    w.dedent();
-                    w.writeln("}");
-                    w.writeln("serde_json::Value::String(s) => Ok(PAny::String(s.clone())),");
-                    w.writeln("other => Ok(PAny::String(other.to_string())),");
-                });
-            });
+            w.block(
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.block("match v", |w| {
+                        w.writeln("serde_json::Value::Null => std::result::Result::Ok(PAny::Null),");
+                        w.writeln("serde_json::Value::Bool(b) => std::result::Result::Ok(PAny::Bool(*b)),");
+                        w.writeln("serde_json::Value::Number(n) => {");
+                        w.indent();
+                        w.writeln("if let std::option::Option::Some(i) = n.as_i64() { std::result::Result::Ok(PAny::Int(i)) }");
+                        w.writeln("else if let std::option::Option::Some(u) = n.as_u64() && let std::result::Result::Ok(i) = i64::try_from(u) { std::result::Result::Ok(PAny::Int(i)) }");
+                        w.writeln("else { std::result::Result::Ok(PAny::Float(PFloat::new(n.as_f64().unwrap_or(0.0)))) }");
+                        w.dedent();
+                        w.writeln("}");
+                        w.writeln("serde_json::Value::String(s) => std::result::Result::Ok(PAny::String(s.clone())),");
+                        w.writeln("serde_json::Value::Array(arr) => {");
+                        w.indent();
+                        w.writeln("let mut out = std::vec::Vec::with_capacity(arr.len());");
+                        w.writeln("for item in arr { out.push(PAny::from_json_val(item)?); }");
+                        w.writeln("std::result::Result::Ok(PAny::Seq(out))");
+                        w.dedent();
+                        w.writeln("}");
+                        w.writeln("serde_json::Value::Object(obj) => {");
+                        w.indent();
+                        w.writeln("let mut out = BTreeMap::new();");
+                        w.writeln("for (k, val) in obj { out.insert(PAny::String(k.clone()), PAny::from_json_val(val)?); }");
+                        w.writeln("std::result::Result::Ok(PAny::Map(out))");
+                        w.dedent();
+                        w.writeln("}");
+                    });
+                },
+            );
+            w.block(
+                "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("std::result::Result::Ok(PAny::String(k.to_string()))");
+                },
+            );
         });
         w.blank();
-        w.block("impl<T: FromJsonVal> FromJsonVal for Option<T>", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.block("if v.is_null()", |w| {
-                    w.writeln("Ok(None)");
-                });
-                w.block("else", |w| {
-                    w.writeln("Ok(Some(T::from_json_val(v)?))");
-                });
-            });
+        w.block("impl<T: FromJsonVal> FromJsonVal for std::option::Option<T>", |w| {
+            w.block(
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.block("if v.is_null()", |w| {
+                        w.writeln("std::result::Result::Ok(std::option::Option::None)");
+                    });
+                    w.block("else", |w| {
+                        w.writeln("std::result::Result::Ok(std::option::Option::Some(T::from_json_val(v)?))");
+                    });
+                },
+            );
         });
         w.blank();
-        w.block("impl<T: FromJsonVal> FromJsonVal for Vec<T>", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.writeln("let arr = v.as_array().ok_or_else(|| format!(\"expected array, got {v}\"))?;");
-                w.writeln("arr.iter().map(T::from_json_val).collect()");
-            });
+        w.block("impl<T: FromJsonVal> FromJsonVal for std::vec::Vec<T>", |w| {
+            w.block(
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("let arr = v.as_array().ok_or_else(|| format!(\"expected array, got {v}\"))?;");
+                    w.writeln("arr.iter().map(T::from_json_val).collect()");
+                },
+            );
         });
         w.blank();
         w.block("impl<T: FromJsonVal + Ord> FromJsonVal for BTreeSet<T>", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.writeln("let arr = v.as_array().ok_or_else(|| format!(\"expected set array, got {v}\"))?;");
-                w.writeln("let mut out = BTreeSet::new();");
-                w.block("for item in arr", |w| {
-                    w.writeln("out.insert(T::from_json_val(item)?);");
-                });
-                w.writeln("Ok(out)");
-            });
+            w.block(
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("let arr = v.as_array().ok_or_else(|| format!(\"expected set array, got {v}\"))?;");
+                    w.writeln("let mut out = BTreeSet::new();");
+                    w.block("for item in arr", |w| {
+                        w.writeln("out.insert(T::from_json_val(item)?);");
+                    });
+                    w.writeln("std::result::Result::Ok(out)");
+                },
+            );
         });
         w.blank();
-        w.block("impl<K: FromJsonVal + Ord, V: FromJsonVal> FromJsonVal for BTreeMap<K, V>", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.writeln("let mut out = BTreeMap::new();");
-                w.block("if let Some(obj) = v.as_object()", |w| {
-                    w.block("for (k, val) in obj", |w| {
-                        w.writeln("let k_val = serde_json::Value::String(k.clone());");
-                        w.writeln("out.insert(K::from_json_val(&k_val)?, V::from_json_val(val)?);");
-                    });
-                    w.writeln("return Ok(out);");
-                });
-                w.block("if let Some(arr) = v.as_array()", |w| {
-                    w.block("for entry in arr", |w| {
-                        w.writeln("let pair = entry.as_array().ok_or_else(|| format!(\"expected [k, v] pair, got {entry}\"))?;");
-                        w.writeln("if pair.len() != 2 { return Err(format!(\"expected 2-element pair, got {entry}\")); }");
-                        w.writeln("out.insert(K::from_json_val(&pair[0])?, V::from_json_val(&pair[1])?);");
-                    });
-                    w.writeln("return Ok(out);");
-                });
-                w.writeln("Err(format!(\"expected map object or pair array, got {v}\"))");
-            });
-        });
+        w.block(
+            "impl<K: FromJsonVal + Ord, V: FromJsonVal> FromJsonVal for BTreeMap<K, V>",
+            |w| {
+                w.block(
+                    "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                    |w| {
+                        w.writeln("let mut out = BTreeMap::new();");
+                        w.block("if let std::option::Option::Some(obj) = v.as_object()", |w| {
+                            w.block("for (k, val) in obj", |w| {
+                                w.writeln("out.insert(K::from_map_key_str(k)?, V::from_json_val(val)?);");
+                            });
+                            w.writeln("return std::result::Result::Ok(out);");
+                        });
+                        w.block("if let std::option::Option::Some(arr) = v.as_array()", |w| {
+                            w.block("for entry in arr", |w| {
+                                w.block("if let std::option::Option::Some(pair) = entry.as_array() && pair.len() == 2", |w| {
+                                    w.writeln("out.insert(K::from_json_val(&pair[0])?, V::from_json_val(&pair[1])?);");
+                                });
+                                w.block("else if let std::option::Option::Some(obj) = entry.as_object() && obj.contains_key(\"key\") && obj.contains_key(\"value\")", |w| {
+                                    w.writeln("out.insert(K::from_json_val(&obj[\"key\"])?, V::from_json_val(&obj[\"value\"])?);");
+                                });
+                                w.block("else", |w| {
+                                    w.writeln("return std::result::Result::Err(format!(\"expected [k, v] pair or {{\\\"key\\\", \\\"value\\\"}} object, got {entry}\"));");
+                                });
+                            });
+                            w.writeln("return std::result::Result::Ok(out);");
+                        });
+                        w.writeln("std::result::Result::Err(format!(\"expected map object or pair array, got {v}\"))");
+                    },
+                );
+            },
+        );
         w.blank();
 
-        // Tuple impls (1..=6)
-        for arity in 1..=6usize {
+        // Tuple impls for all arities used in `core` (minimum 1..=6)
+        for &arity in &reg.tuple_arities {
             let generics: Vec<String> = (0..arity).map(|i| format!("T{i}: FromJsonVal")).collect();
             let types: Vec<String> = (0..arity).map(|i| format!("T{i}")).collect();
             let ty_sig = if arity == 1 {
@@ -1429,19 +1779,22 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                 &format!("impl<{}> FromJsonVal for {ty_sig}", generics.join(", ")),
                 |w| {
                     w.block(
-                        "fn from_json_val(v: &serde_json::Value) -> Result<Self, String>",
+                        "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
                         |w| {
                             w.writeln("let arr = v.as_array().ok_or_else(|| format!(\"expected tuple array, got {v}\"))?;");
                             w.writeln(&format!(
-                                "if arr.len() != {arity} {{ return Err(format!(\"expected {arity}-tuple, got len {{}}\", arr.len())); }}"
+                                "if arr.len() != {arity} {{ return std::result::Result::Err(format!(\"expected {arity}-tuple, got len {{}}\", arr.len())); }}"
                             ));
                             let elems: Vec<String> = (0..arity)
                                 .map(|i| format!("T{i}::from_json_val(&arr[{i}])?"))
                                 .collect();
                             if arity == 1 {
-                                w.writeln(&format!("Ok(({},))", elems[0]));
+                                w.writeln(&format!("std::result::Result::Ok(({},))", elems[0]));
                             } else {
-                                w.writeln(&format!("Ok(({}))", elems.join(", ")));
+                                w.writeln(&format!(
+                                    "std::result::Result::Ok(({}))",
+                                    elems.join(", ")
+                                ));
                             }
                         },
                     );
@@ -1453,139 +1806,223 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
         // Foreign types
         for ft in &reg.foreign_names {
             w.block(&format!("impl FromJsonVal for {ft}"), |w| {
-                w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                    w.writeln(&format!("Ok({ft}(String::from_json_val(v)?))"));
-                });
+                w.block(
+                    "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                    |w| {
+                        w.block("if v.is_null()", |w| {
+                            w.writeln(&format!(
+                                "return std::result::Result::Ok(<{ft} as std::default::Default>::default());"
+                            ));
+                        });
+                        w.writeln(&format!(
+                            "std::result::Result::Ok({ft}(String::from_json_val(v)?))"
+                        ));
+                    },
+                );
+                w.block(
+                    "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
+                    |w| {
+                        w.writeln(&format!("std::result::Result::Ok({ft}(k.to_string()))"));
+                    },
+                );
             });
             w.blank();
         }
 
-        // Enums
+        // Enums (accept `null` -> default; match exact `orig_name` BEFORE sanitized `rust_name`)
         for en in &reg.enum_metas {
             if en.variants.is_empty() {
                 continue;
             }
             w.block(&format!("impl FromJsonVal for {}", en.rust_name), |w| {
-                w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                    w.block("if let Some(i) = v.as_i64()", |w| {
-                        w.writeln(&format!(
-                            "return {}::from_i64(i).ok_or_else(|| format!(\"invalid {} discriminant {{i}}\"));",
-                            en.rust_name, en.rust_name
-                        ));
-                    });
-                    w.block("if let Some(s) = v.as_str()", |w| {
-                        w.block("match s", |w| {
-                            for var in &en.variants {
-                                if var.orig_name.as_str() == var.rust_name.as_str() {
+                w.block(
+                    "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                    |w| {
+                        w.block("if v.is_null()", |w| {
+                            w.writeln(&format!(
+                                "return std::result::Result::Ok(<{} as std::default::Default>::default());",
+                                en.rust_name
+                            ));
+                        });
+                        w.block("if let std::option::Option::Some(i) = v.as_i64()", |w| {
+                            w.writeln(&format!(
+                                "return {}::from_i64(i).ok_or_else(|| format!(\"invalid {} discriminant {{i}}\"));",
+                                en.rust_name, en.rust_name
+                            ));
+                        });
+                        w.block("if let std::option::Option::Some(s) = v.as_str()", |w| {
+                            // Pass 1: exact original P variant names (prevents `foo`/`Foo` shadowing).
+                            w.block("match s", |w| {
+                                for var in &en.variants {
                                     w.writeln(&format!(
-                                        "{:?} => return Ok({}::{}),",
+                                        "{:?} => return std::result::Result::Ok({}::{}),",
                                         var.orig_name.as_str(),
-                                        en.rust_name,
-                                        var.rust_name
-                                    ));
-                                } else {
-                                    w.writeln(&format!(
-                                        "{:?} | {:?} => return Ok({}::{}),",
-                                        var.orig_name.as_str(),
-                                        var.rust_name.as_str(),
                                         en.rust_name,
                                         var.rust_name
                                     ));
                                 }
+                                w.writeln("_ => {}");
+                            });
+                            // Pass 2: sanitized Rust variant names that differ from all exact P names.
+                            let exact_set: BTreeSet<&str> =
+                                en.variants.iter().map(|v| v.orig_name.as_str()).collect();
+                            let fallback_vars: Vec<&EnumVariantMeta> = en
+                                .variants
+                                .iter()
+                                .filter(|v| !exact_set.contains(v.rust_name.as_str()))
+                                .collect();
+                            if !fallback_vars.is_empty() {
+                                w.block("match s", |w| {
+                                    for var in fallback_vars {
+                                        w.writeln(&format!(
+                                            "{:?} => return std::result::Result::Ok({}::{}),",
+                                            var.rust_name.as_str(),
+                                            en.rust_name,
+                                            var.rust_name
+                                        ));
+                                    }
+                                    w.writeln("_ => {}");
+                                });
                             }
-                            w.writeln("_ => {}");
+                            w.block("if let std::result::Result::Ok(i) = s.trim().parse::<i64>()", |w| {
+                                w.block(&format!("if let std::option::Option::Some(ev) = {}::from_i64(i)", en.rust_name), |w| {
+                                    w.writeln("return std::result::Result::Ok(ev);");
+                                });
+                            });
                         });
-                    });
-                    w.writeln(&format!(
-                        "Err(format!(\"invalid {} value: {{v}}\"))",
-                        en.rust_name
-                    ));
-                });
+                        w.writeln(&format!(
+                            "std::result::Result::Err(format!(\"invalid {} value: {{v}}\"))",
+                            en.rust_name
+                        ));
+                    },
+                );
+                w.block(
+                    "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
+                    |w| {
+                        w.writeln("Self::from_json_val(&serde_json::Value::String(k.to_string()))");
+                    },
+                );
             });
             w.blank();
         }
 
-        // Named tuples
+        // Named tuples (default missing object fields + accept positional array form)
         for nt in &reg.named_tuples {
             w.block(&format!("impl FromJsonVal for {}", nt.name), |w| {
-                w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                    w.writeln("let obj = v.as_object().ok_or_else(|| format!(\"expected JSON object for record, got {v}\"))?;");
-                    w.writeln(&format!("Ok({} {{", nt.name));
-                    w.indent();
-                    for (orig, rname, fty) in &nt.fields {
-                        let ty_str = reg.format_norm_type(fty, false);
-                        w.writeln(&format!(
-                            "{rname}: <{ty_str} as FromJsonVal>::from_json_val(obj.get({:?}).ok_or_else(|| format!(\"missing field '{}' in {}\"))?)?,",
-                            orig.as_str(),
-                            orig.as_str(),
-                            nt.name
-                        ));
-                    }
-                    w.dedent();
-                    w.writeln("})");
-                });
+                w.block(
+                    "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                    |w| {
+                        w.block("if let std::option::Option::Some(obj) = v.as_object()", |w| {
+                            w.writeln(&format!("return std::result::Result::Ok({} {{", nt.name));
+                            w.indent();
+                            for (orig, rname, fty) in &nt.fields {
+                                let ty_str = reg.format_norm_type(fty, false);
+                                let def = reg.default_expr_norm(fty, false);
+                                w.writeln(&format!(
+                                    "{rname}: match obj.get({:?}) {{ std::option::Option::Some(__p_tmp_fv) => <{ty_str} as FromJsonVal>::from_json_val(__p_tmp_fv)?, std::option::Option::None => {def} }},",
+                                    orig.as_str(),
+                                ));
+                            }
+                            w.dedent();
+                            w.writeln("});");
+                        });
+                        w.block("if let std::option::Option::Some(arr) = v.as_array()", |w| {
+                            w.writeln(&format!(
+                                "if arr.len() != {} {{ return std::result::Result::Err(format!(\"named tuple {} arity mismatch: expected {}, got {{}}\", arr.len())); }}",
+                                nt.fields.len(),
+                                nt.name,
+                                nt.fields.len()
+                            ));
+                            w.writeln(&format!("return std::result::Result::Ok({} {{", nt.name));
+                            w.indent();
+                            for (idx, (_, rname, fty)) in nt.fields.iter().enumerate() {
+                                let ty_str = reg.format_norm_type(fty, false);
+                                w.writeln(&format!(
+                                    "{rname}: <{ty_str} as FromJsonVal>::from_json_val(&arr[{idx}])?,",
+                                ));
+                            }
+                            w.dedent();
+                            w.writeln("});");
+                        });
+                        w.writeln("std::result::Result::Err(format!(\"expected JSON object or array for record, got {v}\"))");
+                    },
+                );
             });
             w.blank();
         }
 
         // Event decoder
         w.block("impl FromJsonVal for Event", |w| {
-            w.block("fn from_json_val(v: &serde_json::Value) -> Result<Self, String>", |w| {
-                w.block("if let Some(name) = v.as_str()", |w| {
-                    w.writeln("return Event::from_json_record(name, &serde_json::Value::Null);");
-                });
-                w.block("if let Some(obj) = v.as_object()", |w| {
-                    w.writeln("let name = obj.get(\"event\").and_then(|e| e.as_str()).ok_or_else(|| format!(\"expected 'event' string field in {v}\"))?;");
-                    w.writeln("let payload = obj.get(\"payload\").unwrap_or(&serde_json::Value::Null);");
-                    w.writeln("return Event::from_json_record(name, payload);");
-                });
-                w.writeln("Err(format!(\"expected Event JSON string or object, got {v}\"))");
-            });
+            w.block(
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
+                |w| {
+                    w.block("if v.is_null()", |w| {
+                        w.writeln("return std::result::Result::Ok(Event::Null);");
+                    });
+                    w.block("if let std::option::Option::Some(name) = v.as_str()", |w| {
+                        w.writeln("return Event::from_json_record(name, &serde_json::Value::Null);");
+                    });
+                    w.block("if let std::option::Option::Some(obj) = v.as_object()", |w| {
+                        w.writeln("let name = obj.get(\"event\").and_then(|e| e.as_str()).ok_or_else(|| format!(\"expected 'event' string field in {v}\"))?;");
+                        w.writeln("let payload = obj.get(\"payload\").unwrap_or(&serde_json::Value::Null);");
+                        w.writeln("return Event::from_json_record(name, payload);");
+                    });
+                    w.writeln("std::result::Result::Err(format!(\"expected Event JSON string, object, or null, got {v}\"))");
+                },
+            );
+            w.block(
+                "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
+                |w| {
+                    w.writeln("Event::from_json_record(k, &serde_json::Value::Null)");
+                },
+            );
         });
     });
     w.blank();
     w.writeln("#[cfg(feature = \"p-observe\")]");
     w.block("impl Event", |w| {
         w.block(
-            "pub fn from_json_record(event_name: &str, payload: &serde_json::Value) -> Result<Self, String>",
+            "pub fn from_json_record(event_name: &str, payload: &serde_json::Value) -> std::result::Result<Self, String>",
             |w| {
                 w.writeln("use p_observe_decode::FromJsonVal;");
                 w.block("match event_name", |w| {
-                    w.writeln("\"halt\" => Ok(Self::Halt),");
+                    w.writeln("\"null\" => std::result::Result::Ok(Self::Null),");
+                    w.writeln("\"halt\" => std::result::Result::Ok(Self::Halt),");
                     for ev in reg.event_metas.iter().flatten() {
                         if ev.is_halt {
                             continue;
                         }
                         if ev.is_unit {
                             w.writeln(&format!(
-                                "{:?} => Ok(Self::{}),",
+                                "{:?} => std::result::Result::Ok(Self::{}),",
                                 ev.orig_name.as_str(),
                                 ev.variant_name
                             ));
                         } else if ev.is_boxed {
                             let ty_str = reg.format_norm_type(&ev.payload, false);
                             w.writeln(&format!(
-                                "{:?} => Ok(Self::{}(Box::new(<{ty_str} as FromJsonVal>::from_json_val(payload)?))),",
+                                "{:?} => std::result::Result::Ok(Self::{}(Box::new(<{ty_str} as FromJsonVal>::from_json_val(payload)?))),",
                                 ev.orig_name.as_str(),
                                 ev.variant_name
                             ));
                         } else {
                             let ty_str = reg.format_norm_type(&ev.payload, false);
                             w.writeln(&format!(
-                                "{:?} => Ok(Self::{}(<{ty_str} as FromJsonVal>::from_json_val(payload)?)),",
+                                "{:?} => std::result::Result::Ok(Self::{}(<{ty_str} as FromJsonVal>::from_json_val(payload)?)),",
                                 ev.orig_name.as_str(),
                                 ev.variant_name
                             ));
                         }
                     }
-                    w.writeln("other => Err(format!(\"unknown P event '{other}'\")),");
+                    w.writeln("other => std::result::Result::Err(format!(\"unknown P event '{other}'\")),");
                 });
             },
         );
     });
 }
 
-/// Sanitizes any P identifier into a safe Rust identifier (avoiding all Rust keywords).
+/// Sanitizes any P identifier into a safe Rust identifier (avoiding all Rust keywords and
+/// reserved codegen prefixes `__p_*`).
 pub(crate) fn sanitize_ident(raw: &str) -> String {
     let mut s: String = raw
         .chars()
@@ -1597,7 +2034,7 @@ pub(crate) fn sanitize_ident(raw: &str) -> String {
             }
         })
         .collect();
-    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
+    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() || s.starts_with("__p_") {
         s.insert_str(0, "p_");
     }
     if is_rust_keyword(&s) {

@@ -42,6 +42,9 @@ pub struct CheckConfig {
     pub timeout_ms: Option<u64>,
     pub max_queue_size: Option<usize>,
     pub liveness_temperature_threshold: Option<usize>,
+    /// When `true` (default), enforces terminal hot-monitor and temperature-threshold liveness
+    /// checks across `MachineKind::Spec` monitors.
+    pub check_liveness: bool,
     pub run_lints: bool,
     pub fail_on_blocking_lints: bool,
     pub shrink_bug_trace: bool,
@@ -60,6 +63,7 @@ impl Default for CheckConfig {
             timeout_ms: None,
             max_queue_size: None,
             liveness_temperature_threshold: None,
+            check_liveness: true,
             run_lints: true,
             fail_on_blocking_lints: false,
             shrink_bug_trace: true,
@@ -72,6 +76,9 @@ impl Default for CheckConfig {
 impl CheckConfig {
     /// Returns the effective consecutive-hot-steps bound used to flag liveness violations.
     pub fn effective_liveness_threshold(&self) -> usize {
+        if !self.check_liveness {
+            return usize::MAX;
+        }
         match self.liveness_temperature_threshold {
             Some(t) => t.max(1),
             None => {
@@ -130,7 +137,6 @@ pub struct CheckOutcome {
 /// Outcome of executing one schedule.
 enum SingleScheduleResult {
     Passed {
-        steps: usize,
         coverage: Option<CoverageSnapshot>,
     },
     Pruned {
@@ -320,6 +326,33 @@ impl BugFindingEngine {
     }
 }
 
+/// Pure deterministic PCT depth estimate derived solely from `(max_steps, schedule_seed)`,
+/// guaranteeing 100% determinism across `workers: 1` vs `workers: N` and exact `Strategy::Replay`.
+#[inline]
+fn deterministic_pct_depth(max_steps: usize, schedule_seed: u64) -> usize {
+    let base = max_steps.clamp(8, 64);
+    if max_steps <= base {
+        return max_steps.max(1);
+    }
+    match (mix64(schedule_seed, 0xD3F7_u64) >> 2) & 3 {
+        0 | 1 => base,
+        2 => (max_steps / 4).clamp(base, 256),
+        _ => max_steps.min(1024).max(base),
+    }
+}
+
+/// Pure deterministic unfair-choice bias derived solely from `schedule_seed`, ensuring that
+/// `Strategy::Replay { seed: winning_seed, .. }` reproduces biased (`Some(false)`/`Some(true)`)
+/// and unbiased (`None`) schedules 100% identically while keeping fair `$$` strictly unbiased.
+#[inline]
+fn unfair_bias_for_seed(schedule_seed: u64) -> Option<bool> {
+    match mix64(schedule_seed, 0xB1A5_u64) & 3 {
+        2 => Some(false),
+        3 => Some(true),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_threaded(
     code: Arc<Code>,
@@ -341,7 +374,6 @@ fn run_single_threaded(
     bool,
     CoverageAggregator,
 ) {
-    let mut estimated_depth = config.max_steps.clamp(8, 64);
     let mut cov_agg = CoverageAggregator::new();
     let mut winning_bug: Option<FoundBug> = None;
     let mut explored = 0usize;
@@ -366,16 +398,12 @@ fn run_single_threaded(
             runtime_config,
             liveness_threshold,
             sched_idx,
-            estimated_depth,
             deadline,
         );
 
         match res {
-            SingleScheduleResult::Passed { steps, coverage } => {
+            SingleScheduleResult::Passed { coverage } => {
                 explored += 1;
-                if steps > estimated_depth {
-                    estimated_depth = steps.min(config.max_steps);
-                }
                 if let Some(c) = coverage {
                     cov_agg.merge_snapshot(&c);
                 }
@@ -468,7 +496,6 @@ fn run_multi_threaded(
     let completed = AtomicUsize::new(0);
     let bugs_found_atomic = AtomicUsize::new(0);
     let pruned_atomic = AtomicUsize::new(0);
-    let estimated_depth = AtomicUsize::new(config.max_steps.clamp(8, 64));
     let stop_flag = AtomicBool::new(false);
     let timed_out_flag = AtomicBool::new(false);
     let progress_stride = progress_stride_for(total_schedules);
@@ -485,7 +512,6 @@ fn run_multi_threaded(
             let completed_ref = &completed;
             let bugs_ref = &bugs_found_atomic;
             let pruned_ref = &pruned_atomic;
-            let depth_ref = &estimated_depth;
             let stop_ref = &stop_flag;
             let timeout_ref = &timed_out_flag;
 
@@ -509,7 +535,6 @@ fn run_multi_threaded(
                         break;
                     }
 
-                    let est = depth_ref.load(Ordering::Relaxed);
                     let res = execute_one_schedule(
                         Arc::clone(&code_c),
                         plan_idx,
@@ -518,16 +543,12 @@ fn run_multi_threaded(
                         runtime_config,
                         liveness_threshold,
                         sched_idx,
-                        est,
                         deadline,
                     );
 
                     match res {
-                        SingleScheduleResult::Passed { steps, coverage } => {
+                        SingleScheduleResult::Passed { coverage } => {
                             let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                            if steps > est {
-                                depth_ref.fetch_max(steps.min(config.max_steps), Ordering::Relaxed);
-                            }
                             if let Some(c) = coverage {
                                 local_cov.merge(&c);
                             }
@@ -642,7 +663,6 @@ fn execute_one_schedule(
     runtime_config: &RuntimeConfig,
     liveness_threshold: usize,
     schedule_index: usize,
-    estimated_depth: usize,
     deadline: Option<Instant>,
 ) -> SingleScheduleResult {
     let schedule_seed = match &config.strategy {
@@ -679,22 +699,13 @@ fn execute_one_schedule(
         }
     };
 
+    let estimated_depth = deterministic_pct_depth(config.max_steps, schedule_seed);
     let mut scheduler = Scheduler::new(&config.strategy, schedule_seed, estimated_depth);
     let mut actions = Vec::with_capacity(config.max_steps.min(256));
     let mut liveness = crate::quality::shrink::LivenessTracker::new(&rt);
-    // On schedules `% 4 == 2` or `% 4 == 3` (excluding explicit Replay), bias *unfair* `$` /
-    // `choose` actions consistently toward their low or high branch so unfair non-terminating
-    // liveness loops (`Liveness_NONDET` / `Liveness_NONDET2`) are reliably caught while fair `$$`
-    // (`Liveness_FAIRNONDET` / `Liveness_FAIRNONDET2`) remains strictly unbiased.
-    let unfair_bias: Option<bool> = if matches!(config.strategy, Strategy::Replay { .. }) {
-        None
-    } else {
-        match schedule_index % 4 {
-            2 => Some(false),
-            3 => Some(true),
-            _ => None,
-        }
-    };
+    // Derive unfair `$` bias deterministically from `schedule_seed` (for both normal runs AND
+    // `Strategy::Replay`), keeping fair `$$` strictly unbiased.
+    let unfair_bias = unfair_bias_for_seed(schedule_seed);
 
     for step in 0..config.max_steps {
         if step & 0xFF == 0
@@ -708,7 +719,7 @@ fn execute_one_schedule(
         let enabled = rt.enabled_actions();
         if enabled.is_empty() {
             let cov = rt.take_coverage().map(|c| c.snapshot());
-            if rt.has_hot_monitor() {
+            if config.check_liveness && rt.has_hot_monitor() {
                 let (m_label, st_name, _) = find_hot_monitor_info(&code, &rt);
                 let msg = match (m_label, st_name) {
                     (Some(m), Some(s)) => {
@@ -750,10 +761,7 @@ fn execute_one_schedule(
                     coverage: cov,
                 };
             }
-            return SingleScheduleResult::Passed {
-                steps: actions.len(),
-                coverage: cov,
-            };
+            return SingleScheduleResult::Passed { coverage: cov };
         }
 
         let mut action = scheduler.pick_action(step, &enabled);
@@ -779,7 +787,9 @@ fn execute_one_schedule(
         match rt.step(action) {
             Ok(meta) => {
                 scheduler.on_step(&enabled, &meta);
-                if let Some((mon_id, streak)) = liveness.observe(&rt)
+                if config.check_liveness
+                    && let Some((mon_id, streak)) =
+                        liveness.observe(&rt, &meta.cold_visited_monitors)
                     && streak >= liveness_threshold
                 {
                     let cov = rt.take_coverage().map(|c| c.snapshot());
@@ -830,10 +840,7 @@ fn execute_one_schedule(
     }
 
     let cov = rt.take_coverage().map(|c| c.snapshot());
-    SingleScheduleResult::Passed {
-        steps: actions.len(),
-        coverage: cov,
-    }
+    SingleScheduleResult::Passed { coverage: cov }
 }
 
 fn progress_stride_for(total: usize) -> usize {

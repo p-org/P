@@ -37,6 +37,26 @@ pub struct TransitionMeta {
     pub sends: Vec<SendTarget>,
     pub created: Vec<MachineInstanceId>,
     pub reads_shared_spec: bool,
+    /// Spec monitor instances that entered a `Temperature::Cold` state at any point during this
+    /// step (including transient mid-step `Hot -> Cold -> Hot` visits).
+    pub cold_visited_monitors: Vec<MachineInstanceId>,
+    /// Every `(monitor_instance_id, new_state_id)` transition occurring during this step across
+    /// both `spec` and `scenario` monitors (via `announce`, `send`, `Do`-handler `goto`, or `on e goto`).
+    pub monitor_transitions: Vec<(MachineInstanceId, u32)>,
+}
+
+impl Default for TransitionMeta {
+    fn default() -> Self {
+        Self {
+            actor: MachineInstanceId(0),
+            kind: ActionKind::Control,
+            sends: Vec::new(),
+            created: Vec::new(),
+            reads_shared_spec: false,
+            cold_visited_monitors: Vec::new(),
+            monitor_transitions: Vec::new(),
+        }
+    }
 }
 
 /// Schedulable action returned by `VmStepper::enabled_actions`.

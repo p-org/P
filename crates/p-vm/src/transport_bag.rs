@@ -213,7 +213,7 @@ impl BagRuntime {
     /// - [`TransportMode::UnorderedBag`]: arrival-order-independent [`bag_canonical_bytes`].
     pub fn canonical_state_bytes(&self) -> Box<[u8]> {
         match self.mode {
-            TransportMode::ReceiverFifo => self.rt.encode_canonical(),
+            TransportMode::ReceiverFifo => crate::codec::encode_state_key(&self.rt, true),
             TransportMode::UnorderedBag => bag_canonical_bytes(&self.rt),
         }
     }
@@ -368,6 +368,13 @@ fn feed_value(h: &mut Hasher128, val: &Value, strings: &StringInterner) {
                 feed_value(h, elem, strings);
             }
         }
+        Value::NamedTuple(rc) => {
+            h.write_u32_val(rc.0);
+            h.write_u64_word(rc.1.len() as u64);
+            for elem in &rc.1 {
+                feed_value(h, elem, strings);
+            }
+        }
         Value::Set(rc) => {
             h.write_u64_word(rc.len() as u64);
             let mut xor_acc: u128 = 0;
@@ -459,6 +466,7 @@ fn feed_cont(h: &mut Hasher128, cont: &TransitionCont, strings: &StringInterner)
             h.write_u32_val(*target);
             feed_value(h, payload, strings);
         }
+        TransitionCont::AfterExitToHalt => h.write_u8_val(3),
     }
 }
 
@@ -671,6 +679,13 @@ fn encode_value_canonical(buf: &mut Vec<u8>, val: &Value, strings: &StringIntern
                 encode_value_canonical(buf, elem, strings);
             }
         }
+        Value::NamedTuple(rc) => {
+            write_var_u64(buf, rc.0 as u64);
+            write_var_u64(buf, rc.1.len() as u64);
+            for elem in &rc.1 {
+                encode_value_canonical(buf, elem, strings);
+            }
+        }
         Value::Set(rc) => {
             let mut items: Vec<Vec<u8>> = rc
                 .iter()
@@ -756,6 +771,7 @@ fn encode_cont_canonical(buf: &mut Vec<u8>, cont: &TransitionCont, strings: &Str
             write_var_u64(buf, *target as u64);
             encode_value_canonical(buf, payload, strings);
         }
+        TransitionCont::AfterExitToHalt => buf.push(3),
     }
 }
 

@@ -115,6 +115,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
         sends: Vec::new(),
         created: Vec::new(),
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     let step_b = TransitionMeta {
         actor: b,
@@ -126,6 +127,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
         sends: Vec::new(),
         created: Vec::new(),
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
 
     let trace_ab = [step_a.clone(), step_b.clone()];
@@ -184,6 +186,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
         }],
         created: Vec::new(),
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     let send_b = TransitionMeta {
         actor: b,
@@ -194,6 +197,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
         }],
         created: Vec::new(),
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     let deliver_a = TransitionMeta {
         actor: srv,
@@ -205,6 +209,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
         sends: Vec::new(),
         created: Vec::new(),
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     let deliver_b = TransitionMeta {
         actor: srv,
@@ -216,6 +221,7 @@ fn all_four_timeline_reprs_are_deterministic_and_respect_order_and_causality() {
         sends: Vec::new(),
         created: Vec::new(),
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
 
     let srv_ab = [
@@ -797,6 +803,7 @@ fn scenario_compliance_observer_implements_feedback_observer_trait() {
             sends: Vec::new(),
             created: Vec::new(),
             reads_shared_spec: false,
+            ..TransitionMeta::default()
         },
     );
     obs.on_schedule_end(0);
@@ -854,4 +861,161 @@ fn feedback_pct_populates_bug_summary_and_shrunk_trace() {
         .expect("FeedbackRunOutcome::to_check_report MUST populate report.bug when bugs_found > 0");
     assert!(bug.message.contains("feedbackpct caught bug"));
     assert!(bug.shrunk_steps <= bug.original_steps);
+}
+
+// ============================================================================
+// DF-3 Formal Soundness Regression Tests (C-12)
+// ============================================================================
+
+#[test]
+fn c12_start_cold_to_hot_not_falsely_satisfied_even_with_coverage_enabled() {
+    // Regression test for C-12 (part A):
+    // Scenario starts in `start cold state Init` and immediately transitions to `hot state Running`
+    // on `eStart` (never returning to any `cold` state after observing `eStart`).
+    // Previously, `ScenarioComplianceObserver::observe_step` replayed historical `cov.states`
+    // (which included startup state `Init`), falsely marking the scenario satisfied!
+    // Consuming `meta.monitor_transitions` directly MUST keep `satisfied == false`!
+    let src = r#"
+        event eStart;
+
+        scenario StartColdToHot observes eStart {
+            start cold state Init {
+                on eStart goto Running;
+            }
+            hot state Running {}
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    announce eStart;
+                }
+            }
+        }
+    "#;
+
+    let code = compile_src(src);
+
+    // 1. Direct `ScenarioComplianceObserver` with `CoverageTracker` enabled on `Runtime`:
+    let code_attached = p_checker::fest::scenarios::ensure_scenarios_attached(Arc::clone(&code), 0);
+    let mut rt = p_vm::runtime::Runtime::new_with_observers(
+        Arc::clone(&code_attached),
+        0,
+        Arc::new(ForeignRegistry::new()),
+        p_vm::runtime::RuntimeConfig::default(),
+        None,
+        Some(p_vm::replay::CoverageTracker::new()),
+    )
+    .expect("runtime init");
+    let mut obs =
+        ScenarioComplianceObserver::new(Arc::clone(&code_attached), 0, TimelineRepr::Hybrid);
+    obs.observe_runtime_initial(&rt);
+
+    let mut step = 0usize;
+    loop {
+        let enabled = p_vm::VmStepper::enabled_actions(&rt);
+        if enabled.is_empty() {
+            break;
+        }
+        let meta = p_vm::VmStepper::step(&mut rt, enabled[0]).expect("step");
+        obs.observe_step(step, &meta, &rt);
+        step += 1;
+    }
+    let fb = obs.finish_schedule(0);
+    assert_eq!(
+        fb.satisfied_in_schedule, 0,
+        "C-12: start cold -> hot transition must NEVER be falsely marked satisfied"
+    );
+    let report = obs.report();
+    assert_eq!(report.scenarios.len(), 1);
+    assert!(
+        !report.scenarios[0].satisfied,
+        "C-12: StartColdToHot must remain unsatisfied (report={report:?})"
+    );
+    assert_eq!(report.scenarios[0].satisfying_schedules, 0);
+
+    // 2. End-to-end `FeedbackPctEngine`:
+    let outcome = FeedbackPctEngine::run(
+        code,
+        0,
+        Arc::new(ForeignRegistry::new()),
+        &FeedbackPctConfig {
+            schedules: 5,
+            max_steps: 20,
+            ..FeedbackPctConfig::default()
+        },
+    );
+    assert_eq!(outcome.bugs_found, 0);
+    assert_eq!(outcome.scenario_report.scenarios.len(), 1);
+    assert!(
+        !outcome.scenario_report.scenarios[0].satisfied,
+        "C-12: FeedbackPctEngine must NOT falsely mark StartColdToHot satisfied"
+    );
+}
+
+#[test]
+fn c12_assume_false_pruned_schedule_does_not_satisfy_scenario_or_pollute_corpus() {
+    // Regression test for C-12 (part B):
+    // Step 1 transitions the scenario into `cold state Done`; Step 2 executes `assume false;`.
+    // Because the schedule is pruned by `assume false`, `FeedbackPctEngine` MUST NOT record the
+    // scenario as satisfied, MUST NOT record `max_states_visited` from the aborted schedule, and
+    // MUST NOT insert the pruned timeline into the novelty corpus!
+    let src = r#"
+        event eHit;
+        event eStep1;
+        event eStep2;
+
+        scenario ReachColdThenPrune observes eHit {
+            start hot state Wait {
+                on eHit goto Done;
+            }
+            cold state Done {}
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    send this, eStep1;
+                }
+                on eStep1 do {
+                    announce eHit;
+                    send this, eStep2;
+                }
+                on eStep2 do {
+                    assume false;
+                }
+            }
+        }
+    "#;
+
+    let code = compile_src(src);
+    let outcome = FeedbackPctEngine::run(
+        code,
+        0,
+        Arc::new(ForeignRegistry::new()),
+        &FeedbackPctConfig {
+            schedules: 8,
+            max_steps: 20,
+            ..FeedbackPctConfig::default()
+        },
+    );
+    assert_eq!(outcome.bugs_found, 0);
+    assert_eq!(
+        outcome.schedules_explored, 8,
+        "all 8 schedules should be run and pruned cleanly by `assume false`"
+    );
+    assert_eq!(
+        outcome.distinct_timelines, 0,
+        "C-12: pruned schedules must NOT be inserted into novelty corpus"
+    );
+    assert_eq!(outcome.scenario_report.scenarios.len(), 1);
+    assert!(
+        !outcome.scenario_report.scenarios[0].satisfied,
+        "C-12: `assume false` pruned schedule must NOT satisfy scenario"
+    );
+    assert_eq!(outcome.scenario_report.scenarios[0].satisfying_schedules, 0);
+    assert_eq!(
+        outcome.scenario_report.scenarios[0].max_states_visited, 0,
+        "C-12: aborted schedule must NOT leave partial state progress"
+    );
 }

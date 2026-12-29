@@ -8,10 +8,29 @@ use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
 use p_syntax::ast::{ModExpr, ProgramFile, TopDecl};
 
-use crate::env::{AstIndex, resolve_event_ref};
+use crate::env::{AstIndex, resolve_event_ref_flags};
 use crate::hir::{EventId, InterfaceId, ModuleId, ModuleInfo, Program};
 use crate::index::SymbolRef;
 use crate::ty::{PType, allowed_permissions, is_assignable_from, is_same_type};
+
+/// Returns a conflicting event from `forbidden` if `payload`'s embedded permissions include it.
+///
+/// Unbounded permission types (`any`, `machine`, `foreign`, or containers holding them) return
+/// `None` from [`allowed_permissions`], representing the universal event set; therefore they
+/// conflict with every event in `forbidden` whenever `forbidden` is non-empty.
+fn payload_contains_any_event(
+    payload: &PType,
+    forbidden: &BTreeSet<EventId>,
+    prog: &Program,
+) -> Option<EventId> {
+    if forbidden.is_empty() {
+        return None;
+    }
+    match allowed_permissions(payload, prog) {
+        Some(perms) => forbidden.intersection(&perms).next().copied(),
+        None => forbidden.iter().next().copied(),
+    }
+}
 
 /// Checks all named module expressions, test declarations, and implementation declarations.
 pub fn check_modules_and_tests(
@@ -373,7 +392,7 @@ fn eval_mod_expr(
             };
             let mut hide_set = BTreeSet::new();
             for er in evs {
-                if let Some(eid) = resolve_event_ref(er, prog, false, diag)? {
+                if let Some(eid) = resolve_event_ref_flags(er, prog, false, true, diag)? {
                     hide_set.insert(eid);
                 }
             }
@@ -426,46 +445,38 @@ fn eval_mod_expr(
                 .collect();
             for eid in public_events {
                 let payload = prog.events[eid.0 as usize].payload.clone();
-                if let Some(perms) = allowed_permissions(&payload, prog) {
-                    for &hid in &hide_set {
-                        if perms.contains(&hid) {
-                            let hname = prog.events[hid.0 as usize].name.clone();
-                            let ename = prog.events[eid.0 as usize].name.clone();
-                            diag.report(
-                                Diagnostic::error(
-                                    *sp,
-                                    format!(
-                                        "event '{hname}' cannot be hidden because it appears in payload permissions of '{ename}'"
-                                    ),
-                                )
-                                .with_code(codes::E_HIDDEN_EVENT_CONFLICT),
-                            )?;
-                            return Ok(None);
-                        }
-                    }
+                if let Some(hid) = payload_contains_any_event(&payload, &hide_set, prog) {
+                    let hname = prog.events[hid.0 as usize].name.clone();
+                    let ename = prog.events[eid.0 as usize].name.clone();
+                    diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            format!(
+                                "event '{hname}' cannot be hidden because it appears in payload permissions of '{ename}'"
+                            ),
+                        )
+                        .with_code(codes::E_HIDDEN_EVENT_CONFLICT),
+                    )?;
+                    return Ok(None);
                 }
             }
 
             // 4) Bound/created interfaces' constructor payloads must not embed hidden events.
             for &iid in bound_keys.union(&inner_info.creates) {
                 let payload = prog.interfaces[iid.0 as usize].payload.clone();
-                if let Some(perms) = allowed_permissions(&payload, prog) {
-                    for &hid in &hide_set {
-                        if perms.contains(&hid) {
-                            let hname = prog.events[hid.0 as usize].name.clone();
-                            let iname = prog.interfaces[iid.0 as usize].name.clone();
-                            diag.report(
-                                Diagnostic::error(
-                                    *sp,
-                                    format!(
-                                        "event '{hname}' cannot be hidden because it appears in constructor permissions of interface '{iname}'"
-                                    ),
-                                )
-                                .with_code(codes::E_HIDDEN_EVENT_CONFLICT),
-                            )?;
-                            return Ok(None);
-                        }
-                    }
+                if let Some(hid) = payload_contains_any_event(&payload, &hide_set, prog) {
+                    let hname = prog.events[hid.0 as usize].name.clone();
+                    let iname = prog.interfaces[iid.0 as usize].name.clone();
+                    diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            format!(
+                                "event '{hname}' cannot be hidden because it appears in constructor permissions of interface '{iname}'"
+                            ),
+                        )
+                        .with_code(codes::E_HIDDEN_EVENT_CONFLICT),
+                    )?;
+                    return Ok(None);
                 }
             }
 
@@ -549,6 +560,29 @@ fn eval_mod_expr(
                     )?;
                     return Ok(None);
                 }
+                if !prog.machines[mid.0 as usize]
+                    .observes
+                    .is_subset(&inner_info.sends)
+                {
+                    let missing = prog.machines[mid.0 as usize]
+                        .observes
+                        .difference(&inner_info.sends)
+                        .next()
+                        .copied()
+                        .expect("non-subset must have difference");
+                    let ev_name = prog.events[missing.0 as usize].name.clone();
+                    diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            format!(
+                                "monitor '{}' observes event '{ev_name}' which is not sent by the monitored module",
+                                mon.as_str()
+                            ),
+                        )
+                        .with_code(codes::E_MODULE_ERROR),
+                    )?;
+                    return Ok(None);
+                }
                 if inner_info.monitor_map.contains_key(&mid) {
                     diag.report(
                         Diagnostic::error(
@@ -614,6 +648,25 @@ fn eval_mod_expr(
                         *span,
                         format!(
                             "interfaces '{}' and '{}' must have identical receive sets in rename",
+                            old.as_str(),
+                            new.as_str()
+                        ),
+                    )
+                    .with_code(codes::E_RENAME_ERROR),
+                )?;
+                return Ok(None);
+            }
+
+            if !is_same_type(
+                &prog.interfaces[old_iid.0 as usize].payload,
+                &prog.interfaces[new_iid.0 as usize].payload,
+                prog,
+            ) {
+                diag.report(
+                    Diagnostic::error(
+                        *span,
+                        format!(
+                            "interfaces '{}' and '{}' must have identical payload types in rename",
                             old.as_str(),
                             new.as_str()
                         ),
@@ -764,9 +817,7 @@ fn eval_compose_or_union(
             // 3) Private events must not appear in payload permissions of public events.
             for &eid in &all_public {
                 let payload = prog.events[eid.0 as usize].payload.clone();
-                if let Some(perms) = allowed_permissions(&payload, prog)
-                    && let Some(&peid) = all_private.intersection(&perms).next()
-                {
+                if let Some(peid) = payload_contains_any_event(&payload, &all_private, prog) {
                     let pname = prog.events[peid.0 as usize].name.clone();
                     let ename = prog.events[eid.0 as usize].name.clone();
                     diag.report(
@@ -803,6 +854,43 @@ fn eval_compose_or_union(
                             span,
                             format!(
                                 "private event '{pname}' appears in receivable events of interface '{iname}'"
+                            ),
+                        )
+                        .with_code(codes::E_HIDDEN_EVENT_CONFLICT),
+                    )?;
+                    return Ok(None);
+                }
+            }
+
+            // 4b) Private events of one module must not appear in constructor payload permissions
+            // of interfaces bound or created by the peer module.
+            for &iid in m1_keys.union(&m1.creates) {
+                let payload = prog.interfaces[iid.0 as usize].payload.clone();
+                if let Some(peid) = payload_contains_any_event(&payload, &m2.private_events, prog) {
+                    let pname = prog.events[peid.0 as usize].name.clone();
+                    let iname = prog.interfaces[iid.0 as usize].name.clone();
+                    diag.report(
+                        Diagnostic::error(
+                            span,
+                            format!(
+                                "private event '{pname}' appears in constructor permissions of public interface '{iname}'"
+                            ),
+                        )
+                        .with_code(codes::E_HIDDEN_EVENT_CONFLICT),
+                    )?;
+                    return Ok(None);
+                }
+            }
+            for &iid in m2_keys.union(&m2.creates) {
+                let payload = prog.interfaces[iid.0 as usize].payload.clone();
+                if let Some(peid) = payload_contains_any_event(&payload, &m1.private_events, prog) {
+                    let pname = prog.events[peid.0 as usize].name.clone();
+                    let iname = prog.interfaces[iid.0 as usize].name.clone();
+                    diag.report(
+                        Diagnostic::error(
+                            span,
+                            format!(
+                                "private event '{pname}' appears in constructor permissions of public interface '{iname}'"
                             ),
                         )
                         .with_code(codes::E_HIDDEN_EVENT_CONFLICT),

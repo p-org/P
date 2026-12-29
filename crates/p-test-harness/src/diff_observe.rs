@@ -393,6 +393,18 @@ fn build_observe_rust_harness(
     }
     h.push_str("        }\n    }\n");
 
+    h.push_str("    fn init_error(&self) -> bool {\n        match self {\n");
+    for (idx, _) in monitors.iter().enumerate() {
+        let _ = writeln!(h, "            Self::M{idx}(m) => m.init_error.is_some(),");
+    }
+    h.push_str("        }\n    }\n");
+
+    h.push_str("    fn observed_any(&self) -> bool {\n        match self {\n");
+    for (idx, _) in monitors.iter().enumerate() {
+        let _ = writeln!(h, "            Self::M{idx}(m) => m.observed_any,");
+    }
+    h.push_str("        }\n    }\n");
+
     h.push_str(
         "    fn on_event(&mut self, ev: &Event) -> Result<(), String> {\n        match self {\n",
     );
@@ -403,6 +415,11 @@ fn build_observe_rust_harness(
         );
     }
     h.push_str("        }\n    }\n");
+    h.push_str("}\n\n");
+
+    crate::diff_rust::write_json_escape_helper(&mut h);
+    h.push_str("fn json_opt_str(opt: Option<&str>) -> String {\n");
+    h.push_str("    match opt { Some(s) => json_str(s), None => \"null\".to_string() }\n");
     h.push_str("}\n\n");
 
     h.push_str("struct Slot {\n    mon: AnyMon,\n    faulted: bool,\n}\n\n");
@@ -417,26 +434,49 @@ fn build_observe_rust_harness(
     h.push_str("    ]\n}\n\n");
 
     h.push_str("fn main() {\n");
-    h.push_str("    let records: Vec<(&str, &str, Option<Event>)> = vec![\n");
+    h.push_str("    let records: Vec<(Option<&str>, &str, Option<Event>)> = vec![\n");
     for rec in records {
-        let key = rec.key.as_deref().unwrap_or("");
+        let key_expr = match rec.key.as_deref() {
+            Some(k) => format!("Some({k:?})"),
+            None => "None".to_string(),
+        };
         let ev_expr = json_record_to_rust_event(core, crate_name, &variant_types, rec)?;
-        let _ = writeln!(h, "        ({key:?}, {:?}, {ev_expr}),", rec.event.as_str());
+        let _ = writeln!(
+            h,
+            "        ({key_expr}, {:?}, {ev_expr}),",
+            rec.event.as_str()
+        );
     }
     h.push_str("    ];\n\n");
 
-    h.push_str("    let mut partitions: BTreeMap<String, Vec<Slot>> = BTreeMap::new();\n");
+    h.push_str("    let mut partitions: BTreeMap<Option<String>, Vec<Slot>> = BTreeMap::new();\n");
     h.push_str("    let mut events_processed: usize = 0;\n");
-    h.push_str("    let mut errors: Vec<(String, usize, String, String, String)> = Vec::new();\n");
+    h.push_str(
+        "    let mut errors: Vec<(Option<String>, usize, String, String, String)> = Vec::new();\n",
+    );
+    h.push_str("    let record_count = records.len();\n");
     h.push_str(
         "    for (event_index, (key, ev_name, ev_opt)) in records.into_iter().enumerate() {\n",
     );
+    h.push_str("        let key_owned = key.map(str::to_string);\n");
     h.push_str(
-        "        let slots = partitions.entry(key.to_string()).or_insert_with(make_slots);\n",
+        "        let slots = partitions.entry(key_owned.clone()).or_insert_with(make_slots);\n",
     );
     h.push_str("        events_processed += 1;\n");
     h.push_str("        for slot in slots.iter_mut() {\n");
-    h.push_str("            if slot.faulted || !slot.mon.observes(ev_name) {\n");
+    h.push_str("            if slot.faulted {\n");
+    h.push_str("                continue;\n");
+    h.push_str("            }\n");
+    h.push_str("            if slot.mon.init_error() {\n");
+    h.push_str("                let st = slot.mon.current_state().to_string();\n");
+    h.push_str("                let mn = slot.mon.name().to_string();\n");
+    h.push_str("                slot.faulted = true;\n");
+    h.push_str(
+        "                errors.push((key_owned.clone(), 0, mn, st, \"<init>\".to_string()));\n",
+    );
+    h.push_str("                continue;\n");
+    h.push_str("            }\n");
+    h.push_str("            if !slot.mon.observes(ev_name) {\n");
     h.push_str("                continue;\n");
     h.push_str("            }\n");
     h.push_str("            match &ev_opt {\n");
@@ -445,20 +485,32 @@ fn build_observe_rust_harness(
     h.push_str("                        let st = slot.mon.current_state().to_string();\n");
     h.push_str("                        let mn = slot.mon.name().to_string();\n");
     h.push_str("                        slot.faulted = true;\n");
-    h.push_str("                        errors.push((key.to_string(), event_index, mn, st, ev_name.to_string()));\n");
+    h.push_str("                        errors.push((key_owned.clone(), event_index, mn, st, ev_name.to_string()));\n");
     h.push_str("                    }\n");
     h.push_str("                }\n");
     h.push_str("                None => {\n");
     h.push_str("                    let st = slot.mon.current_state().to_string();\n");
     h.push_str("                    let mn = slot.mon.name().to_string();\n");
     h.push_str("                    slot.faulted = true;\n");
-    h.push_str("                    errors.push((key.to_string(), event_index, mn, st, ev_name.to_string()));\n");
+    h.push_str("                    errors.push((key_owned.clone(), event_index, mn, st, ev_name.to_string()));\n");
     h.push_str("                }\n");
     h.push_str("            }\n");
     h.push_str("        }\n");
     h.push_str("    }\n\n");
 
-    h.push_str("    let mut verdicts: Vec<(&str, String, String, String)> = Vec::new();\n");
+    h.push_str("    if record_count == 0 {\n");
+    h.push_str("        let slots = partitions.entry(None).or_insert_with(make_slots);\n");
+    h.push_str("        for slot in slots.iter_mut() {\n");
+    h.push_str("            if slot.mon.init_error() {\n");
+    h.push_str("                let st = slot.mon.current_state().to_string();\n");
+    h.push_str("                let mn = slot.mon.name().to_string();\n");
+    h.push_str("                slot.faulted = true;\n");
+    h.push_str("                errors.push((None, 0, mn, st, \"<init>\".to_string()));\n");
+    h.push_str("            }\n");
+    h.push_str("        }\n");
+    h.push_str("    }\n\n");
+
+    h.push_str("    let mut verdicts: Vec<(&str, Option<String>, String, String)> = Vec::new();\n");
     h.push_str("    let mut has_hot_at_end = false;\n");
     h.push_str("    for (key, slots) in &partitions {\n");
     h.push_str("        for slot in slots {\n");
@@ -468,7 +520,7 @@ fn build_observe_rust_harness(
     h.push_str("            let mn = slot.mon.name().to_string();\n");
     h.push_str("            let st = slot.mon.current_state().to_string();\n");
     h.push_str("            if slot.mon.is_scenario() {\n");
-    h.push_str("                if slot.mon.is_cold() {\n");
+    h.push_str("                if slot.mon.observed_any() && slot.mon.is_cold() {\n");
     h.push_str(
         "                    verdicts.push((\"scenario_satisfied\", key.clone(), mn, st));\n",
     );
@@ -481,18 +533,19 @@ fn build_observe_rust_harness(
     h.push_str("                has_hot_at_end = true;\n");
     h.push_str("                verdicts.push((\"hot_at_end\", key.clone(), mn, st));\n");
     h.push_str("            } else {\n");
-    h.push_str("                verdicts.push((\"ok\", String::new(), mn, st));\n");
+    h.push_str("                verdicts.push((\"ok\", None, mn, st));\n");
     h.push_str("            }\n");
     h.push_str("        }\n");
     h.push_str("    }\n\n");
 
     h.push_str("    let ok = errors.is_empty() && !has_hot_at_end;\n");
-    h.push_str("    println!(\"SUMMARY|{ok}|{events_processed}|{}\", partitions.len());\n");
+    h.push_str("    let reported_partitions = if record_count == 0 { 0usize } else { partitions.len() };\n");
+    h.push_str("    println!(\"{{\\\"kind\\\":\\\"summary\\\",\\\"ok\\\":{ok},\\\"events_processed\\\":{events_processed},\\\"partitions\\\":{reported_partitions}}}\");\n");
     h.push_str("    for (part, idx, mn, st, ev) in &errors {\n");
-    h.push_str("        println!(\"ERR|{part}|{idx}|{mn}|{st}|{ev}\");\n");
+    h.push_str("        println!(\"{{\\\"kind\\\":\\\"error\\\",\\\"partition\\\":{},\\\"event_index\\\":{idx},\\\"monitor\\\":{},\\\"state\\\":{},\\\"event\\\":{}}}\", json_opt_str(part.as_deref()), json_str(mn), json_str(st), json_str(ev));\n");
     h.push_str("    }\n");
     h.push_str("    for (kind, part, mn, st) in &verdicts {\n");
-    h.push_str("        println!(\"VERDICT|{kind}|{part}|{mn}|{st}\");\n");
+    h.push_str("        println!(\"{{\\\"kind\\\":\\\"verdict\\\",\\\"verdict_kind\\\":{},\\\"partition\\\":{},\\\"monitor\\\":{},\\\"state\\\":{}}}\", json_str(kind), json_opt_str(part.as_deref()), json_str(mn), json_str(st));\n");
     h.push_str("    }\n");
     h.push_str("}\n");
 
@@ -557,7 +610,7 @@ fn json_val_to_rust_expr(
             let f = val
                 .as_f64()
                 .ok_or_else(|| format!("expected float JSON payload, got {val}"))?;
-            Ok(format!("{f:?}f64"))
+            Ok(format!("{crate_name}::types::PFloat::new({f:?}f64)"))
         }
         PType::String => {
             let s = val
@@ -701,62 +754,80 @@ fn parse_observe_harness_stdout(stdout: &str) -> Result<ParsedRustObserve, Strin
     let mut verdicts = Vec::new();
 
     for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("SUMMARY|") {
-            let parts: Vec<&str> = rest.split('|').collect();
-            if parts.len() != 3 {
-                return Err(format!("malformed SUMMARY line: '{line}'"));
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("malformed observe harness JSON '{trimmed}': {e}"))?;
+        match v.get("kind").and_then(|k| k.as_str()) {
+            Some("summary") => {
+                let ok = v["ok"]
+                    .as_bool()
+                    .ok_or_else(|| format!("missing ok in '{trimmed}'"))?;
+                let events_processed = v["events_processed"]
+                    .as_u64()
+                    .ok_or_else(|| format!("missing events_processed in '{trimmed}'"))?
+                    as usize;
+                let partitions = v["partitions"]
+                    .as_u64()
+                    .ok_or_else(|| format!("missing partitions in '{trimmed}'"))?
+                    as usize;
+                summary = Some((ok, events_processed, partitions));
             }
-            let ok = parts[0]
-                .parse::<bool>()
-                .map_err(|e| format!("bad ok '{}': {e}", parts[0]))?;
-            let events_processed = parts[1]
-                .parse::<usize>()
-                .map_err(|e| format!("bad events_processed '{}': {e}", parts[1]))?;
-            let partitions = parts[2]
-                .parse::<usize>()
-                .map_err(|e| format!("bad partitions '{}': {e}", parts[2]))?;
-            summary = Some((ok, events_processed, partitions));
-        } else if let Some(rest) = line.strip_prefix("ERR|") {
-            let parts: Vec<&str> = rest.split('|').collect();
-            if parts.len() != 5 {
-                return Err(format!("malformed ERR line: '{line}'"));
+            Some("error") => {
+                let partition = v["partition"].as_str().map(str::to_string);
+                let event_index = v["event_index"]
+                    .as_u64()
+                    .ok_or_else(|| format!("missing event_index in '{trimmed}'"))?
+                    as usize;
+                let monitor = v["monitor"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing monitor in '{trimmed}'"))?
+                    .to_string();
+                let state = v["state"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing state in '{trimmed}'"))?
+                    .to_string();
+                let event = v["event"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing event in '{trimmed}'"))?
+                    .to_string();
+                errors.push(NormalizedObserveError {
+                    partition,
+                    event_index,
+                    monitor,
+                    state,
+                    event,
+                });
             }
-            let partition = if parts[0].is_empty() {
-                None
-            } else {
-                Some(parts[0].to_string())
-            };
-            let event_index = parts[1]
-                .parse::<usize>()
-                .map_err(|e| format!("bad event_index '{}': {e}", parts[1]))?;
-            errors.push(NormalizedObserveError {
-                partition,
-                event_index,
-                monitor: parts[2].to_string(),
-                state: parts[3].to_string(),
-                event: parts[4].to_string(),
-            });
-        } else if let Some(rest) = line.strip_prefix("VERDICT|") {
-            let parts: Vec<&str> = rest.split('|').collect();
-            if parts.len() != 4 {
-                return Err(format!("malformed VERDICT line: '{line}'"));
+            Some("verdict") => {
+                let kind = v["verdict_kind"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing verdict_kind in '{trimmed}'"))?
+                    .to_string();
+                let partition = v["partition"].as_str().map(str::to_string);
+                let monitor = v["monitor"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing monitor in '{trimmed}'"))?
+                    .to_string();
+                let state = v["state"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing state in '{trimmed}'"))?
+                    .to_string();
+                verdicts.push(NormalizedObserveVerdict {
+                    kind,
+                    partition,
+                    monitor,
+                    state,
+                });
             }
-            let partition = if parts[1].is_empty() {
-                None
-            } else {
-                Some(parts[1].to_string())
-            };
-            verdicts.push(NormalizedObserveVerdict {
-                kind: parts[0].to_string(),
-                partition,
-                monitor: parts[2].to_string(),
-                state: parts[3].to_string(),
-            });
+            _ => {}
         }
     }
 
     let (ok, events_processed, partitions) = summary
-        .ok_or_else(|| format!("missing SUMMARY line in observe harness stdout:\n{stdout}"))?;
+        .ok_or_else(|| format!("missing summary JSON in observe harness stdout:\n{stdout}"))?;
     errors.sort();
     verdicts.sort();
 

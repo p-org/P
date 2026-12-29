@@ -116,7 +116,7 @@ fn emit_lib_rs() -> String {
     w.writeln("pub mod machines;");
     w.writeln("pub mod monitors;");
     w.blank();
-    w.writeln("pub use crate::types::{Effect, Event, MachineId, StepError};");
+    w.writeln("pub use crate::types::{Effect, Event, MachineId, PAny, PFloat, StepError};");
     w.finish()
 }
 
@@ -156,6 +156,7 @@ mod tests {
         assert_eq!(sanitize_ident("gen"), "p_gen");
         assert_eq!(sanitize_ident("123abc"), "p_123abc");
         assert_eq!(sanitize_ident("accountId"), "accountId");
+        assert_eq!(sanitize_ident("__p_tmp_l"), "p___p_tmp_l");
 
         assert_eq!(to_upper_ident("eGrant"), "EGrant");
         assert_eq!(to_upper_ident("eWithDrawReq"), "EWithDrawReq");
@@ -175,6 +176,7 @@ mod tests {
         assert!(emitted.lib_rs.starts_with("#![forbid(unsafe_code)]"));
         assert!(emitted.cargo_toml.contains("edition = \"2024\""));
         assert!(emitted.types_rs.contains("pub struct MachineId(pub u64);"));
+        assert!(emitted.types_rs.contains("pub struct PFloat(pub f64);"));
         assert!(emitted.types_rs.contains("pub enum Event"));
         assert!(emitted.types_rs.contains("pub enum Effect"));
         assert!(emitted.types_rs.contains("pub enum StepError"));

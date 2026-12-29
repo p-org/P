@@ -23,7 +23,7 @@ use p_vm::code::Code;
 use p_vm::compile::compile_program;
 use p_vm::hash::hash_full;
 use p_vm::runtime::Runtime;
-use p_vm::value::{ForeignBox, StrId};
+use p_vm::value::{EMPTY_STR_ID, ForeignBox, StrId, StringInterner};
 use p_vm::{
     ForeignRegistry, ForeignType, MachineInstanceId, PForeignValue, Value, VmError, VmStepper,
 };
@@ -153,10 +153,11 @@ pub mod args {
         }
     }
 
-    /// Extracts a tuple slice `&[Value]` at `idx`.
+    /// Extracts a tuple slice `&[Value]` at `idx` (supports both positional and named tuples).
     pub fn arg_tuple(args: &[Value], idx: usize) -> Result<&[Value], VmError> {
         match arg_at(args, idx)? {
             Value::Tuple(rc) => Ok(rc.as_slice()),
+            Value::NamedTuple(rc) => Ok(rc.1.as_slice()),
             other => Err(VmError::InvalidOperation(format!(
                 "argument {idx}: expected tuple value, found value tag {}",
                 other.tag()
@@ -217,7 +218,7 @@ pub mod args {
         Value::float(v)
     }
 
-    /// Wraps positional elements into `Value::Tuple` (also used for P named tuples in declaration order).
+    /// Wraps positional elements into `Value::Tuple`.
     pub fn wrap_tuple(elems: Vec<Value>) -> Value {
         Value::tuple(elems)
     }
@@ -357,14 +358,21 @@ impl Ord for PortableForeign {
 /// Because `p_vm::Value` uses `Rc` internally (for fast single-threaded copy-on-write),
 /// `Value` is `!Send`. Rust foreign types implementing [`PForeignValue`] (which requires
 /// `Send + Sync`) can store arbitrary P `any` values cleanly by converting via
-/// [`PortableValue::from_value`] and [`PortableValue::to_value`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// [`PortableValue::from_value_with_strings`] / [`PortableValue::to_value_with_strings`]
+/// (preferred whenever a [`StringInterner`] is available so strings are stored by UTF-8 content,
+/// independent of `StrId` allocation order) or [`PortableValue::from_value`] /
+/// [`PortableValue::to_value`].
+#[derive(Clone, Debug)]
 pub enum PortableValue {
     Null,
     Bool(bool),
     Int(i64),
     FloatBits(u64),
-    Str(StrId),
+    /// Canonical UTF-8 string value (independent of `StrId` allocation order).
+    Str(String),
+    /// Legacy interner-local `StrId` fallback produced by [`Self::from_value`] when no
+    /// [`StringInterner`] is supplied for a non-empty string.
+    InternedStr(StrId),
     Event(u32),
     Enum(u32, i32),
     Machine(MachineInstanceId),
@@ -373,40 +381,213 @@ pub enum PortableValue {
     Map(Vec<(PortableValue, PortableValue)>),
     Tuple(Vec<PortableValue>),
     Foreign(PortableForeign),
+    NamedTuple(u32, Vec<PortableValue>),
+}
+
+#[inline]
+fn canonical_float_bits(bits: u64) -> u64 {
+    Value::canonical_f64_bits(f64::from_bits(bits))
 }
 
 impl PortableValue {
-    /// Losslessly converts a `p-vm` [`Value`] into a `Send + Sync` [`PortableValue`].
+    /// Constructs a canonicalized `PortableValue::FloatBits` from an `f64`.
+    #[inline]
+    pub fn float(f: f64) -> Self {
+        Self::FloatBits(Value::canonical_f64_bits(f))
+    }
+
+    #[inline]
+    fn tag(&self) -> u8 {
+        match self {
+            Self::Null => 0,
+            Self::Bool(_) => 1,
+            Self::Int(_) => 2,
+            Self::FloatBits(_) => 3,
+            Self::Str(_) => 4,
+            Self::Event(_) => 5,
+            Self::Enum(_, _) => 6,
+            Self::Machine(_) => 7,
+            Self::Seq(_) => 8,
+            Self::Set(_) => 9,
+            Self::Map(_) => 10,
+            Self::Tuple(_) => 11,
+            Self::Foreign(_) => 12,
+            Self::NamedTuple(_, _) => 13,
+            Self::InternedStr(_) => 14,
+        }
+    }
+
+    /// Losslessly converts a `p-vm` [`Value`] into a `Send + Sync` [`PortableValue`],
+    /// resolving every `Value::Str(StrId)` into canonical UTF-8 `PortableValue::Str(String)`
+    /// via `strings` so hashing, equality, and ordering are 100% independent of `StrId`
+    /// allocation order.
+    pub fn from_value_with_strings(v: &Value, strings: &StringInterner) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Int(i) => Self::Int(*i),
+            Value::Float(bits) => Self::FloatBits(canonical_float_bits(*bits)),
+            Value::Str(id) => Self::Str(strings.get(*id).to_string()),
+            Value::Event(id) => Self::Event(*id),
+            Value::Enum(eid, val) => Self::Enum(*eid, *val),
+            Value::Machine(mid) => Self::Machine(*mid),
+            Value::Seq(rc) => Self::Seq(
+                rc.iter()
+                    .map(|e| Self::from_value_with_strings(e, strings))
+                    .collect(),
+            ),
+            Value::Set(rc) => {
+                let mut elems: Vec<Self> = rc
+                    .iter()
+                    .map(|e| Self::from_value_with_strings(e, strings))
+                    .collect();
+                elems.sort();
+                elems.dedup();
+                Self::Set(elems)
+            }
+            Value::Map(rc) => {
+                let mut entries: Vec<(Self, Self)> = rc
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            Self::from_value_with_strings(k, strings),
+                            Self::from_value_with_strings(v, strings),
+                        )
+                    })
+                    .collect();
+                entries.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+                entries.dedup_by(|(ka, _), (kb, _)| ka == kb);
+                Self::Map(entries)
+            }
+            Value::Tuple(rc) => Self::Tuple(
+                rc.iter()
+                    .map(|e| Self::from_value_with_strings(e, strings))
+                    .collect(),
+            ),
+            Value::NamedTuple(rc) => Self::NamedTuple(
+                rc.0,
+                rc.1.iter()
+                    .map(|e| Self::from_value_with_strings(e, strings))
+                    .collect(),
+            ),
+            Value::Foreign(fb) => Self::Foreign(PortableForeign::from_foreign_box(fb)),
+        }
+    }
+
+    /// Converts this [`PortableValue`] back into a `p-vm` [`Value`], interning every
+    /// `PortableValue::Str(String)` into `strings` and ordering sets/maps canonically by UTF-8.
+    pub fn to_value_with_strings(&self, strings: &mut StringInterner) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(*b),
+            Self::Int(i) => Value::Int(*i),
+            Self::FloatBits(bits) => Value::Float(canonical_float_bits(*bits)),
+            Self::Str(s) => Value::Str(strings.intern(s)),
+            Self::InternedStr(id) => Value::Str(*id),
+            Self::Event(id) => Value::Event(*id),
+            Self::Enum(eid, val) => Value::Enum(*eid, *val),
+            Self::Machine(mid) => Value::Machine(*mid),
+            Self::Seq(elems) => Value::seq(
+                elems
+                    .iter()
+                    .map(|e| e.to_value_with_strings(strings))
+                    .collect(),
+            ),
+            Self::Set(elems) => {
+                let vals: Vec<Value> = elems
+                    .iter()
+                    .map(|e| e.to_value_with_strings(strings))
+                    .collect();
+                Value::set_from_iter_with(vals, strings)
+            }
+            Self::Map(entries) => {
+                let pairs: Vec<(Value, Value)> = entries
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.to_value_with_strings(strings),
+                            v.to_value_with_strings(strings),
+                        )
+                    })
+                    .collect();
+                Value::map_from_iter_with(pairs, strings)
+            }
+            Self::Tuple(elems) => Value::tuple(
+                elems
+                    .iter()
+                    .map(|e| e.to_value_with_strings(strings))
+                    .collect(),
+            ),
+            Self::NamedTuple(schema, elems) => Value::named_tuple(
+                *schema,
+                elems
+                    .iter()
+                    .map(|e| e.to_value_with_strings(strings))
+                    .collect(),
+            ),
+            Self::Foreign(pf) => pf.to_value(),
+        }
+    }
+
+    /// Losslessly converts a `p-vm` [`Value`] into a `Send + Sync` [`PortableValue`] without a
+    /// [`StringInterner`].
+    ///
+    /// Empty strings (`EMPTY_STR_ID`) are stored canonically as `PortableValue::Str("")`; non-empty
+    /// interned strings are preserved via `PortableValue::InternedStr(id)`. Prefer
+    /// [`Self::from_value_with_strings`] whenever a [`StringInterner`] is available.
     pub fn from_value(v: &Value) -> Self {
         match v {
             Value::Null => Self::Null,
             Value::Bool(b) => Self::Bool(*b),
             Value::Int(i) => Self::Int(*i),
-            Value::Float(bits) => Self::FloatBits(Value::canonical_f64_bits(f64::from_bits(*bits))),
-            Value::Str(id) => Self::Str(*id),
+            Value::Float(bits) => Self::FloatBits(canonical_float_bits(*bits)),
+            Value::Str(id) => {
+                if *id == EMPTY_STR_ID {
+                    Self::Str(String::new())
+                } else {
+                    Self::InternedStr(*id)
+                }
+            }
             Value::Event(id) => Self::Event(*id),
             Value::Enum(eid, val) => Self::Enum(*eid, *val),
             Value::Machine(mid) => Self::Machine(*mid),
             Value::Seq(rc) => Self::Seq(rc.iter().map(Self::from_value).collect()),
-            Value::Set(rc) => Self::Set(rc.iter().map(Self::from_value).collect()),
-            Value::Map(rc) => Self::Map(
-                rc.iter()
+            Value::Set(rc) => {
+                let mut elems: Vec<Self> = rc.iter().map(Self::from_value).collect();
+                elems.sort();
+                elems.dedup();
+                Self::Set(elems)
+            }
+            Value::Map(rc) => {
+                let mut entries: Vec<(Self, Self)> = rc
+                    .iter()
                     .map(|(k, v)| (Self::from_value(k), Self::from_value(v)))
-                    .collect(),
-            ),
+                    .collect();
+                entries.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+                entries.dedup_by(|(ka, _), (kb, _)| ka == kb);
+                Self::Map(entries)
+            }
             Value::Tuple(rc) => Self::Tuple(rc.iter().map(Self::from_value).collect()),
+            Value::NamedTuple(rc) => {
+                Self::NamedTuple(rc.0, rc.1.iter().map(Self::from_value).collect())
+            }
             Value::Foreign(fb) => Self::Foreign(PortableForeign::from_foreign_box(fb)),
         }
     }
 
-    /// Converts this [`PortableValue`] back into a `p-vm` [`Value`].
+    /// Converts this [`PortableValue`] back into a `p-vm` [`Value`] without a [`StringInterner`].
+    ///
+    /// Canonicalizes `FloatBits` (`-0.0 -> +0.0`, NaN -> canonical qNaN). Note that non-empty
+    /// `PortableValue::Str(String)` values require [`Self::to_value_with_strings`] to intern into
+    /// a runtime's string table.
     pub fn to_value(&self) -> Value {
         match self {
             Self::Null => Value::Null,
             Self::Bool(b) => Value::Bool(*b),
             Self::Int(i) => Value::Int(*i),
-            Self::FloatBits(bits) => Value::Float(*bits),
-            Self::Str(id) => Value::Str(*id),
+            Self::FloatBits(bits) => Value::Float(canonical_float_bits(*bits)),
+            Self::Str(_) => Value::Str(EMPTY_STR_ID),
+            Self::InternedStr(id) => Value::Str(*id),
             Self::Event(id) => Value::Event(*id),
             Self::Enum(eid, val) => Value::Enum(*eid, *val),
             Self::Machine(mid) => Value::Machine(*mid),
@@ -416,6 +597,9 @@ impl PortableValue {
                 Value::map_from_iter(entries.iter().map(|(k, v)| (k.to_value(), v.to_value())))
             }
             Self::Tuple(elems) => Value::tuple(elems.iter().map(Self::to_value).collect()),
+            Self::NamedTuple(schema, elems) => {
+                Value::named_tuple(*schema, elems.iter().map(Self::to_value).collect())
+            }
             Self::Foreign(pf) => pf.to_value(),
         }
     }
@@ -434,11 +618,11 @@ impl PortableValue {
             }
             Self::FloatBits(bits) => {
                 out.push(3);
-                canonical::encode_u64(out, *bits);
+                canonical::encode_u64(out, canonical_float_bits(*bits));
             }
-            Self::Str(id) => {
+            Self::Str(s) => {
                 out.push(4);
-                canonical::encode_u32(out, id.0);
+                canonical::encode_str(out, s);
             }
             Self::Event(id) => {
                 out.push(5);
@@ -486,6 +670,105 @@ impl PortableValue {
                 out.push(12);
                 pf.encode_canonical(out);
             }
+            Self::NamedTuple(schema, elems) => {
+                out.push(13);
+                canonical::encode_u32(out, *schema);
+                canonical::encode_u64(out, elems.len() as u64);
+                for e in elems {
+                    e.encode_canonical(out);
+                }
+            }
+            Self::InternedStr(id) => {
+                out.push(14);
+                canonical::encode_u32(out, id.0);
+            }
+        }
+    }
+}
+
+impl PartialEq for PortableValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::FloatBits(a), Self::FloatBits(b)) => {
+                canonical_float_bits(*a) == canonical_float_bits(*b)
+            }
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::InternedStr(a), Self::InternedStr(b)) => a == b,
+            (Self::Event(a), Self::Event(b)) => a == b,
+            (Self::Enum(ea, va), Self::Enum(eb, vb)) => ea == eb && va == vb,
+            (Self::Machine(a), Self::Machine(b)) => a == b,
+            (Self::Seq(a), Self::Seq(b))
+            | (Self::Set(a), Self::Set(b))
+            | (Self::Tuple(a), Self::Tuple(b)) => a == b,
+            (Self::Map(a), Self::Map(b)) => a == b,
+            (Self::Foreign(a), Self::Foreign(b)) => a == b,
+            (Self::NamedTuple(sa, a), Self::NamedTuple(sb, b)) => sa == sb && a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PortableValue {}
+
+impl Hash for PortableValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tag().hash(state);
+        match self {
+            Self::Null => {}
+            Self::Bool(b) => b.hash(state),
+            Self::Int(i) => i.hash(state),
+            Self::FloatBits(bits) => canonical_float_bits(*bits).hash(state),
+            Self::Str(s) => s.hash(state),
+            Self::InternedStr(id) => id.hash(state),
+            Self::Event(id) => id.hash(state),
+            Self::Enum(eid, val) => {
+                eid.hash(state);
+                val.hash(state);
+            }
+            Self::Machine(mid) => mid.hash(state),
+            Self::Seq(elems) | Self::Set(elems) | Self::Tuple(elems) => elems.hash(state),
+            Self::Map(entries) => entries.hash(state),
+            Self::Foreign(pf) => pf.hash(state),
+            Self::NamedTuple(schema, elems) => {
+                schema.hash(state);
+                elems.hash(state);
+            }
+        }
+    }
+}
+
+impl PartialOrd for PortableValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PortableValue {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::FloatBits(a), Self::FloatBits(b)) => {
+                let fa = f64::from_bits(canonical_float_bits(*a));
+                let fb = f64::from_bits(canonical_float_bits(*b));
+                fa.total_cmp(&fb)
+            }
+            (Self::Str(a), Self::Str(b)) => a.cmp(b),
+            (Self::InternedStr(a), Self::InternedStr(b)) => a.cmp(b),
+            (Self::Event(a), Self::Event(b)) => a.cmp(b),
+            (Self::Enum(ea, va), Self::Enum(eb, vb)) => ea.cmp(eb).then_with(|| va.cmp(vb)),
+            (Self::Machine(a), Self::Machine(b)) => a.cmp(b),
+            (Self::Seq(a), Self::Seq(b))
+            | (Self::Set(a), Self::Set(b))
+            | (Self::Tuple(a), Self::Tuple(b)) => a.cmp(b),
+            (Self::Map(a), Self::Map(b)) => a.cmp(b),
+            (Self::Foreign(a), Self::Foreign(b)) => a.cmp(b),
+            (Self::NamedTuple(sa, a), Self::NamedTuple(sb, b)) => sa.cmp(sb).then_with(|| a.cmp(b)),
+            _ => self.tag().cmp(&other.tag()),
         }
     }
 }

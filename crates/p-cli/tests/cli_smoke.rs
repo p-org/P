@@ -116,3 +116,78 @@ fn lsp_exit_without_shutdown_returns_exit_code_1() {
         "LSP 3.17 §3.1.2 requires exit code 1 when exit arrives without shutdown"
     );
 }
+
+#[test]
+fn fa6_12_and_14_cli_hardening_regressions() {
+    let tmp = std::env::temp_dir().join(format!("p-cli-fa6-12-14-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let pfile = tmp.join("Simple.p");
+    std::fs::write(&pfile, "machine Main { start state S { entry {} } }\n").unwrap();
+
+    // 1. FA6-12: `-o out.rs` MUST NOT falsely trigger foreign Rust runner!
+    let out_dir = tmp.join("out.rs");
+    let out1 = Command::new(p_bin())
+        .args([
+            "check",
+            "-pf",
+            pfile.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "-s",
+            "2",
+        ])
+        .output()
+        .expect("run p check -o out.rs");
+    assert!(
+        out1.status.success(),
+        "-o out.rs must not trigger foreign runner; stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. FA6-14: `p fmt --stdin --bogus` MUST reject immediately with exit 2 without blocking on stdin!
+    let mut child = Command::new(p_bin())
+        .args(["fmt", "--stdin", "--bogus"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn p fmt --stdin --bogus");
+    let status = child.wait().expect("wait p fmt --stdin --bogus");
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "p fmt --stdin --bogus must exit 2 immediately without reading stdin"
+    );
+
+    // 3. FA6-14: `p lsp --bogus` MUST reject with exit 2.
+    let out_lsp = Command::new(p_bin())
+        .args(["lsp", "--bogus"])
+        .output()
+        .expect("run p lsp --bogus");
+    assert_eq!(out_lsp.status.code(), Some(2), "p lsp --bogus must exit 2");
+
+    // 4. FA6-12: `p check` with `.rs` file and unsupported flag without `--allow-foreign`
+    //    must reject `--allow-foreign` (exit 1) BEFORE unknown flag errors.
+    let fake_rs = tmp.join("foreign.rs");
+    std::fs::write(&fake_rs, "// stub\n").unwrap();
+    let out_deny = Command::new(p_bin())
+        .args([
+            "check",
+            "-pf",
+            pfile.to_str().unwrap(),
+            "--foreign-rs",
+            fake_rs.to_str().unwrap(),
+            "--dpor",
+        ])
+        .output()
+        .expect("run p check without --allow-foreign");
+    assert_eq!(out_deny.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_deny.stderr).contains("--allow-foreign"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_deny.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

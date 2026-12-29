@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use p_ir::p_sema::{MachineKind, Temperature};
 use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::runtime::{Runtime, RuntimeConfig};
@@ -20,7 +19,9 @@ use crate::fest::scenarios::{ScenarioComplianceObserver, ensure_scenarios_attach
 use crate::fest::timelines::TimelineBuilder;
 use crate::fest::{FeedbackObserver, ScenarioCoverageReport, TimelineRepr};
 use crate::quality::coverage::CoverageAggregator;
-use crate::quality::shrink::{DEFAULT_MAX_SHRINK_REPLAYS, classify_vm_error, shrink_bug_trace};
+use crate::quality::shrink::{
+    DEFAULT_MAX_SHRINK_REPLAYS, LivenessTracker, classify_vm_error, shrink_bug_trace,
+};
 use crate::quality::trace_convert::{
     find_deadlocked_machine_info, find_hot_monitor_info, format_vm_error, replay_for_bug_report,
 };
@@ -289,11 +290,9 @@ impl<'a> SteeredPctScheduler<'a> {
 
     fn pick_action(&mut self, step: usize, enabled: &[StepAction]) -> StepAction {
         debug_assert!(!enabled.is_empty());
-        if enabled.len() == 1 {
-            return enabled[0];
-        }
 
-        // Collect distinct enabled actors in deterministic order.
+        // Collect distinct enabled actors in deterministic order (always run priority and
+        // weak-fairness `wait_steps` bookkeeping even when `enabled.len() == 1`).
         self.actor_scratch.clear();
         for &act in enabled {
             let actor = action_actor(act);
@@ -423,69 +422,6 @@ impl<'a> SteeredPctScheduler<'a> {
     }
 }
 
-/// Per-`spec`-monitor liveness tracker (strictly excluding `MachineKind::Scenario` monitors).
-///
-/// For monitors declaring at least one `Cold` state, entering `Cold` resets the hot-step counter.
-/// For hot/warm-only monitors (such as `GuaranteedWithDrawProgress` in `Tutorial/1_ClientServer`),
-/// returning to a non-hot (`Warm`) state indicates progress and resets the consecutive-hot streak.
-struct SpecLivenessTracker {
-    has_cold_state: Vec<bool>,
-    hot_streak: Vec<usize>,
-}
-
-impl SpecLivenessTracker {
-    fn new(code: &Code, rt: &Runtime) -> Self {
-        let mut has_cold_state = Vec::new();
-        let mut hot_streak = Vec::new();
-        for mon in rt.monitors() {
-            let mdef = &code.machines[mon.machine_id as usize];
-            if mdef.kind == MachineKind::Scenario {
-                continue;
-            }
-            let any_cold = mdef
-                .states
-                .iter()
-                .any(|s| s.temperature == Temperature::Cold);
-            let cur_temp = mdef.states[mon.state as usize].temperature;
-            has_cold_state.push(any_cold);
-            hot_streak.push(usize::from(cur_temp == Temperature::Hot));
-        }
-        Self {
-            has_cold_state,
-            hot_streak,
-        }
-    }
-
-    fn observe(&mut self, rt: &Runtime) -> Option<(MachineInstanceId, usize)> {
-        let temps = rt.spec_monitor_temperatures();
-        if self.hot_streak.len() < temps.len() {
-            self.hot_streak.resize(temps.len(), 0);
-            self.has_cold_state.resize(temps.len(), false);
-        }
-        let mut worst: Option<(MachineInstanceId, usize)> = None;
-        for (i, (mon_id, temp)) in temps.into_iter().enumerate() {
-            match temp {
-                Temperature::Cold => {
-                    self.hot_streak[i] = 0;
-                }
-                Temperature::Hot => {
-                    self.hot_streak[i] += 1;
-                }
-                Temperature::Warm => {
-                    if !self.has_cold_state[i] {
-                        self.hot_streak[i] = 0;
-                    }
-                }
-            }
-            let s = self.hot_streak[i];
-            if s > 0 && worst.is_none_or(|(_, cur)| s > cur) {
-                worst = Some((mon_id, s));
-            }
-        }
-        worst
-    }
-}
-
 fn sample_switch_points(
     rng: &mut Xoshiro256StarStar,
     count: usize,
@@ -572,28 +508,34 @@ impl FeedbackPctEngine {
                 Ok(rt) => rt,
                 Err(err) => {
                     schedules_explored += 1;
-                    if let Some(cat) = classify_vm_error(&err) {
-                        bugs_found += 1;
-                        if first_bug_message.is_none() {
-                            first_bug_message = Some(format_vm_error(&code, None, &err));
-                            first_bug_category = Some(cat);
-                            first_bug_actions = Some(Vec::new());
-                            first_bug_seed = Some(sched_seed);
+                    match classify_vm_error(&err) {
+                        None => {
+                            // Init-time `assume false`: discard from corpus and scenario coverage.
+                            scenarios.abort_schedule();
+                        }
+                        Some(cat) => {
+                            bugs_found += 1;
+                            if first_bug_message.is_none() {
+                                first_bug_message = Some(format_vm_error(&code, None, &err));
+                                first_bug_category = Some(cat);
+                                first_bug_actions = Some(Vec::new());
+                                first_bug_seed = Some(sched_seed);
+                            }
+                            let features = timeline.build();
+                            let _ = corpus.insert(&features);
+                            let _ = scenarios.finish_schedule_with_fingerprint(
+                                sched_idx,
+                                features.timeline_fingerprint(),
+                            );
                         }
                     }
-                    let features = timeline.build();
-                    let _ = corpus.insert(&features);
-                    let _ = scenarios.finish_schedule_with_fingerprint(
-                        sched_idx,
-                        features.timeline_fingerprint(),
-                    );
                     continue;
                 }
             };
 
             scenarios.observe_runtime_initial(&rt);
 
-            let mut liveness = SpecLivenessTracker::new(&code, &rt);
+            let mut liveness = LivenessTracker::new(&rt);
             let mut scheduler = SteeredPctScheduler::new(
                 sched_seed,
                 config.priority_switch_points,
@@ -677,7 +619,8 @@ impl FeedbackPctEngine {
                             step_bonuses.push((actor, chosen_idx, step_bonus));
                         }
 
-                        if let Some((mon_id, streak)) = liveness.observe(&rt)
+                        if let Some((mon_id, streak)) =
+                            liveness.observe(&rt, &meta.cold_visited_monitors)
                             && streak >= liveness_threshold
                         {
                             bugs_found += 1;
@@ -734,12 +677,16 @@ impl FeedbackPctEngine {
             // Drop the immutable borrow of `steering` held by `scheduler` before updating rewards.
             drop(scheduler);
 
-            let features = timeline.build();
-            let fp = features.timeline_fingerprint();
-            let (is_new_timeline, novelty_score) = corpus.insert(&features);
-            let sc_feedback = scenarios.finish_schedule_with_fingerprint(sched_idx, fp);
+            if schedule_pruned {
+                // `assume false` pruned this schedule: discard it completely from novelty corpus,
+                // scenario satisfaction/progress, and steering rewards.
+                scenarios.abort_schedule();
+            } else {
+                let features = timeline.build();
+                let fp = features.timeline_fingerprint();
+                let (is_new_timeline, novelty_score) = corpus.insert(&features);
+                let sc_feedback = scenarios.finish_schedule_with_fingerprint(sched_idx, fp);
 
-            if !schedule_pruned {
                 for (actor, choice, bonus) in step_bonuses {
                     steering.record_step_bonus(actor, choice, bonus);
                 }

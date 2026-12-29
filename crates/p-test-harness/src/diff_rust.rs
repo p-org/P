@@ -570,7 +570,10 @@ fn run_machine_in_vm(
         Arc::clone(&code),
         plan_idx,
         reg,
-        RuntimeConfig::default(),
+        RuntimeConfig {
+            yield_on_comm: false,
+            ..RuntimeConfig::default()
+        },
         Some(TraceRecorder::new("__LockstepMachineTest")),
         None,
     )
@@ -587,7 +590,7 @@ fn run_machine_in_vm(
     let mut snapshots = Vec::with_capacity(events.len() + 1);
     let trace_start = rt.trace().map_or(0, |t| t.events().len());
     let start_err = drain_actor(&mut rt, target_id);
-    let start_effects = collect_actor_effects(&rt, target_id, trace_start);
+    let start_effects = collect_actor_effects(&rt, target_id, sink_id, trace_start);
     let snap0 = snapshot_machine(&rt, &code, target_id, 0, start_effects, start_err);
     let had_err = snap0.error.is_some();
     snapshots.push(snap0);
@@ -601,7 +604,7 @@ fn run_machine_in_vm(
             .map_err(|e| format!("lockstep driver step {k} failed: {e:?}"))?;
         let trace_mark = rt.trace().map_or(0, |t| t.events().len());
         let step_err = drain_actor(&mut rt, target_id);
-        let effects = collect_actor_effects(&rt, target_id, trace_mark);
+        let effects = collect_actor_effects(&rt, target_id, sink_id, trace_mark);
         let snap = snapshot_machine(&rt, &code, target_id, k + 1, effects, step_err);
         let failed = snap.error.is_some();
         snapshots.push(snap);
@@ -668,9 +671,16 @@ fn run_monitor_in_vm(
         .plan_by_name("__LockstepMonTest")
         .ok_or_else(|| "missing synthetic plan __LockstepMonTest".to_string())?;
     let reg = Arc::new(ForeignRegistry::new());
-    let mut rt =
-        Runtime::new_with_config(Arc::clone(&code), plan_idx, reg, RuntimeConfig::default())
-            .map_err(|e| format!("failed to init monitor lockstep VM runtime: {e:?}"))?;
+    let mut rt = Runtime::new_with_config(
+        Arc::clone(&code),
+        plan_idx,
+        reg,
+        RuntimeConfig {
+            yield_on_comm: false,
+            ..RuntimeConfig::default()
+        },
+    )
+    .map_err(|e| format!("failed to init monitor lockstep VM runtime: {e:?}"))?;
 
     let driver_id = find_instance_by_name(&rt, "__LockstepMonDriver")?;
     rt.step(StepAction::RunActor(driver_id))
@@ -756,7 +766,22 @@ fn drain_actor(rt: &mut Runtime, actor: MachineInstanceId) -> Option<VmError> {
     None
 }
 
-fn collect_actor_effects(rt: &Runtime, actor: MachineInstanceId, from_idx: usize) -> Vec<String> {
+fn normalize_target_id(id: u64, target_id: u64, sink_id: u64) -> String {
+    if id == target_id {
+        "self".to_string()
+    } else if id == sink_id {
+        "sink".to_string()
+    } else {
+        format!("machine({id})")
+    }
+}
+
+fn collect_actor_effects(
+    rt: &Runtime,
+    actor: MachineInstanceId,
+    sink_id: MachineInstanceId,
+    from_idx: usize,
+) -> Vec<String> {
     let mut out = Vec::new();
     let Some(trace) = rt.trace() else {
         return out;
@@ -765,11 +790,13 @@ fn collect_actor_effects(rt: &Runtime, actor: MachineInstanceId, from_idx: usize
         match &ev.kind {
             TraceEventKind::SendEvent {
                 sender,
+                target,
                 event_name,
                 payload,
                 ..
             } if *sender == actor => {
-                out.push(format!("Send({event_name}, {payload})"));
+                let tgt = normalize_target_id(target.0 as u64, actor.0 as u64, sink_id.0 as u64);
+                out.push(format!("Send({tgt}, {event_name}, {payload})"));
             }
             TraceEventKind::Announce {
                 sender,
@@ -778,6 +805,20 @@ fn collect_actor_effects(rt: &Runtime, actor: MachineInstanceId, from_idx: usize
                 ..
             } if *sender == actor => {
                 out.push(format!("Announce({event_name}, {payload})"));
+            }
+            TraceEventKind::CreateMachine {
+                creator: Some(c),
+                machine_name,
+                ..
+            } if *c == actor => {
+                out.push(format!("Create({machine_name})"));
+            }
+            TraceEventKind::Print {
+                machine_id,
+                message,
+                ..
+            } if *machine_id == actor => {
+                out.push(format!("Print({message})"));
             }
             TraceEventKind::Halt { machine_id, .. } if *machine_id == actor => {
                 out.push("Halt".to_string());
@@ -812,7 +853,7 @@ fn snapshot_machine(
     let mut fields = Vec::new();
     for (idx, fdef) in mdef.fields.iter().enumerate() {
         let ty = &code.types[fdef.ty as usize];
-        if is_comparable_scalar_type(ty) {
+        if is_comparable_field_type(ty) {
             let val = inst.fields[idx].format_display(rt.strings(), code);
             fields.push((fdef.name.to_string(), val));
         }
@@ -854,7 +895,7 @@ fn snapshot_monitor(
     let mut fields = Vec::new();
     for (idx, fdef) in mdef.fields.iter().enumerate() {
         let ty = &code.types[fdef.ty as usize];
-        if is_comparable_scalar_type(ty) {
+        if is_comparable_field_type(ty) {
             let val = mon.fields[idx].format_display(rt.strings(), code);
             fields.push((fdef.name.to_string(), val));
         }
@@ -870,11 +911,25 @@ fn snapshot_monitor(
     })
 }
 
-fn is_comparable_scalar_type(ty: &PType) -> bool {
-    matches!(
-        ty,
-        PType::Bool | PType::Int | PType::String | PType::Enum(_)
-    )
+fn is_comparable_field_type(ty: &PType) -> bool {
+    match ty {
+        PType::Bool
+        | PType::Int
+        | PType::Float
+        | PType::String
+        | PType::Enum(_)
+        | PType::Machine
+        | PType::NamedMachine(_)
+        | PType::Interface(_)
+        | PType::EventSet(_) => true,
+        PType::Option(inner) | PType::Seq(inner) | PType::Set(inner) => {
+            is_comparable_field_type(inner)
+        }
+        PType::Map(k, v) => is_comparable_field_type(k) && is_comparable_field_type(v),
+        PType::Tuple(elems) => elems.iter().all(is_comparable_field_type),
+        PType::NamedTuple(fields) => fields.iter().all(|(_, fty)| is_comparable_field_type(fty)),
+        _ => false,
+    }
 }
 
 fn vm_error_tag(err: &VmError) -> String {
@@ -892,9 +947,56 @@ fn classify_monitor_error_msg(msg: &str) -> String {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("unhandled event") {
         "UnhandledEvent".to_string()
+    } else if lower.contains("invalid")
+        || lower.contains("out of bounds")
+        || lower.contains("division")
+    {
+        "InvalidOperation".to_string()
     } else {
         "AssertionFailed".to_string()
     }
+}
+
+pub(crate) fn write_json_escape_helper(h: &mut String) {
+    h.push_str(
+        r#"fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[allow(dead_code)]
+fn json_str_array(items: &[String]) -> String {
+    let parts: Vec<String> = items.iter().map(|s| json_str(s)).collect();
+    format!("[{}]", parts.join(","))
+}
+
+#[allow(dead_code)]
+fn json_kv_array(items: &[(String, String)]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|(k, v)| format!("[{},{}]", json_str(k), json_str(v)))
+        .collect();
+    format!("[{}]", parts.join(","))
+}
+
+"#,
+    );
 }
 
 fn build_machine_rust_harness(
@@ -915,45 +1017,60 @@ fn build_machine_rust_harness(
     );
     h.push('\n');
 
+    write_json_escape_helper(&mut h);
     write_event_payload_formatter(&mut h, core, crate_name);
     write_error_tag_helper(&mut h);
 
-    // Field printer for scalar fields.
-    let mut scalar_fields: Vec<(String, String, PType)> = Vec::new();
+    // Field collector for ALL comparable non-ghost fields (FA6-16).
+    let mut comp_fields: Vec<(String, String, PType)> = Vec::new();
     for &vid in &target_ir.fields {
         if let Some(v) = core.vars.get(vid.0 as usize)
             && !v.is_ghost
-            && is_comparable_scalar_type(&v.ty)
+            && is_comparable_field_type(&v.ty)
         {
-            scalar_fields.push((v.name.to_string(), sanitize_ident(&v.name), v.ty.clone()));
+            comp_fields.push((v.name.to_string(), sanitize_ident(&v.name), v.ty.clone()));
         }
     }
 
-    let _ = writeln!(h, "fn format_fields(m: &{m_struct}) -> String {{");
-    h.push_str("    let mut parts: Vec<String> = Vec::new();\n");
-    for (orig, rname, fty) in &scalar_fields {
-        match fty {
-            PType::Enum(_) => {
-                let _ = writeln!(h, "    parts.push(format!(\"{orig}={{:?}}\", m.{rname}));");
-            }
-            _ => {
-                let _ = writeln!(h, "    parts.push(format!(\"{orig}={{}}\", m.{rname}));");
-            }
-        }
+    let _ = writeln!(
+        h,
+        "fn collect_fields(m: &{m_struct}) -> Vec<(String, String)> {{"
+    );
+    h.push_str("    let mut parts: Vec<(String, String)> = Vec::new();\n");
+    for (orig, rname, fty) in &comp_fields {
+        let val_expr = format_rust_val_expr(&format!("m.{rname}"), fty, core, crate_name);
+        let _ = writeln!(h, "    parts.push(({orig:?}.to_string(), {val_expr}));");
     }
-    h.push_str("    parts.join(\",\")\n}\n\n");
+    h.push_str("    parts\n}\n\n");
 
-    h.push_str("fn format_effects(fx: &[Effect]) -> String {\n");
+    let _ = writeln!(
+        h,
+        "fn normalize_target(id: u64) -> String {{\n\
+         \x20   if id == {target_id}u64 {{ \"self\".to_string() }}\n\
+         \x20   else if id == {sink_id}u64 {{ \"sink\".to_string() }}\n\
+         \x20   else {{ format!(\"machine({{id}})\") }}\n\
+         }}\n"
+    );
+
+    h.push_str("fn collect_effects(fx: &[Effect]) -> Vec<String> {\n");
     h.push_str("    let mut parts = Vec::new();\n");
     h.push_str("    for e in fx {\n");
     h.push_str("        match e {\n");
-    h.push_str("            Effect::Send { event, .. } => parts.push(format!(\"Send({}, {})\", event.event_name(), format_event_payload(event))),\n");
+    h.push_str("            Effect::Send { target, event } => parts.push(format!(\"Send({}, {}, {})\", normalize_target(target.0), event.event_name(), format_event_payload(event))),\n");
     h.push_str("            Effect::Announce { event } => parts.push(format!(\"Announce({}, {})\", event.event_name(), format_event_payload(event))),\n");
+    h.push_str("            Effect::Create { machine_type, .. } => parts.push(format!(\"Create({machine_type})\")),\n");
+    h.push_str("            Effect::Print(msg) => parts.push(format!(\"Print({msg})\")),\n");
     h.push_str("            Effect::Halt => parts.push(\"Halt\".to_string()),\n");
-    h.push_str("            Effect::Create { .. } | Effect::Print(_) => {}\n");
     h.push_str("        }\n");
     h.push_str("    }\n");
-    h.push_str("    parts.join(\";\")\n}\n\n");
+    h.push_str("    parts\n}\n\n");
+
+    h.push_str("fn emit_step(step: usize, state: &str, halted: bool, effects: &[String], fields: &[(String, String)], err: Option<&str>) {\n");
+    h.push_str(
+        "    let err_json = match err { Some(e) => json_str(e), None => \"null\".to_string() };\n",
+    );
+    h.push_str("    println!(\"{{\\\"kind\\\":\\\"step\\\",\\\"step\\\":{step},\\\"state\\\":{},\\\"halted\\\":{halted},\\\"effects\\\":{},\\\"fields\\\":{},\\\"error\\\":{err_json}}}\", json_str(state), json_str_array(effects), json_kv_array(fields));\n");
+    h.push_str("}\n\n");
 
     h.push_str("fn main() {\n");
     let _ = writeln!(
@@ -961,9 +1078,9 @@ fn build_machine_rust_harness(
         "    let mut m = {m_struct}::new(MachineId({target_id}u64));"
     );
     h.push_str("    match m.start(None) {\n");
-    h.push_str("        Ok(fx) => println!(\"STEP|0|{}|{}|{}|{}|NONE\", m.state.name(), m.halted, format_effects(&fx), format_fields(&m)),\n");
+    h.push_str("        Ok(fx) => emit_step(0, m.state.name(), m.halted, &collect_effects(&fx), &collect_fields(&m), None),\n");
     h.push_str("        Err(err) => {\n");
-    h.push_str("            println!(\"STEP|0|{}|{}||{}|{}\", m.state.name(), m.halted, format_fields(&m), err_tag(&err));\n");
+    h.push_str("            emit_step(0, m.state.name(), m.halted, &[], &collect_fields(&m), Some(err_tag(&err)));\n");
     h.push_str("            return;\n");
     h.push_str("        }\n");
     h.push_str("    }\n");
@@ -977,9 +1094,9 @@ fn build_machine_rust_harness(
     h.push_str("    for (idx, ev) in events.into_iter().enumerate() {\n");
     h.push_str("        let step_no = idx + 1;\n");
     h.push_str("        match m.step(ev) {\n");
-    h.push_str("            Ok(fx) => println!(\"STEP|{step_no}|{}|{}|{}|{}|NONE\", m.state.name(), m.halted, format_effects(&fx), format_fields(&m)),\n");
+    h.push_str("            Ok(fx) => emit_step(step_no, m.state.name(), m.halted, &collect_effects(&fx), &collect_fields(&m), None),\n");
     h.push_str("            Err(err) => {\n");
-    h.push_str("                println!(\"STEP|{step_no}|{}|{}||{}|{}\", m.state.name(), m.halted, format_fields(&m), err_tag(&err));\n");
+    h.push_str("                emit_step(step_no, m.state.name(), m.halted, &[], &collect_fields(&m), Some(err_tag(&err)));\n");
     h.push_str("                break;\n");
     h.push_str("            }\n");
     h.push_str("        }\n");
@@ -1003,35 +1120,44 @@ fn build_monitor_rust_harness(
     let _ = writeln!(h, "use {crate_name}::types::{{Event, StepError}};");
     h.push('\n');
 
+    write_json_escape_helper(&mut h);
     write_error_tag_helper(&mut h);
 
-    let mut scalar_fields: Vec<(String, String, PType)> = Vec::new();
+    let mut comp_fields: Vec<(String, String, PType)> = Vec::new();
     for &vid in &mon_ir.fields {
         if let Some(v) = core.vars.get(vid.0 as usize)
             && !v.is_ghost
-            && is_comparable_scalar_type(&v.ty)
+            && is_comparable_field_type(&v.ty)
         {
-            scalar_fields.push((v.name.to_string(), sanitize_ident(&v.name), v.ty.clone()));
+            comp_fields.push((v.name.to_string(), sanitize_ident(&v.name), v.ty.clone()));
         }
     }
 
-    let _ = writeln!(h, "fn format_fields(m: &{mon_struct}) -> String {{");
-    h.push_str("    let mut parts: Vec<String> = Vec::new();\n");
-    for (orig, rname, fty) in &scalar_fields {
-        match fty {
-            PType::Enum(_) => {
-                let _ = writeln!(h, "    parts.push(format!(\"{orig}={{:?}}\", m.{rname}));");
-            }
-            _ => {
-                let _ = writeln!(h, "    parts.push(format!(\"{orig}={{}}\", m.{rname}));");
-            }
-        }
+    let _ = writeln!(
+        h,
+        "fn collect_fields(m: &{mon_struct}) -> Vec<(String, String)> {{"
+    );
+    h.push_str("    let mut parts: Vec<(String, String)> = Vec::new();\n");
+    for (orig, rname, fty) in &comp_fields {
+        let val_expr = format_rust_val_expr(&format!("m.{rname}"), fty, core, crate_name);
+        let _ = writeln!(h, "    parts.push(({orig:?}.to_string(), {val_expr}));");
     }
-    h.push_str("    parts.join(\",\")\n}\n\n");
+    h.push_str("    parts\n}\n\n");
+
+    h.push_str("fn emit_mstep(step: usize, state: &str, is_hot: bool, is_cold: bool, fields: &[(String, String)], err: Option<&str>) {\n");
+    h.push_str(
+        "    let err_json = match err { Some(e) => json_str(e), None => \"null\".to_string() };\n",
+    );
+    h.push_str("    println!(\"{{\\\"kind\\\":\\\"mstep\\\",\\\"step\\\":{step},\\\"state\\\":{},\\\"is_hot\\\":{is_hot},\\\"is_cold\\\":{is_cold},\\\"fields\\\":{},\\\"error\\\":{err_json}}}\", json_str(state), json_kv_array(fields));\n");
+    h.push_str("}\n\n");
 
     h.push_str("fn main() {\n");
     let _ = writeln!(h, "    let mut mon = {mon_struct}::new();");
-    h.push_str("    println!(\"MSTEP|0|{}|{}|{}|{}|NONE\", mon.current_state_name(), mon.is_hot(), mon.is_cold(), format_fields(&mon));\n");
+    h.push_str("    if let Some(ref err) = mon.init_error {\n");
+    h.push_str("        emit_mstep(0, mon.current_state_name(), mon.is_hot(), mon.is_cold(), &collect_fields(&mon), Some(err_tag(err)));\n");
+    h.push_str("        return;\n");
+    h.push_str("    }\n");
+    h.push_str("    emit_mstep(0, mon.current_state_name(), mon.is_hot(), mon.is_cold(), &collect_fields(&mon), None);\n");
 
     let event_exprs = build_event_expr_list(core, crate_name, sink_id, events)?;
     h.push_str("    let events: Vec<Event> = vec![\n");
@@ -1042,9 +1168,9 @@ fn build_monitor_rust_harness(
     h.push_str("    for (idx, ev) in events.iter().enumerate() {\n");
     h.push_str("        let step_no = idx + 1;\n");
     h.push_str("        match mon.on_event(ev) {\n");
-    h.push_str("            Ok(()) => println!(\"MSTEP|{step_no}|{}|{}|{}|{}|NONE\", mon.current_state_name(), mon.is_hot(), mon.is_cold(), format_fields(&mon)),\n");
+    h.push_str("            Ok(()) => emit_mstep(step_no, mon.current_state_name(), mon.is_hot(), mon.is_cold(), &collect_fields(&mon), None),\n");
     h.push_str("            Err(err) => {\n");
-    h.push_str("                println!(\"MSTEP|{step_no}|{}|{}|{}|{}|{}\", mon.current_state_name(), mon.is_hot(), mon.is_cold(), format_fields(&mon), err_tag(&err));\n");
+    h.push_str("                emit_mstep(step_no, mon.current_state_name(), mon.is_hot(), mon.is_cold(), &collect_fields(&mon), Some(err_tag(&err)));\n");
     h.push_str("                break;\n");
     h.push_str("            }\n");
     h.push_str("        }\n");
@@ -1064,9 +1190,10 @@ fn write_error_tag_helper(h: &mut String) {
     h.push_str("}\n\n");
 }
 
-fn write_event_payload_formatter(h: &mut String, core: &CoreProgram, _crate_name: &str) {
+fn write_event_payload_formatter(h: &mut String, core: &CoreProgram, crate_name: &str) {
     h.push_str("fn format_event_payload(ev: &Event) -> String {\n");
     h.push_str("    match ev {\n");
+    h.push_str("        Event::Null => \"null\".to_string(),\n");
     h.push_str("        Event::Halt => \"null\".to_string(),\n");
     for ev in &core.events {
         if ev.id == EVENT_NULL || ev.id == EVENT_HALT || ev.is_builtin || ev.is_ghost {
@@ -1076,7 +1203,7 @@ fn write_event_payload_formatter(h: &mut String, core: &CoreProgram, _crate_name
         if matches!(ev.payload, PType::Null) {
             let _ = writeln!(h, "        Event::{variant} => \"null\".to_string(),");
         } else {
-            let expr = format_rust_val_expr("p", &ev.payload);
+            let expr = format_rust_val_expr("p", &ev.payload, core, crate_name);
             let _ = writeln!(h, "        Event::{variant}(p) => {expr},");
         }
     }
@@ -1084,26 +1211,94 @@ fn write_event_payload_formatter(h: &mut String, core: &CoreProgram, _crate_name
     h.push_str("}\n\n");
 }
 
-fn format_rust_val_expr(binding: &str, ty: &PType) -> String {
+fn format_rust_val_expr(binding: &str, ty: &PType, core: &CoreProgram, crate_name: &str) -> String {
     match ty {
         PType::Null => "\"null\".to_string()".to_string(),
         PType::Bool | PType::Int | PType::Float | PType::String => {
             format!("format!(\"{{}}\", {binding})")
         }
-        PType::Enum(_) => format!("format!(\"{{:?}}\", {binding})"),
+        PType::Enum(eid) => {
+            if let Some(en) = core.enums.get(eid.0 as usize) {
+                let enum_ty = format!("{crate_name}::types::{}", to_upper_ident(&en.name));
+                let arms: Vec<String> = en
+                    .elements
+                    .iter()
+                    .map(|(vname, _)| {
+                        format!(
+                            "{enum_ty}::{} => {:?}.to_string()",
+                            to_upper_ident(vname),
+                            vname.as_str()
+                        )
+                    })
+                    .collect();
+                format!(
+                    "{{ let __ev = &{binding}; match __ev {{ {} }} }}",
+                    arms.join(", ")
+                )
+            } else {
+                format!("format!(\"{{:?}}\", {binding})")
+            }
+        }
         PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
-            format!("format!(\"machine({{}})\", {binding}.0)")
+            format!("{{ let __m = &{binding}; format!(\"machine({{}})\", __m.0) }}")
+        }
+        PType::Option(inner) => {
+            let inner_expr = format_rust_val_expr("__ov", inner, core, crate_name);
+            format!(
+                "{{ let __opt = &{binding}; match __opt {{ None => \"null\".to_string(), Some(__ov) => {inner_expr} }} }}"
+            )
+        }
+        PType::Seq(inner) => {
+            let inner_expr = format_rust_val_expr("__sv", inner, core, crate_name);
+            format!(
+                "format!(\"[{{}}]\", {binding}.iter().map(|__sv| {inner_expr}).collect::<Vec<_>>().join(\", \"))"
+            )
+        }
+        PType::Set(inner) => {
+            let inner_expr = format_rust_val_expr("__sv", inner, core, crate_name);
+            format!(
+                "format!(\"{{{{{{}}}}}}\", {binding}.iter().map(|__sv| {inner_expr}).collect::<Vec<_>>().join(\", \"))"
+            )
+        }
+        PType::Map(kty, vty) => {
+            let k_expr = format_rust_val_expr("__mk", kty, core, crate_name);
+            let v_expr = format_rust_val_expr("__mv", vty, core, crate_name);
+            format!(
+                "format!(\"{{{{{{}}}}}}\", {binding}.iter().map(|(__mk, __mv)| format!(\"{{}}: {{}}\", {k_expr}, {v_expr})).collect::<Vec<_>>().join(\", \"))"
+            )
+        }
+        PType::Tuple(elems) => {
+            let items: Vec<String> = elems
+                .iter()
+                .enumerate()
+                .map(|(idx, ety)| {
+                    format_rust_val_expr(&format!("__tup.{idx}"), ety, core, crate_name)
+                })
+                .collect();
+            if items.is_empty() {
+                "\"()\".to_string()".to_string()
+            } else {
+                format!(
+                    "{{ let __tup = &{binding}; format!(\"({{}})\", [{}].join(\", \")) }}",
+                    items.join(", ")
+                )
+            }
         }
         PType::NamedTuple(fields) => {
             let mut items = Vec::with_capacity(fields.len());
             for (fname, fty) in fields {
                 let rname = sanitize_ident(fname);
-                items.push(format_rust_val_expr(&format!("({binding}.{rname})"), fty));
+                let val_expr =
+                    format_rust_val_expr(&format!("__nt.{rname}"), fty, core, crate_name);
+                items.push(format!("format!(\"{fname} = {{}}\", {val_expr})"));
             }
             if items.is_empty() {
                 "\"()\".to_string()".to_string()
             } else {
-                format!("format!(\"({{}})\", [{}].join(\", \"))", items.join(", "))
+                format!(
+                    "{{ let __nt = &{binding}; format!(\"({{}})\", [{}].join(\", \")) }}",
+                    items.join(", ")
+                )
             }
         }
         _ => format!("format!(\"{{:?}}\", {binding})"),
@@ -1141,34 +1336,62 @@ pub(crate) fn build_event_expr_list(
     Ok(out)
 }
 
+fn parse_json_kv_fields(val: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("expected fields array in JSON line, got {val}"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for pair in arr {
+        let items = pair
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| format!("expected [k, v] field pair, got {pair}"))?;
+        let k = items[0]
+            .as_str()
+            .ok_or_else(|| format!("field key not string: {}", items[0]))?;
+        let v = items[1]
+            .as_str()
+            .ok_or_else(|| format!("field val not string: {}", items[1]))?;
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(out)
+}
+
 fn parse_machine_stdout(stdout: &str) -> Result<Vec<MachineStepSnapshot>, String> {
     let mut out = Vec::new();
     for line in stdout.lines() {
-        let Some(rest) = line.strip_prefix("STEP|") else {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
             continue;
-        };
-        let parts: Vec<&str> = rest.split('|').collect();
-        if parts.len() != 6 {
-            return Err(format!("malformed STEP line: '{line}'"));
         }
-        let step_index = parts[0]
-            .parse::<usize>()
-            .map_err(|e| format!("bad step index '{}': {e}", parts[0]))?;
-        let state = parts[1].to_string();
-        let halted = parts[2]
-            .parse::<bool>()
-            .map_err(|e| format!("bad halted '{}': {e}", parts[2]))?;
-        let effects: Vec<String> = if parts[3].is_empty() {
-            Vec::new()
-        } else {
-            parts[3].split(';').map(str::to_string).collect()
-        };
-        let fields = parse_kv_fields(parts[4]);
-        let error = if parts[5] == "NONE" {
-            None
-        } else {
-            Some(parts[5].to_string())
-        };
+        let v: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("malformed machine step JSON '{trimmed}': {e}"))?;
+        if v.get("kind").and_then(|k| k.as_str()) != Some("step") {
+            continue;
+        }
+        let step_index = v["step"]
+            .as_u64()
+            .ok_or_else(|| format!("missing step in '{trimmed}'"))?
+            as usize;
+        let state = v["state"]
+            .as_str()
+            .ok_or_else(|| format!("missing state in '{trimmed}'"))?
+            .to_string();
+        let halted = v["halted"]
+            .as_bool()
+            .ok_or_else(|| format!("missing halted in '{trimmed}'"))?;
+        let effects = v["effects"]
+            .as_array()
+            .ok_or_else(|| format!("missing effects in '{trimmed}'"))?
+            .iter()
+            .map(|e| {
+                e.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("non-string effect {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let fields = parse_json_kv_fields(&v["fields"])?;
+        let error = v["error"].as_str().map(str::to_string);
         out.push(MachineStepSnapshot {
             step_index,
             state,
@@ -1184,29 +1407,31 @@ fn parse_machine_stdout(stdout: &str) -> Result<Vec<MachineStepSnapshot>, String
 fn parse_monitor_stdout(stdout: &str) -> Result<Vec<MonitorStepSnapshot>, String> {
     let mut out = Vec::new();
     for line in stdout.lines() {
-        let Some(rest) = line.strip_prefix("MSTEP|") else {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
             continue;
-        };
-        let parts: Vec<&str> = rest.split('|').collect();
-        if parts.len() != 6 {
-            return Err(format!("malformed MSTEP line: '{line}'"));
         }
-        let step_index = parts[0]
-            .parse::<usize>()
-            .map_err(|e| format!("bad step index '{}': {e}", parts[0]))?;
-        let state = parts[1].to_string();
-        let is_hot = parts[2]
-            .parse::<bool>()
-            .map_err(|e| format!("bad is_hot '{}': {e}", parts[2]))?;
-        let is_cold = parts[3]
-            .parse::<bool>()
-            .map_err(|e| format!("bad is_cold '{}': {e}", parts[3]))?;
-        let fields = parse_kv_fields(parts[4]);
-        let error = if parts[5] == "NONE" {
-            None
-        } else {
-            Some(parts[5].to_string())
-        };
+        let v: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("malformed monitor step JSON '{trimmed}': {e}"))?;
+        if v.get("kind").and_then(|k| k.as_str()) != Some("mstep") {
+            continue;
+        }
+        let step_index = v["step"]
+            .as_u64()
+            .ok_or_else(|| format!("missing step in '{trimmed}'"))?
+            as usize;
+        let state = v["state"]
+            .as_str()
+            .ok_or_else(|| format!("missing state in '{trimmed}'"))?
+            .to_string();
+        let is_hot = v["is_hot"]
+            .as_bool()
+            .ok_or_else(|| format!("missing is_hot in '{trimmed}'"))?;
+        let is_cold = v["is_cold"]
+            .as_bool()
+            .ok_or_else(|| format!("missing is_cold in '{trimmed}'"))?;
+        let fields = parse_json_kv_fields(&v["fields"])?;
+        let error = v["error"].as_str().map(str::to_string);
         out.push(MonitorStepSnapshot {
             step_index,
             state,
@@ -1217,18 +1442,6 @@ fn parse_monitor_stdout(stdout: &str) -> Result<Vec<MonitorStepSnapshot>, String
         });
     }
     Ok(out)
-}
-
-fn parse_kv_fields(raw: &str) -> Vec<(String, String)> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    raw.split(',')
-        .filter_map(|kv| {
-            kv.split_once('=')
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-        })
-        .collect()
 }
 
 pub(crate) fn sanitize_ident(raw: &str) -> String {

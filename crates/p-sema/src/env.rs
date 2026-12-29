@@ -112,9 +112,8 @@ pub fn collect_declarations(
     let mut type_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     let mut value_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     let mut fun_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
-    let mut event_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
-    event_ns.insert(SmolStr::new_static("null"), Span::DUMMY);
-    event_ns.insert(SmolStr::new_static("halt"), Span::DUMMY);
+    value_ns.insert(SmolStr::new_static("null"), Span::DUMMY);
+    value_ns.insert(SmolStr::new_static("halt"), Span::DUMMY);
 
     // ---- Pass 1A: Collect global stubs ----
     for (file_idx, file) in files.iter().enumerate() {
@@ -193,7 +192,7 @@ pub fn collect_declarations(
                     prog.index.record_def(SymbolRef::Enum(id), en.name.span);
                 }
                 TopDecl::Event(ev) => {
-                    if !check_dup(&mut event_ns, &ev.name, "event", diag)? {
+                    if !check_dup(&mut value_ns, &ev.name, "event", diag)? {
                         continue;
                     }
                     let id = EventId(prog.events.len() as u32);
@@ -428,11 +427,11 @@ pub fn collect_declarations(
         }
     }
 
-    // Build universal event set (all user-declared non-builtin events).
+    // Build universal event set (all user-declared events plus built-in `halt`, excluding `null`).
     let universal_events: BTreeSet<EventId> = prog
         .events
         .iter()
-        .filter(|e| !e.is_builtin)
+        .filter(|e| e.id != EVENT_NULL)
         .map(|e| e.id)
         .collect();
 
@@ -464,7 +463,8 @@ pub fn collect_declarations(
                     {
                         let mut set = BTreeSet::new();
                         for er in &es.events {
-                            if let Some(eid) = resolve_event_ref(er, prog, true, diag)? {
+                            if let Some(eid) = resolve_event_ref_flags(er, prog, false, true, diag)?
+                            {
                                 set.insert(eid);
                             }
                         }
@@ -484,7 +484,9 @@ pub fn collect_declarations(
                             Some(evs) => {
                                 let mut set = BTreeSet::new();
                                 for er in evs {
-                                    if let Some(eid) = resolve_event_ref(er, prog, false, diag)? {
+                                    if let Some(eid) =
+                                        resolve_event_ref_flags(er, prog, false, true, diag)?
+                                    {
                                         set.insert(eid);
                                     }
                                 }
@@ -536,6 +538,9 @@ pub fn collect_declarations(
                                     )
                                     .with_code(codes::E_DUP_DECL),
                                 )?;
+                                continue;
+                            }
+                            if check_global_param_collision(&param.name, "parameter", prog, diag)? {
                                 continue;
                             }
                             let pty = resolve_type_expr(&param.ty, prog, diag)?;
@@ -888,9 +893,19 @@ pub fn resolve_event_ref(
     allow_builtin: bool,
     diag: &mut DiagnosticBag,
 ) -> Result<Option<EventId>, StrictAbort> {
+    resolve_event_ref_flags(er, prog, allow_builtin, allow_builtin, diag)
+}
+
+pub fn resolve_event_ref_flags(
+    er: &EventRef,
+    prog: &mut Program,
+    allow_null: bool,
+    allow_halt: bool,
+    diag: &mut DiagnosticBag,
+) -> Result<Option<EventId>, StrictAbort> {
     match er {
         EventRef::Null(sp) => {
-            if allow_builtin {
+            if allow_null {
                 Ok(Some(EVENT_NULL))
             } else {
                 diag.report(
@@ -901,7 +916,7 @@ pub fn resolve_event_ref(
             }
         }
         EventRef::Halt(sp) => {
-            if allow_builtin {
+            if allow_halt {
                 Ok(Some(EVENT_HALT))
             } else {
                 diag.report(
@@ -928,6 +943,31 @@ pub fn resolve_event_ref(
     }
 }
 
+pub(crate) fn check_global_param_collision(
+    ident: &Ident,
+    kind: &str,
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<bool, StrictAbort> {
+    if let Some(&vid) = prog.global_param_by_name.get(&ident.name) {
+        let prev = prog.vars[vid.0 as usize].span;
+        let mut d = Diagnostic::error(
+            ident.span,
+            format!(
+                "{kind} '{}' conflicts with global param of the same name",
+                ident.as_str()
+            ),
+        )
+        .with_code(codes::E_DUP_DECL);
+        if !prev.is_dummy() {
+            d = d.with_secondary(prev, "global param declared here");
+        }
+        diag.report(d)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn resolve_fun_header(
     fid: FunId,
     f: &FunDecl,
@@ -948,6 +988,9 @@ fn resolve_fun_header(
             )?;
             continue;
         }
+        if check_global_param_collision(&p.name, "parameter", prog, diag)? {
+            continue;
+        }
         let ty = resolve_type_expr(&p.ty, prog, diag)?;
         let vid = alloc_var(
             prog,
@@ -963,6 +1006,7 @@ fn resolve_fun_header(
 
     let (ret, ret_var) = if let Some(rp) = &f.ret_param {
         let rty = resolve_type_expr(&rp.ty, prog, diag)?;
+        let _ = check_global_param_collision(&rp.name, "return parameter", prog, diag)?;
         let rv = alloc_var(
             prog,
             rp.name.name.clone(),
@@ -1004,6 +1048,10 @@ fn resolve_fun_header(
     hf.ret = ret;
     hf.ret_var = ret_var;
     hf.declared_creates = declared_creates;
+    if let Some(iid) = declared_creates {
+        hf.creates.insert(iid);
+        hf.caps.can_create = true;
+    }
     Ok(())
 }
 
@@ -1024,7 +1072,7 @@ fn resolve_machine_decl(
     if is_monitor {
         let mut obs = BTreeSet::new();
         for er in &m.observes {
-            if let Some(eid) = resolve_event_ref(er, prog, false, diag)? {
+            if let Some(eid) = resolve_event_ref_flags(er, prog, false, true, diag)? {
                 obs.insert(eid);
             }
         }
@@ -1036,7 +1084,7 @@ fn resolve_machine_decl(
             let mut set = BTreeSet::new();
             for list in &m.receives {
                 for er in list {
-                    if let Some(eid) = resolve_event_ref(er, prog, false, diag)? {
+                    if let Some(eid) = resolve_event_ref_flags(er, prog, false, true, diag)? {
                         set.insert(eid);
                     }
                 }
@@ -1049,7 +1097,7 @@ fn resolve_machine_decl(
             let mut set = BTreeSet::new();
             for list in &m.sends {
                 for er in list {
-                    if let Some(eid) = resolve_event_ref(er, prog, false, diag)? {
+                    if let Some(eid) = resolve_event_ref_flags(er, prog, false, true, diag)? {
                         set.insert(eid);
                     }
                 }
@@ -1069,6 +1117,9 @@ fn resolve_machine_decl(
         let ty = resolve_type_expr(&vd.ty, prog, diag)?;
         for name in &vd.names {
             if !check_dup(&mut field_spans, name, "machine variable", diag)? {
+                continue;
+            }
+            if check_global_param_collision(name, "machine variable", prog, diag)? {
                 continue;
             }
             let vid = alloc_var(
@@ -1290,6 +1341,16 @@ fn resolve_machine_decl(
                             )?;
                             continue;
                         }
+                        if is_monitor && matches!(er, EventRef::Halt(_)) {
+                            diag.report(
+                                Diagnostic::error(
+                                    er.span(),
+                                    "spec/scenario monitor cannot ignore 'halt' event",
+                                )
+                                .with_code(codes::E_SPEC_PURITY),
+                            )?;
+                            continue;
+                        }
                         if let Some(eid) = resolve_event_ref(er, prog, true, diag)? {
                             insert_state_action(
                                 prog,
@@ -1483,6 +1544,7 @@ fn resolve_handler_ref(
             let fid = FunId(prog.funs.len() as u32);
             let mut params = Vec::new();
             if let Some(p) = &anon.param {
+                let _ = check_global_param_collision(&p.name, "parameter", prog, diag)?;
                 let ty = resolve_type_expr(&p.ty, prog, diag)?;
                 let vid = alloc_var(
                     prog,

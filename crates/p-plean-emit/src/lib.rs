@@ -85,19 +85,29 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
     w.blank();
     w.writeln("system s");
 
-    // 1. Foreign types, enums, and synthesized named-tuple structures.
+    // 1. Foreign types (`H8`: with Inhabited + DecidableEq pinstances), enums (`C11`: sorted by
+    //    numeric value so Lean's `deriving Inhabited` picks the minimum-value variant matching
+    //    `p-vm`), and synthesized named-tuple structures.
     let mut emitted_types = false;
     if !core.foreign_types.is_empty() || !core.enums.is_empty() || !types.named_tuples.is_empty() {
         w.blank();
     }
     for ft in &core.foreign_types {
-        w.writeln(&format!("type {}", sanitize_ident(ft)));
+        let tname = sanitize_ident(ft);
+        w.writeln(&format!("type {tname}"));
+        let inh_name = types.claim_unique_name(&format!("{tname}_inhabited"));
+        let dec_name = types.claim_unique_name(&format!("{tname}_decEq"));
+        w.writeln(&format!("pinstance {inh_name} : Inhabited {tname}"));
+        w.writeln(&format!("pinstance {dec_name} : DecidableEq {tname}"));
         emitted_types = true;
     }
     for en in &core.enums {
         let ename = sanitize_ident(&en.name);
         w.span_marker(format!("enum:{ename}"), en.span);
-        let variants: Vec<String> = en.elements.iter().map(|(n, _)| sanitize_ident(n)).collect();
+        // Sort stably by numeric value so the first variant is the minimum numeric value (`C11`).
+        let mut ordered = en.elements.clone();
+        ordered.sort_by_key(|(_, val)| *val);
+        let variants: Vec<String> = ordered.iter().map(|(n, _)| sanitize_ident(n)).collect();
         w.writeln(&format!("enum {ename} {{ {} }}", variants.join(", ")));
         emitted_types = true;
     }
@@ -134,12 +144,17 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
         }
     }
 
-    // 3. Pure functions, foreign global functions, and singleton spec references.
+    // 3. Pure functions, global `param`s (`H12`), foreign global functions, and singleton spec references.
     let has_emitted_pure = core
         .pures
         .iter()
         .any(|p| !pures.inlined_pures.contains(&p.id));
+    let has_global_param = core
+        .vars
+        .iter()
+        .any(|v| v.role == p_ir::p_sema::hir::VarRole::GlobalParam);
     if has_emitted_pure
+        || has_global_param
         || !pures.spec_refs_used.is_empty()
         || core
             .global_funs
@@ -147,13 +162,13 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
             .any(|fid| core.funs.get(fid.0 as usize).is_some_and(|f| f.is_foreign))
     {
         w.blank();
-        let _ = emit_functions(&mut w, core, &types, &pures);
+        let _ = emit_functions(&mut w, core, &types, &pures, &mut diagnostics);
     }
 
     // 4. Axioms (`axiom` / `paxiom` -> `paxiom`).
     if !core.verif.axioms.is_empty() {
         w.blank();
-        let _ = emit_axioms(&mut w, core, &mut types, &pures);
+        let _ = emit_axioms(&mut w, core, &mut types, &pures, &mut diagnostics);
     }
 
     // 5. Machines & Spec monitors in deterministic order.
@@ -166,7 +181,7 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
     //    initialization when invariants exist without explicit `init-condition`).
     if !core.verif.inits.is_empty() || !core.verif.invariants.is_empty() {
         w.blank();
-        let _ = emit_inits(&mut w, core, &types, &pures);
+        let _ = emit_inits(&mut w, core, &types, &pures, &mut diagnostics);
     }
 
     // 7. Invariants, Lemma/Theorem groups, auto MachineRef kind invariants, and Proof blocks.
@@ -176,6 +191,7 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
         &mut types,
         &pures,
         opts.auto_machine_kind_invariants,
+        &mut diagnostics,
     );
 
     w.blank();

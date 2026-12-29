@@ -570,3 +570,521 @@ fn blocking_lints_reported_and_enforced_when_strict() {
     assert!(!out_strict.report.ok);
     assert_eq!(out_strict.report.schedules_explored, 0);
 }
+
+// ============================================================================
+// DF-3 Formal Soundness Regression Tests (H-6, H-7, H-8)
+// ============================================================================
+
+#[test]
+fn h6_replay_reproduces_unfair_bias_and_parallel_pct_is_deterministic() {
+    // Part A: Unfair `$` liveness loop — find a liveness bug with `BugFindingEngine`, then replay
+    // `Strategy::Replay { seed: winning_seed, .. }` and assert 100% deterministic reproduction!
+    let unfair_src = r#"
+        event eLoop;
+        event eDone;
+
+        spec MustFinish observes eDone {
+            start hot state Waiting {
+                on eDone goto Done;
+            }
+            cold state Done {}
+        }
+
+        machine Main {
+            start state S {
+                entry {
+                    send this, eLoop;
+                }
+                on eLoop do {
+                    if ($) {
+                        send this, eLoop;
+                    } else {
+                        announce eDone;
+                    }
+                }
+            }
+        }
+
+        test tc [main=Main]:
+            assert MustFinish in { Main };
+    "#;
+    let (_, _, code_u) = compile_src(unfair_src);
+    let reg = Arc::new(ForeignRegistry::new());
+
+    for base_seed in [1u64, 2, 3, 4] {
+        let orig_strategy = Strategy::Random;
+        let out = BugFindingEngine::check_plan(
+            Arc::clone(&code_u),
+            0,
+            Arc::clone(&reg),
+            &CheckConfig {
+                schedules: 40,
+                max_steps: 40,
+                seed: base_seed,
+                strategy: orig_strategy.clone(),
+                liveness_temperature_threshold: Some(15),
+                shrink_bug_trace: false,
+                ..CheckConfig::default()
+            },
+        );
+        assert!(
+            !out.report.ok,
+            "H-6: unfair `$` liveness bug must be found for seed={base_seed}"
+        );
+        let winning_seed = out.winning_seed.expect("winning seed");
+        let orig_steps = out.report.bug.as_ref().unwrap().original_steps;
+        let orig_events = out.trace.as_ref().expect("original trace").steps.len();
+
+        let replay_out = BugFindingEngine::check_plan(
+            Arc::clone(&code_u),
+            0,
+            Arc::clone(&reg),
+            &CheckConfig {
+                schedules: 1,
+                max_steps: 40,
+                seed: 999_999,
+                strategy: Strategy::Replay {
+                    seed: winning_seed,
+                    strategy: Box::new(orig_strategy),
+                },
+                liveness_temperature_threshold: Some(15),
+                shrink_bug_trace: false,
+                ..CheckConfig::default()
+            },
+        );
+        assert!(
+            !replay_out.report.ok,
+            "H-6: Strategy::Replay(seed={winning_seed}) MUST reproduce unfair-bias liveness bug 100% of the time!"
+        );
+        let rbug = replay_out.report.bug.as_ref().unwrap();
+        assert_eq!(rbug.category, BugCategory::LivenessViolation);
+        assert_eq!(
+            rbug.original_steps, orig_steps,
+            "H-6: Strategy::Replay must match exact step count!"
+        );
+        assert_eq!(
+            replay_out.trace.as_ref().expect("replay trace").steps.len(),
+            orig_events,
+            "H-6: Strategy::Replay must reproduce identical trace event count!"
+        );
+    }
+
+    // Part B: Parallel PCT and FairPCT (`workers = 4`) must produce IDENTICAL results to
+    // single-threaded (`workers = 1`) — no racy cross-worker `estimated_depth` mutation!
+    let race_src = r#"
+        event e1;
+        event e2;
+
+        machine Server {
+            var got1: bool;
+            start state S {
+                entry { got1 = false; }
+                on e1 do { got1 = true; }
+                on e2 do {
+                    if (!got1) {
+                        assert false, "pct race";
+                    }
+                }
+            }
+        }
+
+        machine W1 {
+            start state S {
+                entry (s: Server) {
+                    if ($) { send s, e1; } else { send s, e1; }
+                }
+            }
+        }
+
+        machine W2 {
+            start state S {
+                entry (s: Server) {
+                    send s, e2;
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    var s: Server;
+                    s = new Server();
+                    new W1(s);
+                    new W2(s);
+                }
+            }
+        }
+    "#;
+    let (_, _, code_r) = compile_src(race_src);
+
+    for strat in [
+        Strategy::Pct {
+            max_priority_switch_points: 3,
+        },
+        Strategy::FairPct {
+            max_priority_switch_points: 3,
+        },
+    ] {
+        let single = BugFindingEngine::check_plan(
+            Arc::clone(&code_r),
+            0,
+            Arc::clone(&reg),
+            &CheckConfig {
+                schedules: 32,
+                max_steps: 50,
+                seed: 12345,
+                workers: 1,
+                strategy: strat.clone(),
+                stop_on_first_bug: false,
+                shrink_bug_trace: false,
+                ..CheckConfig::default()
+            },
+        );
+        let parallel = BugFindingEngine::check_plan(
+            Arc::clone(&code_r),
+            0,
+            Arc::clone(&reg),
+            &CheckConfig {
+                schedules: 32,
+                max_steps: 50,
+                seed: 12345,
+                workers: 4,
+                strategy: strat.clone(),
+                stop_on_first_bug: false,
+                shrink_bug_trace: false,
+                ..CheckConfig::default()
+            },
+        );
+        assert_eq!(
+            single.report.bugs_found, parallel.report.bugs_found,
+            "H-6 ({strat:?}): parallel workers=4 must match workers=1 bugs_found"
+        );
+        assert_eq!(
+            single.winning_seed, parallel.winning_seed,
+            "H-6 ({strat:?}): parallel workers=4 must match workers=1 winning_seed"
+        );
+        assert_eq!(
+            single.report.bug.as_ref().map(|b| b.original_steps),
+            parallel.report.bug.as_ref().map(|b| b.original_steps),
+            "H-6 ({strat:?}): parallel workers=4 must match workers=1 winning trace length"
+        );
+    }
+}
+
+#[test]
+fn h7_unified_liveness_tracker_threshold_one_and_warm_state_semantics() {
+    let reg = Arc::new(ForeignRegistry::new());
+
+    // 1. `threshold = 1` with step 0 transitioning `Hot -> Cold` MUST PASS (no off-by-one bug!).
+    let immediate_cold_src = r#"
+        event eDone;
+
+        spec M observes eDone {
+            start hot state H {
+                on eDone goto C;
+            }
+            cold state C {}
+        }
+
+        machine Main {
+            start state S {
+                entry {
+                    announce eDone;
+                }
+            }
+        }
+
+        test tc [main=Main]:
+            assert M in { Main };
+    "#;
+    let (_, _, code_ic) = compile_src(immediate_cold_src);
+    let out_ic = BugFindingEngine::check_plan(
+        Arc::clone(&code_ic),
+        0,
+        Arc::clone(&reg),
+        &CheckConfig {
+            schedules: 3,
+            max_steps: 10,
+            liveness_temperature_threshold: Some(1),
+            ..CheckConfig::default()
+        },
+    );
+    assert!(
+        out_ic.report.ok,
+        "H-7: threshold=1 must NOT falsely fire when step 0 moves Hot -> Cold, got: {:?}",
+        out_ic.report.bug
+    );
+
+    // 2. `Hot -> Warm (loop 4 steps) -> Hot`:
+    //    - Must NOT trigger while in `Warm` (even if hot steps before Warm > 0).
+    //    - Must NOT reset its `hot_steps_since_cold` counter on `Warm`!
+    //    - With `threshold = 2`, 1 step in Hot (count=1), 4 steps in Warm (still count=1, no trigger),
+    //      then 1 step back to Hot (count=2 >= threshold=2) MUST trigger on step 5 (6 actions)!
+    let warm_src = r#"
+        event eToWarm;
+        event eToHot;
+        event eTick;
+
+        spec M observes eToWarm, eToHot {
+            start hot state H {
+                on eToWarm goto W;
+            }
+            state W {
+                on eToHot goto H;
+            }
+            cold state C {}
+        }
+
+        machine Main {
+            var step: int;
+            start state S {
+                entry {
+                    step = 0;
+                    send this, eTick;
+                }
+                on eTick do {
+                    step = step + 1;
+                    if (step == 1) {
+                        announce eToWarm;
+                        send this, eTick;
+                    } else if (step < 5) {
+                        send this, eTick;
+                    } else if (step == 5) {
+                        announce eToHot;
+                        send this, eTick;
+                    } else {
+                        send this, eTick;
+                    }
+                }
+            }
+        }
+
+        test tc [main=Main]:
+            assert M in { Main };
+    "#;
+    let (sm_w, core_w, code_w) = compile_src(warm_src);
+    let out_bf = BugFindingEngine::check_with_context(
+        Arc::clone(&code_w),
+        0,
+        Arc::clone(&reg),
+        Some(&core_w),
+        Some(&sm_w),
+        &CheckConfig {
+            schedules: 3,
+            max_steps: 20,
+            liveness_temperature_threshold: Some(2),
+            shrink_bug_trace: false,
+            ..CheckConfig::default()
+        },
+        None,
+    );
+    assert!(
+        !out_bf.report.ok,
+        "H-7: Hot->Warm->Hot must trigger when count reaches threshold=2"
+    );
+    let bug_w = out_bf.report.bug.as_ref().expect("bug summary");
+    assert_eq!(bug_w.category, BugCategory::LivenessViolation);
+    // Under default `yield_on_comm = true`:
+    // - Step 1: entry (stays Hot -> count=1),
+    // - Step 2: step=1 announce eToWarm [yields] (now Warm -> count stays 1, no trigger),
+    // - Step 3: resume step=1 send this, eTick (Warm -> count stays 1),
+    // - Steps 4..6: step=2..4 (Warm -> count stays 1, no trigger),
+    // - Step 7: step=5 announce eToHot [yields] (back in Hot -> count=2 >= 2 -> triggers on step 7!).
+    // (If Warm erroneously reset `count` to 0, it would trigger on step 8 instead of 7!)
+    assert_eq!(
+        bug_w.original_steps, 7,
+        "H-7: must trigger strictly upon returning to Hot (7 steps, not in Warm and not reset on Warm), got {} steps",
+        bug_w.original_steps
+    );
+
+    // Verify `FeedbackPctEngine` agrees identically with `BugFindingEngine` for `max_steps=100`
+    // (effective threshold = 50 -> 1 Hot + 4 Warm + 49 Hot = 54 steps!):
+    let out_bf50 = BugFindingEngine::check_plan(
+        Arc::clone(&code_w),
+        0,
+        Arc::clone(&reg),
+        &CheckConfig {
+            schedules: 3,
+            max_steps: 100,
+            liveness_temperature_threshold: Some(50),
+            shrink_bug_trace: false,
+            ..CheckConfig::default()
+        },
+    );
+    let out_fest = p_checker::fest::steering::FeedbackPctEngine::run(
+        Arc::clone(&code_w),
+        0,
+        Arc::clone(&reg),
+        &p_checker::fest::steering::FeedbackPctConfig {
+            schedules: 3,
+            max_steps: 100,
+            ..p_checker::fest::steering::FeedbackPctConfig::default()
+        },
+    );
+    assert!(!out_bf50.report.ok && out_fest.bugs_found > 0);
+    assert_eq!(
+        out_fest.first_bug.as_ref().map(|b| b.original_steps),
+        out_bf50.report.bug.as_ref().map(|b| b.original_steps),
+        "H-7: FeedbackPctEngine must match BugFindingEngine exact threshold trigger step"
+    );
+}
+
+#[test]
+fn h8_shrink_bug_trace_preserves_exact_bug_signature_and_truncates_tail() {
+    use p_checker::quality::shrink::{DEFAULT_MAX_SHRINK_REPLAYS, shrink_bug_trace};
+    use p_vm::runtime::{Runtime, RuntimeConfig};
+    use p_vm::{StepAction, VmStepper};
+
+    // Protocol with TWO distinct AssertionFailure bugs:
+    // - If `Prep` does NOT run (`denom == 0`), `Crasher` triggers `InvalidOperation` (division by zero)
+    //   — which maps to the SAME coarse `BugCategory::AssertionFailure`!
+    // - If `Prep` runs first (`denom == 1`), `Noise` runs an irrelevant step, and `Crasher` hits
+    //   `assert false, "target assertion";`!
+    // `shrink_bug_trace` MUST NOT delete `Prep` (which would substitute division-by-zero for
+    // `"target assertion"`!), MUST remove irrelevant `Noise`, AND MUST truncate trailing dead steps!
+    let src = r#"
+        event ePrep;
+        event eNoise;
+        event eCheck;
+
+        machine Shared {
+            var denom: int;
+            var noise: int;
+            start state S {
+                entry {
+                    denom = 0;
+                    noise = 0;
+                }
+                on ePrep do {
+                    denom = 1;
+                }
+                on eNoise do {
+                    noise = noise + 1;
+                }
+                on eCheck do {
+                    var q: int;
+                    q = 10 / denom;
+                    assert q < 0, "target assertion";
+                }
+            }
+        }
+
+        machine Prep {
+            start state S {
+                entry (sh: Shared) { send sh, ePrep; }
+            }
+        }
+
+        machine Noise {
+            start state S {
+                entry (sh: Shared) { send sh, eNoise; }
+            }
+        }
+
+        machine Crasher {
+            start state S {
+                entry (sh: Shared) { send sh, eCheck; }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    var sh: Shared;
+                    sh = new Shared();
+                    new Prep(sh);
+                    new Noise(sh);
+                    new Crasher(sh);
+                }
+            }
+        }
+    "#;
+
+    let (_, _, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+
+    // Build an explicit valid trace: Main(0) -> Shared(1) -> Prep(2) -> Shared(1)[ePrep]
+    // -> Noise(3) -> Shared(1)[eNoise] -> Crasher(4) -> Shared(1)[eCheck -> "target assertion"],
+    // PLUS append 2 bogus trailing dead actions to verify tail truncation!
+    let mut rt = Runtime::new(Arc::clone(&code), 0, Arc::clone(&reg)).expect("rt");
+    let mut trace: Vec<StepAction> = Vec::new();
+    // Pick actors deterministically in creation order: Main(0), Shared(1), Prep(2), Shared(1),
+    // Noise(3), Shared(1), Crasher(4), Shared(1).
+    let mut saw_target = false;
+    for _ in 0..20 {
+        let enabled = rt.enabled_actions();
+        assert!(!enabled.is_empty());
+        let act = enabled[0];
+        trace.push(act);
+        match rt.step(act) {
+            Ok(_) => {}
+            Err(p_vm::VmError::AssertionFailed { message, .. }) => {
+                assert!(
+                    message.contains("target assertion"),
+                    "setup trace must hit target assertion, got: {message}"
+                );
+                saw_target = true;
+                break;
+            }
+            Err(other) => panic!("unexpected setup error: {other:?}"),
+        }
+    }
+    assert!(saw_target);
+    let exact_len = trace.len();
+    // Append trailing dead steps after the failing step.
+    trace.push(trace[0]);
+    trace.push(trace[0]);
+
+    let shrunk = shrink_bug_trace(
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        RuntimeConfig::default(),
+        100,
+        &trace,
+        BugCategory::AssertionFailure,
+        DEFAULT_MAX_SHRINK_REPLAYS,
+    );
+
+    assert!(
+        shrunk.actions.len() < exact_len,
+        "H-8: shrink_bug_trace should remove irrelevant Noise steps and trailing dead steps ({} vs {})",
+        shrunk.actions.len(),
+        exact_len
+    );
+
+    // Replay `shrunk.actions` and verify it STILL fails with `"target assertion"` (NOT div-by-zero!)
+    // AND triggers on the EXACT last step (no trailing dead steps!).
+    let mut check_rt = Runtime::new(Arc::clone(&code), 0, Arc::clone(&reg)).expect("rt");
+    for (idx, &act) in shrunk.actions.iter().enumerate() {
+        let enabled = check_rt.enabled_actions();
+        assert!(
+            enabled.contains(&act),
+            "shrunk action at {idx} must be valid"
+        );
+        match check_rt.step(act) {
+            Ok(_) => {
+                assert!(
+                    idx + 1 < shrunk.actions.len(),
+                    "shrunk trace did not fail on final step"
+                );
+            }
+            Err(p_vm::VmError::AssertionFailed { message, .. }) => {
+                assert!(
+                    message.contains("target assertion"),
+                    "H-8 VIOLATION: shrink_bug_trace substituted a different error: {message}"
+                );
+                assert_eq!(
+                    idx + 1,
+                    shrunk.actions.len(),
+                    "H-8 VIOLATION: trailing dead steps were not truncated!"
+                );
+            }
+            Err(other) => {
+                panic!(
+                    "H-8 VIOLATION: shrink_bug_trace substituted non-target error {other:?} for 'target assertion'!"
+                );
+            }
+        }
+    }
+}

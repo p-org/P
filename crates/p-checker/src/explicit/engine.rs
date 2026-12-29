@@ -29,9 +29,10 @@ use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmError, VmStepper};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bugfinding::CheckOutcome;
+use crate::explicit::dpor::{ActorDporReduction, run_source_set_dpor_with_context};
 use crate::explicit::liveness::{GraphEdge, LivenessCounterexample, StateGraph, check_liveness};
-use crate::explicit::scalarset::{ScalarsetConfig, ScalarsetSymmetry};
-use crate::explicit::symmetry::ChooseSymmetryReduction;
+use crate::explicit::scalarset::{ScalarsetConfig, ScalarsetSymmetry, hash128_bytes};
+use crate::explicit::symmetry::{ChooseSymmetryReduction, CompositeReduction};
 use crate::explicit::{
     ExplicitConfig, ExplicitMode, ExplicitOutcome, ExplicitStats, NoReduction, Reduction,
     StateKeyMode,
@@ -138,7 +139,7 @@ impl StateKeyer {
             }
             (Some(sym), StateKeyMode::ExactBytes) => {
                 let bytes = sym.canonical_state_bytes_with_bag(rt, false);
-                let h = sym.canonical_state_hash_with_bag(rt, false);
+                let h = hash128_bytes(&bytes);
                 (h, StateKey::ExactBytes(bytes))
             }
         }
@@ -167,7 +168,7 @@ impl StateKeyer {
             }
             (Some(sym), StateKeyMode::ExactBytes) => {
                 let bytes = sym.canonical_state_bytes_with_bag(rt, true);
-                let h = sym.canonical_state_hash_with_bag(rt, true);
+                let h = hash128_bytes(&bytes);
                 (h, StateKey::ExactBytes(bytes))
             }
         }
@@ -228,17 +229,18 @@ pub(crate) fn check_blocking_lints_early(
 pub struct ExplicitEngine;
 
 impl ExplicitEngine {
-    /// Runs explicit-state exploration with the default identity [`NoReduction`].
+    /// Runs explicit-state exploration honoring `config.enable_dpor`, `config.enable_symmetry`,
+    /// `config.enable_scalarset`, `config.transport_mode`, and `config.workers`.
     ///
     /// When `config.transport_mode == TransportMode::UnorderedBag`, exploration runs in
     /// **safety-only unordered bag mode** (matching `PLean .bag`): receiver-FIFO DPOR assumptions
     /// and FIFO weak-fairness liveness checks are automatically disabled.
     ///
-    /// When `config.workers > 1`, `config.transport_mode == TransportMode::ReceiverFifo`, and
-    /// `config.state_key_mode == StateKeyMode::Hash128`, uses multi-core parallel frontier
+    /// When `config.workers > 1`, `config.transport_mode == TransportMode::ReceiverFifo`,
+    /// `config.state_key_mode == StateKeyMode::Hash128`, `code.foreign_types.is_empty()`, and
+    /// neither DPOR nor choose-symmetry reductions are active, uses multi-core parallel frontier
     /// expansion with a 16-shard `Mutex<FxHashSet<u128>>` cache for BFS and safety-only DFS,
-    /// falling back deterministically to single-threaded DFS whenever liveness checking,
-    /// `ExactBytes`, or `workers <= 1` is active.
+    /// falling back deterministically to single-threaded exploration otherwise.
     pub fn run(
         core: &CoreProgram,
         code: Arc<Code>,
@@ -301,9 +303,49 @@ impl ExplicitEngine {
             );
         }
 
+        // Wire `enable_dpor` and `enable_symmetry` directly in `ReceiverFifo` mode.
+        let has_queue_bound = config.max_queue_size.is_some();
+        match (config.enable_dpor, config.enable_symmetry) {
+            (true, false) if config.mode == ExplicitMode::Dfs && !config.check_liveness => {
+                return run_source_set_dpor_with_context(
+                    core, code, plan_idx, registry, sm, config,
+                );
+            }
+            (true, true) => {
+                let mut red = CompositeReduction::new(
+                    ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
+                        .with_queue_bound(has_queue_bound),
+                    ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx),
+                );
+                let mut out = Self::run_with_reduction_and_context(
+                    core, code, plan_idx, registry, sm, config, &mut red,
+                );
+                out.stats.dpor_pruned_actions = red.first.pruned_count();
+                out.stats.symmetry_pruned_actions = red.second.pruned_count();
+                return out;
+            }
+            (true, false) => {
+                let mut red = ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
+                    .with_queue_bound(has_queue_bound);
+                return Self::run_with_reduction_and_context(
+                    core, code, plan_idx, registry, sm, config, &mut red,
+                );
+            }
+            (false, true) => {
+                let mut red = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx);
+                return Self::run_with_reduction_and_context(
+                    core, code, plan_idx, registry, sm, config, &mut red,
+                );
+            }
+            (false, false) => {}
+        }
+
         let keyer = StateKeyer::for_config(&code, plan_idx, config);
+        // Never use cross-thread `encode_canonical`/`decode_canonical` when foreign types are
+        // present, because non-default `Value::Foreign` instances cannot be decoded across threads.
         let can_parallel = config.workers > 1
             && config.state_key_mode == StateKeyMode::Hash128
+            && code.foreign_types.is_empty()
             && match config.mode {
                 ExplicitMode::Bfs => true,
                 ExplicitMode::Dfs => !config.check_liveness || keyer.is_scalarset(),
@@ -495,9 +537,11 @@ impl ExplicitEngine {
         let pruned = reduction.pruned_count();
         if pruned > 0 {
             if config.enable_symmetry && !config.enable_dpor {
-                run_res.stats.symmetry_pruned_actions = pruned;
+                run_res.stats.symmetry_pruned_actions =
+                    run_res.stats.symmetry_pruned_actions.saturating_add(pruned);
             } else {
-                run_res.stats.dpor_pruned_actions = pruned;
+                run_res.stats.dpor_pruned_actions =
+                    run_res.stats.dpor_pruned_actions.saturating_add(pruned);
             }
         }
 
@@ -771,13 +815,15 @@ fn classify_action(rt: &Runtime, action: StepAction) -> (MachineInstanceId, bool
     }
 }
 
-/// Checks quiescence bugs (hot `spec` monitor or blocked `receive` deadlock) on a terminal state.
+/// Checks quiescence bugs (hot `spec` monitor when `check_liveness` is `true`, or blocked
+/// `receive` deadlock) on a terminal state.
 fn check_quiescence_bug(
     code: &Code,
     rt: &Runtime,
     actions: &[StepAction],
+    check_liveness: bool,
 ) -> Option<FoundExplicitBug> {
-    if rt.has_hot_monitor() {
+    if check_liveness && rt.has_hot_monitor() {
         let (m_label, st_name, _) = find_hot_monitor_info(code, rt);
         let message = match (m_label, st_name) {
             (Some(m), Some(s)) => {
@@ -860,6 +906,7 @@ struct DfsFrame {
     actions: Vec<StepAction>,
     next_idx: usize,
     depth: usize,
+    all_enabled_selected: bool,
 }
 
 /// Iterative explicit DFS with [`Reduction`] hooks and optional Emerson-Lei [`StateGraph`].
@@ -909,7 +956,7 @@ fn run_dfs<R: Reduction>(
     }
 
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[], config.check_liveness) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -936,6 +983,7 @@ fn run_dfs<R: Reduction>(
     }
 
     let root_selected = reduction.select_actions(root_hash, &root_enabled);
+    let root_unpruned = root_selected.len() == root_enabled.len();
     let mut stack: Vec<DfsFrame> = vec![DfsFrame {
         state_id: root_id,
         state_hash: root_hash,
@@ -943,6 +991,7 @@ fn run_dfs<R: Reduction>(
         actions: root_selected,
         next_idx: 0,
         depth: 0,
+        all_enabled_selected: root_unpruned,
     }];
     let mut action_path: Vec<StepAction> = Vec::new();
     let mut found_bug: Option<FoundExplicitBug> = None;
@@ -962,7 +1011,9 @@ fn run_dfs<R: Reduction>(
         if frame.next_idx >= frame.actions.len() {
             let finished = stack.pop().expect("DFS stack non-empty");
             action_path.pop();
-            if let Some(ref mut g) = graph {
+            if finished.all_enabled_selected
+                && let Some(ref mut g) = graph
+            {
                 g.mark_fully_expanded(finished.state_id);
             }
             reduction.on_backtrack(finished.state_hash);
@@ -1013,6 +1064,7 @@ fn run_dfs<R: Reduction>(
                                 actor,
                                 is_fair_choose,
                                 chosen_branch,
+                                visited_cold_monitors: meta.cold_visited_monitors.clone(),
                             },
                         );
                     }
@@ -1023,10 +1075,25 @@ fn run_dfs<R: Reduction>(
                 if child_enabled.is_empty() {
                     let mut candidate_actions = action_path.clone();
                     candidate_actions.push(action);
-                    if let Some(bug) = check_quiescence_bug(&code, &child_rt, &candidate_actions) {
+                    if let Some(bug) = check_quiescence_bug(
+                        &code,
+                        &child_rt,
+                        &candidate_actions,
+                        config.check_liveness,
+                    ) {
                         found_bug = Some(bug);
                         break;
                     }
+                }
+
+                // Do NOT insert unexpanded depth-cutoff states into `visited` so a shallower
+                // path reaching the same state later can still expand it!
+                if !child_enabled.is_empty() && child_depth >= config.max_depth {
+                    if child_depth > stats.max_depth_reached {
+                        stats.max_depth_reached = child_depth;
+                    }
+                    truncated = true;
+                    continue;
                 }
 
                 let graph_mem = graph.as_ref().map_or(0, StateGraph::estimated_memory_bytes);
@@ -1053,6 +1120,7 @@ fn run_dfs<R: Reduction>(
                             actor,
                             is_fair_choose,
                             chosen_branch,
+                            visited_cold_monitors: meta.cold_visited_monitors.clone(),
                         },
                     );
                 }
@@ -1064,12 +1132,8 @@ fn run_dfs<R: Reduction>(
                     continue;
                 }
 
-                if child_depth >= config.max_depth {
-                    truncated = true;
-                    continue;
-                }
-
                 let selected = reduction.select_actions(child_hash, &child_enabled);
+                let child_unpruned = selected.len() == child_enabled.len();
                 action_path.push(action);
                 stack.push(DfsFrame {
                     state_id: child_id,
@@ -1078,9 +1142,15 @@ fn run_dfs<R: Reduction>(
                     actions: selected,
                     next_idx: 0,
                     depth: child_depth,
+                    all_enabled_selected: child_unpruned,
                 });
             }
         }
+    }
+
+    // Unwind any remaining stack frames cleanly for the reduction callback.
+    while let Some(frame) = stack.pop() {
+        reduction.on_backtrack(frame.state_hash);
     }
 
     let safety_stopped_early = found_bug.is_some();
@@ -1176,7 +1246,7 @@ fn run_bfs<R: Reduction>(
 
     let root_enabled = root_rt.enabled_actions();
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[], config.check_liveness) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -1251,6 +1321,7 @@ fn run_bfs<R: Reduction>(
                             is_liveness_cycle: false,
                             liveness_ce: None,
                         });
+                        reduction.on_backtrack(node.state_hash);
                         break 'bfs;
                     }
                 },
@@ -1269,8 +1340,11 @@ fn run_bfs<R: Reduction>(
                     let child_enabled = child_rt.enabled_actions();
                     if child_enabled.is_empty() {
                         let path = reconstruct_bfs_path(&parents, node.state_id, action);
-                        if let Some(bug) = check_quiescence_bug(&code, &child_rt, &path) {
+                        if let Some(bug) =
+                            check_quiescence_bug(&code, &child_rt, &path, config.check_liveness)
+                        {
                             found_bug = Some(bug);
+                            reduction.on_backtrack(node.state_hash);
                             break 'bfs;
                         }
                     }
@@ -1282,6 +1356,7 @@ fn run_bfs<R: Reduction>(
                             >= config.max_memory_bytes
                     {
                         truncated = true;
+                        reduction.on_backtrack(node.state_hash);
                         break 'bfs;
                     }
 
@@ -1307,6 +1382,7 @@ fn run_bfs<R: Reduction>(
                 }
             }
         }
+        reduction.on_backtrack(node.state_hash);
     }
 
     stats.exhaustive_completed = !truncated && found_bug.is_none();
@@ -1345,12 +1421,20 @@ fn run_parallel_bfs(
 
     let root_hash = keyer.state_hash(&mut root_rt);
     let visited = ShardedVisitedSet::new();
-    let _ = visited.try_insert(root_hash, config.max_states, config.max_memory_bytes);
+    if visited.try_insert(root_hash, config.max_states, config.max_memory_bytes)
+        == ShardedInsertStatus::BudgetExceeded
+    {
+        return SearchRunResult {
+            found_bug: None,
+            stats,
+            timed_out: false,
+        };
+    }
     stats.states_visited = 1;
 
     let root_enabled = root_rt.enabled_actions();
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[], config.check_liveness) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -1394,6 +1478,8 @@ fn run_parallel_bfs(
         let next_depth = depth + 1;
         let stop_flag = AtomicBool::new(false);
         let truncated_flag = AtomicBool::new(false);
+        let budget_hit_flag = AtomicBool::new(false);
+        let reached_next_depth_flag = AtomicBool::new(false);
         let timed_out_flag = AtomicBool::new(false);
         let transitions_atomic = AtomicUsize::new(0);
         let first_bug: Mutex<Option<(usize, StepAction, BugCategory, String)>> = Mutex::new(None);
@@ -1409,6 +1495,8 @@ fn run_parallel_bfs(
                 let visited_ref = &visited;
                 let stop_ref = &stop_flag;
                 let trunc_ref = &truncated_flag;
+                let budget_ref = &budget_hit_flag;
+                let reached_ref = &reached_next_depth_flag;
                 let to_ref = &timed_out_flag;
                 let trans_ref = &transitions_atomic;
                 let bug_ref = &first_bug;
@@ -1432,6 +1520,7 @@ fn run_parallel_bfs(
                         let Ok(rt) =
                             decode_canonical(Arc::clone(&code_c), Arc::clone(&reg_c), state_bytes)
                         else {
+                            trunc_ref.store(true, Ordering::Relaxed);
                             continue;
                         };
                         let enabled = rt.enabled_actions();
@@ -1459,8 +1548,12 @@ fn run_parallel_bfs(
                                     let child_hash = keyer.state_hash(&mut child_rt);
                                     let child_enabled = child_rt.enabled_actions();
                                     if child_enabled.is_empty()
-                                        && let Some(qbug) =
-                                            check_quiescence_bug(&code_c, &child_rt, &[])
+                                        && let Some(qbug) = check_quiescence_bug(
+                                            &code_c,
+                                            &child_rt,
+                                            &[],
+                                            config.check_liveness,
+                                        )
                                     {
                                         let mut guard = bug_ref.lock().expect("bug mutex poisoned");
                                         if guard.as_ref().is_none_or(|cur| parent_id < cur.0) {
@@ -1482,11 +1575,13 @@ fn run_parallel_bfs(
                                     ) {
                                         ShardedInsertStatus::AlreadyPresent => continue,
                                         ShardedInsertStatus::BudgetExceeded => {
+                                            budget_ref.store(true, Ordering::Relaxed);
                                             trunc_ref.store(true, Ordering::Relaxed);
                                             stop_ref.store(true, Ordering::Relaxed);
                                             break;
                                         }
                                         ShardedInsertStatus::Inserted => {
+                                            reached_ref.store(true, Ordering::Relaxed);
                                             if !child_enabled.is_empty() {
                                                 if next_depth >= config.max_depth {
                                                     trunc_ref.store(true, Ordering::Relaxed);
@@ -1553,14 +1648,19 @@ fn run_parallel_bfs(
             next_frontier.push((child_id, bytes));
         }
 
-        if !next_frontier.is_empty() && next_depth > stats.max_depth_reached {
+        if reached_next_depth_flag.load(Ordering::Relaxed) && next_depth > stats.max_depth_reached {
             stats.max_depth_reached = next_depth;
         }
 
         frontier = next_frontier;
         depth = next_depth;
 
-        if truncated && visited.len() >= config.max_states {
+        if budget_hit_flag.load(Ordering::Relaxed)
+            || (truncated
+                && (visited.len() >= config.max_states
+                    || visited.len().saturating_mul(HASH128_ENTRY_BYTES)
+                        >= config.max_memory_bytes))
+        {
             break;
         }
     }
@@ -1602,12 +1702,20 @@ fn run_parallel_split_dfs(
 
     let root_hash = keyer.state_hash(&mut root_rt);
     let visited = ShardedVisitedSet::new();
-    let _ = visited.try_insert(root_hash, config.max_states, config.max_memory_bytes);
+    if visited.try_insert(root_hash, config.max_states, config.max_memory_bytes)
+        == ShardedInsertStatus::BudgetExceeded
+    {
+        return SearchRunResult {
+            found_bug: None,
+            stats,
+            timed_out: false,
+        };
+    }
     stats.states_visited = 1;
 
     let root_enabled = root_rt.enabled_actions();
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[], config.check_liveness) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -1634,9 +1742,13 @@ fn run_parallel_split_dfs(
     let target_roots = workers * 4;
 
     // Phase 1: Shallow BFS expansion until we have enough independent roots to distribute.
+    // Separate `budget_hit` (state/memory/time cap -> abort immediately) from `hit_depth_cutoff`
+    // (child reached `max_depth` -> finish expanding all remaining sibling frontier nodes at this
+    // level so sibling bugs at `max_depth` are never skipped!).
     let mut frontier: Vec<(Runtime, Vec<StepAction>)> = vec![(root_rt, Vec::new())];
     let mut cur_depth = 0usize;
-    let mut truncated = false;
+    let mut budget_hit = false;
+    let mut hit_depth_cutoff = false;
     let mut timed_out = false;
 
     while !frontier.is_empty()
@@ -1648,7 +1760,7 @@ fn run_parallel_split_dfs(
             && Instant::now() >= dl
         {
             timed_out = true;
-            truncated = true;
+            budget_hit = true;
             break;
         }
         let mut next = Vec::new();
@@ -1683,7 +1795,12 @@ fn run_parallel_split_dfs(
                         if child_enabled.is_empty() {
                             let mut bug_path = path.clone();
                             bug_path.push(action);
-                            if let Some(bug) = check_quiescence_bug(&code, &child_rt, &bug_path) {
+                            if let Some(bug) = check_quiescence_bug(
+                                &code,
+                                &child_rt,
+                                &bug_path,
+                                config.check_liveness,
+                            ) {
                                 return SearchRunResult {
                                     found_bug: Some(bug),
                                     stats,
@@ -1698,7 +1815,7 @@ fn run_parallel_split_dfs(
                         ) {
                             ShardedInsertStatus::AlreadyPresent => continue,
                             ShardedInsertStatus::BudgetExceeded => {
-                                truncated = true;
+                                budget_hit = true;
                                 break;
                             }
                             ShardedInsertStatus::Inserted => {
@@ -1708,7 +1825,7 @@ fn run_parallel_split_dfs(
                                 }
                                 if !child_enabled.is_empty() {
                                     if cur_depth + 1 >= config.max_depth {
-                                        truncated = true;
+                                        hit_depth_cutoff = true;
                                     } else {
                                         let mut child_path = path.clone();
                                         child_path.push(action);
@@ -1720,18 +1837,19 @@ fn run_parallel_split_dfs(
                     }
                 }
             }
-            if truncated {
+            if budget_hit {
                 break;
             }
         }
         frontier = next;
         cur_depth += 1;
-        if truncated {
+        if budget_hit {
             break;
         }
     }
 
-    if frontier.is_empty() || truncated {
+    let truncated = budget_hit || hit_depth_cutoff;
+    if frontier.is_empty() || budget_hit {
         stats.exhaustive_completed = !truncated;
         return SearchRunResult {
             found_bug: None,
@@ -1783,6 +1901,7 @@ fn run_parallel_split_dfs(
                     let Ok(start_rt) =
                         decode_canonical(Arc::clone(&code_c), Arc::clone(&reg_c), bytes)
                     else {
+                        trunc_ref.store(true, Ordering::Relaxed);
                         continue;
                     };
                     let start_enabled = start_rt.enabled_actions();
@@ -1866,9 +1985,12 @@ fn run_parallel_split_dfs(
                                 if child_enabled.is_empty() {
                                     let mut bug_path = path.clone();
                                     bug_path.push(action);
-                                    if let Some(qbug) =
-                                        check_quiescence_bug(&code_c, &child_rt, &bug_path)
-                                    {
+                                    if let Some(qbug) = check_quiescence_bug(
+                                        &code_c,
+                                        &child_rt,
+                                        &bug_path,
+                                        config.check_liveness,
+                                    ) {
                                         let mut guard = bug_ref.lock().expect("bug mutex poisoned");
                                         if guard.is_none() {
                                             *guard = Some(qbug);
@@ -1876,6 +1998,14 @@ fn run_parallel_split_dfs(
                                         stop_ref.store(true, Ordering::Relaxed);
                                         break;
                                     }
+                                }
+
+                                // Do NOT insert unexpanded depth-cutoff states into `visited` so
+                                // a shallower path reaching the same state can still expand it!
+                                if !child_enabled.is_empty() && child_depth >= config.max_depth {
+                                    depth_ref.fetch_max(child_depth, Ordering::Relaxed);
+                                    trunc_ref.store(true, Ordering::Relaxed);
+                                    continue;
                                 }
 
                                 match visited_ref.try_insert(
@@ -1892,10 +2022,6 @@ fn run_parallel_split_dfs(
                                     ShardedInsertStatus::Inserted => {
                                         depth_ref.fetch_max(child_depth, Ordering::Relaxed);
                                         if child_enabled.is_empty() {
-                                            continue;
-                                        }
-                                        if child_depth >= config.max_depth {
-                                            trunc_ref.store(true, Ordering::Relaxed);
                                             continue;
                                         }
                                         path.push(action);
@@ -1966,7 +2092,7 @@ fn run_iddfs<R: Reduction>(
     stats.states_visited = 1;
 
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[], config.check_liveness) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -2007,6 +2133,7 @@ fn run_iddfs<R: Reduction>(
         best_depth.record_depth(root_key, 0);
 
         let root_selected = reduction.select_actions(root_hash, &root_enabled);
+        let root_unpruned = root_selected.len() == root_enabled.len();
         let mut stack: Vec<DfsFrame> = vec![DfsFrame {
             state_id: 0,
             state_hash: root_hash,
@@ -2014,6 +2141,7 @@ fn run_iddfs<R: Reduction>(
             actions: root_selected,
             next_idx: 0,
             depth: 0,
+            all_enabled_selected: root_unpruned,
         }];
         let mut action_path: Vec<StepAction> = Vec::new();
         let mut hit_depth_cutoff = false;
@@ -2079,7 +2207,12 @@ fn run_iddfs<R: Reduction>(
                     if child_enabled.is_empty() {
                         let mut bug_actions = action_path.clone();
                         bug_actions.push(action);
-                        if let Some(bug) = check_quiescence_bug(&code, &child_rt, &bug_actions) {
+                        if let Some(bug) = check_quiescence_bug(
+                            &code,
+                            &child_rt,
+                            &bug_actions,
+                            config.check_liveness,
+                        ) {
                             found_bug = Some(bug);
                             break;
                         }
@@ -2112,6 +2245,7 @@ fn run_iddfs<R: Reduction>(
                     }
 
                     let selected = reduction.select_actions(child_hash, &child_enabled);
+                    let child_unpruned = selected.len() == child_enabled.len();
                     action_path.push(action);
                     stack.push(DfsFrame {
                         state_id: 0,
@@ -2120,15 +2254,17 @@ fn run_iddfs<R: Reduction>(
                         actions: selected,
                         next_idx: 0,
                         depth: child_depth,
+                        all_enabled_selected: child_unpruned,
                     });
                 }
             }
         }
 
-        // Unwind any remaining stack frames cleanly for the reduction callback.
+        // Unwind any remaining stack frames and reset reduction state cleanly between iterations.
         while let Some(frame) = stack.pop() {
             reduction.on_backtrack(frame.state_hash);
         }
+        reduction.reset();
 
         if found_bug.is_some() {
             break;
@@ -2428,6 +2564,16 @@ fn run_bag_explicit(
                         }
                     }
 
+                    // Do NOT insert unexpanded depth-cutoff states into `visited` so a shallower
+                    // path reaching the same state later can still expand it!
+                    if !child_enabled.is_empty() && child_depth >= config.max_depth {
+                        if child_depth > stats.max_depth_reached {
+                            stats.max_depth_reached = child_depth;
+                        }
+                        truncated = true;
+                        continue;
+                    }
+
                     if visited.len() >= config.max_states
                         || visited.memory_bytes() >= config.max_memory_bytes
                     {
@@ -2442,10 +2588,6 @@ fn run_bag_explicit(
                     }
 
                     if child_enabled.is_empty() {
-                        continue;
-                    }
-                    if child_depth >= config.max_depth {
-                        truncated = true;
                         continue;
                     }
 

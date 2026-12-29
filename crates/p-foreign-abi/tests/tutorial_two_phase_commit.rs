@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use p_foreign_abi::{
-    CheckConfig, ForeignCheckHarness, ForeignRegistry, ForeignSdkBuilder, PForeignValue, Value,
-    args, canonical,
+    BugCategory, CheckConfig, ForeignCheckHarness, ForeignRegistry, ForeignSdkBuilder,
+    PForeignValue, Value, args, canonical,
 };
 use p_vm::value::EMPTY_STR_ID;
 
@@ -111,18 +111,40 @@ fn tutorial_two_phase_commit_pproj_passes_with_ignore_foreign_files() {
         ..CheckConfig::default()
     };
 
-    for tc in ["tcSingleClientNoFailure", "tcMultipleClientsNoFailure"] {
-        let outcome = harness
-            .check_bugfinding(Some(tc), &cfg)
-            .unwrap_or_else(|e| panic!("check_bugfinding failed for {tc}: {e}"));
-        assert!(
-            outcome.report.ok,
-            "Tutorial/2_TwoPhaseCommit `{tc}` reported bug: {:?}",
-            outcome.report.bug
-        );
-        assert_eq!(outcome.report.bugs_found, 0);
-        assert_eq!(outcome.report.schedules_explored, 20);
-    }
+    // Single-client 2PC without failures must pass cleanly.
+    let single = harness
+        .check_bugfinding(Some("tcSingleClientNoFailure"), &cfg)
+        .expect("check_bugfinding failed for tcSingleClientNoFailure");
+    assert!(
+        single.report.ok,
+        "Tutorial/2_TwoPhaseCommit `tcSingleClientNoFailure` reported unexpected bug: {:?}",
+        single.report.bug
+    );
+    assert_eq!(single.report.bugs_found, 0);
+    assert_eq!(single.report.schedules_explored, 20);
+
+    // Multi-client 2PC without failures triggers the real, documented concurrency bug in
+    // `PTst/Client.p` (Docs/docs/tutorial/twophasecommit.md:240-242).
+    let multi = harness
+        .check_bugfinding(Some("tcMultipleClientsNoFailure"), &cfg)
+        .expect("check_bugfinding failed for tcMultipleClientsNoFailure");
+    assert!(
+        !multi.report.ok,
+        "expected tcMultipleClientsNoFailure to catch the documented 2PC concurrency bug"
+    );
+    assert!(multi.report.bugs_found >= 1);
+    let bug = multi
+        .report
+        .bug
+        .as_ref()
+        .expect("expected BugSummary for tcMultipleClientsNoFailure");
+    assert_eq!(bug.category, BugCategory::AssertionFailure);
+    assert!(
+        bug.message
+            .contains("Record read is not same as what was written by the client"),
+        "unexpected bug message for tcMultipleClientsNoFailure: {}",
+        bug.message
+    );
 
     let steps = harness
         .verify_incremental_hash_invariants(Some("tcSingleClientNoFailure"), 2_000, 99)

@@ -9,7 +9,10 @@ use p_syntax::ast::{self, BinOp, CastKind, Expr, Ident, LValue, ProgramFile, Stm
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
-use crate::env::{AstIndex, alloc_var, lookup_fun_body, resolve_event_ref, resolve_type_expr};
+use crate::env::{
+    AstIndex, alloc_var, check_global_param_collision, lookup_fun_body, resolve_event_ref,
+    resolve_type_expr,
+};
 use crate::hir::{
     EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,
     HirLValueKind, HirLoopInvariant, HirRecvCase, HirStateAction, HirStmt, InterfaceId, MachineId,
@@ -74,7 +77,19 @@ fn validate_single_machine(
         let entry_fid = prog.machines[mid.0 as usize].states[sid.0 as usize].entry;
         let payload = if let Some(fid) = entry_fid {
             let params = &prog.funs[fid.0 as usize].params;
-            if params.len() == 1 {
+            if is_monitor && !params.is_empty() {
+                let st_span = prog.machines[mid.0 as usize].states[sid.0 as usize].span;
+                diag.report(
+                    Diagnostic::error(
+                        st_span,
+                        format!(
+                            "spec/scenario monitor '{m_name}' start state entry handler cannot take parameters"
+                        ),
+                    )
+                    .with_code(codes::E_INVALID_HANDLER_SIG),
+                )?;
+                PType::Null
+            } else if params.len() == 1 {
                 prog.vars[params[0].0 as usize].ty.clone()
             } else {
                 PType::Null
@@ -385,6 +400,22 @@ pub fn check_capabilities_and_creates(
                 .with_code(codes::E_FUN_CAPABILITY),
             )?;
         }
+
+        if (f.caps.can_change_state || f.caps.can_raise)
+            && !f.ret.is_error()
+            && !is_same_type(&f.ret, &PType::Null, prog)
+        {
+            diag.report(
+                Diagnostic::error(
+                    f.span,
+                    format!(
+                        "function '{}' with non-void return type cannot change state or raise events",
+                        f.name
+                    ),
+                )
+                .with_code(codes::E_FUN_CAPABILITY),
+            )?;
+        }
     }
 
     // Propagate inferred `creates` sets onto owning machines.
@@ -423,6 +454,9 @@ fn check_single_fun_body(
     for vd in &body.vars {
         let ty = resolve_type_expr(&vd.ty, prog, diag)?;
         for name in &vd.names {
+            if check_global_param_collision(name, "local variable", prog, diag)? {
+                continue;
+            }
             if let Some(&prev) = locals_map.get(&name.name) {
                 let prev_span = prog.vars[prev.0 as usize].span;
                 diag.report(
@@ -550,7 +584,14 @@ impl<'a> BodyChecker<'a> {
         }
         if args.is_empty() {
             if !is_same_type(payload_ty, &PType::Null, self.prog) {
-                self.check_assignable(payload_ty, &PType::Null, span)?;
+                let exp_s = format_type(payload_ty, self.prog);
+                self.diag.report(
+                    Diagnostic::error(
+                        span,
+                        format!("missing payload argument: expected '{exp_s}', found none"),
+                    )
+                    .with_code(codes::E_ARITY_MISMATCH),
+                )?;
             }
         } else if args.len() == 1 {
             self.check_assignable(payload_ty, &args[0].ty, args[0].span)?;
@@ -645,7 +686,12 @@ impl<'a> BodyChecker<'a> {
                 Ok(HirStmt::Block(out, *sp))
             }
             Stmt::Assert { cond, msg, span } => {
+                let prev_vm = self.verif_mode;
+                if self.expr_uses_verif_syntax(cond) {
+                    self.verif_mode = true;
+                }
                 let c = self.check_expr(cond)?;
+                self.verif_mode = prev_vm;
                 self.check_assignable(&PType::Bool, &c.ty, c.span)?;
                 let m = match msg {
                     Some(me) => {
@@ -662,7 +708,12 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Stmt::Assume { cond, msg, span } => {
+                let prev_vm = self.verif_mode;
+                if self.expr_uses_verif_syntax(cond) {
+                    self.verif_mode = true;
+                }
                 let c = self.check_expr(cond)?;
+                self.verif_mode = prev_vm;
                 self.check_assignable(&PType::Bool, &c.ty, c.span)?;
                 let m = match msg {
                     Some(me) => {
@@ -1104,6 +1155,16 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Stmt::Raise { event, args, span } => {
+                let ret_ty = self.prog.funs[self.fid.0 as usize].ret.clone();
+                if !ret_ty.is_error() && !is_same_type(&ret_ty, &PType::Null, self.prog) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "'raise' statement is not allowed inside a function with a non-void return type",
+                        )
+                        .with_code(codes::E_FUN_CAPABILITY),
+                    )?;
+                }
                 let hev = self.check_expr(event)?;
                 if !hev.ty.is_error() {
                     if is_null_event_expr(&hev) {
@@ -1280,6 +1341,16 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Stmt::Goto { target, args, span } => {
+                let ret_ty = self.prog.funs[self.fid.0 as usize].ret.clone();
+                if !ret_ty.is_error() && !is_same_type(&ret_ty, &PType::Null, self.prog) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "'goto' statement is not allowed inside a function with a non-void return type",
+                        )
+                        .with_code(codes::E_FUN_CAPABILITY),
+                    )?;
+                }
                 let Some(mid) = self.owner else {
                     self.diag.report(
                         Diagnostic::error(*span, "'goto' is not allowed inside a global function")
@@ -1395,6 +1466,7 @@ impl<'a> BodyChecker<'a> {
                     let mut r_params = Vec::new();
                     let mut child_locals = self.locals.clone();
                     if let Some(p) = &c.handler.param {
+                        check_global_param_collision(&p.name, "parameter", self.prog, self.diag)?;
                         let pty = resolve_type_expr(&p.ty, self.prog, self.diag)?;
                         let vid = alloc_var(
                             self.prog,
@@ -1428,6 +1500,14 @@ impl<'a> BodyChecker<'a> {
                     for vd in &c.handler.body.vars {
                         let ty = resolve_type_expr(&vd.ty, self.prog, self.diag)?;
                         for name in &vd.names {
+                            if check_global_param_collision(
+                                name,
+                                "local variable",
+                                self.prog,
+                                self.diag,
+                            )? {
+                                continue;
+                            }
                             if !local_names.insert(name.name.clone()) {
                                 self.diag.report(
                                     Diagnostic::error(
@@ -1482,7 +1562,7 @@ impl<'a> BodyChecker<'a> {
                         fid: rfid,
                         owner: self.owner,
                         locals: child_locals,
-                        loop_depth: self.loop_depth,
+                        loop_depth: 0,
                         verif_mode: self.verif_mode,
                         quant_binders: self.quant_binders.clone(),
                         prog: self.prog,
@@ -1914,7 +1994,15 @@ impl<'a> BodyChecker<'a> {
                 span: *sp,
             }),
             Expr::Nondet(sp) => {
-                if self.owner_is_monitor() {
+                if self.verif_mode {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            "nondeterministic '$' is not allowed in verification or pure expressions",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                } else if self.owner_is_monitor() {
                     self.diag.report(
                         Diagnostic::error(
                             *sp,
@@ -1933,7 +2021,15 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::FairNondet(sp) => {
-                if self.owner_is_monitor() {
+                if self.verif_mode {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            "nondeterministic '$$' is not allowed in verification or pure expressions",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                } else if self.owner_is_monitor() {
                     self.diag.report(
                         Diagnostic::error(
                             *sp,
@@ -2312,7 +2408,15 @@ impl<'a> BodyChecker<'a> {
                 for a in args {
                     hargs.push(self.check_expr(a)?);
                 }
-                if self.owner_is_monitor() {
+                if self.verif_mode {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "cannot create machines with 'new' in verification or pure expressions",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                } else if self.owner_is_monitor() {
                     self.diag.report(
                         Diagnostic::error(
                             *span,
@@ -2355,78 +2459,18 @@ impl<'a> BodyChecker<'a> {
                     span: *span,
                 })
             }
-            Expr::Call { name, args, span } => {
-                // FunCallArgErrors rule: ALWAYS visit args BEFORE lookup!
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
-                if let Some(&pid) = self.prog.pure_by_name.get(&name.name) {
-                    self.prog.index.record_ref(SymbolRef::Pure(pid), name.span);
-                    let params = self.prog.pures[pid.0 as usize].params.clone();
-                    let ret = self.prog.pures[pid.0 as usize].ret.clone();
-                    if params.len() != hargs.len() {
-                        self.diag.report(
-                            Diagnostic::error(
-                                *span,
-                                format!(
-                                    "incorrect argument count for pure function '{}': expected {}, found {}",
-                                    name.as_str(),
-                                    params.len(),
-                                    hargs.len()
-                                ),
-                            )
-                            .with_code(codes::E_ARITY_MISMATCH),
-                        )?;
-                    } else {
-                        for (&pvid, arg) in params.iter().zip(hargs.iter()) {
-                            let pty = self.prog.vars[pvid.0 as usize].ty.clone();
-                            self.check_assignable(&pty, &arg.ty, arg.span)?;
-                        }
-                    }
+            Expr::Call { name, args, span } => self.check_call_expr(name, args, *span),
+            Expr::Unary { op, expr, span } => {
+                if *op == UnaryOp::Neg
+                    && let Expr::Int(2147483648, int_sp) = expr.as_ref()
+                {
+                    self.record_expr_type(*int_sp, &PType::Int);
                     return Ok(HirExpr {
-                        kind: HirExprKind::PureCall {
-                            pure: pid,
-                            args: hargs,
-                        },
-                        ty: ret,
+                        kind: HirExprKind::Int(i32::MIN as i64),
+                        ty: PType::Int,
                         span: *span,
                     });
                 }
-                let Some(callee) = self.lookup_fun(name) else {
-                    let fun_cands =
-                        self.prog
-                            .pure_by_name
-                            .keys()
-                            .chain(self.prog.global_fun_by_name.keys())
-                            .chain(self.owner.into_iter().flat_map(|mid| {
-                                self.prog.machines[mid.0 as usize].fun_by_name.keys()
-                            }))
-                            .map(SmolStr::as_str);
-                    self.diag.report(crate::with_did_you_mean(
-                        Diagnostic::error(
-                            name.span,
-                            format!("undefined function '{}'", name.as_str()),
-                        )
-                        .with_code(codes::E_UNDEF_FUN),
-                        name.as_str(),
-                        fun_cands,
-                    ))?;
-                    return Ok(err_expr(*span));
-                };
-                self.record_callee(callee);
-                self.check_call_args(callee, &hargs, *span)?;
-                let ret = self.prog.funs[callee.0 as usize].ret.clone();
-                Ok(HirExpr {
-                    kind: HirExprKind::Call {
-                        fun: callee,
-                        args: hargs,
-                    },
-                    ty: ret,
-                    span: *span,
-                })
-            }
-            Expr::Unary { op, expr, span } => {
                 let he = self.check_expr(expr)?;
                 if he.ty.is_error() {
                     return Ok(err_expr(*span));
@@ -2592,9 +2636,7 @@ impl<'a> BodyChecker<'a> {
                         };
                         match expected_elem {
                             Some(elem_ty) => {
-                                if !is_assignable_from(&elem_ty, &hl.ty, self.prog)
-                                    && !is_assignable_from(&hl.ty, &elem_ty, self.prog)
-                                {
+                                if !is_assignable_from(&elem_ty, &hl.ty, self.prog) {
                                     self.diag.report(
                                         Diagnostic::error(
                                             *span,
@@ -2626,6 +2668,16 @@ impl<'a> BodyChecker<'a> {
                         }
                     }
                     BinOp::Precedes => {
+                        if !self.verif_mode {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    *span,
+                                    "causal precedence operator is only allowed in verification specifications",
+                                )
+                                .with_code(codes::E_VERIF_TYPE),
+                            )?;
+                            return Ok(err_expr(*span));
+                        }
                         // Causal precedence `≺` / `<~` requires event instances!
                         let lhs_ok = matches!(hl.ty, PType::Event | PType::EventInstance(_));
                         let rhs_ok = matches!(hr.ty, PType::Event | PType::EventInstance(_));
@@ -2746,7 +2798,15 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::Choose { arg, span } => {
-                if self.owner_is_monitor() {
+                if self.verif_mode {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "'choose' is not allowed in verification or pure expressions",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                } else if self.owner_is_monitor() {
                     self.diag.report(
                         Diagnostic::error(
                             *span,
@@ -2813,38 +2873,133 @@ impl<'a> BodyChecker<'a> {
             }
             // ---- Verification / PLean expressions ----
             Expr::Is { expr, kind, span } => {
+                if !self.verif_mode {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "'is' expression is only allowed in verification specifications",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                    let _ = self.check_expr(expr)?;
+                    return Ok(err_expr(*span));
+                }
                 let he = self.check_expr(expr)?;
-                let target = if let Some(&evid) = self.prog.event_by_name.get(&kind.name) {
-                    self.prog
-                        .index
-                        .record_ref(SymbolRef::Event(evid), kind.span);
-                    crate::hir::IsTarget::Event(evid)
-                } else if let Some(&mid) = self.prog.machine_by_name.get(&kind.name) {
-                    self.prog
-                        .index
-                        .record_ref(SymbolRef::Machine(mid), kind.span);
-                    crate::hir::IsTarget::Machine(mid)
-                } else if let PType::NamedMachine(mid) = he.ty
-                    && let Some(&sid) = self.prog.machines[mid.0 as usize]
-                        .state_by_name
-                        .get(&kind.name)
-                {
-                    self.prog
-                        .index
-                        .record_ref(SymbolRef::State(mid, sid), kind.span);
-                    crate::hir::IsTarget::State(mid, sid)
-                } else {
-                    // Check if any machine has a state with this name (e.g. when receiver is `MachineRef`).
-                    let mut found = None;
-                    for m in &self.prog.machines {
-                        if let Some(&sid) = m.state_by_name.get(&kind.name) {
-                            found = Some((m.id, sid));
-                            break;
+                if he.ty.is_error() {
+                    return Ok(err_expr(*span));
+                }
+                let target = match &he.ty {
+                    PType::Event | PType::EventInstance(_) => {
+                        if let Some(&evid) = self.prog.event_by_name.get(&kind.name) {
+                            self.prog
+                                .index
+                                .record_ref(SymbolRef::Event(evid), kind.span);
+                            crate::hir::IsTarget::Event(evid)
+                        } else {
+                            self.diag.report(
+                                Diagnostic::error(
+                                    kind.span,
+                                    format!("unknown event '{}' in 'is' expression", kind.as_str()),
+                                )
+                                .with_code(codes::E_VERIF_TYPE),
+                            )?;
+                            crate::hir::IsTarget::Unresolved(kind.name.clone())
                         }
                     }
-                    match found {
-                        Some((mid, sid)) => crate::hir::IsTarget::State(mid, sid),
-                        None => crate::hir::IsTarget::Unresolved(kind.name.clone()),
+                    PType::NamedMachine(mid) => {
+                        let mid = *mid;
+                        if let Some(&sid) = self.prog.machines[mid.0 as usize]
+                            .state_by_name
+                            .get(&kind.name)
+                        {
+                            self.prog
+                                .index
+                                .record_ref(SymbolRef::State(mid, sid), kind.span);
+                            crate::hir::IsTarget::State(mid, sid)
+                        } else if let Some(&m2) = self.prog.machine_by_name.get(&kind.name) {
+                            self.prog
+                                .index
+                                .record_ref(SymbolRef::Machine(m2), kind.span);
+                            crate::hir::IsTarget::Machine(m2)
+                        } else if let Some(&iid) = self.prog.interface_by_name.get(&kind.name)
+                            && let Some(m2) = self.prog.interfaces[iid.0 as usize].implicit_machine
+                        {
+                            self.prog
+                                .index
+                                .record_ref(SymbolRef::Machine(m2), kind.span);
+                            crate::hir::IsTarget::Machine(m2)
+                        } else {
+                            let m_name = self.prog.machines[mid.0 as usize].name.clone();
+                            self.diag.report(
+                                Diagnostic::error(
+                                    kind.span,
+                                    format!(
+                                        "unknown state or machine '{}' for '{}' in 'is' expression",
+                                        kind.as_str(),
+                                        m_name
+                                    ),
+                                )
+                                .with_code(codes::E_VERIF_TYPE),
+                            )?;
+                            crate::hir::IsTarget::Unresolved(kind.name.clone())
+                        }
+                    }
+                    PType::Machine | PType::Interface(_) => {
+                        if let Some(&mid) = self.prog.machine_by_name.get(&kind.name) {
+                            self.prog
+                                .index
+                                .record_ref(SymbolRef::Machine(mid), kind.span);
+                            crate::hir::IsTarget::Machine(mid)
+                        } else if let Some(&iid) = self.prog.interface_by_name.get(&kind.name)
+                            && let Some(mid) = self.prog.interfaces[iid.0 as usize].implicit_machine
+                        {
+                            self.prog
+                                .index
+                                .record_ref(SymbolRef::Machine(mid), kind.span);
+                            crate::hir::IsTarget::Machine(mid)
+                        } else {
+                            let mut found = None;
+                            for m in &self.prog.machines {
+                                if let Some(&sid) = m.state_by_name.get(&kind.name) {
+                                    found = Some((m.id, sid));
+                                    break;
+                                }
+                            }
+                            match found {
+                                Some((mid, sid)) => {
+                                    self.prog
+                                        .index
+                                        .record_ref(SymbolRef::State(mid, sid), kind.span);
+                                    crate::hir::IsTarget::State(mid, sid)
+                                }
+                                None => {
+                                    self.diag.report(
+                                        Diagnostic::error(
+                                            kind.span,
+                                            format!(
+                                                "unknown machine or state '{}' in 'is' expression",
+                                                kind.as_str()
+                                            ),
+                                        )
+                                        .with_code(codes::E_VERIF_TYPE),
+                                    )?;
+                                    crate::hir::IsTarget::Unresolved(kind.name.clone())
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        self.diag.report(
+                            Diagnostic::error(
+                                he.span,
+                                format!(
+                                    "'is' left operand must be an event or machine, found '{}'",
+                                    format_type(other, self.prog)
+                                ),
+                            )
+                            .with_code(codes::E_VERIF_TYPE),
+                        )?;
+                        crate::hir::IsTarget::Unresolved(kind.name.clone())
                     }
                 };
                 Ok(HirExpr {
@@ -2857,6 +3012,18 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::Targets { expr, target, span } => {
+                if !self.verif_mode {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "'targets' expression is only allowed in verification specifications",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                    let _ = self.check_expr(expr)?;
+                    let _ = self.check_expr(target)?;
+                    return Ok(err_expr(*span));
+                }
                 let he = self.check_expr(expr)?;
                 let ht = self.check_expr(target)?;
                 if !he.ty.is_error() && !matches!(he.ty, PType::Event | PType::EventInstance(_)) {
@@ -2893,6 +3060,17 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::Inflight(inner, sp) => {
+                if !self.verif_mode {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            "'inflight' expression is only allowed in verification specifications",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                    let _ = self.check_expr(inner)?;
+                    return Ok(err_expr(*sp));
+                }
                 let hi = self.check_expr(inner)?;
                 if !hi.ty.is_error() && !matches!(hi.ty, PType::Event | PType::EventInstance(_)) {
                     self.diag.report(
@@ -2913,6 +3091,17 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::Sent(inner, sp) => {
+                if !self.verif_mode {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            "'sent' expression is only allowed in verification specifications",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                    let _ = self.check_expr(inner)?;
+                    return Ok(err_expr(*sp));
+                }
                 let hi = self.check_expr(inner)?;
                 if !hi.ty.is_error() && !matches!(hi.ty, PType::Event | PType::EventInstance(_)) {
                     self.diag.report(
@@ -2933,6 +3122,25 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::Received(inner, sp) => {
+                if !self.verif_mode {
+                    if self.has_callable("received") {
+                        let callee_id = Ident::new(SmolStr::new_static("received"), *sp);
+                        return self.check_call_expr(
+                            &callee_id,
+                            std::slice::from_ref(inner.as_ref()),
+                            *sp,
+                        );
+                    }
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            "'received' expression is only allowed in verification specifications",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                    let _ = self.check_expr(inner)?;
+                    return Ok(err_expr(*sp));
+                }
                 let hi = self.check_expr(inner)?;
                 if !hi.ty.is_error() && !matches!(hi.ty, PType::Event | PType::EventInstance(_)) {
                     self.diag.report(
@@ -2953,6 +3161,25 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::StateOf(inner, sp) => {
+                if !self.verif_mode {
+                    if self.has_callable("stateOf") {
+                        let callee_id = Ident::new(SmolStr::new_static("stateOf"), *sp);
+                        return self.check_call_expr(
+                            &callee_id,
+                            std::slice::from_ref(inner.as_ref()),
+                            *sp,
+                        );
+                    }
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            "'stateOf' expression is only allowed in verification specifications",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                    let _ = self.check_expr(inner)?;
+                    return Ok(err_expr(*sp));
+                }
                 let hi = self.check_expr(inner)?;
                 if !hi.ty.is_error() && !is_assignable_from(&PType::Machine, &hi.ty, self.prog) {
                     self.diag.report(
@@ -2973,6 +3200,16 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::NewSends { binder, body, span } => {
+                if !self.verif_mode {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "'new_sends' expression is only allowed in verification specifications",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                    return Ok(err_expr(*span));
+                }
                 let vid = alloc_var(
                     self.prog,
                     binder.name.clone(),
@@ -3015,6 +3252,16 @@ impl<'a> BodyChecker<'a> {
                 body,
                 span,
             } => {
+                if !self.verif_mode {
+                    self.diag.report(
+                        Diagnostic::error(
+                            *span,
+                            "quantifier expression is only allowed in verification specifications",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                    return Ok(err_expr(*span));
+                }
                 let mut frame = FxHashMap::default();
                 let mut b_ids = Vec::with_capacity(binders.len());
                 for b in binders {
@@ -3062,6 +3309,156 @@ impl<'a> BodyChecker<'a> {
             }
             Expr::Error(sp) => Ok(err_expr(*sp)),
         }
+    }
+
+    fn has_callable(&self, name: &str) -> bool {
+        self.prog.pure_by_name.contains_key(name)
+            || self.owner.is_some_and(|mid| {
+                self.prog.machines[mid.0 as usize]
+                    .fun_by_name
+                    .contains_key(name)
+            })
+            || self.prog.global_fun_by_name.contains_key(name)
+    }
+
+    fn expr_uses_verif_syntax(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Is { .. }
+            | Expr::Targets { .. }
+            | Expr::Inflight(_, _)
+            | Expr::Sent(_, _)
+            | Expr::NewSends { .. }
+            | Expr::Quant { .. } => true,
+            Expr::Received(inner, _) => {
+                !self.has_callable("received") || self.expr_uses_verif_syntax(inner)
+            }
+            Expr::StateOf(inner, _) => {
+                !self.has_callable("stateOf") || self.expr_uses_verif_syntax(inner)
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                *op == BinOp::Precedes
+                    || self.expr_uses_verif_syntax(lhs)
+                    || self.expr_uses_verif_syntax(rhs)
+            }
+            Expr::Unary { expr: e, .. }
+            | Expr::FieldAccess { base: e, .. }
+            | Expr::TupleAccess { base: e, .. }
+            | Expr::Keys(e, _)
+            | Expr::Values(e, _)
+            | Expr::Sizeof(e, _)
+            | Expr::Cast { expr: e, .. } => self.expr_uses_verif_syntax(e),
+            Expr::Index { base, index, .. } => {
+                self.expr_uses_verif_syntax(base) || self.expr_uses_verif_syntax(index)
+            }
+            Expr::Tuple(es, _)
+            | Expr::Format { args: es, .. }
+            | Expr::New { args: es, .. }
+            | Expr::Call { args: es, .. } => es.iter().any(|e| self.expr_uses_verif_syntax(e)),
+            Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| self.expr_uses_verif_syntax(e)),
+            Expr::Choose { arg: Some(e), .. } => self.expr_uses_verif_syntax(e),
+            Expr::Ident(_)
+            | Expr::Bool(_, _)
+            | Expr::Int(_, _)
+            | Expr::Float(_, _)
+            | Expr::Null(_)
+            | Expr::String(_, _)
+            | Expr::This(_)
+            | Expr::Halt(_)
+            | Expr::Nondet(_)
+            | Expr::FairNondet(_)
+            | Expr::Default(_, _)
+            | Expr::Choose { arg: None, .. }
+            | Expr::Error(_) => false,
+        }
+    }
+
+    fn check_call_expr(
+        &mut self,
+        name: &Ident,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<HirExpr, StrictAbort> {
+        // FunCallArgErrors rule: ALWAYS visit args BEFORE lookup!
+        let mut hargs = Vec::with_capacity(args.len());
+        for a in args {
+            hargs.push(self.check_expr(a)?);
+        }
+        if let Some(&pid) = self.prog.pure_by_name.get(&name.name) {
+            self.prog.index.record_ref(SymbolRef::Pure(pid), name.span);
+            let params = self.prog.pures[pid.0 as usize].params.clone();
+            let ret = self.prog.pures[pid.0 as usize].ret.clone();
+            if params.len() != hargs.len() {
+                self.diag.report(
+                    Diagnostic::error(
+                        span,
+                        format!(
+                            "incorrect argument count for pure function '{}': expected {}, found {}",
+                            name.as_str(),
+                            params.len(),
+                            hargs.len()
+                        ),
+                    )
+                    .with_code(codes::E_ARITY_MISMATCH),
+                )?;
+            } else {
+                for (&pvid, arg) in params.iter().zip(hargs.iter()) {
+                    let pty = self.prog.vars[pvid.0 as usize].ty.clone();
+                    self.check_assignable(&pty, &arg.ty, arg.span)?;
+                }
+            }
+            return Ok(HirExpr {
+                kind: HirExprKind::PureCall {
+                    pure: pid,
+                    args: hargs,
+                },
+                ty: ret,
+                span,
+            });
+        }
+        let Some(callee) = self.lookup_fun(name) else {
+            let fun_cands = self
+                .prog
+                .pure_by_name
+                .keys()
+                .chain(self.prog.global_fun_by_name.keys())
+                .chain(
+                    self.owner
+                        .into_iter()
+                        .flat_map(|mid| self.prog.machines[mid.0 as usize].fun_by_name.keys()),
+                )
+                .map(SmolStr::as_str);
+            self.diag.report(crate::with_did_you_mean(
+                Diagnostic::error(name.span, format!("undefined function '{}'", name.as_str()))
+                    .with_code(codes::E_UNDEF_FUN),
+                name.as_str(),
+                fun_cands,
+            ))?;
+            return Ok(err_expr(span));
+        };
+        if self.verif_mode {
+            self.diag.report(
+                Diagnostic::error(
+                    span,
+                    format!(
+                        "verification or pure expression cannot call non-pure function '{}'",
+                        name.as_str()
+                    ),
+                )
+                .with_code(codes::E_PURE_ERROR),
+            )?;
+            return Ok(err_expr(span));
+        }
+        self.record_callee(callee);
+        self.check_call_args(callee, &hargs, span)?;
+        let ret = self.prog.funs[callee.0 as usize].ret.clone();
+        Ok(HirExpr {
+            kind: HirExprKind::Call {
+                fun: callee,
+                args: hargs,
+            },
+            ty: ret,
+            span,
+        })
     }
 
     fn check_call_args(
@@ -3121,7 +3518,7 @@ fn surely_returns(stmt: &HirStmt, funs: &[HirFun]) -> bool {
             else_branch: Some(eb),
             ..
         } => surely_returns(then_branch, funs) && surely_returns(eb, funs),
-        HirStmt::Return { .. } | HirStmt::Goto { .. } | HirStmt::Raise { .. } => true,
+        HirStmt::Return { .. } => true,
         HirStmt::Assert { cond, .. } | HirStmt::Assume { cond, .. } => {
             matches!(cond.kind, HirExprKind::Bool(false))
         }

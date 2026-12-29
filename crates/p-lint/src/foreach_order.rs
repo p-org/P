@@ -8,7 +8,13 @@ use rustc_hash::FxHashSet;
 /// `W0101` (`W_FOREACH_ORDER_DEP`): warns when a verifiable-subset `foreach` iterates over an
 /// unordered `set[T]` or `map[K, V]` with a body that mutates state or performs observable effects.
 pub(crate) fn check(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
-    if core.verif.verifiable_foreach_spans.is_empty() {
+    let is_verifiable_module = !core.verif.invariants.is_empty()
+        || !core.verif.groups.is_empty()
+        || !core.verif.inits.is_empty()
+        || !core.verif.axioms.is_empty()
+        || !core.verif.proofs.is_empty()
+        || !core.pures.is_empty();
+    if !is_verifiable_module && core.verif.verifiable_foreach_spans.is_empty() {
         return;
     }
 
@@ -22,13 +28,20 @@ pub(crate) fn check(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
 
     for fun in &core.funs {
         for stmt in &fun.body {
-            visit_stmt(stmt, &verifiable_spans, &mut emitted_spans, diags);
+            visit_stmt(
+                stmt,
+                is_verifiable_module,
+                &verifiable_spans,
+                &mut emitted_spans,
+                diags,
+            );
         }
     }
 }
 
 fn visit_stmt(
     stmt: &HirStmt,
+    is_verifiable_module: bool,
     verifiable_spans: &FxHashSet<Span>,
     emitted_spans: &mut FxHashSet<Span>,
     diags: &mut Vec<Diagnostic>,
@@ -40,7 +53,7 @@ fn visit_stmt(
             span,
             ..
         } => {
-            if verifiable_spans.contains(span)
+            if (is_verifiable_module || verifiable_spans.contains(span))
                 && !emitted_spans.contains(span)
                 && let Some(coll_kind) = unordered_collection_kind(&collection.ty)
                 && body_has_order_sensitive_effect(body)
@@ -60,11 +73,23 @@ fn visit_stmt(
                     ),
                 );
             }
-            visit_stmt(body, verifiable_spans, emitted_spans, diags);
+            visit_stmt(
+                body,
+                is_verifiable_module,
+                verifiable_spans,
+                emitted_spans,
+                diags,
+            );
         }
         HirStmt::Block(stmts, _) => {
             for s in stmts {
-                visit_stmt(s, verifiable_spans, emitted_spans, diags);
+                visit_stmt(
+                    s,
+                    is_verifiable_module,
+                    verifiable_spans,
+                    emitted_spans,
+                    diags,
+                );
             }
         }
         HirStmt::If {
@@ -72,13 +97,31 @@ fn visit_stmt(
             else_branch,
             ..
         } => {
-            visit_stmt(then_branch, verifiable_spans, emitted_spans, diags);
+            visit_stmt(
+                then_branch,
+                is_verifiable_module,
+                verifiable_spans,
+                emitted_spans,
+                diags,
+            );
             if let Some(eb) = else_branch {
-                visit_stmt(eb, verifiable_spans, emitted_spans, diags);
+                visit_stmt(
+                    eb,
+                    is_verifiable_module,
+                    verifiable_spans,
+                    emitted_spans,
+                    diags,
+                );
             }
         }
         HirStmt::While { body, .. } => {
-            visit_stmt(body, verifiable_spans, emitted_spans, diags);
+            visit_stmt(
+                body,
+                is_verifiable_module,
+                verifiable_spans,
+                emitted_spans,
+                diags,
+            );
         }
         _ => {}
     }

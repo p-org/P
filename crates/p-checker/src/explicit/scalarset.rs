@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use p_ir::p_sema::ty::PType;
 use p_vm::MachineInstanceId;
-use p_vm::code::{Code, Instr, RecvCaseCode, Reg, StateActionCode};
+use p_vm::code::{Code, CodeConst, Instr, RecvCaseCode, Reg, StateActionCode};
 use p_vm::runtime::{
     CallFrame, ChooseDomain, MachineInstance, MachineStage, MonitorInstance, QueuedEvent, Runtime,
     TransitionCont,
@@ -585,7 +585,7 @@ impl RejectionTable {
     }
 }
 
-fn resolve_interface_machines(code: &Code, plan_idx: usize, iface_id: u32) -> OriginSet {
+fn resolve_interface_machines_exact(code: &Code, plan_idx: usize, iface_id: u32) -> OriginSet {
     let mut out = OriginSet::default();
     if let Some(plan) = code.plans.get(plan_idx) {
         if let Some(&mid) = plan.interface_def.get(&iface_id) {
@@ -604,6 +604,30 @@ fn resolve_interface_machines(code: &Code, plan_idx: usize, iface_id: u32) -> Or
     {
         out.insert_machine(mid);
     }
+    out
+}
+
+fn resolve_interface_machines(code: &Code, plan_idx: usize, iface_id: u32) -> OriginSet {
+    let mut out = resolve_interface_machines_exact(code, plan_idx, iface_id);
+    if out.is_empty() {
+        out.set_all();
+    }
+    out
+}
+
+/// Resolves every machine definition that can inhabit `PType::Interface(iface_id)` via either
+/// explicit plan/implicit bindings OR P permission subtyping (`idef.receives ⊆ mdef.receives`).
+fn resolve_interface_subtype_machines(code: &Code, plan_idx: usize, iface_id: u32) -> OriginSet {
+    let mut out = resolve_interface_machines_exact(code, plan_idx, iface_id);
+    if let Some(idef) = code.interfaces.get(iface_id as usize) {
+        for mdef in &code.machines {
+            if !mdef.is_monitor() && idef.receives.is_subset(&mdef.receives) {
+                out.insert_machine(mdef.id);
+            }
+        }
+    } else {
+        out.set_all();
+    }
     if out.is_empty() {
         out.set_all();
     }
@@ -615,11 +639,18 @@ fn taint_from_ptype(code: &Code, plan_idx: usize, ty: &PType) -> RegTaint {
     match ty {
         PType::NamedMachine(mid) => {
             t.machine_refs.insert_machine(mid.0);
+            if let Some(req) = code.machines.get(mid.0 as usize) {
+                for mdef in &code.machines {
+                    if !mdef.is_monitor() && req.receives.is_subset(&mdef.receives) {
+                        t.machine_refs.insert_machine(mdef.id);
+                    }
+                }
+            }
         }
         PType::Interface(iid) => {
-            t.machine_refs = resolve_interface_machines(code, plan_idx, iid.0);
+            t.machine_refs = resolve_interface_subtype_machines(code, plan_idx, iid.0);
         }
-        PType::Machine => {
+        PType::Machine | PType::EventSet(_) => {
             t.machine_refs.set_all();
         }
         PType::Any => {
@@ -662,13 +693,158 @@ fn taint_from_ptype(code: &Code, plan_idx: usize, ty: &PType) -> RegTaint {
         | PType::String
         | PType::Event
         | PType::Data
-        | PType::EventSet(_)
         | PType::Enum(_)
         | PType::Foreign(_)
         | PType::EventInstance(_)
         | PType::Error => {}
     }
     t
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum EventProv {
+    Unwritten,
+    Const(u32),
+    Unknown,
+}
+
+impl EventProv {
+    #[inline]
+    fn as_const(self) -> Option<u32> {
+        match self {
+            Self::Const(ev) => Some(ev),
+            Self::Unwritten | Self::Unknown => None,
+        }
+    }
+}
+
+fn join_event_prov(a: EventProv, b: EventProv) -> EventProv {
+    match (a, b) {
+        (EventProv::Unwritten, x) | (x, EventProv::Unwritten) => x,
+        (x, y) if x == y => x,
+        _ => EventProv::Unknown,
+    }
+}
+
+fn join_event_prov_vec(dst: &mut [EventProv], incoming: &[EventProv]) -> bool {
+    let mut changed = false;
+    for (d, &inc) in dst.iter_mut().zip(incoming.iter()) {
+        let next = join_event_prov(*d, inc);
+        if next != *d {
+            *d = next;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Computes exact per-PC constant-event register provenance (`state_at_pc[pc][reg]`).
+fn analyze_const_events(code: &Code, fun_idx: usize) -> Vec<Vec<EventProv>> {
+    let fun = &code.funs[fun_idx];
+    let len = fun.instructions.len();
+    let nregs = fun.num_regs as usize;
+    if len == 0 {
+        return Vec::new();
+    }
+
+    let mut state_at_pc = vec![vec![EventProv::Unwritten; nregs]; len];
+    let mut visited = vec![false; len];
+    for slot in state_at_pc[0].iter_mut().take(fun.num_params as usize) {
+        *slot = EventProv::Unknown;
+    }
+
+    let mut queue = VecDeque::new();
+    visited[0] = true;
+    queue.push_back(0usize);
+
+    let set_reg = |regs: &mut [EventProv], r: Reg, v: EventProv| {
+        if let Some(slot) = regs.get_mut(r as usize) {
+            *slot = v;
+        }
+    };
+
+    while let Some(pc) = queue.pop_front() {
+        let mut out = state_at_pc[pc].clone();
+        let instr = &fun.instructions[pc];
+
+        match *instr {
+            Instr::LoadConst(dst, cidx) => {
+                let kind = match code.consts.get(cidx as usize) {
+                    Some(CodeConst::Event(ev_id)) => EventProv::Const(*ev_id),
+                    _ => EventProv::Unknown,
+                };
+                set_reg(&mut out, dst, kind);
+            }
+            Instr::Move(dst, src) | Instr::CastAs(dst, src, _) | Instr::CoerceTo(dst, src, _) => {
+                let next = match out.get(src as usize).copied().unwrap_or(EventProv::Unknown) {
+                    EventProv::Const(ev) => EventProv::Const(ev),
+                    EventProv::Unwritten | EventProv::Unknown => EventProv::Unknown,
+                };
+                set_reg(&mut out, dst, next);
+            }
+            Instr::Receive(ref cases) => {
+                for c in cases {
+                    let target = c.target_pc as usize;
+                    if target < len {
+                        let mut case_out = out.clone();
+                        if let Some(r) = c.payload_reg {
+                            set_reg(&mut case_out, r, EventProv::Unknown);
+                        }
+                        let changed = join_event_prov_vec(&mut state_at_pc[target], &case_out);
+                        if !visited[target] || changed {
+                            visited[target] = true;
+                            queue.push_back(target);
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => {
+                if let Some(dst) = instr_written_reg(instr) {
+                    set_reg(&mut out, dst, EventProv::Unknown);
+                }
+            }
+        }
+
+        let mut push_succ = |target: usize, next_state: &[EventProv]| {
+            if target < len {
+                let changed = join_event_prov_vec(&mut state_at_pc[target], next_state);
+                if !visited[target] || changed {
+                    visited[target] = true;
+                    queue.push_back(target);
+                }
+            }
+        };
+
+        match *instr {
+            Instr::Return(_) | Instr::Goto(_, _) | Instr::Raise(_, _) => {}
+            Instr::Jump(t) => push_succ(t as usize, &out),
+            Instr::JumpIfFalse(_, t) | Instr::JumpIfTrue(_, t) => {
+                push_succ(t as usize, &out);
+                push_succ(pc + 1, &out);
+            }
+            _ => push_succ(pc + 1, &out),
+        }
+    }
+
+    state_at_pc
+}
+
+fn deliver_event_taint_to_machine(
+    mid: usize,
+    ev_opt: Option<u32>,
+    payload_t: &RegTaint,
+    machine_event_taints: &mut [BTreeMap<u32, RegTaint>],
+    machine_any_event_taint: &mut [RegTaint],
+) -> bool {
+    if let Some(ev_id) = ev_opt {
+        if let Some(map) = machine_event_taints.get_mut(mid) {
+            return map.entry(ev_id).or_default().merge(payload_t);
+        }
+    } else if let Some(slot) = machine_any_event_taint.get_mut(mid) {
+        return slot.merge(payload_t);
+    }
+    false
 }
 
 fn is_machine_preserving_coercion(ty: &PType) -> bool {
@@ -687,12 +863,22 @@ const MAX_TAINT_FIXPOINT_ITERS: usize = 64;
 
 fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable {
     let n_funs = code.funs.len();
+    let n_machines = code.machines.len();
     let mut param_taints: Vec<Vec<RegTaint>> = code
         .funs
         .iter()
         .map(|f| vec![RegTaint::default(); f.num_params as usize])
         .collect();
     let mut ret_taints: Vec<RegTaint> = vec![RegTaint::default(); n_funs];
+
+    // Per-PC constant event provenance for resolving `Send` / `Announce` / `Raise` event targets.
+    let const_events: Vec<Vec<Vec<EventProv>>> = (0..n_funs)
+        .map(|fid| analyze_const_events(code, fid))
+        .collect();
+
+    // Dynamic payload taints sent/announced/raised to each machine (per concrete event ID + wildcard).
+    let mut machine_event_taints: Vec<BTreeMap<u32, RegTaint>> = vec![BTreeMap::new(); n_machines];
+    let mut machine_any_event_taint: Vec<RegTaint> = vec![RegTaint::default(); n_machines];
 
     // Seed per-machine field taints from declared PTypes (and propagate StoreField -> LoadField).
     let mut field_taints: Vec<Vec<RegTaint>> = code
@@ -764,7 +950,7 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
         }
     }
 
-    // Interprocedural fixed-point propagation of parameter/field/return taints.
+    // Interprocedural fixed-point propagation of parameter/field/return/event-payload taints.
     let mut func_reg_taints: Vec<Vec<RegTaint>> = code
         .funs
         .iter()
@@ -774,6 +960,55 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
     let mut converged = false;
     for _iter in 0..MAX_TAINT_FIXPOINT_ITERS {
         let mut any_changed = false;
+
+        // Propagate dynamically sent/announced/raised event payload taints into matching state
+        // handlers (`Do`, `Goto` transition_fn, and `Goto` target state `entry`).
+        for mdef in &code.machines {
+            let mid = mdef.id as usize;
+            let ev_map = &machine_event_taints[mid];
+            let any_ev = &machine_any_event_taint[mid];
+            if ev_map.is_empty() && !any_ev.any_non_empty() {
+                continue;
+            }
+            for st in &mdef.states {
+                for (&ev_id, act) in &st.handlers {
+                    let specific = ev_map.get(&ev_id);
+                    if specific.is_none() && !any_ev.any_non_empty() {
+                        continue;
+                    }
+                    let mut merge_into = |fid: u32| {
+                        if let Some(slot) = param_taints
+                            .get_mut(fid as usize)
+                            .and_then(|v| v.first_mut())
+                        {
+                            if let Some(st_t) = specific {
+                                any_changed |= slot.merge(st_t);
+                            }
+                            if any_ev.any_non_empty() {
+                                any_changed |= slot.merge(any_ev);
+                            }
+                        }
+                    };
+                    match *act {
+                        StateActionCode::Do { handler } => merge_into(handler),
+                        StateActionCode::Goto {
+                            target,
+                            transition_fn,
+                        } => {
+                            if let Some(tf) = transition_fn {
+                                merge_into(tf);
+                            }
+                            if let Some(target_entry) =
+                                mdef.states.get(target as usize).and_then(|s| s.entry)
+                            {
+                                merge_into(target_entry);
+                            }
+                        }
+                        StateActionCode::Defer | StateActionCode::Ignore => {}
+                    }
+                }
+            }
+        }
 
         for fid in 0..n_funs {
             let fun = &code.funs[fid];
@@ -792,7 +1027,7 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
             // Flow-insensitive intraprocedural fixed-point within `fun` (sound over-approximation).
             loop {
                 let mut local_changed = false;
-                for instr in &fun.instructions {
+                for (pc, instr) in fun.instructions.iter().enumerate() {
                     match *instr {
                         Instr::LoadThis(dst) => {
                             if let Some(r) = regs.get_mut(dst as usize) {
@@ -803,10 +1038,151 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                                 local_changed |= c;
                             }
                         }
-                        Instr::Create(dst, raw_iface, _) => {
+                        Instr::Create(dst, raw_iface, opt_payload) => {
                             let origins = resolve_interface_machines(code, plan_idx, raw_iface);
                             if let Some(r) = regs.get_mut(dst as usize) {
                                 local_changed |= r.machine_refs.merge(&origins);
+                            }
+                            if let Some(payload_reg) = opt_payload
+                                && let Some(pt) = regs.get(payload_reg as usize)
+                                && pt.any_non_empty()
+                            {
+                                if origins.all {
+                                    for mdef in &code.machines {
+                                        if !mdef.is_monitor()
+                                            && let Some(entry_fid) = mdef
+                                                .states
+                                                .get(mdef.start_state as usize)
+                                                .and_then(|s| s.entry)
+                                            && let Some(slot) = param_taints
+                                                .get_mut(entry_fid as usize)
+                                                .and_then(|v| v.first_mut())
+                                        {
+                                            any_changed |= slot.merge(pt);
+                                        }
+                                    }
+                                } else {
+                                    for &tmid in &origins.machines {
+                                        if let Some(mdef) = code.machines.get(tmid as usize)
+                                            && let Some(entry_fid) = mdef
+                                                .states
+                                                .get(mdef.start_state as usize)
+                                                .and_then(|s| s.entry)
+                                            && let Some(slot) = param_taints
+                                                .get_mut(entry_fid as usize)
+                                                .and_then(|v| v.first_mut())
+                                        {
+                                            any_changed |= slot.merge(pt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Instr::Send(target_reg, ev_reg, Some(payload_reg)) => {
+                            if let Some(pt) = regs.get(payload_reg as usize)
+                                && pt.any_non_empty()
+                            {
+                                let ev_opt = const_events[fid]
+                                    .get(pc)
+                                    .and_then(|row| row.get(ev_reg as usize))
+                                    .copied()
+                                    .and_then(EventProv::as_const);
+                                let target_origins =
+                                    regs.get(target_reg as usize).map(|r| &r.machine_refs);
+                                if let Some(orig) = target_origins
+                                    && !orig.all
+                                    && !orig.is_empty()
+                                {
+                                    for &tmid in &orig.machines {
+                                        any_changed |= deliver_event_taint_to_machine(
+                                            tmid as usize,
+                                            ev_opt,
+                                            pt,
+                                            &mut machine_event_taints,
+                                            &mut machine_any_event_taint,
+                                        );
+                                    }
+                                } else {
+                                    for mdef in &code.machines {
+                                        if !mdef.is_monitor() {
+                                            any_changed |= deliver_event_taint_to_machine(
+                                                mdef.id as usize,
+                                                ev_opt,
+                                                pt,
+                                                &mut machine_event_taints,
+                                                &mut machine_any_event_taint,
+                                            );
+                                        }
+                                    }
+                                }
+                                // `Send` also notifies any monitor observing the event.
+                                for mdef in &code.machines {
+                                    if mdef.is_monitor()
+                                        && ev_opt.is_none_or(|ev_id| mdef.observes.contains(&ev_id))
+                                    {
+                                        any_changed |= deliver_event_taint_to_machine(
+                                            mdef.id as usize,
+                                            ev_opt,
+                                            pt,
+                                            &mut machine_event_taints,
+                                            &mut machine_any_event_taint,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Instr::Announce(ev_reg, Some(payload_reg)) => {
+                            if let Some(pt) = regs.get(payload_reg as usize)
+                                && pt.any_non_empty()
+                            {
+                                let ev_opt = const_events[fid]
+                                    .get(pc)
+                                    .and_then(|row| row.get(ev_reg as usize))
+                                    .copied()
+                                    .and_then(EventProv::as_const);
+                                for mdef in &code.machines {
+                                    if mdef.is_monitor()
+                                        && ev_opt.is_none_or(|ev_id| mdef.observes.contains(&ev_id))
+                                    {
+                                        any_changed |= deliver_event_taint_to_machine(
+                                            mdef.id as usize,
+                                            ev_opt,
+                                            pt,
+                                            &mut machine_event_taints,
+                                            &mut machine_any_event_taint,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Instr::Raise(ev_reg, Some(payload_reg)) => {
+                            if let Some(pt) = regs.get(payload_reg as usize)
+                                && pt.any_non_empty()
+                            {
+                                let ev_opt = const_events[fid]
+                                    .get(pc)
+                                    .and_then(|row| row.get(ev_reg as usize))
+                                    .copied()
+                                    .and_then(EventProv::as_const);
+                                if let Some(owner_mid) = fun.owner {
+                                    any_changed |= deliver_event_taint_to_machine(
+                                        owner_mid as usize,
+                                        ev_opt,
+                                        pt,
+                                        &mut machine_event_taints,
+                                        &mut machine_any_event_taint,
+                                    );
+                                } else {
+                                    for mid in 0..n_machines {
+                                        any_changed |= deliver_event_taint_to_machine(
+                                            mid,
+                                            ev_opt,
+                                            pt,
+                                            &mut machine_event_taints,
+                                            &mut machine_any_event_taint,
+                                        );
+                                    }
+                                }
                             }
                         }
                         Instr::LoadDefault(dst, ty_idx) => {
@@ -846,7 +1222,10 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                                 local_changed |= r.merge(&src_t);
                             }
                         }
-                        Instr::MakeTuple(dst, base, count) => {
+                        Instr::MakeTuple(dst, base, count)
+                        | Instr::MakeNamedTuple {
+                            dst, base, count, ..
+                        } => {
                             let mut combined = RegTaint::default();
                             for off in 0..count {
                                 if let Some(sr) = regs.get((base + off) as usize) {
@@ -924,6 +1303,28 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                                                 &code.types[e.payload_ty as usize],
                                             );
                                             ct.merge(&et);
+                                        }
+                                        if let Some(owner_mid) = fun.owner {
+                                            if let Some(dt) = machine_event_taints
+                                                .get(owner_mid as usize)
+                                                .and_then(|m| m.get(&ev_id))
+                                            {
+                                                ct.merge(dt);
+                                            }
+                                            if let Some(at) =
+                                                machine_any_event_taint.get(owner_mid as usize)
+                                            {
+                                                ct.merge(at);
+                                            }
+                                        } else {
+                                            for mid in 0..n_machines {
+                                                if let Some(dt) =
+                                                    machine_event_taints[mid].get(&ev_id)
+                                                {
+                                                    ct.merge(dt);
+                                                }
+                                                ct.merge(&machine_any_event_taint[mid]);
+                                            }
                                         }
                                     }
                                     if let Some(r) = regs.get_mut(pr as usize) {
@@ -1213,6 +1614,7 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::CastAs(d, _, _)
         | Instr::CoerceTo(d, _, _)
         | Instr::MakeTuple(d, _, _)
+        | Instr::MakeNamedTuple { dst: d, .. }
         | Instr::TupleGet(d, _, _)
         | Instr::IndexGet(d, _, _)
         | Instr::Keys(d, _)
@@ -1293,6 +1695,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
             out.push(c);
         }
         Instr::MakeTuple(_, base, count)
+        | Instr::MakeNamedTuple { base, count, .. }
         | Instr::Format(_, _, base, count)
         | Instr::Call(_, _, base, count) => {
             for offset in 0..count {
@@ -1415,6 +1818,13 @@ fn encode_value_skeleton(
                 encode_value_skeleton(buf, elem, strings, self_id, pool_of, color);
             }
         }
+        Value::NamedTuple(rc) => {
+            write_var_u64(buf, rc.0 as u64);
+            write_var_u64(buf, rc.1.len() as u64);
+            for elem in &rc.1 {
+                encode_value_skeleton(buf, elem, strings, self_id, pool_of, color);
+            }
+        }
         Value::Set(rc) => {
             let mut items: Vec<Vec<u8>> = rc
                 .iter()
@@ -1514,6 +1924,7 @@ fn encode_cont_skeleton(
             write_var_u64(buf, *target as u64);
             encode_value_skeleton(buf, payload, strings, self_id, pool_of, color);
         }
+        TransitionCont::AfterExitToHalt => buf.push(3),
     }
 }
 
@@ -1811,7 +2222,7 @@ fn record_frames_cont_refs(
         }
     }
     match cont {
-        TransitionCont::None => {}
+        TransitionCont::None | TransitionCont::AfterExitToHalt => {}
         TransitionCont::AfterExit { payload, .. }
         | TransitionCont::AfterTransitionFn { payload, .. } => {
             let mut path = prefix.to_vec();
@@ -1855,6 +2266,15 @@ fn record_value_refs(
             for (i, elem) in rc.iter().enumerate() {
                 let mut p = path.to_vec();
                 p.push(11);
+                write_var_u64(&mut p, i as u64);
+                record_value_refs(elem, &p, strings, pool_of, color, profiles);
+            }
+        }
+        Value::NamedTuple(rc) => {
+            for (i, elem) in rc.1.iter().enumerate() {
+                let mut p = path.to_vec();
+                p.push(15);
+                write_var_u64(&mut p, rc.0 as u64);
                 write_var_u64(&mut p, i as u64);
                 record_value_refs(elem, &p, strings, pool_of, color, profiles);
             }
@@ -1990,7 +2410,7 @@ fn check_frames_cont_coupling(
         }
     }
     match cont {
-        TransitionCont::None => {}
+        TransitionCont::None | TransitionCont::AfterExitToHalt => {}
         TransitionCont::AfterExit { payload, .. }
         | TransitionCont::AfterTransitionFn { payload, .. } => {
             check_value_coupling(payload, self_id, self_is_tied, tied_ids, coupled);
@@ -2025,6 +2445,11 @@ fn collect_tied_in_value(val: &Value, tied_ids: &FxHashSet<usize>, out: &mut Vec
         }
         Value::Seq(rc) | Value::Set(rc) | Value::Tuple(rc) => {
             for e in rc.iter() {
+                collect_tied_in_value(e, tied_ids, out);
+            }
+        }
+        Value::NamedTuple(rc) => {
+            for e in &rc.1 {
                 collect_tied_in_value(e, tied_ids, out);
             }
         }
@@ -2065,6 +2490,13 @@ fn encode_permuted_value(buf: &mut Vec<u8>, val: &Value, strings: &StringInterne
         Value::Seq(rc) | Value::Tuple(rc) => {
             write_var_u64(buf, rc.len() as u64);
             for elem in rc.iter() {
+                encode_permuted_value(buf, elem, strings, perm);
+            }
+        }
+        Value::NamedTuple(rc) => {
+            write_var_u64(buf, rc.0 as u64);
+            write_var_u64(buf, rc.1.len() as u64);
+            for elem in &rc.1 {
                 encode_permuted_value(buf, elem, strings, perm);
             }
         }
@@ -2163,6 +2595,7 @@ fn encode_permuted_cont(
             write_var_u64(buf, *target as u64);
             encode_permuted_value(buf, payload, strings, perm);
         }
+        TransitionCont::AfterExitToHalt => buf.push(3),
     }
 }
 
@@ -2344,7 +2777,7 @@ fn fmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn hash128_bytes(bytes: &[u8]) -> u128 {
+pub(crate) fn hash128_bytes(bytes: &[u8]) -> u128 {
     let mut lo = fmix64(0x243f_6a88_85a3_08d3 ^ (bytes.len() as u64));
     let mut hi = fmix64(0x1319_8a2e_0370_7344 ^ (bytes.len() as u64).rotate_left(29));
 

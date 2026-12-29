@@ -81,8 +81,20 @@ class EventInfo:
         payload = str(step["payload"]) if step.get("payload") is not None else None
         if kind == "send":
             return cls(event_name, payload, sender=step.get("machine"), receiver=step.get("target"))
+        if kind == "announce":
+            return cls(event_name, payload, sender=step.get("machine"), receiver=step.get("target"))
+        if kind == "raise":
+            machine = step.get("machine")
+            return cls(event_name, payload, sender=machine, receiver=machine)
+        if kind == "monitor_transition":
+            return cls(event_name, payload, sender=None, receiver=step.get("machine"))
         if kind in ("dequeue", "receive", "error"):
-            return cls(event_name, payload, sender=step.get("sender"), receiver=step.get("machine"))
+            sender = step.get("sender")
+            if not sender and kind in ("dequeue", "receive"):
+                detail = step.get("detail")
+                if isinstance(detail, str) and detail.startswith("from "):
+                    sender = detail[len("from "):].strip() or None
+            return cls(event_name, payload, sender=sender, receiver=step.get("machine"))
         return None
 
 
@@ -393,13 +405,75 @@ class PCheckerErrorParser:
             scenarios=data.get("scenarios"),
         )
 
+    @classmethod
+    def _build_error_from_lints(cls, lints: List[Any]) -> CheckerError:
+        """Synthesize a structured CheckerError from blocking P 4.0 CheckReport lints."""
+        dict_lints = [l for l in lints if isinstance(l, dict)]
+        if not dict_lints:
+            msg = "; ".join(str(l).strip() for l in lints if str(l).strip()) or "Blocking lint failure reported in CheckReport"
+            return CheckerError(
+                category=CheckerErrorCategory.UNKNOWN,
+                message=msg,
+                raw_error_line=msg,
+                root_cause=msg,
+            )
+
+        primary = next(
+            (l for l in dict_lints if str(l.get("severity", "")).lower() == "error"),
+            dict_lints[0],
+        )
+
+        def _fmt_lint(lint: Dict[str, Any]) -> str:
+            code = str(lint.get("code") or "").strip()
+            msg = str(lint.get("message") or "").strip()
+            span = lint.get("span") if isinstance(lint.get("span"), dict) else None
+            file_part = str(span.get("file")) if (span and span.get("file")) else (str(lint.get("file")) if lint.get("file") else "")
+            line_part = span.get("line") if (span and span.get("line") is not None) else lint.get("line")
+            loc = ""
+            if file_part:
+                loc = f" ({file_part}:{line_part})" if line_part is not None else f" ({file_part})"
+            prefix = f"[{code}] " if code else ""
+            return f"{prefix}{msg}{loc}".strip()
+
+        formatted = [s for s in (_fmt_lint(l) for l in dict_lints) if s]
+        combined_msg = "; ".join(formatted) if formatted else "Blocking lint failure reported in CheckReport"
+
+        primary_span = primary.get("span") if isinstance(primary.get("span"), dict) else None
+        if primary_span is None and primary.get("file"):
+            primary_span = {
+                "file": primary.get("file"),
+                "line": primary.get("line"),
+                "col": primary.get("col") or primary.get("column"),
+            }
+
+        suggested_fixes: List[str] = []
+        for lint in dict_lints:
+            help_text = lint.get("help") or lint.get("suggestion")
+            if help_text and str(help_text).strip():
+                suggested_fixes.append(str(help_text).strip())
+        if not suggested_fixes:
+            suggested_fixes.append("Resolve the blocking model-quality lint diagnostics reported by P 4.0.")
+
+        return CheckerError(
+            category=CheckerErrorCategory.UNKNOWN,
+            message=combined_msg,
+            raw_error_line=formatted[0] if formatted else combined_msg,
+            span=primary_span,
+            root_cause=f"Model check blocked by static lint diagnostic(s): {combined_msg}",
+            suggested_fixes=suggested_fixes,
+        )
+
     def parse(self, trace_or_report: Union[str, Dict[str, Any]]) -> CheckerError:
         """Parse a P 4.0 ``CheckReport`` v1 JSON payload (or bug dict) into a ``CheckerError``."""
         data = self._decode_json(trace_or_report)
         if data is not None:
             if data.get("schema_version") == 1 and "ok" in data:
                 parsed = self.parse_report(data)
-                return parsed.bug or CheckerError(CheckerErrorCategory.UNKNOWN, "No bug reported in CheckReport")
+                if parsed.bug is not None:
+                    return parsed.bug
+                if not parsed.ok and parsed.lints:
+                    return self._build_error_from_lints(parsed.lints)
+                return CheckerError(CheckerErrorCategory.UNKNOWN, "No bug reported in CheckReport")
             if "category" in data and "message" in data:
                 return self._build_error_from_bug(data)
         raw = str(trace_or_report).strip() if trace_or_report else ""
@@ -416,6 +490,16 @@ class PCheckerErrorParser:
             parsed = self.parse_report(data, project_files=project_files)
             if parsed.analysis is not None:
                 return parsed.analysis
+            if not parsed.ok and parsed.lints:
+                lint_err = self._build_error_from_lints(parsed.lints)
+                return TraceAnalysis(
+                    lint_err,
+                    0,
+                    {},
+                    [],
+                    [lint_err.message],
+                    coverage=parsed.coverage,
+                )
             return TraceAnalysis(
                 CheckerError(CheckerErrorCategory.UNKNOWN, "No bug reported in CheckReport"),
                 0, {}, [], [], coverage=parsed.coverage,

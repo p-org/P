@@ -80,13 +80,24 @@ pub fn run_prepared_workspace(
     protocol_lean: &str,
     opts: &PLeanBackendOptions,
 ) -> VerifyReport {
+    if !opts.plean_root.is_dir() {
+        return toolchain_error_report(
+            &ws.module_name,
+            opts.auto_verify,
+            format!(
+                "PLean root directory '{}' does not exist",
+                opts.plean_root.display()
+            ),
+        );
+    }
+
     let pinned_path = build_plean_path(&opts.plean_root, env::var_os("PATH").as_deref());
     let lake_bin = resolve_lake_binary();
     let jobs = opts.jobs.max(1);
 
     // Clear any stale `.lake/pverify/<Mod>.txt` from an earlier run so a pre-`#pverify` build
-    // failure never reads outdated verdicts, while keeping a snapshot in memory so an incremental
-    // no-op `lake build` (where `<TargetModule>.olean` mtime is unchanged) retains its report.
+    // failure never reads outdated verdicts, while keeping a snapshot in memory so a true
+    // incremental no-op `lake build` (identical `.olean` fingerprint) retains its report.
     let report_path = ws
         .out_dir
         .join(".lake")
@@ -99,7 +110,7 @@ pub fn run_prepared_workspace(
         .join("lib")
         .join("lean")
         .join(format!("{}.olean", ws.target_module));
-    let olean_mtime_before = fs::metadata(&olean_path).and_then(|m| m.modified()).ok();
+    let olean_fp_before = OleanFingerprint::capture(&olean_path);
     let cached_pverify_text = fs::read_to_string(&report_path).ok();
     let _ = fs::remove_file(&report_path);
 
@@ -160,13 +171,14 @@ pub fn run_prepared_workspace(
         (false, None)
     };
 
-    let olean_mtime_after = fs::metadata(&olean_path).and_then(|m| m.modified()).ok();
+    let olean_fp_after = OleanFingerprint::capture(&olean_path);
     let pverify_text = match fs::read_to_string(&report_path) {
         Ok(fresh) => Some(fresh),
         Err(_)
             if build_ok
-                && olean_mtime_before.is_some()
-                && olean_mtime_before == olean_mtime_after =>
+                && olean_fp_before.is_some()
+                && olean_fp_before == olean_fp_after
+                && !build_combined.contains("Building ") =>
         {
             if let Some(ref prev) = cached_pverify_text {
                 let _ = fs::write(&report_path, prev);
@@ -252,6 +264,29 @@ fn excerpt_output(s: &str, max_chars: usize) -> String {
     } else {
         let head: String = trimmed.chars().take(max_chars).collect();
         format!("{head}...")
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct OleanFingerprint {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    bytes: Option<Vec<u8>>,
+}
+
+impl OleanFingerprint {
+    const MAX_HASH_BYTES: u64 = 8 * 1024 * 1024;
+
+    fn capture(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        let len = meta.len();
+        let mtime = meta.modified().ok();
+        let bytes = if len <= Self::MAX_HASH_BYTES {
+            fs::read(path).ok()
+        } else {
+            None
+        };
+        Some(Self { mtime, len, bytes })
     }
 }
 

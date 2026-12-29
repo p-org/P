@@ -93,6 +93,7 @@ pub enum Value {
     Map(Rc<Vec<(Value, Value)>>),
     Tuple(Rc<Vec<Value>>),
     Foreign(Rc<ForeignBox>),
+    NamedTuple(Rc<(u32, Vec<Value>)>),
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -109,6 +110,80 @@ fn norm_float_bits(bits: u64) -> u64 {
     } else {
         bits
     }
+}
+
+/// Canonical total order over [`Value`] comparing `Value::Str` by UTF-8 content via `strings`
+/// (independent of dynamic `StrId` allocation order).
+pub fn cmp_values_canonical(a: &Value, b: &Value, strings: &StringInterner) -> Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => {
+            let fx = f64::from_bits(norm_float_bits(*x));
+            let fy = f64::from_bits(norm_float_bits(*y));
+            fx.total_cmp(&fy)
+        }
+        (Value::Str(x), Value::Str(y)) => {
+            if x == y {
+                Ordering::Equal
+            } else {
+                strings.get(*x).cmp(strings.get(*y))
+            }
+        }
+        (Value::Event(x), Value::Event(y)) => x.cmp(y),
+        (Value::Enum(ex, vx), Value::Enum(ey, vy)) => ex.cmp(ey).then_with(|| vx.cmp(vy)),
+        (Value::Machine(x), Value::Machine(y)) => x.cmp(y),
+        (Value::Seq(x), Value::Seq(y))
+        | (Value::Set(x), Value::Set(y))
+        | (Value::Tuple(x), Value::Tuple(y)) => {
+            if Rc::ptr_eq(x, y) {
+                Ordering::Equal
+            } else {
+                cmp_value_slices_canonical(x, y, strings)
+            }
+        }
+        (Value::NamedTuple(x), Value::NamedTuple(y)) => {
+            if Rc::ptr_eq(x, y) {
+                Ordering::Equal
+            } else {
+                x.0.cmp(&y.0)
+                    .then_with(|| cmp_value_slices_canonical(&x.1, &y.1, strings))
+            }
+        }
+        (Value::Map(x), Value::Map(y)) => {
+            if Rc::ptr_eq(x, y) {
+                Ordering::Equal
+            } else {
+                for ((kx, vx), (ky, vy)) in x.iter().zip(y.iter()) {
+                    let ord = cmp_values_canonical(kx, ky, strings)
+                        .then_with(|| cmp_values_canonical(vx, vy, strings));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                x.len().cmp(&y.len())
+            }
+        }
+        (Value::Foreign(x), Value::Foreign(y)) => {
+            if Rc::ptr_eq(x, y) {
+                Ordering::Equal
+            } else {
+                x.cmp(y)
+            }
+        }
+        _ => a.tag().cmp(&b.tag()),
+    }
+}
+
+fn cmp_value_slices_canonical(a: &[Value], b: &[Value], strings: &StringInterner) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = cmp_values_canonical(x, y, strings);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 impl Value {
@@ -148,11 +223,22 @@ impl Value {
         Self::Set(Rc::new(Vec::new()))
     }
 
-    /// Constructs a canonically sorted, deduplicated `Value::Set` from an iterator.
+    /// Constructs a sorted, deduplicated `Value::Set` from an iterator (raw `Ord`).
     pub fn set_from_iter(iter: impl IntoIterator<Item = Value>) -> Self {
         let mut v: Vec<Value> = iter.into_iter().collect();
         v.sort();
         v.dedup();
+        Self::Set(Rc::new(v))
+    }
+
+    /// Constructs a canonically UTF-8-ordered, deduplicated `Value::Set` using `strings`.
+    pub fn set_from_iter_with(
+        iter: impl IntoIterator<Item = Value>,
+        strings: &StringInterner,
+    ) -> Self {
+        let mut v: Vec<Value> = iter.into_iter().collect();
+        v.sort_by(|a, b| cmp_values_canonical(a, b, strings));
+        v.dedup_by(|a, b| cmp_values_canonical(a, b, strings) == Ordering::Equal);
         Self::Set(Rc::new(v))
     }
 
@@ -162,7 +248,7 @@ impl Value {
         Self::Map(Rc::new(Vec::new()))
     }
 
-    /// Constructs a canonically sorted `Value::Map` from key-value pairs (last write wins on duplicates).
+    /// Constructs a sorted `Value::Map` from key-value pairs (last write wins on duplicates).
     pub fn map_from_iter(iter: impl IntoIterator<Item = (Value, Value)>) -> Self {
         let mut map = Self::empty_map();
         for (k, v) in iter {
@@ -171,10 +257,66 @@ impl Value {
         map
     }
 
+    /// Constructs a canonically UTF-8-ordered `Value::Map` from key-value pairs using `strings`.
+    pub fn map_from_iter_with(
+        iter: impl IntoIterator<Item = (Value, Value)>,
+        strings: &StringInterner,
+    ) -> Self {
+        let mut map = Self::empty_map();
+        for (k, v) in iter {
+            let _ = map.map_insert_or_update_with(k, v, strings);
+        }
+        map
+    }
+
     /// Constructs a positional `Value::Tuple`.
     #[inline]
     pub fn tuple(elems: Vec<Value>) -> Self {
         Self::Tuple(Rc::new(elems))
+    }
+
+    /// Constructs a schema-tagged `Value::NamedTuple`.
+    #[inline]
+    pub fn named_tuple(schema: u32, elems: Vec<Value>) -> Self {
+        Self::NamedTuple(Rc::new((schema, elems)))
+    }
+
+    /// Recursively canonicalizes all nested `Value::Set` and `Value::Map` ordering under
+    /// UTF-8 content order via `strings`.
+    pub fn canonicalize_containers(&mut self, strings: &StringInterner) {
+        match self {
+            Value::Seq(rc) | Value::Tuple(rc) => {
+                if rc.iter().any(value_has_set_or_map) {
+                    for elem in Rc::make_mut(rc) {
+                        elem.canonicalize_containers(strings);
+                    }
+                }
+            }
+            Value::NamedTuple(rc) => {
+                if rc.1.iter().any(value_has_set_or_map) {
+                    for elem in &mut Rc::make_mut(rc).1 {
+                        elem.canonicalize_containers(strings);
+                    }
+                }
+            }
+            Value::Set(rc) => {
+                let elems = Rc::make_mut(rc);
+                for elem in elems.iter_mut() {
+                    elem.canonicalize_containers(strings);
+                }
+                elems.sort_by(|a, b| cmp_values_canonical(a, b, strings));
+                elems.dedup_by(|a, b| cmp_values_canonical(a, b, strings) == Ordering::Equal);
+            }
+            Value::Map(rc) => {
+                let pairs = Rc::make_mut(rc);
+                for (k, v) in pairs.iter_mut() {
+                    k.canonicalize_containers(strings);
+                    v.canonicalize_containers(strings);
+                }
+                pairs.sort_by(|(ka, _), (kb, _)| cmp_values_canonical(ka, kb, strings));
+            }
+            _ => {}
+        }
     }
 
     /// Stable discriminant tag used for canonical ordering and hashing.
@@ -194,6 +336,7 @@ impl Value {
             Value::Map(_) => 10,
             Value::Tuple(_) => 11,
             Value::Foreign(_) => 12,
+            Value::NamedTuple(_) => 13,
         }
     }
 
@@ -221,12 +364,17 @@ impl Value {
                     .map(|t| Value::default_for_type(t, code))
                     .collect(),
             ),
-            PType::NamedTuple(fields) => Value::tuple(
-                fields
+            PType::NamedTuple(fields) => {
+                let elems = fields
                     .iter()
                     .map(|(_, t)| Value::default_for_type(t, code))
-                    .collect(),
-            ),
+                    .collect();
+                if let Some(schema) = code.named_tuple_schema_for_fields(fields) {
+                    Value::named_tuple(schema, elems)
+                } else {
+                    Value::tuple(elems)
+                }
+            }
             PType::Null
             | PType::Any
             | PType::Event
@@ -333,13 +481,19 @@ impl Value {
         let Value::Seq(rc) = self else {
             return Err(VmError::InvalidOperation("expected seq".into()));
         };
-        if idx < 0 || (idx as usize) > rc.len() {
+        let Ok(u) = usize::try_from(idx) else {
+            return Err(VmError::InvalidOperation(format!(
+                "seq insert index {idx} out of bounds for len {}",
+                rc.len()
+            )));
+        };
+        if u > rc.len() {
             return Err(VmError::InvalidOperation(format!(
                 "seq insert index {idx} out of bounds for len {}",
                 rc.len()
             )));
         }
-        Rc::make_mut(rc).insert(idx as usize, val);
+        Rc::make_mut(rc).insert(u, val);
         Ok(())
     }
 
@@ -381,6 +535,24 @@ impl Value {
         Ok(())
     }
 
+    /// Canonical UTF-8-ordered set insertion (`strings` resolves `Value::Str` by content).
+    pub fn set_add_with(&mut self, val: Value, strings: &StringInterner) -> Result<(), VmError> {
+        let Value::Set(rc) = self else {
+            return Err(VmError::InvalidOperation("expected set".into()));
+        };
+        if rc
+            .last()
+            .is_none_or(|last| cmp_values_canonical(last, &val, strings) == Ordering::Less)
+        {
+            Rc::make_mut(rc).push(val);
+            return Ok(());
+        }
+        if let Err(pos) = find_in_sorted_set_with(rc, &val, strings) {
+            Rc::make_mut(rc).insert(pos, val);
+        }
+        Ok(())
+    }
+
     pub fn set_remove(&mut self, val: &Value) -> Result<bool, VmError> {
         let Value::Set(rc) = self else {
             return Err(VmError::InvalidOperation("expected set".into()));
@@ -393,11 +565,40 @@ impl Value {
         }
     }
 
+    /// Canonical UTF-8-ordered set removal (`strings` resolves `Value::Str` by content).
+    pub fn set_remove_with(
+        &mut self,
+        val: &Value,
+        strings: &StringInterner,
+    ) -> Result<bool, VmError> {
+        let Value::Set(rc) = self else {
+            return Err(VmError::InvalidOperation("expected set".into()));
+        };
+        if let Ok(pos) = find_in_sorted_set_with(rc, val, strings) {
+            Rc::make_mut(rc).remove(pos);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn set_contains(&self, val: &Value) -> Result<bool, VmError> {
         let Value::Set(rc) = self else {
             return Err(VmError::InvalidOperation("expected set".into()));
         };
         Ok(find_in_sorted_set(rc, val).is_ok())
+    }
+
+    /// Canonical UTF-8-ordered set membership (`strings` resolves `Value::Str` by content).
+    pub fn set_contains_with(
+        &self,
+        val: &Value,
+        strings: &StringInterner,
+    ) -> Result<bool, VmError> {
+        let Value::Set(rc) = self else {
+            return Err(VmError::InvalidOperation("expected set".into()));
+        };
+        Ok(find_in_sorted_set_with(rc, val, strings).is_ok())
     }
 
     pub fn set_len(&self) -> Result<usize, VmError> {
@@ -427,6 +628,17 @@ impl Value {
         }
     }
 
+    /// Canonical UTF-8-ordered map lookup (`strings` resolves `Value::Str` by content).
+    pub fn map_get_with(&self, key: &Value, strings: &StringInterner) -> Result<&Value, VmError> {
+        let Value::Map(rc) = self else {
+            return Err(VmError::InvalidOperation("expected map".into()));
+        };
+        match find_in_sorted_map_with(rc, key, strings) {
+            Ok(pos) => Ok(&rc[pos].1),
+            Err(_) => Err(VmError::InvalidOperation("key not found in map".into())),
+        }
+    }
+
     /// Inserts `(key, val)` or updates the existing value if `key` is already present (`m[k] = v`).
     pub fn map_insert_or_update(&mut self, key: Value, val: Value) -> Result<(), VmError> {
         let Value::Map(rc) = self else {
@@ -437,6 +649,30 @@ impl Value {
             return Ok(());
         }
         match find_in_sorted_map(rc, &key) {
+            Ok(pos) => Rc::make_mut(rc)[pos].1 = val,
+            Err(pos) => Rc::make_mut(rc).insert(pos, (key, val)),
+        }
+        Ok(())
+    }
+
+    /// Canonical UTF-8-ordered map upsert (`m[k] = v`).
+    pub fn map_insert_or_update_with(
+        &mut self,
+        key: Value,
+        val: Value,
+        strings: &StringInterner,
+    ) -> Result<(), VmError> {
+        let Value::Map(rc) = self else {
+            return Err(VmError::InvalidOperation("expected map".into()));
+        };
+        if rc
+            .last()
+            .is_none_or(|(last_k, _)| cmp_values_canonical(last_k, &key, strings) == Ordering::Less)
+        {
+            Rc::make_mut(rc).push((key, val));
+            return Ok(());
+        }
+        match find_in_sorted_map_with(rc, &key, strings) {
             Ok(pos) => Rc::make_mut(rc)[pos].1 = val,
             Err(pos) => Rc::make_mut(rc).insert(pos, (key, val)),
         }
@@ -463,6 +699,34 @@ impl Value {
         }
     }
 
+    /// Canonical UTF-8-ordered strict map insert (`m += (k, v)`).
+    pub fn map_insert_new_with(
+        &mut self,
+        key: Value,
+        val: Value,
+        strings: &StringInterner,
+    ) -> Result<(), VmError> {
+        let Value::Map(rc) = self else {
+            return Err(VmError::InvalidOperation("expected map".into()));
+        };
+        if rc
+            .last()
+            .is_none_or(|(last_k, _)| cmp_values_canonical(last_k, &key, strings) == Ordering::Less)
+        {
+            Rc::make_mut(rc).push((key, val));
+            return Ok(());
+        }
+        match find_in_sorted_map_with(rc, &key, strings) {
+            Ok(_) => Err(VmError::InvalidOperation(
+                "duplicate key inserted into map".into(),
+            )),
+            Err(pos) => {
+                Rc::make_mut(rc).insert(pos, (key, val));
+                Ok(())
+            }
+        }
+    }
+
     pub fn map_remove(&mut self, key: &Value) -> Result<bool, VmError> {
         let Value::Map(rc) = self else {
             return Err(VmError::InvalidOperation("expected map".into()));
@@ -475,11 +739,40 @@ impl Value {
         }
     }
 
+    /// Canonical UTF-8-ordered map removal (`m -= k`).
+    pub fn map_remove_with(
+        &mut self,
+        key: &Value,
+        strings: &StringInterner,
+    ) -> Result<bool, VmError> {
+        let Value::Map(rc) = self else {
+            return Err(VmError::InvalidOperation("expected map".into()));
+        };
+        if let Ok(pos) = find_in_sorted_map_with(rc, key, strings) {
+            Rc::make_mut(rc).remove(pos);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn map_contains_key(&self, key: &Value) -> Result<bool, VmError> {
         let Value::Map(rc) = self else {
             return Err(VmError::InvalidOperation("expected map".into()));
         };
         Ok(find_in_sorted_map(rc, key).is_ok())
+    }
+
+    /// Canonical UTF-8-ordered map key membership (`k in m`).
+    pub fn map_contains_key_with(
+        &self,
+        key: &Value,
+        strings: &StringInterner,
+    ) -> Result<bool, VmError> {
+        let Value::Map(rc) = self else {
+            return Err(VmError::InvalidOperation("expected map".into()));
+        };
+        Ok(find_in_sorted_map_with(rc, key, strings).is_ok())
     }
 
     /// Returns a `Value::Seq` containing all keys of the map in canonical sorted order.
@@ -505,39 +798,54 @@ impl Value {
         Ok(rc.len())
     }
 
-    // ---- Tuple CoW helpers ----
+    // ---- Tuple CoW helpers (supports both positional Tuple and schema-tagged NamedTuple) ----
 
     pub fn tuple_get(&self, idx: usize) -> Result<&Value, VmError> {
-        let Value::Tuple(rc) = self else {
-            return Err(VmError::InvalidOperation("expected tuple".into()));
+        let slice: &[Value] = match self {
+            Value::Tuple(rc) => rc.as_slice(),
+            Value::NamedTuple(rc) => rc.1.as_slice(),
+            _ => return Err(VmError::InvalidOperation("expected tuple".into())),
         };
-        rc.get(idx).ok_or_else(|| {
+        slice.get(idx).ok_or_else(|| {
             VmError::InvalidOperation(format!(
                 "tuple index {idx} out of bounds for arity {}",
-                rc.len()
+                slice.len()
             ))
         })
     }
 
     pub fn tuple_set(&mut self, idx: usize, val: Value) -> Result<(), VmError> {
-        let Value::Tuple(rc) = self else {
-            return Err(VmError::InvalidOperation("expected tuple".into()));
-        };
-        if idx >= rc.len() {
-            return Err(VmError::InvalidOperation(format!(
-                "tuple index {idx} out of bounds for arity {}",
-                rc.len()
-            )));
+        match self {
+            Value::Tuple(rc) => {
+                if idx >= rc.len() {
+                    return Err(VmError::InvalidOperation(format!(
+                        "tuple index {idx} out of bounds for arity {}",
+                        rc.len()
+                    )));
+                }
+                Rc::make_mut(rc)[idx] = val;
+                Ok(())
+            }
+            Value::NamedTuple(rc) => {
+                if idx >= rc.1.len() {
+                    return Err(VmError::InvalidOperation(format!(
+                        "tuple index {idx} out of bounds for arity {}",
+                        rc.1.len()
+                    )));
+                }
+                Rc::make_mut(rc).1[idx] = val;
+                Ok(())
+            }
+            _ => Err(VmError::InvalidOperation("expected tuple".into())),
         }
-        Rc::make_mut(rc)[idx] = val;
-        Ok(())
     }
 
     pub fn tuple_len(&self) -> Result<usize, VmError> {
-        let Value::Tuple(rc) = self else {
-            return Err(VmError::InvalidOperation("expected tuple".into()));
-        };
-        Ok(rc.len())
+        match self {
+            Value::Tuple(rc) => Ok(rc.len()),
+            Value::NamedTuple(rc) => Ok(rc.1.len()),
+            _ => Err(VmError::InvalidOperation("expected tuple".into())),
+        }
     }
 
     // ---- Polymorphic container helpers ----
@@ -565,6 +873,22 @@ impl Value {
         }
     }
 
+    /// Canonical UTF-8-ordered `elem in coll` across `Seq`, `Set`, and `Map`.
+    pub fn container_contains_with(
+        &self,
+        elem: &Value,
+        strings: &StringInterner,
+    ) -> Result<bool, VmError> {
+        match self {
+            Value::Seq(_) => self.seq_contains(elem),
+            Value::Set(_) => self.set_contains_with(elem, strings),
+            Value::Map(_) => self.map_contains_key_with(elem, strings),
+            _ => Err(VmError::InvalidOperation(
+                "'in' requires seq, set, or map".into(),
+            )),
+        }
+    }
+
     /// Evaluates P's `coll[idx]` index read across `Seq`, `Set`, and `Map`.
     pub fn index_get(&self, idx: &Value) -> Result<Value, VmError> {
         match self {
@@ -577,11 +901,39 @@ impl Value {
         }
     }
 
+    /// Canonical UTF-8-ordered `coll[idx]` index read across `Seq`, `Set`, and `Map`.
+    pub fn index_get_with(&self, idx: &Value, strings: &StringInterner) -> Result<Value, VmError> {
+        match self {
+            Value::Seq(_) => Ok(self.seq_get(idx.as_i64()?)?.clone()),
+            Value::Set(_) => Ok(self.set_get(idx.as_i64()?)?.clone()),
+            Value::Map(_) => Ok(self.map_get_with(idx, strings)?.clone()),
+            _ => Err(VmError::InvalidOperation(
+                "indexing requires seq, set, or map".into(),
+            )),
+        }
+    }
+
     /// Evaluates P's `coll[idx] = val` index write across `Seq` and `Map`.
     pub fn index_set(&mut self, idx: Value, val: Value) -> Result<(), VmError> {
         match self {
             Value::Seq(_) => self.seq_set(idx.as_i64()?, val),
             Value::Map(_) => self.map_insert_or_update(idx, val),
+            _ => Err(VmError::InvalidOperation(
+                "index assignment requires seq or map".into(),
+            )),
+        }
+    }
+
+    /// Canonical UTF-8-ordered `coll[idx] = val` index write across `Seq` and `Map`.
+    pub fn index_set_with(
+        &mut self,
+        idx: Value,
+        val: Value,
+        strings: &StringInterner,
+    ) -> Result<(), VmError> {
+        match self {
+            Value::Seq(_) => self.seq_set(idx.as_i64()?, val),
+            Value::Map(_) => self.map_insert_or_update_with(idx, val, strings),
             _ => Err(VmError::InvalidOperation(
                 "index assignment requires seq or map".into(),
             )),
@@ -601,6 +953,31 @@ impl Value {
             }
             Value::Map(_) => {
                 self.map_remove(key)?;
+                Ok(())
+            }
+            _ => Err(VmError::InvalidOperation(
+                "remove '-=' requires seq, set, or map".into(),
+            )),
+        }
+    }
+
+    /// Canonical UTF-8-ordered `coll -= key_or_idx` across `Seq`, `Set`, and `Map`.
+    pub fn container_remove_with(
+        &mut self,
+        key: &Value,
+        strings: &StringInterner,
+    ) -> Result<(), VmError> {
+        match self {
+            Value::Seq(_) => {
+                self.seq_remove(key.as_i64()?)?;
+                Ok(())
+            }
+            Value::Set(_) => {
+                self.set_remove_with(key, strings)?;
+                Ok(())
+            }
+            Value::Map(_) => {
+                self.map_remove_with(key, strings)?;
                 Ok(())
             }
             _ => Err(VmError::InvalidOperation(
@@ -659,8 +1036,41 @@ impl Value {
                     .collect();
                 format!("({})", items.join(", "))
             }
+            Value::NamedTuple(rc) => {
+                if let Some(schema) = code.named_tuple_schemas.get(rc.0 as usize)
+                    && schema.len() == rc.1.len()
+                {
+                    let items: Vec<String> = schema
+                        .iter()
+                        .zip(rc.1.iter())
+                        .map(|(&sid, v)| {
+                            format!(
+                                "{} = {}",
+                                interner.get(sid),
+                                v.format_display(interner, code)
+                            )
+                        })
+                        .collect();
+                    format!("({})", items.join(", "))
+                } else {
+                    let items: Vec<String> =
+                        rc.1.iter()
+                            .map(|v| v.format_display(interner, code))
+                            .collect();
+                    format!("({})", items.join(", "))
+                }
+            }
             Value::Foreign(fb) => format!("{:?}", fb.0),
         }
+    }
+}
+
+fn value_has_set_or_map(v: &Value) -> bool {
+    match v {
+        Value::Set(_) | Value::Map(_) => true,
+        Value::Seq(rc) | Value::Tuple(rc) => rc.iter().any(value_has_set_or_map),
+        Value::NamedTuple(rc) => rc.1.iter().any(value_has_set_or_map),
+        _ => false,
     }
 }
 
@@ -679,6 +1089,7 @@ impl PartialEq for Value {
             (Value::Set(a), Value::Set(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::Map(a), Value::Map(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::Tuple(a), Value::Tuple(b)) => Rc::ptr_eq(a, b) || a == b,
+            (Value::NamedTuple(a), Value::NamedTuple(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::Foreign(a), Value::Foreign(b)) => Rc::ptr_eq(a, b) || a == b,
             _ => false,
         }
@@ -703,6 +1114,7 @@ impl Hash for Value {
             }
             Value::Machine(id) => id.hash(state),
             Value::Seq(rc) | Value::Set(rc) | Value::Tuple(rc) => rc.hash(state),
+            Value::NamedTuple(rc) => rc.hash(state),
             Value::Map(rc) => rc.hash(state),
             Value::Foreign(rc) => rc.hash(state),
         }
@@ -739,6 +1151,13 @@ impl Ord for Value {
                     a.cmp(b)
                 }
             }
+            (Value::NamedTuple(a), Value::NamedTuple(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    a.cmp(b)
+                }
+            }
             (Value::Map(a), Value::Map(b)) => {
                 if Rc::ptr_eq(a, b) {
                     Ordering::Equal
@@ -760,12 +1179,11 @@ impl Ord for Value {
 
 #[inline]
 fn checked_index(idx: i64, len: usize, kind: &str) -> Result<usize, VmError> {
-    if idx < 0 || (idx as usize) >= len {
-        Err(VmError::InvalidOperation(format!(
+    match usize::try_from(idx) {
+        Ok(u) if u < len => Ok(u),
+        _ => Err(VmError::InvalidOperation(format!(
             "{kind} index {idx} out of bounds for len {len}"
-        )))
-    } else {
-        Ok(idx as usize)
+        ))),
     }
 }
 
@@ -786,6 +1204,26 @@ fn find_in_sorted_set(slice: &[Value], key: &Value) -> Result<usize, usize> {
 }
 
 #[inline]
+fn find_in_sorted_set_with(
+    slice: &[Value],
+    key: &Value,
+    strings: &StringInterner,
+) -> Result<usize, usize> {
+    if slice.len() <= LINEAR_SCAN_THRESHOLD {
+        for (i, item) in slice.iter().enumerate() {
+            match cmp_values_canonical(item, key, strings) {
+                Ordering::Equal => return Ok(i),
+                Ordering::Greater => return Err(i),
+                Ordering::Less => {}
+            }
+        }
+        Err(slice.len())
+    } else {
+        slice.binary_search_by(|item| cmp_values_canonical(item, key, strings))
+    }
+}
+
+#[inline]
 fn find_in_sorted_map(slice: &[(Value, Value)], key: &Value) -> Result<usize, usize> {
     if slice.len() <= LINEAR_SCAN_THRESHOLD {
         for (i, (k, _)) in slice.iter().enumerate() {
@@ -798,6 +1236,26 @@ fn find_in_sorted_map(slice: &[(Value, Value)], key: &Value) -> Result<usize, us
         Err(slice.len())
     } else {
         slice.binary_search_by(|(k, _)| k.cmp(key))
+    }
+}
+
+#[inline]
+fn find_in_sorted_map_with(
+    slice: &[(Value, Value)],
+    key: &Value,
+    strings: &StringInterner,
+) -> Result<usize, usize> {
+    if slice.len() <= LINEAR_SCAN_THRESHOLD {
+        for (i, (k, _)) in slice.iter().enumerate() {
+            match cmp_values_canonical(k, key, strings) {
+                Ordering::Equal => return Ok(i),
+                Ordering::Greater => return Err(i),
+                Ordering::Less => {}
+            }
+        }
+        Err(slice.len())
+    } else {
+        slice.binary_search_by(|(k, _)| cmp_values_canonical(k, key, strings))
     }
 }
 

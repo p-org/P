@@ -113,7 +113,7 @@ class CompilationService(BaseService):
                 diagnostics = [e.to_dict() for e in parsed.errors]
                 lints = [l.to_dict() for l in parsed.lints]
             else:
-                success = "succeeded" in result.stdout.lower() or result.returncode == 0
+                success = result.returncode == 0
                 diagnostics = []
                 lints = []
             
@@ -315,26 +315,33 @@ class CompilationService(BaseService):
     
     def get_project_files(self, project_path: str) -> Dict[str, str]:
         """
-        Get all P files in a project.
+        Get all P files in a project recursively (including nested
+        subdirectories and root-level ``.p`` files).
         
         Args:
             project_path: Path to the P project
             
         Returns:
-            Dictionary mapping relative file paths to contents
+            Dictionary mapping POSIX relative file paths to contents
         """
-        files = {}
+        files: Dict[str, str] = {}
         project = Path(project_path)
-        
-        for folder in ['PSrc', 'PSpec', 'PTst']:
-            folder_path = project / folder
-            if folder_path.exists():
-                for p_file in folder_path.glob('*.p'):
-                    rel_path = f"{folder}/{p_file.name}"
-                    try:
-                        files[rel_path] = p_file.read_text(encoding='utf-8')
-                    except Exception as e:
-                        logger.warning(f"Could not read {rel_path}: {e}")
+        if not project.exists():
+            return files
+
+        ignored_dirs = {".git", ".peasyai", "PGenerated", "PCheckerOutput", "__pycache__"}
+
+        for p_file in sorted(project.glob("**/*.p")):
+            if not p_file.is_file():
+                continue
+            rel = p_file.relative_to(project)
+            if any(part in ignored_dirs or part.startswith(".") for part in rel.parts[:-1]):
+                continue
+            rel_path = rel.as_posix()
+            try:
+                files[rel_path] = p_file.read_text(encoding="utf-8")
+            except Exception as e:
+                logger.warning(f"Could not read {rel_path}: {e}")
         
         return files
     

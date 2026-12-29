@@ -12,5 +12,5 @@ pub use crate::report::json::{render_check_json, render_ndjson_final, render_ndj
 pub use crate::report::legacy::{
     LegacyCheckArtifacts, render_legacy_outputs, render_legacy_outputs_with_strategy,
 };
-pub use crate::report::mermaid::render_mermaid_sequence;
+pub use crate::report::mermaid::{render_mermaid_sequence, sanitize_mermaid_label};
 pub use crate::report::text::render_check_text;

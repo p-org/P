@@ -764,7 +764,11 @@ class FixCheckerErrorsStep(WorkflowStep):
             elif result.needs_guidance:
                 guidance_msg = "Unable to fix checker errors automatically."
                 if result.guidance_request:
-                    guidance_msg = result.guidance_request.get("message", guidance_msg)
+                    guidance_msg = (
+                        result.guidance_request.get("problem")
+                        or result.guidance_request.get("message")
+                        or guidance_msg
+                    )
                 return StepResult.needs_guidance(
                     guidance_msg,
                     {"trace_log": trace_log}

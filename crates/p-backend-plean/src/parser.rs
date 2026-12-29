@@ -267,6 +267,7 @@ pub fn parse_span_markers(protocol_lean: &str) -> Vec<LeanSpanMarker> {
 #[derive(Debug, Clone)]
 pub struct ParsedPVerifyOutput {
     pub found_report: bool,
+    pub reported_module: Option<String>,
     pub obligations: Vec<VerifyObligation>,
     pub proved_count: usize,
     pub manual_count: usize,
@@ -275,6 +276,7 @@ pub struct ParsedPVerifyOutput {
     pub has_assembly_error: bool,
     pub vacuous: bool,
     pub assumes_sorry: bool,
+    pub has_undeclared_axiom: bool,
     pub diagnostics: Vec<JsonDiagnostic>,
 }
 
@@ -304,10 +306,12 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
     let mut obligations: Vec<VerifyObligation> = Vec::new();
     let mut diagnostics: Vec<JsonDiagnostic> = Vec::new();
     let mut found_report = false;
+    let mut reported_module: Option<String> = None;
     let mut header_trusted: usize = 0;
     let mut trusted_obligations: usize = 0;
     let mut assumes_crush_sorry = false;
     let mut assumes_sorry = false;
+    let mut has_undeclared_axiom = false;
     let mut has_assembly_error = false;
     let mut vacuous = false;
 
@@ -320,10 +324,13 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
             break;
         }
 
-        // Preserve leading indentation for counterexample lines (`      ...`) before stripping
-        // Lean log prefixes.
+        // Preserve leading indentation for counterexample lines (`      ...`) in both raw report
+        // files and Lean stdout/stderr fallback (`info: File.lean:line:col:       ...`).
+        let unprefixed = strip_lean_message_prefix(raw_line);
         if let Some(idx) = active_cex_ob
-            && let Some(cex_body) = raw_line.strip_prefix("      ")
+            && let Some(cex_body) = raw_line
+                .strip_prefix("      ")
+                .or_else(|| unprefixed.strip_prefix("      "))
         {
             let ob = &mut obligations[idx];
             match &mut ob.detail {
@@ -338,12 +345,17 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
             continue;
         }
 
-        let line = strip_lean_message_prefix(raw_line);
-        let trimmed = line.trim();
+        let trimmed = unprefixed.trim();
 
-        if trimmed.starts_with("#pverify ") {
+        if let Some(after_pverify) = trimmed.strip_prefix("#pverify ") {
             found_report = true;
             active_cex_ob = None;
+            if let Some((mod_part, _)) = after_pverify.split_once(':') {
+                let m = mod_part.trim();
+                if !m.is_empty() {
+                    reported_module = Some(m.to_string());
+                }
+            }
             if let Some(trusted) = parse_header_trusted_count(trimmed) {
                 header_trusted = header_trusted.max(trusted);
             }
@@ -400,7 +412,6 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
         }
 
         if trimmed.starts_with("warning: no world satisfies ") {
-            found_report = true;
             vacuous = true;
             diagnostics.push(JsonDiagnostic {
                 severity: Severity::Warning,
@@ -413,13 +424,53 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
             continue;
         }
 
-        if let Some((_, assumes_part)) = trimmed.split_once(".safe assumes:") {
-            found_report = true;
-            if assumes_part.contains("Crush.crushSorry") {
-                assumes_crush_sorry = true;
-            }
-            if assumes_part.contains("`sorry`") {
-                assumes_sorry = true;
+        if trimmed.starts_with("`@[pverifyProof]` theorem ")
+            && trimmed.ends_with("is not an obligation")
+        {
+            diagnostics.push(JsonDiagnostic {
+                severity: Severity::Warning,
+                code: Some(codes::V_VERIFY_FAILED.to_string()),
+                message: trimmed.to_string(),
+                span: None,
+                labels: Vec::new(),
+                help: Some(
+                    "check manual @[pverifyProof] theorem names against Protocol.lean obligations"
+                        .to_string(),
+                ),
+            });
+            continue;
+        }
+
+        if let Some((mod_prefix, assumes_part)) = trimmed.split_once(".safe assumes:") {
+            for raw_item in assumes_part.split(", ") {
+                let item = raw_item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                if item == "`sorry`" || item.contains("sorryAx") {
+                    assumes_sorry = true;
+                } else if item.contains("Crush.crushSorry") {
+                    assumes_crush_sorry = true;
+                } else if item.starts_with("paxiom `") || item.starts_with("pinstance `") {
+                    // Explicitly declared module axiom / typeclass instance.
+                } else {
+                    has_undeclared_axiom = true;
+                    diagnostics.push(JsonDiagnostic {
+                        severity: Severity::Error,
+                        code: Some(codes::V_VERIFY_FAILED.to_string()),
+                        message: format!(
+                            "proof of '{}.safe' relies on undeclared Lean axiom {}",
+                            mod_prefix.trim(),
+                            item
+                        ),
+                        span: None,
+                        labels: Vec::new(),
+                        help: Some(
+                            "remove ad-hoc Lean `axiom` declarations or declare assumptions as P `axiom`/`paxiom`"
+                                .to_string(),
+                        ),
+                    });
+                }
             }
         }
     }
@@ -453,6 +504,7 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
 
     ParsedPVerifyOutput {
         found_report,
+        reported_module,
         obligations,
         proved_count,
         manual_count,
@@ -461,6 +513,7 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
         has_assembly_error,
         vacuous,
         assumes_sorry,
+        has_undeclared_axiom,
         diagnostics,
     }
 }
@@ -506,6 +559,38 @@ pub fn build_verify_report(
     report.obligations = parsed.obligations;
     report.diagnostics = parsed.diagnostics;
 
+    let module_matches = match parsed.reported_module.as_deref() {
+        Some(found_mod) if found_mod == module => true,
+        Some(found_mod) => {
+            report.diagnostics.push(JsonDiagnostic {
+                severity: Severity::Error,
+                code: Some(codes::V_VERIFY_FAILED.to_string()),
+                message: format!(
+                    "expected `#pverify {module}` report, but found `#pverify {found_mod}`"
+                ),
+                span: None,
+                labels: Vec::new(),
+                help: None,
+            });
+            false
+        }
+        None => true,
+    };
+
+    // Detect Lean `declaration uses 'sorry'` warnings in stdout/stderr even when not reported
+    // on `.safe assumes:` (e.g., helper theorems in companion `Verify.lean`).
+    let lean_uses_sorry = lean_output.contains("declaration uses 'sorry'");
+    if lean_uses_sorry && !parsed.assumes_sorry {
+        report.diagnostics.push(JsonDiagnostic {
+            severity: Severity::Error,
+            code: Some(codes::V_VERIFY_FAILED.to_string()),
+            message: "Lean reported `declaration uses 'sorry'` during verification".to_string(),
+            span: None,
+            labels: Vec::new(),
+            help: None,
+        });
+    }
+
     // Extract Lean compiler / elaborator errors (mapping `Protocol.lean:<line>` back to `.p`).
     let lean_diags = parse_lean_error_diagnostics(lean_output, &spans);
     report.diagnostics.extend(lean_diags);
@@ -513,10 +598,13 @@ pub fn build_verify_report(
     report.ok = build_ok
         && leanchecker_ok
         && parsed.found_report
+        && module_matches
         && report.failed_count == 0
         && !parsed.has_assembly_error
         && !parsed.vacuous
-        && !parsed.assumes_sorry;
+        && !parsed.assumes_sorry
+        && !parsed.has_undeclared_axiom
+        && !lean_uses_sorry;
 
     report
 }
@@ -674,6 +762,38 @@ fn parse_header_trusted_count(trimmed: &str) -> Option<usize> {
     before[open + 1..].trim().parse::<usize>().ok()
 }
 
+/// Splits `<file>:<line>:<col>: <rest>` into `(file, line, col, rest)`, preserving colons inside
+/// `<file>` (such as Windows drive letters `C:\...`).
+fn split_file_line_col_msg(s: &str) -> Option<(&str, u32, u32, &str)> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b':' {
+            continue;
+        }
+        let after_first = &s[i + 1..];
+        let Some((line_s, after_line)) = after_first.split_once(':') else {
+            break;
+        };
+        if line_s.is_empty() || !line_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some((col_s, msg)) = after_line.split_once(':') else {
+            continue;
+        };
+        if col_s.is_empty() || !col_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let file = s[..i].trim();
+        if file.is_empty() {
+            continue;
+        }
+        if let (Ok(line_no), Ok(col_no)) = (line_s.parse::<u32>(), col_s.parse::<u32>()) {
+            return Some((file, line_no, col_no, msg));
+        }
+    }
+    None
+}
+
 fn strip_lean_message_prefix(line: &str) -> &str {
     let rest = if let Some(r) = line.strip_prefix("info: ") {
         r
@@ -685,18 +805,7 @@ fn strip_lean_message_prefix(line: &str) -> &str {
         return line;
     };
 
-    // Match `<file>:<line>:<col>: <message>`.
-    let mut parts = rest.splitn(4, ':');
-    let (Some(_file), Some(line_s), Some(col_s), Some(msg)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return line;
-    };
-    if !line_s.is_empty()
-        && line_s.bytes().all(|b| b.is_ascii_digit())
-        && !col_s.is_empty()
-        && col_s.bytes().all(|b| b.is_ascii_digit())
-    {
+    if let Some((_, _, _, msg)) = split_file_line_col_msg(rest) {
         msg.strip_prefix(' ').unwrap_or(msg)
     } else {
         line
@@ -705,29 +814,17 @@ fn strip_lean_message_prefix(line: &str) -> &str {
 
 fn parse_lean_error_line(trimmed: &str) -> Option<(&str, u32, u32, &str)> {
     // Format 1 (Lake 5 / Lean 4.36): `error: Protocol.lean:12:4: message`
-    if let Some(rest) = trimmed.strip_prefix("error: ") {
-        let mut parts = rest.splitn(4, ':');
-        let (Some(file), Some(line_s), Some(col_s), Some(msg)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return None;
-        };
-        if let (Ok(line_no), Ok(col_no)) = (line_s.parse::<u32>(), col_s.parse::<u32>()) {
-            return Some((file.trim(), line_no, col_no, msg.trim()));
-        }
+    if let Some(rest) = trimmed.strip_prefix("error: ")
+        && let Some((file, line_no, col_no, msg)) = split_file_line_col_msg(rest)
+    {
+        return Some((file, line_no, col_no, msg.trim()));
     }
 
     // Format 2 (direct `lean`): `Protocol.lean:12:4: error: message`
-    let mut parts = trimmed.splitn(4, ':');
-    let (Some(file), Some(line_s), Some(col_s), Some(rest)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    if let (Ok(line_no), Ok(col_no)) = (line_s.parse::<u32>(), col_s.parse::<u32>())
+    if let Some((file, line_no, col_no, rest)) = split_file_line_col_msg(trimmed)
         && let Some(msg) = rest.trim_start().strip_prefix("error:")
     {
-        return Some((file.trim(), line_no, col_no, msg.trim()));
+        return Some((file, line_no, col_no, msg.trim()));
     }
 
     None

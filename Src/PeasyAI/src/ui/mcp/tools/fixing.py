@@ -69,6 +69,9 @@ def _get_manual_fix_guidance(analysis) -> Dict[str, Any]:
     from core.compilation import CheckerErrorCategory
 
     error = analysis.error
+    m_name = error.machine_type or "Machine"
+    ev_name = error.event_name or "eEvent"
+    st_name = error.machine_state or "Init"
     guidance = {
         "category": error.category.value,
         "steps": [],
@@ -88,19 +91,19 @@ def _get_manual_fix_guidance(analysis) -> Dict[str, Any]:
             ]
             guidance["example_fix"] = f"""
 // In Enums_Types_Events.p — add a dedicated setup event:
-event eSetup{error.machine_type}Components: seq[machine];
+event eSetup{m_name}Components: seq[machine];
 
-// In {error.machine_type}.p — handle the setup event:
+// In {m_name}.p — handle the setup event:
 start state Init {{
     entry InitEntry;
-    on eSetup{error.machine_type}Components do (payload: seq[machine]) {{
+    on eSetup{m_name}Components do (payload: seq[machine]) {{
         components = payload;
     }}
-    ignore {error.event_name};
+    ignore {ev_name};
 }}
 
 // In TestDriver.p — use the new setup event instead:
-send {error.machine_type.lower()}, eSetup{error.machine_type}Components, allComponents;
+send {m_name.lower()}, eSetup{m_name}Components, allComponents;
 """
         else:
             guidance["steps"] = [
@@ -110,16 +113,17 @@ send {error.machine_type.lower()}, eSetup{error.machine_type}Components, allComp
                 "4. Check if other machines also lack handlers for this event",
                 "5. Update specs/tests if expected behavior changes",
             ]
+            handler_suffix = ev_name[1:] if ev_name.startswith("e") and len(ev_name) > 1 else ev_name
             guidance["example_fix"] = f"""
-state {error.machine_state} {{
+state {st_name} {{
     // Option A: Ignore the event
-    ignore {error.event_name};
+    ignore {ev_name};
     
     // Option B: Defer until another state
-    defer {error.event_name};
+    defer {ev_name};
     
     // Option C: Handle explicitly
-    on {error.event_name} do Handle{error.event_name.replace('e', '', 1)};
+    on {ev_name} do Handle{handler_suffix};
 }}
 """
     elif error.category == CheckerErrorCategory.ASSERTION_FAILURE:

@@ -239,6 +239,19 @@ fn find_default_pproj(host: &dyn Host) -> Result<Option<String>, Diagnostic> {
     }
 }
 
+/// Discovers any `.rs` foreign source files referenced by a `.pproj` (including transitive
+/// `<IncludeProject>` entries and `<PFile>` directories) via `p-project`.
+pub fn discover_foreign_rs_files(host: &dyn Host, pproj: &str) -> Vec<String> {
+    let fs = HostProjectFs(host);
+    let load_opts = LoadOptions {
+        ignore_foreign_files: true,
+    };
+    let Ok(resolved) = load_project(&fs, pproj, &load_opts) else {
+        return Vec::new();
+    };
+    resolved.rust_foreign_files
+}
+
 /// Runs `p compile` CLI command and writes text or JSON output through `host`.
 pub fn run_compile_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     let mut opts = CompileOptions::default();
@@ -262,8 +275,8 @@ pub fn run_compile_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 i += 1;
             }
             "--pproj" | "-pp" => {
-                if i + 1 < args.len() {
-                    opts.pproj = Some(args[i + 1].clone());
+                if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                    opts.pproj = Some(val.clone());
                     i += 2;
                 } else {
                     host.write_stderr("error: --pproj requires a path argument\n");
@@ -271,8 +284,8 @@ pub fn run_compile_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 }
             }
             "-pn" | "--projname" => {
-                if i + 1 < args.len() {
-                    opts.project_name = Some(args[i + 1].clone());
+                if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                    opts.project_name = Some(val.clone());
                     i += 2;
                 } else {
                     host.write_stderr("error: -pn requires a project name argument\n");
@@ -280,8 +293,8 @@ pub fn run_compile_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 }
             }
             "-o" | "--outdir" => {
-                if i + 1 < args.len() {
-                    opts.output_dir = Some(args[i + 1].clone());
+                if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                    opts.output_dir = Some(val.clone());
                     i += 2;
                 } else {
                     host.write_stderr("error: -o requires an output directory argument\n");
@@ -290,9 +303,16 @@ pub fn run_compile_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             }
             "--pfiles" | "-pf" => {
                 i += 1;
+                let before = opts.pfiles.len();
                 while i < args.len() && !args[i].starts_with('-') {
                     opts.pfiles.push(args[i].clone());
                     i += 1;
+                }
+                if opts.pfiles.len() == before {
+                    host.write_stderr(
+                        "error: -pf/--pfiles requires at least one file or directory path\n",
+                    );
+                    return 2;
                 }
             }
             "-h" | "--help" => {

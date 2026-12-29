@@ -46,6 +46,7 @@ enum MonValue {
     Map(Arc<Vec<(MonValue, MonValue)>>),
     Tuple(Arc<Vec<MonValue>>),
     Foreign(Arc<ForeignBox>),
+    NamedTuple(Arc<(u32, Vec<MonValue>)>),
 }
 
 const _: () = {
@@ -86,9 +87,9 @@ impl MonValue {
         Self::Set(Arc::new(Vec::new()))
     }
 
-    fn set_from_iter(iter: impl IntoIterator<Item = MonValue>) -> Self {
+    fn set_from_iter(iter: impl IntoIterator<Item = MonValue>, strings: &StringInterner) -> Self {
         let mut v: Vec<MonValue> = iter.into_iter().collect();
-        v.sort();
+        v.sort_by(|a, b| a.cmp_canonical(b, strings));
         v.dedup();
         Self::Set(Arc::new(v))
     }
@@ -98,10 +99,13 @@ impl MonValue {
         Self::Map(Arc::new(Vec::new()))
     }
 
-    fn map_from_iter(iter: impl IntoIterator<Item = (MonValue, MonValue)>) -> Self {
+    fn map_from_iter(
+        iter: impl IntoIterator<Item = (MonValue, MonValue)>,
+        strings: &StringInterner,
+    ) -> Self {
         let mut map = Self::empty_map();
         for (k, v) in iter {
-            let _ = map.map_insert_or_update(k, v);
+            let _ = map.map_insert_or_update(k, v, strings);
         }
         map
     }
@@ -109,6 +113,11 @@ impl MonValue {
     #[inline]
     fn tuple(elems: Vec<MonValue>) -> Self {
         Self::Tuple(Arc::new(elems))
+    }
+
+    #[inline]
+    fn named_tuple(schema: u32, elems: Vec<MonValue>) -> Self {
+        Self::NamedTuple(Arc::new((schema, elems)))
     }
 
     #[inline]
@@ -127,6 +136,7 @@ impl MonValue {
             MonValue::Map(_) => 10,
             MonValue::Tuple(_) => 11,
             MonValue::Foreign(_) => 12,
+            MonValue::NamedTuple(_) => 13,
         }
     }
 
@@ -162,6 +172,9 @@ impl MonValue {
                     .collect(),
             )),
             MonValue::Tuple(arc) => Value::tuple(arc.iter().map(MonValue::to_vm_value).collect()),
+            MonValue::NamedTuple(arc) => {
+                Value::named_tuple(arc.0, arc.1.iter().map(MonValue::to_vm_value).collect())
+            }
             MonValue::Foreign(arc) => Value::Foreign(Rc::new(arc.as_ref().clone())),
         }
     }
@@ -186,6 +199,9 @@ impl MonValue {
                     .collect(),
             )),
             Value::Tuple(rc) => MonValue::tuple(rc.iter().map(MonValue::from_vm_value).collect()),
+            Value::NamedTuple(rc) => {
+                MonValue::named_tuple(rc.0, rc.1.iter().map(MonValue::from_vm_value).collect())
+            }
             Value::Foreign(rc) => MonValue::Foreign(Arc::new(rc.as_ref().clone())),
         }
     }
@@ -213,12 +229,17 @@ impl MonValue {
                     .map(|t| MonValue::default_for_type(t, code, registry))
                     .collect(),
             ),
-            PType::NamedTuple(fields) => MonValue::tuple(
-                fields
+            PType::NamedTuple(fields) => {
+                let elems = fields
                     .iter()
                     .map(|(_, t)| MonValue::default_for_type(t, code, registry))
-                    .collect(),
-            ),
+                    .collect();
+                if let Some(schema) = code.named_tuple_schema_for_fields(fields) {
+                    MonValue::named_tuple(schema, elems)
+                } else {
+                    MonValue::tuple(elems)
+                }
+            }
             PType::Foreign(fid) => code
                 .foreign_types
                 .get(fid.0 as usize)
@@ -276,13 +297,19 @@ impl MonValue {
         let MonValue::Seq(arc) = self else {
             return Err("expected seq".into());
         };
-        if idx < 0 || (idx as usize) > arc.len() {
+        let Ok(u) = usize::try_from(idx) else {
+            return Err(format!(
+                "seq insert index {idx} out of bounds for len {}",
+                arc.len()
+            ));
+        };
+        if u > arc.len() {
             return Err(format!(
                 "seq insert index {idx} out of bounds for len {}",
                 arc.len()
             ));
         }
-        Arc::make_mut(arc).insert(idx as usize, val);
+        Arc::make_mut(arc).insert(u, val);
         Ok(())
     }
 
@@ -294,25 +321,28 @@ impl MonValue {
         Ok(Arc::make_mut(arc).remove(u))
     }
 
-    fn set_add(&mut self, val: MonValue) -> Result<(), String> {
+    fn set_add(&mut self, val: MonValue, strings: &StringInterner) -> Result<(), String> {
         let MonValue::Set(arc) = self else {
             return Err("expected set".into());
         };
-        if arc.last().is_none_or(|last| *last < val) {
+        if arc
+            .last()
+            .is_none_or(|last| last.cmp_canonical(&val, strings) == Ordering::Less)
+        {
             Arc::make_mut(arc).push(val);
             return Ok(());
         }
-        if let Err(pos) = find_in_sorted_set(arc, &val) {
+        if let Err(pos) = find_in_sorted_set(arc, &val, strings) {
             Arc::make_mut(arc).insert(pos, val);
         }
         Ok(())
     }
 
-    fn set_remove(&mut self, val: &MonValue) -> Result<(), String> {
+    fn set_remove(&mut self, val: &MonValue, strings: &StringInterner) -> Result<(), String> {
         let MonValue::Set(arc) = self else {
             return Err("expected set".into());
         };
-        if let Ok(pos) = find_in_sorted_set(arc, val) {
+        if let Ok(pos) = find_in_sorted_set(arc, val, strings) {
             Arc::make_mut(arc).remove(pos);
         }
         Ok(())
@@ -326,40 +356,56 @@ impl MonValue {
         Ok(&arc[u])
     }
 
-    fn map_get(&self, key: &MonValue) -> Result<&MonValue, String> {
+    fn map_get(&self, key: &MonValue, strings: &StringInterner) -> Result<&MonValue, String> {
         let MonValue::Map(arc) = self else {
             return Err("expected map".into());
         };
-        match find_in_sorted_map(arc, key) {
+        match find_in_sorted_map(arc, key, strings) {
             Ok(pos) => Ok(&arc[pos].1),
             Err(_) => Err("key not found in map".into()),
         }
     }
 
-    fn map_insert_or_update(&mut self, key: MonValue, val: MonValue) -> Result<(), String> {
+    fn map_insert_or_update(
+        &mut self,
+        key: MonValue,
+        val: MonValue,
+        strings: &StringInterner,
+    ) -> Result<(), String> {
         let MonValue::Map(arc) = self else {
             return Err("expected map".into());
         };
-        if arc.last().is_none_or(|(last_k, _)| *last_k < key) {
+        if arc
+            .last()
+            .is_none_or(|(last_k, _)| last_k.cmp_canonical(&key, strings) == Ordering::Less)
+        {
             Arc::make_mut(arc).push((key, val));
             return Ok(());
         }
-        match find_in_sorted_map(arc, &key) {
+        match find_in_sorted_map(arc, &key, strings) {
             Ok(pos) => Arc::make_mut(arc)[pos].1 = val,
             Err(pos) => Arc::make_mut(arc).insert(pos, (key, val)),
         }
         Ok(())
     }
 
-    fn map_insert_new(&mut self, key: MonValue, val: MonValue) -> Result<(), String> {
+    fn map_insert_new(
+        &mut self,
+        key: MonValue,
+        val: MonValue,
+        strings: &StringInterner,
+    ) -> Result<(), String> {
         let MonValue::Map(arc) = self else {
             return Err("expected map".into());
         };
-        if arc.last().is_none_or(|(last_k, _)| *last_k < key) {
+        if arc
+            .last()
+            .is_none_or(|(last_k, _)| last_k.cmp_canonical(&key, strings) == Ordering::Less)
+        {
             Arc::make_mut(arc).push((key, val));
             return Ok(());
         }
-        match find_in_sorted_map(arc, &key) {
+        match find_in_sorted_map(arc, &key, strings) {
             Ok(_) => Err("duplicate key inserted into map".into()),
             Err(pos) => {
                 Arc::make_mut(arc).insert(pos, (key, val));
@@ -368,11 +414,11 @@ impl MonValue {
         }
     }
 
-    fn map_remove(&mut self, key: &MonValue) -> Result<(), String> {
+    fn map_remove(&mut self, key: &MonValue, strings: &StringInterner) -> Result<(), String> {
         let MonValue::Map(arc) = self else {
             return Err("expected map".into());
         };
-        if let Ok(pos) = find_in_sorted_map(arc, key) {
+        if let Ok(pos) = find_in_sorted_map(arc, key, strings) {
             Arc::make_mut(arc).remove(pos);
         }
         Ok(())
@@ -393,25 +439,44 @@ impl MonValue {
     }
 
     fn tuple_get(&self, idx: usize) -> Result<&MonValue, String> {
-        let MonValue::Tuple(arc) = self else {
-            return Err("expected tuple".into());
-        };
-        arc.get(idx)
-            .ok_or_else(|| format!("tuple index {idx} out of bounds for arity {}", arc.len()))
+        match self {
+            MonValue::Tuple(arc) => arc
+                .get(idx)
+                .ok_or_else(|| format!("tuple index {idx} out of bounds for arity {}", arc.len())),
+            MonValue::NamedTuple(arc) => arc.1.get(idx).ok_or_else(|| {
+                format!(
+                    "named tuple index {idx} out of bounds for arity {}",
+                    arc.1.len()
+                )
+            }),
+            _ => Err("expected tuple".into()),
+        }
     }
 
     fn tuple_set(&mut self, idx: usize, val: MonValue) -> Result<(), String> {
-        let MonValue::Tuple(arc) = self else {
-            return Err("expected tuple".into());
-        };
-        if idx >= arc.len() {
-            return Err(format!(
-                "tuple index {idx} out of bounds for arity {}",
-                arc.len()
-            ));
+        match self {
+            MonValue::Tuple(arc) => {
+                if idx >= arc.len() {
+                    return Err(format!(
+                        "tuple index {idx} out of bounds for arity {}",
+                        arc.len()
+                    ));
+                }
+                Arc::make_mut(arc)[idx] = val;
+                Ok(())
+            }
+            MonValue::NamedTuple(arc) => {
+                if idx >= arc.1.len() {
+                    return Err(format!(
+                        "named tuple index {idx} out of bounds for arity {}",
+                        arc.1.len()
+                    ));
+                }
+                Arc::make_mut(arc).1[idx] = val;
+                Ok(())
+            }
+            _ => Err("expected tuple".into()),
         }
-        Arc::make_mut(arc)[idx] = val;
-        Ok(())
     }
 
     fn container_len(&self) -> Result<usize, String> {
@@ -422,40 +487,49 @@ impl MonValue {
         }
     }
 
-    fn container_contains(&self, elem: &MonValue) -> Result<bool, String> {
+    fn container_contains(
+        &self,
+        elem: &MonValue,
+        strings: &StringInterner,
+    ) -> Result<bool, String> {
         match self {
             MonValue::Seq(arc) => Ok(arc.contains(elem)),
-            MonValue::Set(arc) => Ok(find_in_sorted_set(arc, elem).is_ok()),
-            MonValue::Map(arc) => Ok(find_in_sorted_map(arc, elem).is_ok()),
+            MonValue::Set(arc) => Ok(find_in_sorted_set(arc, elem, strings).is_ok()),
+            MonValue::Map(arc) => Ok(find_in_sorted_map(arc, elem, strings).is_ok()),
             _ => Err("'in' requires seq, set, or map".into()),
         }
     }
 
-    fn index_get(&self, idx: &MonValue) -> Result<MonValue, String> {
+    fn index_get(&self, idx: &MonValue, strings: &StringInterner) -> Result<MonValue, String> {
         match self {
             MonValue::Seq(_) => Ok(self.seq_get(idx.as_i64()?)?.clone()),
             MonValue::Set(_) => Ok(self.set_get(idx.as_i64()?)?.clone()),
-            MonValue::Map(_) => Ok(self.map_get(idx)?.clone()),
+            MonValue::Map(_) => Ok(self.map_get(idx, strings)?.clone()),
             _ => Err("indexing requires seq, set, or map".into()),
         }
     }
 
-    fn index_set(&mut self, idx: MonValue, val: MonValue) -> Result<(), String> {
+    fn index_set(
+        &mut self,
+        idx: MonValue,
+        val: MonValue,
+        strings: &StringInterner,
+    ) -> Result<(), String> {
         match self {
             MonValue::Seq(_) => self.seq_set(idx.as_i64()?, val),
-            MonValue::Map(_) => self.map_insert_or_update(idx, val),
+            MonValue::Map(_) => self.map_insert_or_update(idx, val, strings),
             _ => Err("index assignment requires seq or map".into()),
         }
     }
 
-    fn container_remove(&mut self, key: &MonValue) -> Result<(), String> {
+    fn container_remove(&mut self, key: &MonValue, strings: &StringInterner) -> Result<(), String> {
         match self {
             MonValue::Seq(_) => {
                 self.seq_remove(key.as_i64()?)?;
                 Ok(())
             }
-            MonValue::Set(_) => self.set_remove(key),
-            MonValue::Map(_) => self.map_remove(key),
+            MonValue::Set(_) => self.set_remove(key, strings),
+            MonValue::Map(_) => self.map_remove(key, strings),
             _ => Err("remove '-=' requires seq, set, or map".into()),
         }
     }
@@ -509,6 +583,26 @@ impl MonValue {
                     .collect();
                 format!("({})", items.join(", "))
             }
+            MonValue::NamedTuple(arc) => {
+                let (schema_id, elems) = arc.as_ref();
+                let schema = code.named_tuple_schemas.get(*schema_id as usize);
+                let items: Vec<String> = elems
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let rendered = v.format_display(interner, code);
+                        if let Some(fname) = schema
+                            .and_then(|s| s.get(i))
+                            .and_then(|&sid| code.resolve_str(sid))
+                        {
+                            format!("{fname} = {rendered}")
+                        } else {
+                            rendered
+                        }
+                    })
+                    .collect();
+                format!("({})", items.join(", "))
+            }
             MonValue::Foreign(fb) => format!("{:?}", fb.0),
         }
     }
@@ -529,6 +623,7 @@ impl PartialEq for MonValue {
             (MonValue::Set(a), MonValue::Set(b)) => Arc::ptr_eq(a, b) || a == b,
             (MonValue::Map(a), MonValue::Map(b)) => Arc::ptr_eq(a, b) || a == b,
             (MonValue::Tuple(a), MonValue::Tuple(b)) => Arc::ptr_eq(a, b) || a == b,
+            (MonValue::NamedTuple(a), MonValue::NamedTuple(b)) => Arc::ptr_eq(a, b) || a == b,
             (MonValue::Foreign(a), MonValue::Foreign(b)) => Arc::ptr_eq(a, b) || a == b,
             _ => false,
         }
@@ -553,20 +648,17 @@ impl Hash for MonValue {
             }
             MonValue::Machine(id) => id.hash(state),
             MonValue::Seq(arc) | MonValue::Set(arc) | MonValue::Tuple(arc) => arc.hash(state),
+            MonValue::NamedTuple(arc) => arc.hash(state),
             MonValue::Map(arc) => arc.hash(state),
             MonValue::Foreign(arc) => arc.hash(state),
         }
     }
 }
 
-impl PartialOrd for MonValue {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for MonValue {
-    fn cmp(&self, other: &Self) -> Ordering {
+impl MonValue {
+    /// Canonical total ordering using lexicographical string order (matching `p-rust-emit`
+    /// `BTreeSet<String>` / `BTreeMap<String, V>` instead of intern-ID order).
+    fn cmp_canonical(&self, other: &Self, strings: &StringInterner) -> Ordering {
         match (self, other) {
             (MonValue::Null, MonValue::Null) => Ordering::Equal,
             (MonValue::Bool(a), MonValue::Bool(b)) => a.cmp(b),
@@ -576,7 +668,13 @@ impl Ord for MonValue {
                 let fb = f64::from_bits(norm_float_bits(*b));
                 fa.total_cmp(&fb)
             }
-            (MonValue::Str(a), MonValue::Str(b)) => a.cmp(b),
+            (MonValue::Str(a), MonValue::Str(b)) => {
+                if a == b {
+                    Ordering::Equal
+                } else {
+                    strings.get(*a).cmp(strings.get(*b))
+                }
+            }
             (MonValue::Event(a), MonValue::Event(b)) => a.cmp(b),
             (MonValue::Enum(ea, va), MonValue::Enum(eb, vb)) => ea.cmp(eb).then_with(|| va.cmp(vb)),
             (MonValue::Machine(a), MonValue::Machine(b)) => a.cmp(b),
@@ -586,14 +684,30 @@ impl Ord for MonValue {
                 if Arc::ptr_eq(a, b) {
                     Ordering::Equal
                 } else {
-                    a.cmp(b)
+                    cmp_slice_canonical(a, b, strings)
+                }
+            }
+            (MonValue::NamedTuple(a), MonValue::NamedTuple(b)) => {
+                if Arc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    a.0.cmp(&b.0)
+                        .then_with(|| cmp_slice_canonical(&a.1, &b.1, strings))
                 }
             }
             (MonValue::Map(a), MonValue::Map(b)) => {
                 if Arc::ptr_eq(a, b) {
                     Ordering::Equal
                 } else {
-                    a.cmp(b)
+                    for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+                        let c = ka
+                            .cmp_canonical(kb, strings)
+                            .then_with(|| va.cmp_canonical(vb, strings));
+                        if c != Ordering::Equal {
+                            return c;
+                        }
+                    }
+                    a.len().cmp(&b.len())
                 }
             }
             (MonValue::Foreign(a), MonValue::Foreign(b)) => {
@@ -608,20 +722,33 @@ impl Ord for MonValue {
     }
 }
 
+fn cmp_slice_canonical(a: &[MonValue], b: &[MonValue], strings: &StringInterner) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let c = x.cmp_canonical(y, strings);
+        if c != Ordering::Equal {
+            return c;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 #[inline]
 fn checked_index(idx: i64, len: usize, kind: &str) -> Result<usize, String> {
-    if idx < 0 || (idx as usize) >= len {
-        Err(format!("{kind} index {idx} out of bounds for len {len}"))
-    } else {
-        Ok(idx as usize)
+    match usize::try_from(idx) {
+        Ok(u) if u < len => Ok(u),
+        _ => Err(format!("{kind} index {idx} out of bounds for len {len}")),
     }
 }
 
 #[inline]
-fn find_in_sorted_set(slice: &[MonValue], key: &MonValue) -> Result<usize, usize> {
+fn find_in_sorted_set(
+    slice: &[MonValue],
+    key: &MonValue,
+    strings: &StringInterner,
+) -> Result<usize, usize> {
     if slice.len() <= LINEAR_SCAN_THRESHOLD {
         for (i, item) in slice.iter().enumerate() {
-            match item.cmp(key) {
+            match item.cmp_canonical(key, strings) {
                 Ordering::Equal => return Ok(i),
                 Ordering::Greater => return Err(i),
                 Ordering::Less => {}
@@ -629,15 +756,19 @@ fn find_in_sorted_set(slice: &[MonValue], key: &MonValue) -> Result<usize, usize
         }
         Err(slice.len())
     } else {
-        slice.binary_search(key)
+        slice.binary_search_by(|item| item.cmp_canonical(key, strings))
     }
 }
 
 #[inline]
-fn find_in_sorted_map(slice: &[(MonValue, MonValue)], key: &MonValue) -> Result<usize, usize> {
+fn find_in_sorted_map(
+    slice: &[(MonValue, MonValue)],
+    key: &MonValue,
+    strings: &StringInterner,
+) -> Result<usize, usize> {
     if slice.len() <= LINEAR_SCAN_THRESHOLD {
         for (i, (k, _)) in slice.iter().enumerate() {
-            match k.cmp(key) {
+            match k.cmp_canonical(key, strings) {
                 Ordering::Equal => return Ok(i),
                 Ordering::Greater => return Err(i),
                 Ordering::Less => {}
@@ -645,7 +776,7 @@ fn find_in_sorted_map(slice: &[(MonValue, MonValue)], key: &MonValue) -> Result<
         }
         Err(slice.len())
     } else {
-        slice.binary_search_by(|(k, _)| k.cmp(key))
+        slice.binary_search_by(|(k, _)| k.cmp_canonical(key, strings))
     }
 }
 
@@ -725,6 +856,7 @@ impl VmMonitorFactory {
                 }
             }
         } else {
+            let mut seen = FxHashSet::default();
             for name in selected_monitors {
                 let Some(m) = code.machine_by_name(name) else {
                     return Err(format!("monitor '{name}' not found in compiled P program"));
@@ -734,7 +866,9 @@ impl VmMonitorFactory {
                         "'{name}' is a machine, not a spec or scenario monitor"
                     ));
                 }
-                selected_ids.push(m.id);
+                if seen.insert(m.id) {
+                    selected_ids.push(m.id);
+                }
             }
         }
 
@@ -1308,7 +1442,7 @@ impl VmMonitor {
                     }
                     Instr::In(dst, elem, coll) => {
                         let ok = frame.regs[coll as usize]
-                            .container_contains(&frame.regs[elem as usize])?;
+                            .container_contains(&frame.regs[elem as usize], &self.strings)?;
                         frame.regs[dst as usize] = MonValue::Bool(ok);
                     }
                     Instr::CastAs(dst, src, ty_idx) => {
@@ -1331,6 +1465,17 @@ impl VmMonitor {
                         let elems = frame.regs[start..end].to_vec();
                         frame.regs[dst as usize] = MonValue::tuple(elems);
                     }
+                    Instr::MakeNamedTuple {
+                        dst,
+                        schema,
+                        base,
+                        count,
+                    } => {
+                        let start = base as usize;
+                        let end = start + count as usize;
+                        let elems = frame.regs[start..end].to_vec();
+                        frame.regs[dst as usize] = MonValue::named_tuple(schema, elems);
+                    }
                     Instr::TupleGet(dst, tup, idx) => {
                         let v = frame.regs[tup as usize].tuple_get(idx as usize)?.clone();
                         frame.regs[dst as usize] = v;
@@ -1340,13 +1485,14 @@ impl VmMonitor {
                         frame.regs[tup as usize].tuple_set(idx as usize, v)?;
                     }
                     Instr::IndexGet(dst, coll, idx) => {
-                        let v = frame.regs[coll as usize].index_get(&frame.regs[idx as usize])?;
+                        let v = frame.regs[coll as usize]
+                            .index_get(&frame.regs[idx as usize], &self.strings)?;
                         frame.regs[dst as usize] = v;
                     }
                     Instr::IndexSet(coll, idx, val) => {
                         let k = frame.regs[idx as usize].clone();
                         let v = frame.regs[val as usize].clone();
-                        frame.regs[coll as usize].index_set(k, v)?;
+                        frame.regs[coll as usize].index_set(k, v, &self.strings)?;
                     }
                     Instr::SeqInsert(seq, idx, val) => {
                         let i = frame.regs[idx as usize].as_i64()?;
@@ -1355,16 +1501,16 @@ impl VmMonitor {
                     }
                     Instr::SetAdd(set, val) => {
                         let v = frame.regs[val as usize].clone();
-                        frame.regs[set as usize].set_add(v)?;
+                        frame.regs[set as usize].set_add(v, &self.strings)?;
                     }
                     Instr::MapInsert(map, key, val) => {
                         let k = frame.regs[key as usize].clone();
                         let v = frame.regs[val as usize].clone();
-                        frame.regs[map as usize].map_insert_new(k, v)?;
+                        frame.regs[map as usize].map_insert_new(k, v, &self.strings)?;
                     }
                     Instr::Remove(coll, key) => {
                         let k = frame.regs[key as usize].clone();
-                        frame.regs[coll as usize].container_remove(&k)?;
+                        frame.regs[coll as usize].container_remove(&k, &self.strings)?;
                     }
                     Instr::Keys(dst, map) => {
                         let ks = frame.regs[map as usize].map_keys()?;
@@ -1415,6 +1561,7 @@ impl VmMonitor {
                             .get(callee_id as usize)
                             .ok_or_else(|| format!("invalid callee func_id {callee_id}"))?;
                         if callee.is_foreign {
+                            let ret_ty_idx = callee.ret_ty;
                             let vm_args: Vec<Value> =
                                 args.iter().map(MonValue::to_vm_value).collect();
                             let vm_res = self
@@ -1422,7 +1569,11 @@ impl VmMonitor {
                                 .registry
                                 .call_fn(callee.name.as_str(), &vm_args)
                                 .map_err(vm_err_to_string)?;
-                            frame.regs[dst as usize] = MonValue::from_vm_value(&vm_res);
+                            let ret_ty = &self.shared.code.types[ret_ty_idx as usize];
+                            frame.regs[dst as usize] = self.normalize_foreign_mon_value(
+                                MonValue::from_vm_value(&vm_res),
+                                ret_ty,
+                            );
                         } else {
                             if frames.len() >= MAX_CALL_DEPTH {
                                 return Err("maximum call depth exceeded".into());
@@ -1453,6 +1604,16 @@ impl VmMonitor {
                         }
                     }
                     Instr::Raise(ev_reg, opt_payload) => {
+                        if matches!(
+                            cont,
+                            TransitionCont::AfterExit { .. }
+                                | TransitionCont::AfterTransitionFn { .. }
+                        ) {
+                            return Err(
+                                "cannot execute 'raise' inside state exit or transition function"
+                                    .into(),
+                            );
+                        }
                         let ev_val = frame.regs[ev_reg as usize].clone();
                         let payload = opt_payload
                             .map(|r| frame.regs[r as usize].clone())
@@ -1474,17 +1635,26 @@ impl VmMonitor {
                         self.dispatch_event_in_state(ev_id, payload, &mut frames, &mut cont)?;
                     }
                     Instr::Goto(target_state, opt_payload) => {
+                        if matches!(
+                            cont,
+                            TransitionCont::AfterExit { .. }
+                                | TransitionCont::AfterTransitionFn { .. }
+                        ) {
+                            return Err(
+                                "cannot execute 'goto' inside state exit or transition function"
+                                    .into(),
+                            );
+                        }
                         let payload = opt_payload
                             .map(|r| frame.regs[r as usize].clone())
                             .unwrap_or(MonValue::Null);
-                        let already_exiting = matches!(cont, TransitionCont::AfterExit { .. });
                         frames.clear();
                         cont = TransitionCont::None;
                         self.begin_goto_transition(
                             target_state,
                             None,
                             payload,
-                            already_exiting,
+                            false,
                             &mut frames,
                             &mut cont,
                         )?;
@@ -1501,19 +1671,8 @@ impl VmMonitor {
                             return Err(message);
                         }
                     }
-                    Instr::Assume(cond_reg, opt_msg) => {
-                        let ok = frame.regs[cond_reg as usize].as_bool()?;
-                        if !ok {
-                            let message = match opt_msg {
-                                Some(r) => format!(
-                                    "assumption failed: {}",
-                                    frame.regs[r as usize]
-                                        .format_display(&self.strings, &self.shared.code)
-                                ),
-                                None => "assumption failed".to_string(),
-                            };
-                            return Err(message);
-                        }
+                    Instr::Assume(_, _) => {
+                        // `assume` is a model-checking trace filter, not a runtime safety violation.
                     }
                     Instr::Print(_) => {}
                     Instr::Create(..)
@@ -1558,15 +1717,18 @@ impl VmMonitor {
     fn value_matches_type(&self, val: &MonValue, ty: &PType) -> bool {
         match ty {
             PType::Any | PType::Error => true,
-            PType::Data => !value_contains_machine(val),
+            PType::Data => !value_contains_machine_or_foreign(val),
             PType::Null => matches!(val, MonValue::Null),
             PType::Bool => matches!(val, MonValue::Bool(_)),
             PType::Int => matches!(val, MonValue::Int(_)),
             PType::Float => matches!(val, MonValue::Float(_)),
             PType::String => matches!(val, MonValue::Str(_)),
-            PType::Event | PType::EventInstance(_) => {
-                matches!(val, MonValue::Null | MonValue::Event(_))
-            }
+            PType::Event => matches!(val, MonValue::Null | MonValue::Event(_)),
+            PType::EventInstance(eid) => match val {
+                MonValue::Null => true,
+                MonValue::Event(ev_id) => self.shared.code.map_hir_event(*eid) == Some(*ev_id),
+                _ => false,
+            },
             PType::Enum(eid) => matches!(val, MonValue::Enum(e, _) if *e == eid.0),
             PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
                 matches!(val, MonValue::Null | MonValue::Machine(_))
@@ -1584,7 +1746,32 @@ impl VmMonitor {
                 matches!(val, MonValue::Tuple(arc) if arc.len() == ts.len() && arc.iter().zip(ts).all(|(v, t)| self.value_matches_type(v, t)))
             }
             PType::NamedTuple(fs) => {
-                matches!(val, MonValue::Tuple(arc) if arc.len() == fs.len() && arc.iter().zip(fs).all(|(v, (_, t))| self.value_matches_type(v, t)))
+                let MonValue::NamedTuple(arc) = val else {
+                    return false;
+                };
+                let (schema_id, elems) = arc.as_ref();
+                if elems.len() != fs.len() {
+                    return false;
+                }
+                let Some(schema) = self
+                    .shared
+                    .code
+                    .named_tuple_schemas
+                    .get(*schema_id as usize)
+                else {
+                    return false;
+                };
+                if schema.len() != fs.len() {
+                    return false;
+                }
+                schema
+                    .iter()
+                    .zip(elems.iter())
+                    .zip(fs.iter())
+                    .all(|((&sid, v), (fname, t))| {
+                        self.shared.code.resolve_str(sid) == Some(fname.as_str())
+                            && self.value_matches_type(v, t)
+                    })
             }
             PType::Foreign(fid) => match val {
                 MonValue::Null => true,
@@ -1599,6 +1786,63 @@ impl VmMonitor {
             PType::Option(inner) => {
                 matches!(val, MonValue::Null) || self.value_matches_type(val, inner)
             }
+        }
+    }
+
+    fn normalize_foreign_mon_value(&self, val: MonValue, ty: &PType) -> MonValue {
+        match (val, ty) {
+            (MonValue::Tuple(arc), PType::NamedTuple(fields)) if arc.len() == fields.len() => {
+                let elems: Vec<MonValue> = arc
+                    .iter()
+                    .zip(fields.iter())
+                    .map(|(v, (_, fty))| self.normalize_foreign_mon_value(v.clone(), fty))
+                    .collect();
+                if let Some(schema) = self.shared.code.named_tuple_schema_for_fields(fields) {
+                    MonValue::named_tuple(schema, elems)
+                } else {
+                    MonValue::tuple(elems)
+                }
+            }
+            (MonValue::NamedTuple(arc), PType::NamedTuple(fields))
+                if arc.1.len() == fields.len() =>
+            {
+                let elems: Vec<MonValue> = arc
+                    .1
+                    .iter()
+                    .zip(fields.iter())
+                    .map(|(v, (_, fty))| self.normalize_foreign_mon_value(v.clone(), fty))
+                    .collect();
+                MonValue::named_tuple(arc.0, elems)
+            }
+            (MonValue::Tuple(arc), PType::Tuple(ts)) if arc.len() == ts.len() => MonValue::tuple(
+                arc.iter()
+                    .zip(ts.iter())
+                    .map(|(v, t)| self.normalize_foreign_mon_value(v.clone(), t))
+                    .collect(),
+            ),
+            (MonValue::Seq(arc), PType::Seq(elem_ty)) => MonValue::seq(
+                arc.iter()
+                    .map(|v| self.normalize_foreign_mon_value(v.clone(), elem_ty))
+                    .collect(),
+            ),
+            (MonValue::Set(arc), PType::Set(elem_ty)) => MonValue::set_from_iter(
+                arc.iter()
+                    .map(|v| self.normalize_foreign_mon_value(v.clone(), elem_ty)),
+                &self.strings,
+            ),
+            (MonValue::Map(arc), PType::Map(k_ty, v_ty)) => MonValue::map_from_iter(
+                arc.iter().map(|(k, v)| {
+                    (
+                        self.normalize_foreign_mon_value(k.clone(), k_ty),
+                        self.normalize_foreign_mon_value(v.clone(), v_ty),
+                    )
+                }),
+                &self.strings,
+            ),
+            (v, PType::Option(inner)) if !matches!(v, MonValue::Null) => {
+                self.normalize_foreign_mon_value(v, inner)
+            }
+            (v, _) => v,
         }
     }
 
@@ -1653,10 +1897,24 @@ impl VmMonitor {
         if let Some(&id) = self.machine_ids.get(name) {
             return id;
         }
-        let id = MachineInstanceId(self.next_machine_id);
-        self.next_machine_id += 1;
+        // High bit partitions string-interned machine IDs into a disjoint namespace
+        // (`0x8000_0000 | idx`) so symbolic names like `"alice"` can never collide with
+        // numeric machine IDs (`1`, `2`, ...).
+        let idx = self.next_machine_id;
+        self.next_machine_id = self.next_machine_id.wrapping_add(1);
+        let id = MachineInstanceId(0x8000_0000 | (idx & 0x7FFF_FFFF));
         self.machine_ids.insert(name.to_string(), id);
         id
+    }
+
+    fn decode_machine_str(&mut self, s: &str) -> MachineInstanceId {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<u32>()
+            && (n & 0x8000_0000) == 0
+        {
+            return MachineInstanceId(n);
+        }
+        self.intern_machine_id(s)
     }
 
     fn decode_json_value(
@@ -1680,6 +1938,8 @@ impl VmMonitor {
                 } else if let Some(f) = json.as_f64()
                     && f.is_finite()
                     && f.fract() == 0.0
+                    && f >= (i64::MIN as f64)
+                    && f < 9223372036854775808.0
                 {
                     Ok(MonValue::Int(f as i64))
                 } else {
@@ -1758,7 +2018,7 @@ impl VmMonitor {
                         Ok(MonValue::Machine(MachineInstanceId(id)))
                     }
                     serde_json::Value::String(s) => {
-                        Ok(MonValue::Machine(self.intern_machine_id(s)))
+                        Ok(MonValue::Machine(self.decode_machine_str(s)))
                     }
                     _ => Err(format!("expected machine id string/int/null, found {json}")),
                 }
@@ -1775,6 +2035,7 @@ impl VmMonitor {
                     let id = n
                         .as_u64()
                         .and_then(|u| u32::try_from(u).ok())
+                        .filter(|&id| (id as usize) < self.shared.code.events.len())
                         .ok_or_else(|| format!("invalid event id number {n}"))?;
                     Ok(MonValue::Event(id))
                 }
@@ -1798,7 +2059,7 @@ impl VmMonitor {
                 for item in arr {
                     elems.push(self.decode_json_value(item, elem_ty)?);
                 }
-                Ok(MonValue::set_from_iter(elems))
+                Ok(MonValue::set_from_iter(elems, &self.strings))
             }
             PType::Map(k_ty, v_ty) => match json {
                 serde_json::Value::Object(obj) => {
@@ -1808,7 +2069,7 @@ impl VmMonitor {
                         let v = self.decode_json_value(v_json, v_ty)?;
                         pairs.push((k, v));
                     }
-                    Ok(MonValue::map_from_iter(pairs))
+                    Ok(MonValue::map_from_iter(pairs, &self.strings))
                 }
                 serde_json::Value::Array(arr) => {
                     let mut pairs = Vec::with_capacity(arr.len());
@@ -1833,7 +2094,7 @@ impl VmMonitor {
                             }
                         }
                     }
-                    Ok(MonValue::map_from_iter(pairs))
+                    Ok(MonValue::map_from_iter(pairs, &self.strings))
                 }
                 _ => Err(format!(
                     "expected JSON object or array of [k, v] pairs for map, found {json}"
@@ -1853,7 +2114,11 @@ impl VmMonitor {
                             ));
                         }
                     }
-                    Ok(MonValue::tuple(elems))
+                    if let Some(schema) = self.shared.code.named_tuple_schema_for_fields(fields) {
+                        Ok(MonValue::named_tuple(schema, elems))
+                    } else {
+                        Ok(MonValue::tuple(elems))
+                    }
                 }
                 serde_json::Value::Array(arr) => {
                     if arr.len() != fields.len() {
@@ -1867,7 +2132,11 @@ impl VmMonitor {
                     for (item, (_, fty)) in arr.iter().zip(fields.iter()) {
                         elems.push(self.decode_json_value(item, fty)?);
                     }
-                    Ok(MonValue::tuple(elems))
+                    if let Some(schema) = self.shared.code.named_tuple_schema_for_fields(fields) {
+                        Ok(MonValue::named_tuple(schema, elems))
+                    } else {
+                        Ok(MonValue::tuple(elems))
+                    }
                 }
                 _ => Err(format!(
                     "expected JSON object or array for named tuple, found {json}"
@@ -1934,7 +2203,7 @@ impl VmMonitor {
                 self.decode_json_value(&serde_json::Value::String(key.to_string()), k_ty)
             }
             PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
-                Ok(MonValue::Machine(self.intern_machine_id(key)))
+                Ok(MonValue::Machine(self.decode_machine_str(key)))
             }
             PType::Event | PType::EventInstance(_) => {
                 self.decode_json_value(&serde_json::Value::String(key.to_string()), k_ty)
@@ -1976,7 +2245,7 @@ impl VmMonitor {
                         )
                     })
                     .collect();
-                MonValue::map_from_iter(pairs)
+                MonValue::map_from_iter(pairs, &self.strings)
             }
         }
     }
@@ -2002,11 +2271,12 @@ impl Monitor for VmMonitor {
         record: &EventRecord,
         event_index: usize,
     ) -> Result<(), Box<MonitorError>> {
-        if let Some(mut init_err) = self.init_error.take() {
-            init_err.partition = record.key.clone();
-            init_err.event_index = event_index;
-            init_err.timestamp_ns = record.timestamp_ns;
-            return Err(init_err);
+        if let Some(init_err) = &self.init_error {
+            let mut err = init_err.clone();
+            err.partition = record.key.clone();
+            err.event_index = event_index;
+            err.timestamp_ns = record.timestamp_ns;
+            return Err(err);
         }
 
         let Some(&event_id) = self.shared.event_by_name.get(record.event.as_str()) else {
@@ -2131,15 +2401,16 @@ fn compare_ordered(
     }
 }
 
-fn value_contains_machine(val: &MonValue) -> bool {
+fn value_contains_machine_or_foreign(val: &MonValue) -> bool {
     match val {
-        MonValue::Machine(_) => true,
+        MonValue::Machine(_) | MonValue::Foreign(_) => true,
         MonValue::Seq(arc) | MonValue::Set(arc) | MonValue::Tuple(arc) => {
-            arc.iter().any(value_contains_machine)
+            arc.iter().any(value_contains_machine_or_foreign)
         }
-        MonValue::Map(arc) => arc
-            .iter()
-            .any(|(k, v)| value_contains_machine(k) || value_contains_machine(v)),
+        MonValue::NamedTuple(arc) => arc.1.iter().any(value_contains_machine_or_foreign),
+        MonValue::Map(arc) => arc.iter().any(|(k, v)| {
+            value_contains_machine_or_foreign(k) || value_contains_machine_or_foreign(v)
+        }),
         _ => false,
     }
 }

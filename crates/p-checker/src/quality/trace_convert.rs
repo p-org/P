@@ -77,23 +77,20 @@ pub fn replay_for_bug_report(
         }
     };
 
-    let mut hot_streak = usize::from(rt.is_accepting_or_hot().any_hot);
+    let mut liveness = crate::quality::shrink::LivenessTracker::new(&rt);
     let mut triggered_err: Option<VmError> = None;
-    let mut liveness_by_threshold = false;
+    let mut liveness_by_threshold: Option<(MachineInstanceId, usize)> = None;
     let mut executed_steps = 0usize;
 
     for &action in actions {
         match rt.step(action) {
-            Ok(_) => {
+            Ok(meta) => {
                 executed_steps += 1;
-                if rt.is_accepting_or_hot().any_hot {
-                    hot_streak += 1;
-                    if hot_streak >= liveness_threshold {
-                        liveness_by_threshold = true;
-                        break;
-                    }
-                } else {
-                    hot_streak = 0;
+                if let Some((mon_id, streak)) = liveness.observe(&rt, &meta.cold_visited_monitors)
+                    && streak >= liveness_threshold
+                {
+                    liveness_by_threshold = Some((mon_id, streak));
+                    break;
                 }
             }
             Err(err) => {
@@ -117,9 +114,18 @@ pub fn replay_for_bug_report(
     ) = triggered_err
     {
         extract_vm_error_details(&code, &rt, &recorded.events, err, expected_category)
-    } else if liveness_by_threshold || (rt.enabled_actions().is_empty() && rt.has_hot_monitor()) {
-        let (m_label, st_name, sp) = find_hot_monitor_info(&code, &rt);
-        let msg = if liveness_by_threshold {
+    } else if liveness_by_threshold.is_some()
+        || (expected_category != BugCategory::Deadlock
+            && rt.enabled_actions().is_empty()
+            && rt.has_hot_monitor())
+    {
+        let (m_label, st_name, sp) = if let Some((mon_id, _)) = liveness_by_threshold {
+            let (st, span) = instance_state_and_span(&code, &rt, mon_id);
+            (Some(format_instance(&rt, mon_id)), st, span)
+        } else {
+            find_hot_monitor_info(&code, &rt)
+        };
+        let msg = if let Some((_, hot_streak)) = liveness_by_threshold {
             match (&m_label, &st_name) {
                 (Some(m), Some(s)) => format!(
                     "Liveness violation: monitor {m} remained in hot state '{s}' for {hot_streak} consecutive steps (threshold {liveness_threshold})"

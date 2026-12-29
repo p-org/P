@@ -130,6 +130,10 @@ P 3.0 Changes
   - Foreign code that changes an argument in place no longer changes the
     collection element that P code passed (`F(s[0])`), nor a payload that P
     code sent earlier from the same variable.
+- `send m, e, a, b`, `raise e, a, b` and `announce e, a, b`, for an event whose
+  payload is a tuple, pass the payload `(a, b)`, as `goto` and `new` do.
+  Master passed only `a`, and the checker then failed with an
+  `InvalidCastException`.
 
 === PChecker runtime values used by foreign code ===
 - `PTuple.fieldValues` and `PNamedTuple.fieldValues` are now

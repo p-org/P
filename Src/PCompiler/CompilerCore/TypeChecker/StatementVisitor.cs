@@ -414,7 +414,7 @@ namespace Plang.Compiler.TypeChecker
                 TypeCheckingUtils.ValidatePayloadTypes(handler, context, eventRef.Value.PayloadType, args);
             }
 
-            return new RaiseStmt(context, evtExpr, args);
+            return new RaiseStmt(context, evtExpr, PackPayload(context, args));
         }
 
         public override IPStmt VisitSendStmt(PParser.SendStmtContext context)
@@ -458,7 +458,17 @@ namespace Plang.Compiler.TypeChecker
             method.CanSend = true;
             method.CanSendToMachine = true;
 
-            return new SendStmt(context, machineExpr, evtExpr, args);
+            return new SendStmt(context, machineExpr, evtExpr, PackPayload(context, args));
+        }
+
+        /// <summary>
+        /// The payload arguments of a send, raise or announce: several arguments, which
+        /// <see cref="TypeCheckingUtils.ValidatePayloadTypes"/> accepts for a tuple payload, become one
+        /// tuple, as for goto, so that every backend sees a single payload.
+        /// </summary>
+        private static IPExpr[] PackPayload(ParserRuleContext context, IPExpr[] args)
+        {
+            return args.Length > 1 ? new IPExpr[] { new UnnamedTupleExpr(context, args) } : args;
         }
 
         private static bool IsDefinitelyNullEvent(IPExpr evtExpr)
@@ -491,14 +501,14 @@ namespace Plang.Compiler.TypeChecker
 
             method.CanSend = true;
 
-            var args = TypeCheckingUtils.VisitRvalueList(context.rvalueList(), exprVisitor).ToList();
+            var args = TypeCheckingUtils.VisitRvalueList(context.rvalueList(), exprVisitor).ToArray();
 
             if (evtExpr is EventRefExpr eventRef)
             {
                 TypeCheckingUtils.ValidatePayloadTypes(handler, context, eventRef.Value.PayloadType, args);
             }
 
-            return new AnnounceStmt(context, evtExpr, args.Count == 0 ? null : args[0]);
+            return new AnnounceStmt(context, evtExpr, PackPayload(context, args).FirstOrDefault());
         }
 
         public override IPStmt VisitGotoStmt(PParser.GotoStmtContext context)

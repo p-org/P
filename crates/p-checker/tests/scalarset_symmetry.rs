@@ -1,0 +1,1022 @@
+//! Comprehensive tests & CI Reduction Soundness Oracle for:
+//! - Opt-in Scalarset Machine-ID Symmetry Reduction (`p-checker::explicit::scalarset`)
+//! - End-to-end `UnorderedBag` safety-only transport via `ExplicitEngine`
+
+use std::sync::Arc;
+
+use p_checker::explicit::dpor::ActorDporReduction;
+use p_checker::explicit::engine::ExplicitEngine;
+use p_checker::explicit::scalarset::{IneligibilityReason, ScalarsetConfig, ScalarsetSymmetry};
+use p_checker::{BugCategory, ExplicitConfig, ExplicitMode, StateKeyMode, TransportMode};
+use p_ir::{CoreProgram, LowerOptions};
+use p_span::SourceMap;
+use p_vm::ForeignRegistry;
+use p_vm::code::Code;
+use p_vm::compile::compile_program;
+
+fn compile_src(src: &str) -> (CoreProgram, Arc<Code>) {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("test.p", src);
+    let parsed = p_syntax::parse(fid, src);
+    assert!(
+        parsed.errors.is_empty(),
+        "parse errors: {:?}",
+        parsed.errors
+    );
+    let (program, sema_diag) = p_sema::analyze(&sm, &[parsed.file], false);
+    assert!(
+        !sema_diag.has_errors(),
+        "sema errors: {:?}",
+        sema_diag.diagnostics
+    );
+    let (core, ir_diag) = p_ir::lower(&program, &LowerOptions::default());
+    assert!(
+        !ir_diag.has_errors(),
+        "ir errors: {:?}",
+        ir_diag.diagnostics
+    );
+    let code = compile_program(&core).expect("bytecode compilation failed");
+    (core, code)
+}
+
+fn bug_cat(outcome: &p_checker::ExplicitOutcome) -> Option<BugCategory> {
+    outcome.check.report.bug.as_ref().map(|b| b.category)
+}
+
+fn base_cfg() -> ExplicitConfig {
+    ExplicitConfig {
+        mode: ExplicitMode::Dfs,
+        state_key_mode: StateKeyMode::Hash128,
+        max_states: 100_000,
+        max_depth: 200,
+        check_liveness: false,
+        shrink_bug_trace: false,
+        ..ExplicitConfig::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exponential State-Space Collapse on Symmetric Multi-Worker Pools (N=3, N=4)
+// ---------------------------------------------------------------------------
+
+fn symmetric_worker_pool_src(num_workers: usize) -> String {
+    let mut spawns = String::new();
+    for _ in 0..num_workers {
+        spawns.push_str("new Worker(c);\n");
+    }
+    format!(
+        r#"
+        event eWork: Worker;
+        event eAck;
+        event eDone: Worker;
+
+        machine Coordinator {{
+            var acked: int;
+            var completed: int;
+
+            start state Running {{
+                on eWork do (w: Worker) {{
+                    acked = acked + 1;
+                    send w, eAck;
+                }}
+                on eDone do (w: Worker) {{
+                    completed = completed + 1;
+                    assert completed <= {num_workers}, "too many completions";
+                }}
+            }}
+        }}
+
+        machine Worker {{
+            var coord: Coordinator;
+
+            start state Init {{
+                entry (c: Coordinator) {{
+                    coord = c;
+                    send coord, eWork, this;
+                    goto WaitingAck;
+                }}
+            }}
+
+            state WaitingAck {{
+                on eAck do {{
+                    send coord, eDone, this;
+                    goto Finished;
+                }}
+            }}
+
+            state Finished {{}}
+        }}
+
+        machine Main {{
+            start state Boot {{
+                entry {{
+                    var c: Coordinator;
+                    c = new Coordinator();
+                    {spawns}
+                }}
+            }}
+        }}
+        "#
+    )
+}
+
+#[test]
+fn scalarset_exponential_collapse_on_3_and_4_identical_workers() {
+    let reg = Arc::new(ForeignRegistry::new());
+
+    // N = 3 workers (Hash128 + ExactBytes)
+    let (core3, code3) = compile_src(&symmetric_worker_pool_src(3));
+
+    let base_out_3 = ExplicitEngine::run(
+        &core3,
+        Arc::clone(&code3),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            enable_scalarset: false,
+            ..base_cfg()
+        },
+    );
+    let sym_out_3 = ExplicitEngine::run(
+        &core3,
+        Arc::clone(&code3),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            enable_scalarset: true,
+            ..base_cfg()
+        },
+    );
+    let sym_exact_3 = ExplicitEngine::run(
+        &core3,
+        Arc::clone(&code3),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            enable_scalarset: true,
+            state_key_mode: StateKeyMode::ExactBytes,
+            ..base_cfg()
+        },
+    );
+
+    assert!(base_out_3.check.report.ok);
+    assert!(sym_out_3.check.report.ok);
+    assert!(sym_exact_3.check.report.ok);
+    assert!(base_out_3.stats.exhaustive_completed);
+    assert!(sym_out_3.stats.exhaustive_completed);
+    assert!(sym_exact_3.stats.exhaustive_completed);
+    assert_eq!(
+        sym_out_3.stats.states_visited, sym_exact_3.stats.states_visited,
+        "Hash128 and ExactBytes scalarset state counts must match exactly"
+    );
+
+    let ratio_3 = base_out_3.stats.states_visited as f64 / sym_out_3.stats.states_visited as f64;
+    eprintln!(
+        "[Scalarset N=3] baseline={} states, scalarset={} states ({ratio_3:.2}x reduction, pruned={})",
+        base_out_3.stats.states_visited,
+        sym_out_3.stats.states_visited,
+        sym_out_3.stats.symmetry_pruned_actions
+    );
+    assert!(
+        ratio_3 >= 3.0,
+        "expected >= 3.0x reduction for 3 workers, got {ratio_3:.2}x ({} -> {})",
+        base_out_3.stats.states_visited,
+        sym_out_3.stats.states_visited
+    );
+
+    // N = 4 workers (BFS mode as well!)
+    let (core4, code4) = compile_src(&symmetric_worker_pool_src(4));
+    let base_out_4 = ExplicitEngine::run(
+        &core4,
+        Arc::clone(&code4),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Bfs,
+            enable_scalarset: false,
+            ..base_cfg()
+        },
+    );
+    let sym_out_4 = ExplicitEngine::run(
+        &core4,
+        Arc::clone(&code4),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Bfs,
+            enable_scalarset: true,
+            ..base_cfg()
+        },
+    );
+
+    assert!(base_out_4.check.report.ok);
+    assert!(sym_out_4.check.report.ok);
+    assert!(base_out_4.stats.exhaustive_completed);
+    assert!(sym_out_4.stats.exhaustive_completed);
+
+    let ratio_4 = base_out_4.stats.states_visited as f64 / sym_out_4.stats.states_visited as f64;
+    eprintln!(
+        "[Scalarset N=4 BFS] baseline={} states, scalarset={} states ({ratio_4:.2}x reduction, pruned={})",
+        base_out_4.stats.states_visited,
+        sym_out_4.stats.states_visited,
+        sym_out_4.stats.symmetry_pruned_actions
+    );
+    assert!(
+        ratio_4 >= 6.0,
+        "expected >= 6.0x reduction for 4 workers, got {ratio_4:.2}x ({} -> {})",
+        base_out_4.stats.states_visited,
+        sym_out_4.stats.states_visited
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. CI Reduction Soundness Oracle: Exact Verdict Agreement (Zero Missed Bugs!)
+// ---------------------------------------------------------------------------
+
+struct SoundnessCase {
+    name: &'static str,
+    expect_ok: bool,
+    expect_bug: Option<BugCategory>,
+    src: &'static str,
+}
+
+fn soundness_cases() -> Vec<SoundnessCase> {
+    vec![
+        // Buggy Case 1: 3-worker race condition on a shared lock without proper release check
+        SoundnessCase {
+            name: "three_worker_race_collision_bug",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::AssertionFailure),
+            src: r#"
+                event eAcquire: Worker;
+                event eRelease: Worker;
+                event eGrant;
+
+                machine LockServer {
+                    var active: int;
+
+                    start state Ready {
+                        on eAcquire do (w: Worker) {
+                            active = active + 1;
+                            // Bug: grants even when already held -> two workers enter critical section!
+                            assert active <= 1, "mutual exclusion violated by concurrent workers!";
+                            send w, eGrant;
+                        }
+                        on eRelease do (w: Worker) {
+                            active = active - 1;
+                        }
+                    }
+                }
+
+                machine Worker {
+                    var srv: LockServer;
+
+                    start state Idle {
+                        entry (s: LockServer) {
+                            srv = s;
+                            send srv, eAcquire, this;
+                            goto Waiting;
+                        }
+                    }
+
+                    state Waiting {
+                        on eGrant do {
+                            send srv, eRelease, this;
+                            goto Done;
+                        }
+                    }
+
+                    state Done {}
+                }
+
+                machine Main {
+                    start state Boot {
+                        entry {
+                            var s: LockServer;
+                            s = new LockServer();
+                            new Worker(s);
+                            new Worker(s);
+                            new Worker(s);
+                        }
+                    }
+                }
+            "#,
+        },
+        // Buggy Case 2: Spec monitor violation triggered by worker ordering
+        SoundnessCase {
+            name: "monitor_spec_violation_symmetric_workers",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::AssertionFailure),
+            src: r#"
+                event eStart;
+                event eFinish;
+                event eDoneStep;
+
+                spec BoundedActive observes eStart, eFinish {
+                    var running: int;
+                    start state Watch {
+                        on eStart do {
+                            running = running + 1;
+                            assert running <= 2, "more than 2 workers active simultaneously!";
+                        }
+                        on eFinish do {
+                            running = running - 1;
+                        }
+                    }
+                }
+
+                machine Worker {
+                    start state Run {
+                        entry {
+                            announce eStart;
+                            send this, eDoneStep;
+                        }
+                        on eDoneStep goto Finish;
+                    }
+                    state Finish {
+                        entry {
+                            announce eFinish;
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Boot {
+                        entry {
+                            new Worker();
+                            new Worker();
+                            new Worker();
+                        }
+                    }
+                }
+            "#,
+        },
+        // Buggy Case 3: Symmetric deadlock where 3 workers wait in receive for an event never sent
+        SoundnessCase {
+            name: "symmetric_worker_deadlock_bug",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::Deadlock),
+            src: r#"
+                event eWake;
+                event ePing;
+
+                machine Worker {
+                    start state S {
+                        entry {
+                            receive {
+                                case eWake: {}
+                            }
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Boot {
+                        entry {
+                            var w1: Worker;
+                            var w2: Worker;
+                            var w3: Worker;
+                            w1 = new Worker();
+                            w2 = new Worker();
+                            w3 = new Worker();
+                            // Only wake 2 of 3 -> 1 worker stays deadlocked in receive!
+                            send w1, eWake;
+                            send w2, eWake;
+                        }
+                    }
+                }
+            "#,
+        },
+        // Buggy Case 4: Asymmetric initial payloads — ONLY Worker(2) triggers the bug!
+        SoundnessCase {
+            name: "asymmetric_payload_worker2_bug",
+            expect_ok: false,
+            expect_bug: Some(BugCategory::AssertionFailure),
+            src: r#"
+                event eCheck: int;
+
+                machine Checker {
+                    start state S {
+                        on eCheck do (id: int) {
+                            assert id != 2, "only Worker(2) triggers this failure!";
+                        }
+                    }
+                }
+
+                machine Worker {
+                    var my_id: int;
+                    start state S {
+                        entry (cfg: (Checker, int)) {
+                            my_id = cfg.1;
+                            send cfg.0, eCheck, my_id;
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Boot {
+                        entry {
+                            var c: Checker;
+                            c = new Checker();
+                            new Worker((c, 1));
+                            new Worker((c, 2));
+                            new Worker((c, 3));
+                        }
+                    }
+                }
+            "#,
+        },
+        // Passing Case 5: Coupled symmetric 3-node directed ring (W1 -> W2 -> W3 -> W1)
+        SoundnessCase {
+            name: "symmetric_3_node_ring_pass",
+            expect_ok: true,
+            expect_bug: None,
+            src: r#"
+                event ePeer: Node;
+                event eToken: int;
+
+                machine Node {
+                    var next: Node;
+                    var seen: bool;
+
+                    start state WaitPeer {
+                        defer eToken;
+                        on ePeer do (p: Node) {
+                            next = p;
+                            goto Active;
+                        }
+                    }
+
+                    state Active {
+                        on eToken do (hops: int) {
+                            assert !seen, "node visited twice";
+                            seen = true;
+                            if (hops > 1) {
+                                send next, eToken, hops - 1;
+                            }
+                        }
+                    }
+                }
+
+                machine Main {
+                    start state Boot {
+                        entry {
+                            var n1: Node;
+                            var n2: Node;
+                            var n3: Node;
+                            n1 = new Node();
+                            n2 = new Node();
+                            n3 = new Node();
+                            send n1, ePeer, n2;
+                            send n2, ePeer, n3;
+                            send n3, ePeer, n1;
+                            send n1, eToken, 3;
+                        }
+                    }
+                }
+            "#,
+        },
+        // Passing Case 6: Multi-pool symmetric protocol (2 Clients + 2 Servers) with diagnostic format
+        SoundnessCase {
+            name: "multi_pool_clients_servers_pass",
+            expect_ok: true,
+            expect_bug: None,
+            src: r#"
+                event eReq: Client;
+                event eResp;
+
+                machine Server {
+                    var served: int;
+                    start state Ready {
+                        on eReq do (c: Client) {
+                            served = served + 1;
+                            assert served <= 2, format("server {0} overloaded", this);
+                            send c, eResp;
+                        }
+                    }
+                }
+
+                machine Client {
+                    start state Send {
+                        entry (s: Server) {
+                            send s, eReq, this;
+                            goto Wait;
+                        }
+                    }
+                    state Wait {
+                        on eResp goto Done;
+                    }
+                    state Done {}
+                }
+
+                machine Main {
+                    start state Boot {
+                        entry {
+                            var s1: Server;
+                            var s2: Server;
+                            s1 = new Server();
+                            s2 = new Server();
+                            new Client(s1);
+                            new Client(s2);
+                        }
+                    }
+                }
+            "#,
+        },
+    ]
+}
+
+#[test]
+fn scalarset_soundness_oracle_agrees_with_baseline_on_all_protocols() {
+    let reg = Arc::new(ForeignRegistry::new());
+
+    for case in soundness_cases() {
+        let (core, code) = compile_src(case.src);
+
+        let baseline = ExplicitEngine::run(
+            &core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&reg),
+            &ExplicitConfig {
+                enable_scalarset: false,
+                ..base_cfg()
+            },
+        );
+        let scalarset = ExplicitEngine::run(
+            &core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&reg),
+            &ExplicitConfig {
+                enable_scalarset: true,
+                ..base_cfg()
+            },
+        );
+        let scalarset_exact = ExplicitEngine::run(
+            &core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&reg),
+            &ExplicitConfig {
+                enable_scalarset: true,
+                state_key_mode: StateKeyMode::ExactBytes,
+                ..base_cfg()
+            },
+        );
+
+        assert_eq!(
+            baseline.check.report.ok, case.expect_ok,
+            "[{}] baseline ok mismatch",
+            case.name
+        );
+        assert_eq!(
+            bug_cat(&baseline),
+            case.expect_bug,
+            "[{}] baseline bug category mismatch",
+            case.name
+        );
+
+        assert_eq!(
+            scalarset.check.report.ok, baseline.check.report.ok,
+            "[{}] scalarset Hash128 verdict diverged from baseline!",
+            case.name
+        );
+        assert_eq!(
+            bug_cat(&scalarset),
+            bug_cat(&baseline),
+            "[{}] scalarset Hash128 bug category diverged from baseline!",
+            case.name
+        );
+
+        assert_eq!(
+            scalarset_exact.check.report.ok, baseline.check.report.ok,
+            "[{}] scalarset ExactBytes verdict diverged from baseline!",
+            case.name
+        );
+        assert_eq!(
+            bug_cat(&scalarset_exact),
+            bug_cat(&baseline),
+            "[{}] scalarset ExactBytes bug category diverged from baseline!",
+            case.name
+        );
+
+        eprintln!(
+            "[Oracle {:<40}] ok={} baseline_states={} scalarset_states={}",
+            case.name,
+            scalarset.check.report.ok,
+            baseline.stats.states_visited,
+            scalarset.stats.states_visited
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Soundness Gate: Automatic Rejection of Symmetry-Breaking Operations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scalarset_soundness_gate_rejects_format_escape_and_ordered_set_map_ops() {
+    // 3a. `format("{0}", this)` escaping into a string comparison -> FormatEscape!
+    let src_format = r#"
+        machine Worker {
+            var label: string;
+            start state S {
+                entry {
+                    label = format("{0}", this);
+                    if (label == "machine(2)") {
+                        assert false, "broke symmetry via format!";
+                    }
+                }
+            }
+        }
+        machine Main {
+            start state Boot {
+                entry {
+                    new Worker();
+                    new Worker();
+                    new Worker();
+                }
+            }
+        }
+    "#;
+    let (core_fmt, code_fmt) = compile_src(src_format);
+    let sym_fmt = ScalarsetSymmetry::analyze(&code_fmt, 0, &ScalarsetConfig::default());
+    let worker_rep = sym_fmt
+        .pool_reports()
+        .iter()
+        .find(|r| r.machine_name == "Worker")
+        .expect("Worker report");
+    assert!(
+        !worker_rep.eligible,
+        "Worker with escaping format must be rejected"
+    );
+    assert_eq!(worker_rep.reason, Some(IneligibilityReason::FormatEscape));
+
+    // And running ExplicitEngine with enable_scalarset: true MUST still catch the bug!
+    let reg = Arc::new(ForeignRegistry::new());
+    let out_fmt = ExplicitEngine::run(
+        &core_fmt,
+        Arc::clone(&code_fmt),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            enable_scalarset: true,
+            ..base_cfg()
+        },
+    );
+    assert!(!out_fmt.check.report.ok);
+    assert_eq!(bug_cat(&out_fmt), Some(BugCategory::AssertionFailure));
+
+    // 3b. `foreach` / positional indexing into `set[Worker]` -> OrderedSetIndexing!
+    let src_set_idx = r#"
+        event ePing;
+        machine Worker {
+            start state S {
+                on ePing do {}
+            }
+        }
+        machine Main {
+            var ws: set[Worker];
+            start state Boot {
+                entry {
+                    var w1: Worker;
+                    var w2: Worker;
+                    var w: Worker;
+                    w1 = new Worker();
+                    w2 = new Worker();
+                    ws += (w1);
+                    ws += (w2);
+                    foreach (w in ws) {
+                        send w, ePing;
+                    }
+                }
+            }
+        }
+    "#;
+    let (_, code_set) = compile_src(src_set_idx);
+    let sym_set = ScalarsetSymmetry::analyze(&code_set, 0, &ScalarsetConfig::default());
+    let w_set = sym_set
+        .pool_reports()
+        .iter()
+        .find(|r| r.machine_name == "Worker")
+        .expect("Worker report");
+    assert!(
+        !w_set.eligible,
+        "Worker indexed via set[Worker] must be rejected"
+    );
+    assert_eq!(w_set.reason, Some(IneligibilityReason::OrderedSetIndexing));
+
+    // 3c. `keys(map[Worker, int])` -> OrderedMapKeyOrder!
+    let src_map_keys = r#"
+        machine Worker {
+            start state S {}
+        }
+        machine Main {
+            var m: map[Worker, int];
+            start state Boot {
+                entry {
+                    var w1: Worker;
+                    var ks: seq[Worker];
+                    w1 = new Worker();
+                    m[w1] = 1;
+                    ks = keys(m);
+                    assert sizeof(ks) == 1;
+                }
+            }
+        }
+    "#;
+    let (_, code_map) = compile_src(src_map_keys);
+    let sym_map = ScalarsetSymmetry::analyze(&code_map, 0, &ScalarsetConfig::default());
+    let w_map = sym_map
+        .pool_reports()
+        .iter()
+        .find(|r| r.machine_name == "Worker")
+        .expect("Worker report");
+    assert!(
+        !w_map.eligible,
+        "Worker extracted via keys(map[Worker, int]) must be rejected"
+    );
+    assert_eq!(w_map.reason, Some(IneligibilityReason::OrderedMapKeyOrder));
+
+    // 3d. Diagnostic-only `assert ok, format("...", this)` -> STILL ELIGIBLE!
+    let src_diag_fmt = r#"
+        machine Worker {
+            start state S {
+                entry {
+                    assert true, format("diagnostic for {0}", this);
+                }
+            }
+        }
+        machine Main {
+            start state Boot {
+                entry {
+                    new Worker();
+                    new Worker();
+                }
+            }
+        }
+    "#;
+    let (_, code_diag) = compile_src(src_diag_fmt);
+    let sym_diag = ScalarsetSymmetry::analyze(&code_diag, 0, &ScalarsetConfig::default());
+    let w_diag = sym_diag
+        .pool_reports()
+        .iter()
+        .find(|r| r.machine_name == "Worker")
+        .expect("Worker report");
+    assert!(
+        w_diag.eligible,
+        "diagnostic-only assert format should keep Worker eligible, got: {:?}",
+        w_diag.reason
+    );
+
+    // 3e. Explicit allowlist restricts eligible pools.
+    let sym_allow = ScalarsetSymmetry::analyze(
+        &code_diag,
+        0,
+        &ScalarsetConfig {
+            allowlist: Some(vec!["Worker".to_string()]),
+            ..ScalarsetConfig::default()
+        },
+    );
+    assert!(
+        sym_allow
+            .pool_reports()
+            .iter()
+            .find(|r| r.machine_name == "Worker")
+            .unwrap()
+            .eligible
+    );
+    assert_eq!(
+        sym_allow
+            .pool_reports()
+            .iter()
+            .find(|r| r.machine_name == "Main")
+            .unwrap()
+            .reason,
+        Some(IneligibilityReason::NotInAllowlist)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. End-to-End `UnorderedBag` via `ExplicitEngine` (Safety-Only + Scalarset)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_liveness() {
+    let reg = Arc::new(ForeignRegistry::new());
+
+    // 4a. Single-sender reordering bug: passes under FIFO, caught under UnorderedBag
+    let reordering_src = r#"
+        event eFirst;
+        event eSecond;
+
+        machine Receiver {
+            var seen_first: bool;
+            start state Wait {
+                on eFirst do { seen_first = true; }
+                on eSecond do {
+                    assert seen_first, "reordered eSecond delivered before eFirst!";
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    var r: Receiver;
+                    r = new Receiver();
+                    send r, eFirst;
+                    send r, eSecond;
+                }
+            }
+        }
+    "#;
+    let (core_reord, code_reord) = compile_src(reordering_src);
+
+    let fifo_out = ExplicitEngine::run(
+        &core_reord,
+        Arc::clone(&code_reord),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            transport_mode: TransportMode::ReceiverFifo,
+            ..base_cfg()
+        },
+    );
+    assert!(
+        fifo_out.check.report.ok,
+        "FIFO should pass single-sender order"
+    );
+
+    // Even if caller passes `enable_dpor: true` and `ActorDporReduction`, UnorderedBag MUST
+    // disable FIFO DPOR assumptions and still catch the reordering bug!
+    let mut dpor_red = ActorDporReduction::new(Arc::clone(&code_reord));
+    let bag_out = ExplicitEngine::run_with_reduction(
+        &core_reord,
+        Arc::clone(&code_reord),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Bfs,
+            transport_mode: TransportMode::UnorderedBag,
+            enable_dpor: true,
+            ..base_cfg()
+        },
+        &mut dpor_red,
+    );
+    assert!(
+        !bag_out.check.report.ok,
+        "ExplicitEngine(UnorderedBag) must catch reordering bug"
+    );
+    assert_eq!(bug_cat(&bag_out), Some(BugCategory::AssertionFailure));
+    assert_eq!(
+        bag_out.stats.dpor_pruned_actions, 0,
+        "FIFO DPOR must be disabled under UnorderedBag"
+    );
+    assert!(
+        bag_out.check.trace.is_some(),
+        "UnorderedBag bug must produce a replayed ExecutionTrace"
+    );
+
+    // 4b. Order-independent protocol passes under BOTH FIFO and UnorderedBag
+    let comm_src = r#"
+        event eA: int;
+        event eB: int;
+
+        machine Collector {
+            var sum: int;
+            var cnt: int;
+            start state S {
+                on eA do (x: int) {
+                    sum = sum + x;
+                    cnt = cnt + 1;
+                    if (cnt == 2) { assert sum == 7; }
+                }
+                on eB do (x: int) {
+                    sum = sum + x;
+                    cnt = cnt + 1;
+                    if (cnt == 2) { assert sum == 7; }
+                }
+            }
+        }
+        machine Main {
+            start state Boot {
+                entry {
+                    var c: Collector;
+                    c = new Collector();
+                    send c, eA, 3;
+                    send c, eB, 4;
+                }
+            }
+        }
+    "#;
+    let (core_comm, code_comm) = compile_src(comm_src);
+    for mode in [ExplicitMode::Dfs, ExplicitMode::Bfs] {
+        for key_mode in [StateKeyMode::Hash128, StateKeyMode::ExactBytes] {
+            let out = ExplicitEngine::run(
+                &core_comm,
+                Arc::clone(&code_comm),
+                0,
+                Arc::clone(&reg),
+                &ExplicitConfig {
+                    mode,
+                    state_key_mode: key_mode,
+                    transport_mode: TransportMode::UnorderedBag,
+                    ..base_cfg()
+                },
+            );
+            assert!(
+                out.check.report.ok,
+                "commutative protocol must pass under UnorderedBag ({mode:?}, {key_mode:?})"
+            );
+            assert!(out.stats.exhaustive_completed);
+        }
+    }
+
+    // 4c. Safety-only invariant: hot spec monitor liveness violation is ignored under UnorderedBag
+    let hot_liveness_src = r#"
+        event eDone;
+        spec NeverSatisfied observes eDone {
+            start hot state Waiting {
+                on eDone goto Cold;
+            }
+            cold state Cold {}
+        }
+        machine Main {
+            start state Boot {
+                entry {}
+            }
+        }
+    "#;
+    let (core_live, code_live) = compile_src(hot_liveness_src);
+    let fifo_live = ExplicitEngine::run(
+        &core_live,
+        Arc::clone(&code_live),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            transport_mode: TransportMode::ReceiverFifo,
+            check_liveness: true,
+            ..base_cfg()
+        },
+    );
+    assert!(!fifo_live.check.report.ok);
+    assert_eq!(bug_cat(&fifo_live), Some(BugCategory::LivenessViolation));
+
+    let bag_live = ExplicitEngine::run(
+        &core_live,
+        Arc::clone(&code_live),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            transport_mode: TransportMode::UnorderedBag,
+            check_liveness: true,
+            ..base_cfg()
+        },
+    );
+    assert!(
+        bag_live.check.report.ok,
+        "UnorderedBag is safety-only and must disable FIFO liveness checks"
+    );
+
+    // 4d. Composition: UnorderedBag + enable_scalarset on 3-worker pool collapses states cleanly!
+    let (core3, code3) = compile_src(&symmetric_worker_pool_src(3));
+    let bag_base = ExplicitEngine::run(
+        &core3,
+        Arc::clone(&code3),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            transport_mode: TransportMode::UnorderedBag,
+            enable_scalarset: false,
+            ..base_cfg()
+        },
+    );
+    let bag_sym = ExplicitEngine::run(
+        &core3,
+        Arc::clone(&code3),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            transport_mode: TransportMode::UnorderedBag,
+            enable_scalarset: true,
+            ..base_cfg()
+        },
+    );
+    assert!(bag_base.check.report.ok);
+    assert!(bag_sym.check.report.ok);
+    assert!(bag_base.stats.exhaustive_completed);
+    assert!(bag_sym.stats.exhaustive_completed);
+    let bag_ratio = bag_base.stats.states_visited as f64 / bag_sym.stats.states_visited as f64;
+    eprintln!(
+        "[UnorderedBag + Scalarset N=3] baseline={} states, scalarset={} states ({bag_ratio:.2}x reduction)",
+        bag_base.stats.states_visited, bag_sym.stats.states_visited
+    );
+    assert!(
+        bag_sym.stats.states_visited < bag_base.stats.states_visited,
+        "UnorderedBag + scalarset must reduce state space ({} vs {})",
+        bag_sym.stats.states_visited,
+        bag_base.stats.states_visited
+    );
+}

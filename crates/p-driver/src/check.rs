@@ -215,6 +215,35 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 }
                 i += 1;
             }
+            "--scalarset" => {
+                opts.explicit.enable_scalarset = true;
+                if opts.mode == "bugfinding" {
+                    opts.mode = "pex".to_string();
+                    opts.explicit.mode = ExplicitMode::Dfs;
+                }
+                i += 1;
+            }
+            "--transport" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--transport requires fifo|bag".to_string())?;
+                opts.explicit.transport_mode = match val.to_ascii_lowercase().as_str() {
+                    "fifo" | "receiver-fifo" => p_checker::TransportMode::ReceiverFifo,
+                    "bag" | "unordered-bag" => {
+                        if opts.mode == "bugfinding" {
+                            opts.mode = "pex".to_string();
+                            opts.explicit.mode = ExplicitMode::Dfs;
+                        }
+                        p_checker::TransportMode::UnorderedBag
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported --transport '{other}' (supported: fifo, bag)"
+                        ));
+                    }
+                };
+                i += 2;
+            }
             "--expect-bug" => {
                 opts.explicit.expect_bug = true;
                 i += 1;
@@ -393,6 +422,8 @@ Options:
   --bfs / --iddfs                Shortcut for explicit BFS or IDDFS mode
   --exact-state                  Use exact canonical Box<[u8]> state keys in PEx mode
   --dpor / --symmetry            Enable Receiver-FIFO Actor DPOR / choose(n) symmetry in PEx
+  --scalarset                    Enable opt-in scalarset machine-ID symmetry reduction in PEx
+  --transport <fifo|bag>         Transport model: receiver FIFO (default) or safety-only UnorderedBag
   --max-states <N>               State cap for PEx/Auto modes (default: 250000)
   --max-depth <N>                Depth cap for PEx/Auto modes (default: 500)
   --expect-bug                   Invert pass/fail verdict when reproducing a known bug
@@ -678,6 +709,9 @@ fn run_explicit_plan(
     opts: &CheckCliOptions,
 ) -> CheckOutcome {
     let cfg = &opts.explicit;
+    if cfg.transport_mode == p_checker::TransportMode::UnorderedBag {
+        return ExplicitEngine::run(core, code, plan_idx, registry, cfg).check;
+    }
     let exp = match (cfg.mode, cfg.enable_dpor, cfg.enable_symmetry) {
         (ExplicitMode::Auto, true, true) => {
             let mut red = CompositeReduction::new(

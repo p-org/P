@@ -1,7 +1,24 @@
 #![forbid(unsafe_code)]
 //! Rust-only Foreign Code SDK and hardened `--allow-foreign` CLI `.rs` runner for P 4.0.
 
+pub mod runner;
+pub mod sdk;
+
+pub use p_checker::{
+    BugFindingEngine, CheckConfig, CheckOutcome, CheckReport, ExplicitConfig, ExplicitMode,
+    ExplicitOutcome, StateKeyMode,
+};
 pub use p_vm::{ForeignRegistry, ForeignType, PForeignValue, Value, VmError};
+pub use serde_json;
+
+pub use crate::runner::{
+    ForeignRunRequest, ForeignRunResult, PreparedRunnerCrate, compute_content_hash,
+    prepare_isolated_runner_crate, resolve_cache_dir, resolve_cache_dir_with_env,
+    run_with_foreign_rs,
+};
+pub use crate::sdk::{
+    ForeignCheckHarness, ForeignSdkBuilder, PortableForeign, PortableValue, args, canonical,
+};
 
 /// Security options for the external `.rs` foreign code CLI runner (default-deny).
 #[derive(Debug, Clone, Default)]

@@ -17,13 +17,17 @@ use std::time::{Duration, Instant};
 use p_ir::CoreProgram;
 use p_vm::code::Code;
 use p_vm::codec::{decode_canonical, encode_canonical};
-use p_vm::replay::CoverageSnapshot;
+use p_vm::replay::{CoverageSnapshot, CoverageTracker, TraceRecorder};
 use p_vm::runtime::{Runtime, RuntimeConfig};
-use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
+use p_vm::transport_bag::{
+    BagAction, BagRuntime, TransportMode, bag_canonical_bytes, bag_state_hash,
+};
+use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmError, VmStepper};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bugfinding::CheckOutcome;
 use crate::explicit::liveness::{GraphEdge, LivenessCounterexample, StateGraph, check_liveness};
+use crate::explicit::scalarset::{ScalarsetConfig, ScalarsetSymmetry};
 use crate::explicit::{
     ExplicitConfig, ExplicitMode, ExplicitOutcome, ExplicitStats, NoReduction, Reduction,
     StateKeyMode,
@@ -36,6 +40,7 @@ use crate::quality::trace_convert::{
 };
 use crate::report::{
     BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CoverageSummary, ExecutionTrace,
+    TraceStep,
 };
 
 /// Number of lock-striped visited-set shards used during multi-core frontier exploration.
@@ -53,6 +58,7 @@ struct FoundExplicitBug {
     category: BugCategory,
     message: String,
     actions: Vec<StepAction>,
+    bag_actions: Option<Vec<BagAction>>,
     is_liveness_cycle: bool,
     liveness_ce: Option<LivenessCounterexample>,
 }
@@ -64,16 +70,105 @@ struct SearchRunResult {
     timed_out: bool,
 }
 
+/// State-key canonicalizer supporting zero-overhead standard hashing as well as opt-in
+/// scalarset machine-ID symmetry quotienting (both FIFO and `UnorderedBag`).
+enum StateKeyer {
+    Standard,
+    Scalarset(ScalarsetSymmetry),
+}
+
+impl StateKeyer {
+    fn for_config(code: &Code, plan_idx: usize, config: &ExplicitConfig) -> Self {
+        if !config.enable_scalarset {
+            return Self::Standard;
+        }
+        let sc_cfg = ScalarsetConfig {
+            bag_mode: config.transport_mode == TransportMode::UnorderedBag,
+            ..ScalarsetConfig::default()
+        };
+        let sym = ScalarsetSymmetry::analyze(code, plan_idx, &sc_cfg);
+        if sym.has_eligible_pools() {
+            Self::Scalarset(sym)
+        } else {
+            Self::Standard
+        }
+    }
+
+    #[inline]
+    fn is_scalarset(&self) -> bool {
+        matches!(self, Self::Scalarset(_))
+    }
+
+    #[inline]
+    fn state_hash(&self, rt: &mut Runtime) -> u128 {
+        match self {
+            Self::Standard => rt.state_hash_u128(),
+            Self::Scalarset(sym) => sym.canonical_state_hash_with_bag(rt, false),
+        }
+    }
+
+    #[inline]
+    fn state_key(&self, mode: StateKeyMode, rt: &mut Runtime) -> (u128, StateKey) {
+        match (self, mode) {
+            (Self::Standard, StateKeyMode::Hash128) => {
+                let h = rt.state_hash_u128();
+                (h, StateKey::Hash128(h))
+            }
+            (Self::Standard, StateKeyMode::ExactBytes) => {
+                let h = rt.state_hash_u128();
+                (h, StateKey::ExactBytes(canonical_state_key(rt)))
+            }
+            (Self::Scalarset(sym), StateKeyMode::Hash128) => {
+                let h = sym.canonical_state_hash_with_bag(rt, false);
+                (h, StateKey::Hash128(h))
+            }
+            (Self::Scalarset(sym), StateKeyMode::ExactBytes) => {
+                let bytes = sym.canonical_state_bytes_with_bag(rt, false);
+                let h = sym.canonical_state_hash_with_bag(rt, false);
+                (h, StateKey::ExactBytes(bytes))
+            }
+        }
+    }
+
+    #[inline]
+    fn bag_state_key(&self, mode: StateKeyMode, rt: &Runtime) -> (u128, StateKey) {
+        match (self, mode) {
+            (Self::Standard, StateKeyMode::Hash128) => {
+                let h = bag_state_hash(rt);
+                (h, StateKey::Hash128(h))
+            }
+            (Self::Standard, StateKeyMode::ExactBytes) => {
+                let h = bag_state_hash(rt);
+                (h, StateKey::ExactBytes(bag_canonical_bytes(rt)))
+            }
+            (Self::Scalarset(sym), StateKeyMode::Hash128) => {
+                let h = sym.canonical_state_hash_with_bag(rt, true);
+                (h, StateKey::Hash128(h))
+            }
+            (Self::Scalarset(sym), StateKeyMode::ExactBytes) => {
+                let bytes = sym.canonical_state_bytes_with_bag(rt, true);
+                let h = sym.canonical_state_hash_with_bag(rt, true);
+                (h, StateKey::ExactBytes(bytes))
+            }
+        }
+    }
+}
+
 /// Unified `PEx` explicit-state model checker.
 pub struct ExplicitEngine;
 
 impl ExplicitEngine {
     /// Runs explicit-state exploration with the default identity [`NoReduction`].
     ///
-    /// When `config.workers > 1` and `config.state_key_mode == StateKeyMode::Hash128`, uses
-    /// multi-core parallel frontier expansion with a 16-shard `Mutex<FxHashSet<u128>>` cache
-    /// for BFS and safety-only DFS, falling back deterministically to single-threaded DFS
-    /// whenever liveness checking, `ExactBytes`, or `workers <= 1` is active.
+    /// When `config.transport_mode == TransportMode::UnorderedBag`, exploration runs in
+    /// **safety-only unordered bag mode** (matching `PLean .bag`): receiver-FIFO DPOR assumptions
+    /// and FIFO weak-fairness liveness checks are automatically disabled.
+    ///
+    /// When `config.workers > 1`, `config.transport_mode == TransportMode::ReceiverFifo`, and
+    /// `config.state_key_mode == StateKeyMode::Hash128`, uses multi-core parallel frontier
+    /// expansion with a 16-shard `Mutex<FxHashSet<u128>>` cache for BFS and safety-only DFS,
+    /// falling back deterministically to single-threaded DFS whenever liveness checking,
+    /// `ExactBytes`, or `workers <= 1` is active.
     pub fn run(
         core: &CoreProgram,
         code: Arc<Code>,
@@ -81,15 +176,45 @@ impl ExplicitEngine {
         registry: Arc<ForeignRegistry>,
         config: &ExplicitConfig,
     ) -> ExplicitOutcome {
+        if config.transport_mode == TransportMode::UnorderedBag {
+            let start_time = Instant::now();
+            let deadline = config
+                .timeout_ms
+                .map(|ms| start_time + Duration::from_millis(ms));
+            let runtime_config = runtime_config_for(config);
+            let keyer = StateKeyer::for_config(&code, plan_idx, config);
+            let run_res = run_bag_explicit(
+                Arc::clone(&code),
+                plan_idx,
+                Arc::clone(&registry),
+                &runtime_config,
+                config,
+                &keyer,
+                deadline,
+            );
+            return finalize_outcome(
+                core,
+                code,
+                plan_idx,
+                registry,
+                runtime_config,
+                config,
+                bag_mode_label(config.mode),
+                start_time,
+                run_res,
+            );
+        }
+
         if config.mode == ExplicitMode::Auto {
             return crate::explicit::auto::run_auto(core, code, plan_idx, registry, config);
         }
 
+        let keyer = StateKeyer::for_config(&code, plan_idx, config);
         let can_parallel = config.workers > 1
             && config.state_key_mode == StateKeyMode::Hash128
             && match config.mode {
                 ExplicitMode::Bfs => true,
-                ExplicitMode::Dfs => !config.check_liveness,
+                ExplicitMode::Dfs => !config.check_liveness || keyer.is_scalarset(),
                 ExplicitMode::Iddfs | ExplicitMode::Auto => false,
             };
 
@@ -106,6 +231,7 @@ impl ExplicitEngine {
                     Arc::clone(&registry),
                     &runtime_config,
                     config,
+                    &keyer,
                     deadline,
                 ),
                 ExplicitMode::Dfs => run_parallel_split_dfs(
@@ -114,6 +240,7 @@ impl ExplicitEngine {
                     Arc::clone(&registry),
                     &runtime_config,
                     config,
+                    &keyer,
                     deadline,
                 ),
                 ExplicitMode::Iddfs | ExplicitMode::Auto => unreachable!(),
@@ -137,6 +264,11 @@ impl ExplicitEngine {
 
     /// Runs explicit-state exploration with a caller-supplied [`Reduction`] (e.g., DPOR,
     /// symmetry reduction, or composite reduction provided by `W3-A2`).
+    ///
+    /// **Safety-only `UnorderedBag` invariant**: when
+    /// `config.transport_mode == TransportMode::UnorderedBag`, receiver-FIFO DPOR / `Reduction`
+    /// pruning and weak-fairness FIFO liveness checking are automatically disabled because
+    /// receiver-FIFO independence does not hold under unordered bag message delivery.
     pub fn run_with_reduction<R: Reduction>(
         core: &CoreProgram,
         code: Arc<Code>,
@@ -145,6 +277,36 @@ impl ExplicitEngine {
         config: &ExplicitConfig,
         reduction: &mut R,
     ) -> ExplicitOutcome {
+        if config.transport_mode == TransportMode::UnorderedBag {
+            let start_time = Instant::now();
+            let deadline = config
+                .timeout_ms
+                .map(|ms| start_time + Duration::from_millis(ms));
+            let runtime_config = runtime_config_for(config);
+            let keyer = StateKeyer::for_config(&code, plan_idx, config);
+            // Safety-only invariant: ignore FIFO `reduction` / DPOR under `UnorderedBag`.
+            let run_res = run_bag_explicit(
+                Arc::clone(&code),
+                plan_idx,
+                Arc::clone(&registry),
+                &runtime_config,
+                config,
+                &keyer,
+                deadline,
+            );
+            return finalize_outcome(
+                core,
+                code,
+                plan_idx,
+                registry,
+                runtime_config,
+                config,
+                bag_mode_label(config.mode),
+                start_time,
+                run_res,
+            );
+        }
+
         if config.mode == ExplicitMode::Auto {
             return crate::explicit::auto::run_auto_with_reduction(
                 core, code, plan_idx, registry, config, reduction,
@@ -156,6 +318,7 @@ impl ExplicitEngine {
             .timeout_ms
             .map(|ms| start_time + Duration::from_millis(ms));
         let runtime_config = runtime_config_for(config);
+        let keyer = StateKeyer::for_config(&code, plan_idx, config);
 
         let mut run_res = match config.mode {
             ExplicitMode::Dfs => run_dfs(
@@ -164,6 +327,7 @@ impl ExplicitEngine {
                 Arc::clone(&registry),
                 &runtime_config,
                 config,
+                &keyer,
                 reduction,
                 deadline,
             ),
@@ -173,6 +337,7 @@ impl ExplicitEngine {
                 Arc::clone(&registry),
                 &runtime_config,
                 config,
+                &keyer,
                 reduction,
                 deadline,
             ),
@@ -182,6 +347,7 @@ impl ExplicitEngine {
                 Arc::clone(&registry),
                 &runtime_config,
                 config,
+                &keyer,
                 reduction,
                 deadline,
             ),
@@ -254,6 +420,15 @@ fn mode_label(mode: ExplicitMode) -> &'static str {
     }
 }
 
+fn bag_mode_label(mode: ExplicitMode) -> &'static str {
+    match mode {
+        ExplicitMode::Dfs => "explicit-dfs-bag",
+        ExplicitMode::Bfs => "explicit-bfs-bag",
+        ExplicitMode::Iddfs => "explicit-iddfs-bag",
+        ExplicitMode::Auto => "auto-bag",
+    }
+}
+
 /// Extracts a step-count-independent canonical state key from `rt.encode_canonical()`.
 ///
 /// `p_vm::codec::encode_canonical` writes:
@@ -318,13 +493,6 @@ impl VisitedMap {
         }
     }
 
-    fn key_for(&self, rt: &Runtime, hash: u128) -> StateKey {
-        match self {
-            Self::Hash128(_) => StateKey::Hash128(hash),
-            Self::ExactBytes { .. } => StateKey::ExactBytes(canonical_state_key(rt)),
-        }
-    }
-
     fn get(&self, key: &StateKey) -> Option<usize> {
         match (self, key) {
             (Self::Hash128(m), StateKey::Hash128(h)) => m.get(h).copied(),
@@ -382,13 +550,6 @@ impl DepthVisitedMap {
                 map: FxHashMap::default(),
                 bytes_used: 0,
             },
-        }
-    }
-
-    fn key_for(&self, rt: &Runtime, hash: u128) -> StateKey {
-        match self {
-            Self::Hash128(_) => StateKey::Hash128(hash),
-            Self::ExactBytes { .. } => StateKey::ExactBytes(canonical_state_key(rt)),
         }
     }
 
@@ -516,6 +677,7 @@ fn check_quiescence_bug(
             category: BugCategory::LivenessViolation,
             message,
             actions: actions.to_vec(),
+            bag_actions: None,
             is_liveness_cycle: false,
             liveness_ce: None,
         });
@@ -532,6 +694,7 @@ fn check_quiescence_bug(
             category: BugCategory::Deadlock,
             message,
             actions: actions.to_vec(),
+            bag_actions: None,
             is_liveness_cycle: false,
             liveness_ce: None,
         });
@@ -567,6 +730,7 @@ fn init_root_runtime(
                     category,
                     message: format_vm_error(code, None, &err),
                     actions: Vec::new(),
+                    bag_actions: None,
                     is_liveness_cycle: false,
                     liveness_ce: None,
                 }),
@@ -587,12 +751,14 @@ struct DfsFrame {
 }
 
 /// Iterative explicit DFS with [`Reduction`] hooks and optional Emerson-Lei [`StateGraph`].
+#[allow(clippy::too_many_arguments)]
 fn run_dfs<R: Reduction>(
     code: Arc<Code>,
     plan_idx: usize,
     registry: Arc<ForeignRegistry>,
     runtime_config: &RuntimeConfig,
     config: &ExplicitConfig,
+    keyer: &StateKeyer,
     reduction: &mut R,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
@@ -603,7 +769,10 @@ fn run_dfs<R: Reduction>(
 
     let mut stats = ExplicitStats::default();
     let mut visited = VisitedMap::new(config.state_key_mode);
-    let mut graph = if config.check_liveness {
+    // Cyclic Emerson-Lei SCC weak-fairness liveness is disabled under scalarset quotienting
+    // because quotient cycles may permute concrete actor identities; terminal hot monitors and
+    // all safety/deadlock properties remain active.
+    let mut graph = if config.check_liveness && !keyer.is_scalarset() {
         let g = StateGraph::from_runtime(&root_rt);
         g.has_spec_monitors().then_some(g)
     } else {
@@ -618,8 +787,7 @@ fn run_dfs<R: Reduction>(
         };
     }
 
-    let root_hash = root_rt.state_hash_u128();
-    let root_key = visited.key_for(&root_rt, root_hash);
+    let (root_hash, root_key) = keyer.state_key(config.state_key_mode, &mut root_rt);
     let root_id = visited.insert(root_key);
     stats.states_visited = 1;
 
@@ -709,6 +877,7 @@ fn run_dfs<R: Reduction>(
                         category,
                         message: format_vm_error(&code, Some(&child_rt), &err),
                         actions: bug_actions,
+                        bag_actions: None,
                         is_liveness_cycle: false,
                         liveness_ce: None,
                     });
@@ -718,9 +887,11 @@ fn run_dfs<R: Reduction>(
             Ok(meta) => {
                 reduction.on_transition(from_hash, action, &meta);
 
-                let child_hash = child_rt.state_hash_u128();
-                let child_key = visited.key_for(&child_rt, child_hash);
+                let (child_hash, child_key) = keyer.state_key(config.state_key_mode, &mut child_rt);
                 if let Some(existing_id) = visited.get(&child_key) {
+                    if keyer.is_scalarset() {
+                        stats.symmetry_pruned_actions += 1;
+                    }
                     if let Some(ref mut g) = graph {
                         g.add_edge(
                             from_id,
@@ -822,6 +993,7 @@ fn run_dfs<R: Reduction>(
                 category: BugCategory::LivenessViolation,
                 message: msg,
                 actions: combined,
+                bag_actions: None,
                 is_liveness_cycle: true,
                 liveness_ce: Some(ce),
             });
@@ -860,12 +1032,14 @@ fn reconstruct_bfs_path(
 }
 
 /// Memory-capped shortest-path BFS (single-threaded, supports both `Hash128` and `ExactBytes`).
+#[allow(clippy::too_many_arguments)]
 fn run_bfs<R: Reduction>(
     code: Arc<Code>,
     plan_idx: usize,
     registry: Arc<ForeignRegistry>,
     runtime_config: &RuntimeConfig,
     config: &ExplicitConfig,
+    keyer: &StateKeyer,
     reduction: &mut R,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
@@ -884,8 +1058,7 @@ fn run_bfs<R: Reduction>(
     }
 
     let mut visited = VisitedMap::new(config.state_key_mode);
-    let root_hash = root_rt.state_hash_u128();
-    let root_key = visited.key_for(&root_rt, root_hash);
+    let (root_hash, root_key) = keyer.state_key(config.state_key_mode, &mut root_rt);
     let root_id = visited.insert(root_key);
     stats.states_visited = 1;
 
@@ -962,6 +1135,7 @@ fn run_bfs<R: Reduction>(
                             category,
                             message: format_vm_error(&code, Some(&child_rt), &err),
                             actions: path,
+                            bag_actions: None,
                             is_liveness_cycle: false,
                             liveness_ce: None,
                         });
@@ -971,9 +1145,12 @@ fn run_bfs<R: Reduction>(
                 Ok(meta) => {
                     reduction.on_transition(node.state_hash, action, &meta);
 
-                    let child_hash = child_rt.state_hash_u128();
-                    let child_key = visited.key_for(&child_rt, child_hash);
+                    let (child_hash, child_key) =
+                        keyer.state_key(config.state_key_mode, &mut child_rt);
                     if visited.get(&child_key).is_some() {
+                        if keyer.is_scalarset() {
+                            stats.symmetry_pruned_actions += 1;
+                        }
                         continue;
                     }
 
@@ -1037,6 +1214,7 @@ fn run_parallel_bfs(
     registry: Arc<ForeignRegistry>,
     runtime_config: &RuntimeConfig,
     config: &ExplicitConfig,
+    keyer: &StateKeyer,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
     let mut root_rt = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
@@ -1053,7 +1231,7 @@ fn run_parallel_bfs(
         };
     }
 
-    let root_hash = root_rt.state_hash_u128();
+    let root_hash = keyer.state_hash(&mut root_rt);
     let visited = ShardedVisitedSet::new();
     let _ = visited.try_insert(root_hash, config.max_states, config.max_memory_bytes);
     stats.states_visited = 1;
@@ -1166,7 +1344,7 @@ fn run_parallel_bfs(
                                     }
                                 },
                                 Ok(_) => {
-                                    let child_hash = child_rt.state_hash_u128();
+                                    let child_hash = keyer.state_hash(&mut child_rt);
                                     let child_enabled = child_rt.enabled_actions();
                                     if child_enabled.is_empty()
                                         && let Some(qbug) =
@@ -1237,6 +1415,7 @@ fn run_parallel_bfs(
                 category,
                 message,
                 actions: path,
+                bag_actions: None,
                 is_liveness_cycle: false,
                 liveness_ce: None,
             });
@@ -1292,6 +1471,7 @@ fn run_parallel_split_dfs(
     registry: Arc<ForeignRegistry>,
     runtime_config: &RuntimeConfig,
     config: &ExplicitConfig,
+    keyer: &StateKeyer,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
     let mut root_rt = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
@@ -1308,7 +1488,7 @@ fn run_parallel_split_dfs(
         };
     }
 
-    let root_hash = root_rt.state_hash_u128();
+    let root_hash = keyer.state_hash(&mut root_rt);
     let visited = ShardedVisitedSet::new();
     let _ = visited.try_insert(root_hash, config.max_states, config.max_memory_bytes);
     stats.states_visited = 1;
@@ -1376,6 +1556,7 @@ fn run_parallel_split_dfs(
                                     category,
                                     message: format_vm_error(&code, Some(&child_rt), &err),
                                     actions: bug_path,
+                                    bag_actions: None,
                                     is_liveness_cycle: false,
                                     liveness_ce: None,
                                 }),
@@ -1385,7 +1566,7 @@ fn run_parallel_split_dfs(
                         }
                     },
                     Ok(_) => {
-                        let child_hash = child_rt.state_hash_u128();
+                        let child_hash = keyer.state_hash(&mut child_rt);
                         let child_enabled = child_rt.enabled_actions();
                         if child_enabled.is_empty() {
                             let mut bug_path = path.clone();
@@ -1558,6 +1739,7 @@ fn run_parallel_split_dfs(
                                                 &err,
                                             ),
                                             actions: bug_path,
+                                            bag_actions: None,
                                             is_liveness_cycle: false,
                                             liveness_ce: None,
                                         });
@@ -1567,7 +1749,7 @@ fn run_parallel_split_dfs(
                                 }
                             },
                             Ok(_) => {
-                                let child_hash = child_rt.state_hash_u128();
+                                let child_hash = keyer.state_hash(&mut child_rt);
                                 let child_enabled = child_rt.enabled_actions();
                                 if child_enabled.is_empty() {
                                     let mut bug_path = path.clone();
@@ -1642,12 +1824,14 @@ fn run_parallel_split_dfs(
 
 /// Iterative-deepening DFS (`limit = 1..=config.max_depth`) finding guaranteed shortest
 /// safety counterexamples using `O(d)` stack memory.
+#[allow(clippy::too_many_arguments)]
 fn run_iddfs<R: Reduction>(
     code: Arc<Code>,
     plan_idx: usize,
     registry: Arc<ForeignRegistry>,
     runtime_config: &RuntimeConfig,
     config: &ExplicitConfig,
+    keyer: &StateKeyer,
     reduction: &mut R,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
@@ -1665,7 +1849,7 @@ fn run_iddfs<R: Reduction>(
         };
     }
 
-    let root_hash = root_rt.state_hash_u128();
+    let root_hash = keyer.state_hash(&mut root_rt);
     let root_enabled = root_rt.enabled_actions();
     stats.states_visited = 1;
 
@@ -1707,7 +1891,7 @@ fn run_iddfs<R: Reduction>(
         }
 
         let mut best_depth = DepthVisitedMap::new(config.state_key_mode);
-        let root_key = best_depth.key_for(&root_rt, root_hash);
+        let (_, root_key) = keyer.state_key(config.state_key_mode, &mut root_rt);
         best_depth.record_depth(root_key, 0);
 
         let root_selected = reduction.select_actions(root_hash, &root_enabled);
@@ -1758,6 +1942,7 @@ fn run_iddfs<R: Reduction>(
                             category,
                             message: format_vm_error(&code, Some(&child_rt), &err),
                             actions: bug_actions,
+                            bag_actions: None,
                             is_liveness_cycle: false,
                             liveness_ce: None,
                         });
@@ -1767,11 +1952,14 @@ fn run_iddfs<R: Reduction>(
                 Ok(meta) => {
                     reduction.on_transition(from_hash, action, &meta);
 
-                    let child_hash = child_rt.state_hash_u128();
-                    let child_key = best_depth.key_for(&child_rt, child_hash);
+                    let (child_hash, child_key) =
+                        keyer.state_key(config.state_key_mode, &mut child_rt);
                     if let Some(prev_d) = best_depth.best_depth(&child_key)
                         && prev_d <= child_depth
                     {
+                        if keyer.is_scalarset() {
+                            stats.symmetry_pruned_actions += 1;
+                        }
                         continue;
                     }
 
@@ -1858,6 +2046,480 @@ fn run_iddfs<R: Reduction>(
     }
 }
 
+/// Checks safety-only quiescence deadlock under [`TransportMode::UnorderedBag`].
+///
+/// Liveness hot-monitor checks are intentionally skipped because `UnorderedBag` is strictly
+/// safety-only (matching `PLean .bag` without weak-fairness FIFO liveness assumptions).
+fn check_bag_quiescence_deadlock(
+    code: &Code,
+    bag_rt: &BagRuntime,
+    bag_actions: &[BagAction],
+) -> Option<FoundExplicitBug> {
+    if bag_rt.is_deadlocked() {
+        let rt = bag_rt.runtime();
+        let (m_label, st_name, _) = find_deadlocked_machine_info(code, rt);
+        let message = match (m_label, st_name) {
+            (Some(m), Some(s)) => {
+                format!("Deadlock detected: machine {m} is stuck in state '{s}'")
+            }
+            _ => "Deadlock detected: no enabled actions remain".to_string(),
+        };
+        return Some(FoundExplicitBug {
+            category: BugCategory::Deadlock,
+            message,
+            actions: Vec::new(),
+            bag_actions: Some(bag_actions.to_vec()),
+            is_liveness_cycle: false,
+            liveness_ce: None,
+        });
+    }
+    None
+}
+
+/// Safety-only explicit explorer for [`TransportMode::UnorderedBag`].
+///
+/// Enforces the safety-only invariant:
+/// - Receiver-FIFO DPOR assumptions are never applied.
+/// - Weak-fairness FIFO liveness checks are disabled.
+/// - Uses arrival-order-independent canonical bag multiset keys (composing cleanly with
+///   `enable_scalarset` when both are enabled).
+fn run_bag_explicit(
+    code: Arc<Code>,
+    plan_idx: usize,
+    registry: Arc<ForeignRegistry>,
+    runtime_config: &RuntimeConfig,
+    config: &ExplicitConfig,
+    keyer: &StateKeyer,
+    deadline: Option<Instant>,
+) -> SearchRunResult {
+    let root_rt = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
+        Ok(rt) => rt,
+        Err(early) => return *early,
+    };
+
+    let mut stats = ExplicitStats::default();
+    if config.max_states == 0 || config.max_memory_bytes == 0 {
+        return SearchRunResult {
+            found_bug: None,
+            stats,
+            timed_out: false,
+        };
+    }
+
+    let root = BagRuntime::new(root_rt, TransportMode::UnorderedBag);
+    let mut visited = VisitedMap::new(config.state_key_mode);
+    let (_, root_key) = keyer.bag_state_key(config.state_key_mode, root.runtime());
+    let root_id = visited.insert(root_key);
+    stats.states_visited = 1;
+
+    let root_enabled = root.enabled_actions();
+    if root_enabled.is_empty() {
+        if let Some(bug) = check_bag_quiescence_deadlock(&code, &root, &[]) {
+            return SearchRunResult {
+                found_bug: Some(bug),
+                stats,
+                timed_out: false,
+            };
+        }
+        stats.exhaustive_completed = true;
+        return SearchRunResult {
+            found_bug: None,
+            stats,
+            timed_out: false,
+        };
+    }
+
+    if config.max_depth == 0 {
+        return SearchRunResult {
+            found_bug: None,
+            stats,
+            timed_out: false,
+        };
+    }
+
+    let mut found_bug: Option<FoundExplicitBug> = None;
+    let mut truncated = false;
+    let mut timed_out = false;
+
+    if config.mode == ExplicitMode::Bfs {
+        let mut parents: Vec<Option<(usize, BagAction)>> = vec![None];
+        let mut queue: VecDeque<(usize, BagRuntime, usize)> = VecDeque::new();
+        queue.push_back((root_id, root, 0));
+
+        'bag_bfs: while let Some((node_id, node_rt, depth)) = queue.pop_front() {
+            if stats.transitions_explored & 0xFF == 0
+                && let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                timed_out = true;
+                truncated = true;
+                break;
+            }
+            if depth >= config.max_depth {
+                truncated = true;
+                continue;
+            }
+
+            let actions = node_rt.enabled_actions();
+            let child_depth = depth + 1;
+            for action in actions {
+                let mut child = node_rt.clone();
+                stats.transitions_explored += 1;
+                match child.step(action) {
+                    Err(err) => match classify_vm_error(&err) {
+                        None => continue,
+                        Some(category) => {
+                            let path = reconstruct_bag_bfs_path(&parents, node_id, action);
+                            found_bug = Some(FoundExplicitBug {
+                                category,
+                                message: format_vm_error(&code, Some(child.runtime()), &err),
+                                actions: Vec::new(),
+                                bag_actions: Some(path),
+                                is_liveness_cycle: false,
+                                liveness_ce: None,
+                            });
+                            break 'bag_bfs;
+                        }
+                    },
+                    Ok(_) => {
+                        let (_, child_key) =
+                            keyer.bag_state_key(config.state_key_mode, child.runtime());
+                        if visited.get(&child_key).is_some() {
+                            if keyer.is_scalarset() {
+                                stats.symmetry_pruned_actions += 1;
+                            }
+                            continue;
+                        }
+
+                        let child_enabled = child.enabled_actions();
+                        if child_enabled.is_empty() {
+                            let path = reconstruct_bag_bfs_path(&parents, node_id, action);
+                            if let Some(bug) = check_bag_quiescence_deadlock(&code, &child, &path) {
+                                found_bug = Some(bug);
+                                break 'bag_bfs;
+                            }
+                        }
+
+                        let parent_mem =
+                            parents.len() * std::mem::size_of::<Option<(usize, BagAction)>>();
+                        if visited.len() >= config.max_states
+                            || visited.memory_bytes().saturating_add(parent_mem)
+                                >= config.max_memory_bytes
+                        {
+                            truncated = true;
+                            break 'bag_bfs;
+                        }
+
+                        let child_id = visited.insert(child_key);
+                        parents.push(Some((node_id, action)));
+                        stats.states_visited = visited.len();
+                        if child_depth > stats.max_depth_reached {
+                            stats.max_depth_reached = child_depth;
+                        }
+                        if !child_enabled.is_empty() {
+                            if child_depth >= config.max_depth {
+                                truncated = true;
+                            } else {
+                                queue.push_back((child_id, child, child_depth));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        struct BagDfsFrame {
+            rt: BagRuntime,
+            actions: Vec<BagAction>,
+            next_idx: usize,
+            depth: usize,
+        }
+
+        let mut stack = vec![BagDfsFrame {
+            rt: root,
+            actions: root_enabled,
+            next_idx: 0,
+            depth: 0,
+        }];
+        let mut path: Vec<BagAction> = Vec::new();
+
+        while let Some(frame) = stack.last_mut() {
+            if stats.transitions_explored & 0xFF == 0
+                && let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                timed_out = true;
+                truncated = true;
+                break;
+            }
+
+            if frame.next_idx >= frame.actions.len() {
+                stack.pop();
+                path.pop();
+                continue;
+            }
+
+            let action = frame.actions[frame.next_idx];
+            frame.next_idx += 1;
+            let child_depth = frame.depth + 1;
+            let mut child = frame.rt.clone();
+            stats.transitions_explored += 1;
+
+            match child.step(action) {
+                Err(err) => match classify_vm_error(&err) {
+                    None => continue,
+                    Some(category) => {
+                        let mut bug_path = path.clone();
+                        bug_path.push(action);
+                        found_bug = Some(FoundExplicitBug {
+                            category,
+                            message: format_vm_error(&code, Some(child.runtime()), &err),
+                            actions: Vec::new(),
+                            bag_actions: Some(bug_path),
+                            is_liveness_cycle: false,
+                            liveness_ce: None,
+                        });
+                        break;
+                    }
+                },
+                Ok(_) => {
+                    let (_, child_key) =
+                        keyer.bag_state_key(config.state_key_mode, child.runtime());
+                    if visited.get(&child_key).is_some() {
+                        if keyer.is_scalarset() {
+                            stats.symmetry_pruned_actions += 1;
+                        }
+                        continue;
+                    }
+
+                    let child_enabled = child.enabled_actions();
+                    if child_enabled.is_empty() {
+                        let mut bug_path = path.clone();
+                        bug_path.push(action);
+                        if let Some(bug) = check_bag_quiescence_deadlock(&code, &child, &bug_path) {
+                            found_bug = Some(bug);
+                            break;
+                        }
+                    }
+
+                    if visited.len() >= config.max_states
+                        || visited.memory_bytes() >= config.max_memory_bytes
+                    {
+                        truncated = true;
+                        break;
+                    }
+
+                    visited.insert(child_key);
+                    stats.states_visited = visited.len();
+                    if child_depth > stats.max_depth_reached {
+                        stats.max_depth_reached = child_depth;
+                    }
+
+                    if child_enabled.is_empty() {
+                        continue;
+                    }
+                    if child_depth >= config.max_depth {
+                        truncated = true;
+                        continue;
+                    }
+
+                    path.push(action);
+                    stack.push(BagDfsFrame {
+                        rt: child,
+                        actions: child_enabled,
+                        next_idx: 0,
+                        depth: child_depth,
+                    });
+                }
+            }
+        }
+    }
+
+    stats.exhaustive_completed = !truncated && found_bug.is_none();
+
+    SearchRunResult {
+        found_bug,
+        stats,
+        timed_out,
+    }
+}
+
+fn reconstruct_bag_bfs_path(
+    parents: &[Option<(usize, BagAction)>],
+    parent_id: usize,
+    final_action: BagAction,
+) -> Vec<BagAction> {
+    let mut actions = vec![final_action];
+    let mut cur = parent_id;
+    while let Some((prev, act)) = parents[cur] {
+        actions.push(act);
+        cur = prev;
+    }
+    actions.reverse();
+    actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_bag_for_bug_report(
+    code: Arc<Code>,
+    plan_idx: usize,
+    registry: Arc<ForeignRegistry>,
+    runtime_config: RuntimeConfig,
+    test_case: &str,
+    bag_actions: &[BagAction],
+    expected_category: BugCategory,
+    fallback_message: &str,
+) -> (ExecutionTrace, BugSummary, CoverageSnapshot) {
+    let rt = match Runtime::new_with_observers(
+        Arc::clone(&code),
+        plan_idx,
+        Arc::clone(&registry),
+        runtime_config,
+        Some(TraceRecorder::new(test_case)),
+        Some(CoverageTracker::new()),
+    ) {
+        Ok(rt) => rt,
+        Err(err) => {
+            let category = classify_vm_error(&err).unwrap_or(expected_category);
+            let message = format_vm_error(&code, None, &err);
+            let step = TraceStep {
+                step: 0,
+                kind: "error".to_string(),
+                machine: "Runtime".to_string(),
+                state: None,
+                event: None,
+                target: None,
+                payload: None,
+                detail: Some(message.clone()),
+            };
+            return (
+                ExecutionTrace {
+                    test_case: test_case.to_string(),
+                    seed: 0,
+                    steps: vec![step.clone()],
+                },
+                BugSummary {
+                    category,
+                    message,
+                    failing_machine: None,
+                    state: None,
+                    event: None,
+                    sender: None,
+                    span: None,
+                    shrunk_steps: 0,
+                    original_steps: bag_actions.len(),
+                    shrunk_trace_summary: vec![step],
+                    full_trace_path: None,
+                },
+                CoverageSnapshot::default(),
+            );
+        }
+    };
+
+    let mut bag_rt = BagRuntime::new(rt, TransportMode::UnorderedBag);
+    let mut steps: Vec<TraceStep> = Vec::with_capacity(bag_actions.len() + 1);
+    let mut triggered_err: Option<VmError> = None;
+
+    for (idx, &action) in bag_actions.iter().enumerate() {
+        let actor_id = action.actor();
+        let machine_label = bag_rt
+            .runtime()
+            .machine_name(actor_id)
+            .map(|n| format!("{n}({})", actor_id.0))
+            .unwrap_or_else(|| format!("Machine({})", actor_id.0));
+        let detail = match action {
+            BagAction::DeliverInbox { queue_index, .. } => {
+                Some(format!("bag deliver inbox[{queue_index}]"))
+            }
+            BagAction::Step(StepAction::Choose { choice, .. }) => Some(format!("choose({choice})")),
+            BagAction::Step(StepAction::RunActor(_)) => None,
+        };
+        steps.push(TraceStep {
+            step: idx,
+            kind: match action {
+                BagAction::DeliverInbox { .. } => "bag_deliver".to_string(),
+                BagAction::Step(StepAction::Choose { .. }) => "choose".to_string(),
+                BagAction::Step(StepAction::RunActor(_)) => "step".to_string(),
+            },
+            machine: machine_label,
+            state: None,
+            event: None,
+            target: None,
+            payload: None,
+            detail,
+        });
+        if let Err(err) = bag_rt.step(action) {
+            triggered_err = Some(err);
+            break;
+        }
+    }
+
+    let mut inner_rt = bag_rt.into_runtime();
+    let cov = inner_rt
+        .take_coverage()
+        .map(|c| c.snapshot())
+        .unwrap_or_default();
+
+    let (category, message, failing_machine) = if let Some(ref err) = triggered_err {
+        let cat = classify_vm_error(err).unwrap_or(expected_category);
+        let msg = format_vm_error(&code, Some(&inner_rt), err);
+        let fm = match err {
+            VmError::AssertionFailed { machine, .. }
+            | VmError::UnhandledEvent { machine, .. }
+            | VmError::NullTarget { machine }
+            | VmError::QueueOverflow { machine } => inner_rt
+                .machine_name(*machine)
+                .map(|n| format!("{n}({})", machine.0)),
+            _ => None,
+        };
+        (cat, msg, fm)
+    } else {
+        (expected_category, fallback_message.to_string(), None)
+    };
+
+    steps.push(TraceStep {
+        step: steps.len(),
+        kind: "error".to_string(),
+        machine: failing_machine
+            .clone()
+            .unwrap_or_else(|| "System".to_string()),
+        state: None,
+        event: None,
+        target: None,
+        payload: None,
+        detail: Some(message.clone()),
+    });
+
+    let summary_steps = if steps.len() <= 50 {
+        steps.clone()
+    } else {
+        let mut s = steps[..10].to_vec();
+        s.extend_from_slice(&steps[steps.len() - 40..]);
+        s
+    };
+
+    let trace = ExecutionTrace {
+        test_case: test_case.to_string(),
+        seed: 0,
+        steps,
+    };
+    let summary = BugSummary {
+        category,
+        message,
+        failing_machine,
+        state: None,
+        event: None,
+        sender: None,
+        span: None,
+        shrunk_steps: bag_actions.len(),
+        original_steps: bag_actions.len(),
+        shrunk_trace_summary: summary_steps,
+        full_trace_path: None,
+    };
+
+    (trace, summary, cov)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_outcome(
     core: &CoreProgram,
@@ -1881,45 +2543,61 @@ fn finalize_outcome(
 
     let (bugs_found, bug_summary, exec_trace): (usize, Option<BugSummary>, Option<ExecutionTrace>) =
         if let Some(found) = run_res.found_bug {
-            let original_steps = found.actions.len();
-            let final_actions =
-                if config.shrink_bug_trace && !found.is_liveness_cycle && original_steps > 1 {
-                    let shrunk = shrink_bug_trace(
-                        Arc::clone(&code),
-                        plan_idx,
-                        Arc::clone(&registry),
-                        runtime_config.clone(),
-                        usize::MAX,
-                        &found.actions,
-                        found.category,
-                        DEFAULT_MAX_SHRINK_REPLAYS,
-                    );
-                    shrunk.actions
-                } else {
-                    found.actions
-                };
+            if let Some(ref bag_actions) = found.bag_actions {
+                let (trace, summary, replay_cov) = replay_bag_for_bug_report(
+                    Arc::clone(&code),
+                    plan_idx,
+                    Arc::clone(&registry),
+                    runtime_config,
+                    &test_case,
+                    bag_actions,
+                    found.category,
+                    &found.message,
+                );
+                cov_agg.merge_snapshot(&replay_cov);
+                (1, Some(summary), Some(trace))
+            } else {
+                let original_steps = found.actions.len();
+                let final_actions =
+                    if config.shrink_bug_trace && !found.is_liveness_cycle && original_steps > 1 {
+                        let shrunk = shrink_bug_trace(
+                            Arc::clone(&code),
+                            plan_idx,
+                            Arc::clone(&registry),
+                            runtime_config.clone(),
+                            usize::MAX,
+                            &found.actions,
+                            found.category,
+                            DEFAULT_MAX_SHRINK_REPLAYS,
+                        );
+                        shrunk.actions
+                    } else {
+                        found.actions
+                    };
 
-            let (trace, mut summary, replay_cov) = replay_for_bug_report(
-                Arc::clone(&code),
-                plan_idx,
-                Arc::clone(&registry),
-                runtime_config,
-                usize::MAX,
-                &test_case,
-                0,
-                &final_actions,
-                original_steps,
-                found.category,
-                &found.message,
-                None,
-            );
-            if let Some(ref ce) = found.liveness_ce
-                && summary.failing_machine.is_none()
-            {
-                summary.failing_machine = Some(format!("{}({})", ce.monitor_name, ce.monitor_id.0));
+                let (trace, mut summary, replay_cov) = replay_for_bug_report(
+                    Arc::clone(&code),
+                    plan_idx,
+                    Arc::clone(&registry),
+                    runtime_config,
+                    usize::MAX,
+                    &test_case,
+                    0,
+                    &final_actions,
+                    original_steps,
+                    found.category,
+                    &found.message,
+                    None,
+                );
+                if let Some(ref ce) = found.liveness_ce
+                    && summary.failing_machine.is_none()
+                {
+                    summary.failing_machine =
+                        Some(format!("{}({})", ce.monitor_name, ce.monitor_id.0));
+                }
+                cov_agg.merge_snapshot(&replay_cov);
+                (1, Some(summary), Some(trace))
             }
-            cov_agg.merge_snapshot(&replay_cov);
-            (1, Some(summary), Some(trace))
         } else {
             (0, None, None)
         };

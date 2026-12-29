@@ -2,9 +2,9 @@
 //! Thin CLI entrypoint and OS [`Host`] adapter for P 4.0 (`p`).
 //!
 //! `p-cli` is the sole composition root connecting pure `p-driver` with OS adapters
-//! (`p-backend-plean`, and later `p-observe-io` / `p-lsp`).
+//! (`p-backend-plean`, `p-observe-io`, `p-lsp`, `p-foreign-abi`).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use p_backend_plean::{PLeanBackendOptions, export_project_to_lean, verify_p_project};
@@ -417,6 +417,208 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
     }
 }
 
+fn run_lsp(args: &[String], host: &mut NativeHost) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        host.write_stdout(
+            "Usage: p lsp\n\nStarts the P 4.0 LSP 3.17 language server over stdio.\n",
+        );
+        return 0;
+    }
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    match p_lsp::run_stdio_server(stdin.lock(), stdout.lock()) {
+        Ok(()) => 0,
+        Err(err) => {
+            host.write_stderr(&format!("error: p lsp failed: {err}\n"));
+            1
+        }
+    }
+}
+
+fn run_fmt(args: &[String], host: &mut NativeHost) -> i32 {
+    if args.iter().any(|a| a == "--stdin") {
+        let mut buf = String::new();
+        if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+            host.write_stderr(&format!("error: failed to read stdin: {err}\n"));
+            return 1;
+        }
+        return p_driver::format_p_stdin(&buf, args, host);
+    }
+    p_driver::run_fmt_cmd(args, host)
+}
+
+fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
+    let uses_foreign = args.iter().any(|a| {
+        a == "--allow-foreign"
+            || a == "--foreign-rs"
+            || a == "--foreign-cache-dir"
+            || a.ends_with(".rs")
+    });
+    if !uses_foreign {
+        return p_driver::run_check_cmd(args, host);
+    }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        let rc = p_driver::run_check_cmd(args, host);
+        host.write_stdout(
+            "\nForeign Rust options:\n  --allow-foreign                Opt-in to compiling and executing external Rust .rs foreign modules\n  --foreign-rs <FILE.rs...>      Rust foreign implementation files (requires --allow-foreign)\n  --foreign-cache-dir <dir>      Override isolated XDG foreign build cache directory\n",
+        );
+        return rc;
+    }
+
+    let mut foreign_opts = p_foreign_abi::ForeignRunnerOptions::default();
+    let mut req = p_foreign_abi::ForeignRunRequest::default();
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--allow-foreign" => {
+                foreign_opts.allow_foreign = true;
+                i += 1;
+            }
+            "--foreign-cache-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --foreign-cache-dir requires a directory path\n");
+                    return 2;
+                };
+                foreign_opts.cache_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--foreign-rs" => {
+                i += 1;
+                while i < args.len() && !args[i].starts_with('-') {
+                    req.foreign_rs_files.push(PathBuf::from(&args[i]));
+                    i += 1;
+                }
+            }
+            "--pproj" | "-pp" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --pproj requires a path\n");
+                    return 2;
+                };
+                req.pproj = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--pfiles" | "-pf" => {
+                i += 1;
+                while i < args.len() && !args[i].starts_with('-') {
+                    if args[i].ends_with(".rs") {
+                        req.foreign_rs_files.push(PathBuf::from(&args[i]));
+                    } else {
+                        req.p_files.push(PathBuf::from(&args[i]));
+                    }
+                    i += 1;
+                }
+            }
+            "-tc" | "--testcase" | "--test-case" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: -tc/--testcase requires a test case name\n");
+                    return 2;
+                };
+                req.test_case = Some(v.clone());
+                i += 2;
+            }
+            "-s" | "--schedules" | "-i" | "--iterations" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: -s/--schedules requires a positive integer\n");
+                    return 2;
+                };
+                let Ok(n) = v.parse::<usize>() else {
+                    host.write_stderr(&format!("error: invalid --schedules '{v}'\n"));
+                    return 2;
+                };
+                req.schedules = n.max(1);
+                i += 2;
+            }
+            "--max-steps" | "-ms" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --max-steps requires a positive integer\n");
+                    return 2;
+                };
+                let Ok(n) = v.parse::<usize>() else {
+                    host.write_stderr(&format!("error: invalid --max-steps '{v}'\n"));
+                    return 2;
+                };
+                req.max_steps = n.max(1);
+                i += 2;
+            }
+            "--seed" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --seed requires a u64 integer\n");
+                    return 2;
+                };
+                let Ok(n) = v.parse::<u64>() else {
+                    host.write_stderr(&format!("error: invalid --seed '{v}'\n"));
+                    return 2;
+                };
+                req.seed = n;
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other if other.ends_with(".pproj") => {
+                req.pproj = Some(PathBuf::from(other));
+                i += 1;
+            }
+            other if other.ends_with(".p") => {
+                req.p_files.push(PathBuf::from(other));
+                i += 1;
+            }
+            other if other.ends_with(".rs") => {
+                req.foreign_rs_files.push(PathBuf::from(other));
+                i += 1;
+            }
+            other => {
+                host.write_stderr(&format!(
+                    "error: unrecognized option '{other}' for foreign Rust check\n"
+                ));
+                return 2;
+            }
+        }
+    }
+
+    if let Err(err) = p_foreign_abi::require_allow_foreign(&foreign_opts) {
+        host.write_stderr(&format!("error: {err}\n"));
+        return 1;
+    }
+    if req.foreign_rs_files.is_empty() {
+        // `--allow-foreign` passed with no `.rs` files: delegate to pure `p check` after stripping flag.
+        let filtered: Vec<String> = args
+            .iter()
+            .filter(|a| a.as_str() != "--allow-foreign")
+            .cloned()
+            .collect();
+        return p_driver::run_check_cmd(&filtered, host);
+    }
+
+    match p_foreign_abi::run_with_foreign_rs(&req, &foreign_opts) {
+        Ok(res) => {
+            if json {
+                host.write_stdout(&format!("{}\n", res.report_json));
+            } else {
+                host.write_stdout(&format!(
+                    "Foreign check ({}): {} ({} schedule(s), {} bug(s), cache={})\n",
+                    res.test_case,
+                    if res.ok { "PASS" } else { "BUG FOUND" },
+                    res.schedules_explored,
+                    res.bugs_found,
+                    if res.reused_cached_binary {
+                        "hit"
+                    } else {
+                        "miss"
+                    }
+                ));
+            }
+            if res.ok { 0 } else { 1 }
+        }
+        Err(err) => {
+            host.write_stderr(&format!("error: {err}\n"));
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut host = NativeHost;
@@ -424,6 +626,9 @@ fn main() {
         Some("export") => run_export(&args[1..], &mut host),
         Some("verify") => run_verify(&args[1..], &mut host),
         Some("observe") => run_observe(&args[1..], &mut host),
+        Some("lsp") => run_lsp(&args[1..], &mut host),
+        Some("fmt") => run_fmt(&args[1..], &mut host),
+        Some("check") => run_check(&args[1..], &mut host),
         _ => p_driver::run_cli(args, &mut host),
     };
     std::process::exit(code);

@@ -1,0 +1,454 @@
+//! LSP 3.17 JSON-RPC 2.0 request/notification dispatcher and stdio server loop.
+
+use std::io::{BufRead, Write};
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::analysis::WorkspaceState;
+use crate::features;
+use crate::protocol::{
+    CodeActionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams,
+    DocumentSymbolParams, ReferenceParams, RenameParams, RpcErrorResponse, RpcNotification,
+    RpcSuccessResponse, TextDocumentPositionParams, error_codes, read_message, uri_to_path,
+    write_message,
+};
+
+/// Stateful LSP 3.17 server wrapping [`WorkspaceState`] over generic streams.
+#[derive(Default)]
+pub struct LspServer {
+    pub workspace: WorkspaceState,
+    pub initialized: bool,
+    pub shutdown_requested: bool,
+    pub should_exit: bool,
+}
+
+impl LspServer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs the JSON-RPC 2.0 message loop until `exit` or EOF.
+    pub fn run<R: BufRead, W: Write>(
+        &mut self,
+        mut reader: R,
+        mut writer: W,
+    ) -> Result<(), String> {
+        while !self.should_exit {
+            let Some(msg) = read_message(&mut reader)? else {
+                break;
+            };
+            self.handle_message(msg, &mut writer)?;
+        }
+        Ok(())
+    }
+
+    /// Dispatches a single parsed JSON-RPC 2.0 request or notification.
+    pub fn handle_message<W: Write>(&mut self, msg: Value, writer: &mut W) -> Result<(), String> {
+        let method = msg.get("method").and_then(Value::as_str).map(String::from);
+        let id = msg.get("id").cloned();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        let Some(method) = method else {
+            // Client response or malformed message without a method.
+            if let Some(req_id) = id {
+                write_message(
+                    writer,
+                    &RpcErrorResponse::new(
+                        req_id,
+                        error_codes::INVALID_REQUEST,
+                        "missing 'method' field in JSON-RPC message",
+                    ),
+                )?;
+            }
+            return Ok(());
+        };
+
+        match id {
+            Some(req_id) => self.handle_request(req_id, &method, params, writer),
+            None => self.handle_notification(&method, params, writer),
+        }
+    }
+
+    fn handle_request<W: Write>(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: Value,
+        writer: &mut W,
+    ) -> Result<(), String> {
+        if method == "initialize" {
+            self.extract_workspace_roots(&params);
+            self.initialized = true;
+            let result = server_capabilities_response();
+            return write_message(writer, &RpcSuccessResponse::new(id, result));
+        }
+
+        if !self.initialized {
+            return write_message(
+                writer,
+                &RpcErrorResponse::new(
+                    id,
+                    error_codes::SERVER_NOT_INITIALIZED,
+                    "server has not been initialized yet",
+                ),
+            );
+        }
+
+        match method {
+            "shutdown" => {
+                self.shutdown_requested = true;
+                write_message(writer, &RpcSuccessResponse::new(id, Value::Null))
+            }
+            "textDocument/hover" => {
+                let p: TextDocumentPositionParams = match parse_params(params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_message(
+                            writer,
+                            &RpcErrorResponse::new(id, error_codes::INVALID_PARAMS, e),
+                        );
+                    }
+                };
+                self.ensure_analyzed(&p.text_document.uri);
+                let hover = self
+                    .workspace
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| features::hover(s, &p.text_document.uri, p.position));
+                let result = serde_json::to_value(hover)
+                    .map_err(|e| format!("failed to serialize hover: {e}"))?;
+                write_message(writer, &RpcSuccessResponse::new(id, result))
+            }
+            "textDocument/definition" => {
+                let p: TextDocumentPositionParams = match parse_params(params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_message(
+                            writer,
+                            &RpcErrorResponse::new(id, error_codes::INVALID_PARAMS, e),
+                        );
+                    }
+                };
+                self.ensure_analyzed(&p.text_document.uri);
+                let loc =
+                    self.workspace.snapshot.as_ref().and_then(|s| {
+                        features::goto_definition(s, &p.text_document.uri, p.position)
+                    });
+                let result = serde_json::to_value(loc)
+                    .map_err(|e| format!("failed to serialize definition: {e}"))?;
+                write_message(writer, &RpcSuccessResponse::new(id, result))
+            }
+            "textDocument/references" => {
+                let p: ReferenceParams = match parse_params(params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_message(
+                            writer,
+                            &RpcErrorResponse::new(id, error_codes::INVALID_PARAMS, e),
+                        );
+                    }
+                };
+                self.ensure_analyzed(&p.text_document.uri);
+                let locs = self
+                    .workspace
+                    .snapshot
+                    .as_ref()
+                    .map(|s| {
+                        features::find_references(
+                            s,
+                            &p.text_document.uri,
+                            p.position,
+                            p.context.include_declaration,
+                        )
+                    })
+                    .unwrap_or_default();
+                let result = serde_json::to_value(locs)
+                    .map_err(|e| format!("failed to serialize references: {e}"))?;
+                write_message(writer, &RpcSuccessResponse::new(id, result))
+            }
+            "textDocument/prepareRename" => {
+                let p: TextDocumentPositionParams = match parse_params(params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_message(
+                            writer,
+                            &RpcErrorResponse::new(id, error_codes::INVALID_PARAMS, e),
+                        );
+                    }
+                };
+                self.ensure_analyzed(&p.text_document.uri);
+                let prep =
+                    self.workspace.snapshot.as_ref().and_then(|s| {
+                        features::prepare_rename(s, &p.text_document.uri, p.position)
+                    });
+                let result = serde_json::to_value(prep)
+                    .map_err(|e| format!("failed to serialize prepareRename: {e}"))?;
+                write_message(writer, &RpcSuccessResponse::new(id, result))
+            }
+            "textDocument/rename" => {
+                let p: RenameParams = match parse_params(params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_message(
+                            writer,
+                            &RpcErrorResponse::new(id, error_codes::INVALID_PARAMS, e),
+                        );
+                    }
+                };
+                self.ensure_analyzed(&p.text_document.uri);
+                let res = match self.workspace.snapshot.as_ref() {
+                    Some(s) => features::rename(s, &p.text_document.uri, p.position, &p.new_name),
+                    None => Ok(None),
+                };
+                match res {
+                    Ok(edit) => {
+                        let result = serde_json::to_value(edit)
+                            .map_err(|e| format!("failed to serialize rename: {e}"))?;
+                        write_message(writer, &RpcSuccessResponse::new(id, result))
+                    }
+                    Err(msg) => write_message(
+                        writer,
+                        &RpcErrorResponse::new(id, error_codes::INVALID_PARAMS, msg),
+                    ),
+                }
+            }
+            "textDocument/codeAction" => {
+                let p: CodeActionParams = match parse_params(params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_message(
+                            writer,
+                            &RpcErrorResponse::new(id, error_codes::INVALID_PARAMS, e),
+                        );
+                    }
+                };
+                self.ensure_analyzed(&p.text_document.uri);
+                let actions = self
+                    .workspace
+                    .snapshot
+                    .as_ref()
+                    .map(|s| features::code_actions(s, &p.text_document.uri, p.range))
+                    .unwrap_or_default();
+                let result = serde_json::to_value(actions)
+                    .map_err(|e| format!("failed to serialize codeAction: {e}"))?;
+                write_message(writer, &RpcSuccessResponse::new(id, result))
+            }
+            "textDocument/formatting" => {
+                let p: DocumentFormattingParams = match parse_params(params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_message(
+                            writer,
+                            &RpcErrorResponse::new(id, error_codes::INVALID_PARAMS, e),
+                        );
+                    }
+                };
+                let edits = self
+                    .workspace
+                    .document_text(&p.text_document.uri)
+                    .map(|text| features::format_document(&text, p.options.tab_size))
+                    .unwrap_or_default();
+                let result = serde_json::to_value(edits)
+                    .map_err(|e| format!("failed to serialize formatting: {e}"))?;
+                write_message(writer, &RpcSuccessResponse::new(id, result))
+            }
+            "textDocument/documentSymbol" => {
+                let p: DocumentSymbolParams = match parse_params(params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_message(
+                            writer,
+                            &RpcErrorResponse::new(id, error_codes::INVALID_PARAMS, e),
+                        );
+                    }
+                };
+                self.ensure_analyzed(&p.text_document.uri);
+                let syms = self
+                    .workspace
+                    .snapshot
+                    .as_ref()
+                    .map(|s| features::document_symbols(s, &p.text_document.uri))
+                    .unwrap_or_default();
+                let result = serde_json::to_value(syms)
+                    .map_err(|e| format!("failed to serialize documentSymbol: {e}"))?;
+                write_message(writer, &RpcSuccessResponse::new(id, result))
+            }
+            "textDocument/completion" => {
+                let p: TextDocumentPositionParams = match parse_params(params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_message(
+                            writer,
+                            &RpcErrorResponse::new(id, error_codes::INVALID_PARAMS, e),
+                        );
+                    }
+                };
+                self.ensure_analyzed(&p.text_document.uri);
+                let items = self
+                    .workspace
+                    .snapshot
+                    .as_ref()
+                    .map(|s| features::completions(s, &p.text_document.uri, p.position))
+                    .unwrap_or_default();
+                let result = serde_json::to_value(items)
+                    .map_err(|e| format!("failed to serialize completion: {e}"))?;
+                write_message(writer, &RpcSuccessResponse::new(id, result))
+            }
+            other => write_message(
+                writer,
+                &RpcErrorResponse::new(
+                    id,
+                    error_codes::METHOD_NOT_FOUND,
+                    format!("unsupported LSP request method '{other}'"),
+                ),
+            ),
+        }
+    }
+
+    fn handle_notification<W: Write>(
+        &mut self,
+        method: &str,
+        params: Value,
+        writer: &mut W,
+    ) -> Result<(), String> {
+        match method {
+            "initialized" => Ok(()),
+            "exit" => {
+                self.should_exit = true;
+                Ok(())
+            }
+            "textDocument/didOpen" => {
+                if let Ok(p) = parse_params::<DidOpenTextDocumentParams>(params) {
+                    let uri = p.text_document.uri;
+                    self.workspace.open_document(
+                        uri.clone(),
+                        p.text_document.version,
+                        p.text_document.text,
+                    );
+                    self.workspace.analyze(Some(&uri));
+                    self.publish_all_diagnostics(writer)?;
+                }
+                Ok(())
+            }
+            "textDocument/didChange" => {
+                if let Ok(p) = parse_params::<DidChangeTextDocumentParams>(params) {
+                    let uri = p.text_document.uri;
+                    self.workspace.change_document(
+                        &uri,
+                        p.text_document.version,
+                        &p.content_changes,
+                    );
+                    self.workspace.analyze(Some(&uri));
+                    self.publish_all_diagnostics(writer)?;
+                }
+                Ok(())
+            }
+            "textDocument/didSave" => {
+                if let Ok(p) = parse_params::<DidSaveTextDocumentParams>(params) {
+                    let uri = p.text_document.uri;
+                    self.workspace.save_document(&uri, p.text);
+                    self.workspace.analyze(Some(&uri));
+                    self.publish_all_diagnostics(writer)?;
+                }
+                Ok(())
+            }
+            "textDocument/didClose" => {
+                if let Ok(p) = parse_params::<DidCloseTextDocumentParams>(params) {
+                    self.workspace.close_document(&p.text_document.uri);
+                    let next_uri = self.workspace.open_docs.keys().next().cloned();
+                    self.workspace.analyze(next_uri.as_deref());
+                    self.publish_all_diagnostics(writer)?;
+                }
+                Ok(())
+            }
+            // Ignore optional client notifications such as `$/cancelRequest` and `$/setTrace`.
+            _ => Ok(()),
+        }
+    }
+
+    fn ensure_analyzed(&mut self, uri: &str) {
+        let already_covered = self
+            .workspace
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.file_id_for_uri(uri).is_some());
+        if !already_covered {
+            self.workspace.analyze(Some(uri));
+        }
+    }
+
+    fn publish_all_diagnostics<W: Write>(&mut self, writer: &mut W) -> Result<(), String> {
+        let notifications = features::collect_publish_diagnostics(&mut self.workspace);
+        for params in notifications {
+            write_message(
+                writer,
+                &RpcNotification::new("textDocument/publishDiagnostics", params),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn extract_workspace_roots(&mut self, params: &Value) {
+        let mut roots = Vec::new();
+        if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array) {
+            for f in folders {
+                if let Some(uri) = f.get("uri").and_then(Value::as_str)
+                    && let Some(path) = uri_to_path(uri)
+                {
+                    roots.push(path);
+                }
+            }
+        }
+        if roots.is_empty() {
+            if let Some(root_uri) = params.get("rootUri").and_then(Value::as_str)
+                && let Some(path) = uri_to_path(root_uri)
+            {
+                roots.push(path);
+            } else if let Some(root_path) = params.get("rootPath").and_then(Value::as_str)
+                && !root_path.is_empty()
+            {
+                roots.push(root_path.to_string());
+            }
+        }
+        self.workspace.set_workspace_roots(roots);
+    }
+}
+
+fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, String> {
+    serde_json::from_value(params).map_err(|e| format!("invalid LSP params: {e}"))
+}
+
+fn server_capabilities_response() -> Value {
+    json!({
+        "capabilities": {
+            "positionEncoding": "utf-16",
+            "textDocumentSync": {
+                "openClose": true,
+                "change": 1,
+                "save": {
+                    "includeText": true
+                }
+            },
+            "hoverProvider": true,
+            "definitionProvider": true,
+            "referencesProvider": true,
+            "renameProvider": {
+                "prepareProvider": true
+            },
+            "codeActionProvider": {
+                "codeActionKinds": ["quickfix"]
+            },
+            "documentFormattingProvider": true,
+            "documentSymbolProvider": true,
+            "completionProvider": {
+                "triggerCharacters": [".", ":"]
+            }
+        },
+        "serverInfo": {
+            "name": "p4-lsp",
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    })
+}

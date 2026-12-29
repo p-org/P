@@ -31,7 +31,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
     let args: Vec<String> = args.into_iter().collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         host.write_stdout(&format!(
-            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  compile                  Type-check and lower a P project to Core P IR\n  check                    Run BugFinding, PEx/DPOR, Auto, Fest scenario coverage, or mutation checking\n  export                   Export read-only Protocol.lean (--lean) or Sans-I/O Rust crate (--rust)\n  verify                   Run PLean deductive verification (--auto or 3-layer companion Verify.lean)\n  observe                  Run parallel Rust PObserve runtime monitoring (JSONL/OTel/stdin/TCP)\n  merge-scenario-coverage  Aggregate *_scenario_coverage.json artifacts across test cases\n",
+            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  compile                  Type-check and lower a P project to Core P IR\n  check                    Run BugFinding, PEx/DPOR, Auto, Fest scenario coverage, or mutation checking\n  export                   Export read-only Protocol.lean (--lean) or Sans-I/O Rust crate (--rust)\n  verify                   Run PLean deductive verification (--auto or 3-layer companion Verify.lean)\n  observe                  Run parallel Rust PObserve runtime monitoring (JSONL/OTel/stdin/TCP)\n  fmt                      Format .p source files losslessly (--check for CI, --stdin for pipes)\n  lsp                      Start the LSP 3.17 language server over stdio\n  merge-scenario-coverage  Aggregate *_scenario_coverage.json artifacts across test cases\n",
             env!("CARGO_PKG_VERSION")
         ));
         return 0;
@@ -47,6 +47,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
     match args[0].as_str() {
         "compile" => run_compile_cmd(&args[1..], host),
         "check" => run_check_cmd(&args[1..], host),
+        "fmt" => run_fmt_cmd(&args[1..], host),
         "merge-scenario-coverage" => run_merge_scenario_coverage_cmd(&args[1..], host),
         "export" if args[1..].iter().any(|a| a == "--rust") => {
             run_export_rust_cmd(&args[1..], host)
@@ -288,6 +289,215 @@ fn collect_scenario_json_files(host: &dyn Host, path: &str, out: &mut Vec<String
         }
     } else if path.ends_with("_scenario_coverage.json") || path.ends_with(".json") {
         out.push(path.to_string());
+    }
+}
+
+/// Pure zero-I/O `p fmt` command formatting `.p` files via [`p_syntax::format_p`] and [`Host`].
+pub fn run_fmt_cmd(args: &[String], host: &mut dyn Host) -> i32 {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        host.write_stdout(
+            "Usage: p fmt [--check] [--stdin] [--indent <N>] [--max-width <N>] <FILE.p | DIR...>\n",
+        );
+        return 0;
+    }
+
+    let mut check_only = false;
+    let mut fmt_opts = p_syntax::FormatOptions::default();
+    let mut inputs: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => {
+                check_only = true;
+                i += 1;
+            }
+            "--indent" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --indent requires a positive integer\n");
+                    return 2;
+                };
+                let Ok(n) = v.parse::<usize>() else {
+                    host.write_stderr(&format!("error: invalid --indent '{v}'\n"));
+                    return 2;
+                };
+                if n == 0 {
+                    host.write_stderr("error: --indent must be at least 1\n");
+                    return 2;
+                }
+                fmt_opts.indent_width = n;
+                i += 2;
+            }
+            "--max-width" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --max-width requires a positive integer\n");
+                    return 2;
+                };
+                let Ok(n) = v.parse::<usize>() else {
+                    host.write_stderr(&format!("error: invalid --max-width '{v}'\n"));
+                    return 2;
+                };
+                if n == 0 {
+                    host.write_stderr("error: --max-width must be at least 1\n");
+                    return 2;
+                }
+                fmt_opts.max_width = n;
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
+                return 2;
+            }
+            path => {
+                collect_p_files(host, path, &mut inputs);
+                i += 1;
+            }
+        }
+    }
+
+    if inputs.is_empty() {
+        host.write_stderr("error: p fmt requires at least one .p file or directory\n");
+        return 2;
+    }
+
+    let mut had_error = false;
+    let mut needs_formatting: Vec<String> = Vec::new();
+    let mut formatted_count = 0usize;
+
+    for path in &inputs {
+        let src = match host.read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                host.write_stderr(&format!("error: failed to read '{path}': {e}\n"));
+                had_error = true;
+                continue;
+            }
+        };
+        match p_syntax::format_p(&src, &fmt_opts) {
+            Ok(formatted) => {
+                if formatted != src {
+                    if check_only {
+                        needs_formatting.push(path.clone());
+                    } else if let Err(e) = host.write_file(path, &formatted) {
+                        host.write_stderr(&format!("error: failed to write '{path}': {e}\n"));
+                        had_error = true;
+                    } else {
+                        formatted_count += 1;
+                    }
+                }
+            }
+            Err(diags) => {
+                let mut sm = p_span::SourceMap::new();
+                sm.add_file(path, &src);
+                for d in &diags {
+                    host.write_stderr(&d.render_pretty(&sm));
+                }
+                had_error = true;
+            }
+        }
+    }
+
+    if had_error {
+        return 1;
+    }
+    if check_only {
+        if !needs_formatting.is_empty() {
+            for p in &needs_formatting {
+                host.write_stderr(&format!("Diff in {p}\n"));
+            }
+            return 1;
+        }
+        return 0;
+    }
+    if formatted_count > 0 {
+        host.write_stdout(&format!("Formatted {formatted_count} file(s)\n"));
+    }
+    0
+}
+
+fn collect_p_files(host: &dyn Host, path: &str, out: &mut Vec<String>) {
+    if host.is_dir(path) {
+        if let Ok(entries) = host.read_dir(path) {
+            for entry in entries {
+                collect_p_files(host, &entry, out);
+            }
+        }
+    } else if path.ends_with(".p") {
+        out.push(path.to_string());
+    }
+}
+
+/// Pure helper used by `p-cli` for `p fmt --stdin [--check] [--indent N] [--max-width N]`.
+pub fn format_p_stdin(src: &str, args: &[String], host: &mut dyn Host) -> i32 {
+    let mut check_only = false;
+    let mut fmt_opts = p_syntax::FormatOptions::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stdin" => i += 1,
+            "--check" => {
+                check_only = true;
+                i += 1;
+            }
+            "--indent" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --indent requires a positive integer\n");
+                    return 2;
+                };
+                let Ok(n) = v.parse::<usize>() else {
+                    host.write_stderr(&format!("error: invalid --indent '{v}'\n"));
+                    return 2;
+                };
+                if n == 0 {
+                    host.write_stderr("error: --indent must be at least 1\n");
+                    return 2;
+                }
+                fmt_opts.indent_width = n;
+                i += 2;
+            }
+            "--max-width" => {
+                let Some(v) = args.get(i + 1) else {
+                    host.write_stderr("error: --max-width requires a positive integer\n");
+                    return 2;
+                };
+                let Ok(n) = v.parse::<usize>() else {
+                    host.write_stderr(&format!("error: invalid --max-width '{v}'\n"));
+                    return 2;
+                };
+                if n == 0 {
+                    host.write_stderr("error: --max-width must be at least 1\n");
+                    return 2;
+                }
+                fmt_opts.max_width = n;
+                i += 2;
+            }
+            other => {
+                host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
+                return 2;
+            }
+        }
+    }
+    match p_syntax::format_p(src, &fmt_opts) {
+        Ok(formatted) => {
+            if check_only {
+                if formatted != src {
+                    host.write_stderr("Diff in <stdin>\n");
+                    1
+                } else {
+                    0
+                }
+            } else {
+                host.write_stdout(&formatted);
+                0
+            }
+        }
+        Err(diags) => {
+            let mut sm = p_span::SourceMap::new();
+            sm.add_file("<stdin>", src);
+            for d in &diags {
+                host.write_stderr(&d.render_pretty(&sm));
+            }
+            1
+        }
     }
 }
 

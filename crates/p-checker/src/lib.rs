@@ -12,7 +12,7 @@ pub use crate::bugfinding::{
 };
 pub use crate::explicit::{
     ExplicitConfig, ExplicitMode, ExplicitOutcome, ExplicitStats, NoReduction, Reduction,
-    StateKeyMode,
+    ScalarsetConfig, ScalarsetSymmetry, StateKeyMode,
 };
 pub use crate::fest::{
     FeedbackObserver, SCENARIO_COVERAGE_VERSION, ScenarioCoverageReport, ScenarioEntry,
@@ -23,3 +23,4 @@ pub use crate::report::{
     BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CoverageSummary, ExecutionTrace,
     TraceStep,
 };
+pub use p_vm::TransportMode;

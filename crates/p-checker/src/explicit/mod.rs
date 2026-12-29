@@ -9,9 +9,12 @@ pub mod scalarset;
 pub mod symmetry;
 pub mod unhashed;
 
-use p_vm::{StepAction, TransitionMeta};
+use p_vm::{StepAction, TransitionMeta, TransportMode};
 
 use crate::bugfinding::CheckOutcome;
+pub use crate::explicit::scalarset::{
+    IneligibilityReason, ScalarsetConfig, ScalarsetPoolReport, ScalarsetSymmetry,
+};
 
 /// Explicit state-space exploration strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +50,19 @@ pub struct ExplicitConfig {
     pub enable_dpor: bool,
     pub enable_symmetry: bool,
     pub enable_unhashed: bool,
+    /// Opt-in scalarset-gated machine-ID symmetry quotienting (default `false`).
+    ///
+    /// When `true`, `ExplicitEngine` statically validates scalarset eligibility and quotients the
+    /// visited state set by canonical machine-ID permutation representatives (achieving up to `N!`
+    /// collapse on homogeneous worker/client/replica pools while preserving 100% of safety and
+    /// deadlock bugs).
+    pub enable_scalarset: bool,
+    /// Message transport ordering semantics (default [`TransportMode::ReceiverFifo`]).
+    ///
+    /// When set to [`TransportMode::UnorderedBag`], exploration runs in **safety-only** unordered
+    /// bag mode (matching `PLean .bag`): receiver-FIFO DPOR assumptions and FIFO weak-fairness
+    /// liveness checks are automatically disabled.
+    pub transport_mode: TransportMode,
     pub check_liveness: bool,
     pub workers: usize,
     pub max_queue_size: Option<usize>,
@@ -66,6 +82,8 @@ impl Default for ExplicitConfig {
             enable_dpor: false,
             enable_symmetry: false,
             enable_unhashed: true,
+            enable_scalarset: false,
+            transport_mode: TransportMode::ReceiverFifo,
             check_liveness: true,
             workers: 1,
             max_queue_size: None,

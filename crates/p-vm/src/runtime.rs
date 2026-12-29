@@ -762,6 +762,90 @@ impl Runtime {
             .position(|c| c.events.contains(&CODE_EVENT_NULL))
     }
 
+    /// Returns all inbox queue indices eligible for delivery on `actor` under unordered bag
+    /// transport semantics (ignoring FIFO arrival order while strictly respecting `defer`
+    /// declarations and `receive` case filters).
+    ///
+    /// - In `MachineStage::Idle`: returns every index whose event is NOT marked `defer` in the
+    ///   actor's current state.
+    /// - In `MachineStage::WaitingReceive { cases, .. }`: returns every index whose event matches
+    ///   one of `cases` or is `halt`.
+    /// - In all other stages (or when halted): returns an empty `Vec`.
+    pub fn non_deferred_inbox_indices(&self, actor: MachineInstanceId) -> Vec<usize> {
+        let Some(actor_idx) = self.actor_index(actor) else {
+            return Vec::new();
+        };
+        let m = &self.machines[actor_idx];
+        if m.halted {
+            return Vec::new();
+        }
+        match &m.stage {
+            MachineStage::Idle => {
+                let state_def = &self.code.machines[m.machine_id as usize].states[m.state as usize];
+                m.queue
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, qe)| {
+                        (!matches!(
+                            state_def.handlers.get(&qe.event_id),
+                            Some(StateActionCode::Defer)
+                        ))
+                        .then_some(i)
+                    })
+                    .collect()
+            }
+            MachineStage::WaitingReceive { cases, .. } => m
+                .queue
+                .iter()
+                .enumerate()
+                .filter_map(|(i, qe)| {
+                    let matches_case = cases.iter().any(|c| c.events.contains(&qe.event_id));
+                    (matches_case || qe.event_id == CODE_EVENT_HALT).then_some(i)
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns `true` if `actor` is live and has an `on null` state handler (when `Idle`) or
+    /// `case null` handler (when `WaitingReceive`) that may fire when no inbox message is enabled.
+    pub fn has_null_fallback(&self, actor: MachineInstanceId) -> bool {
+        let Some(actor_idx) = self.actor_index(actor) else {
+            return false;
+        };
+        let m = &self.machines[actor_idx];
+        if m.halted {
+            return false;
+        }
+        match &m.stage {
+            MachineStage::Idle => self.has_null_state_handler(m),
+            MachineStage::WaitingReceive { cases, .. } => {
+                Self::find_null_receive_case(cases).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Steps `actor` by delivering the specific non-deferred message at `queue_index` in its
+    /// inbox (opt-in `TransportMode::UnorderedBag` delivery hook).
+    ///
+    /// Strictly respects `defer` rules in `Idle` and case matching / `halt` rules in
+    /// `WaitingReceive`. Does not alter default `ReceiverFifo` [`VmStepper::step`] behavior.
+    pub fn step_inbox_index(
+        &mut self,
+        actor: MachineInstanceId,
+        queue_index: usize,
+    ) -> Result<TransitionMeta, VmError> {
+        self.step_count += 1;
+        match self.execute_step_with_index(StepAction::RunActor(actor), Some(queue_index)) {
+            Ok(meta) => Ok(meta),
+            Err(err) => {
+                self.record_error_if_tracing(&err);
+                Err(err)
+            }
+        }
+    }
+
     // ---- Execution core ----
 
     fn make_frame_with_optional_payload(
@@ -2196,6 +2280,14 @@ impl Runtime {
     }
 
     fn execute_step(&mut self, action: StepAction) -> Result<TransitionMeta, VmError> {
+        self.execute_step_with_index(action, None)
+    }
+
+    fn execute_step_with_index(
+        &mut self,
+        action: StepAction,
+        explicit_inbox_index: Option<usize>,
+    ) -> Result<TransitionMeta, VmError> {
         let mut step_sends = Vec::new();
         let mut reads_shared_spec = false;
         let mut budget = self.config.max_instructions_per_step;
@@ -2284,6 +2376,13 @@ impl Runtime {
                     std::mem::replace(&mut self.machines[actor_idx].stage, MachineStage::Idle);
                 match stage {
                     MachineStage::PendingEntry { payload } => {
+                        if explicit_inbox_index.is_some() {
+                            self.machines[actor_idx].stage = MachineStage::PendingEntry { payload };
+                            return Err(VmError::InvalidOperation(format!(
+                                "actor {} is in PendingEntry and cannot deliver an inbox index",
+                                actor.0
+                            )));
+                        }
                         let machine_id = self.machines[actor_idx].machine_id;
                         let start_state = self.machines[actor_idx].state;
                         let mut frames = Vec::new();
@@ -2299,8 +2398,32 @@ impl Runtime {
                         (actor, actor_idx, ActionKind::Control, frames, cont)
                     }
                     MachineStage::Idle => {
-                        if let Some(q_idx) = self.find_next_dequeue_index(&self.machines[actor_idx])
-                        {
+                        let resolved_idx = if let Some(q_idx) = explicit_inbox_index {
+                            let m = &self.machines[actor_idx];
+                            let Some(qe) = m.queue.get(q_idx) else {
+                                return Err(VmError::InvalidOperation(format!(
+                                    "inbox index {q_idx} out of bounds for actor {} (queue len {})",
+                                    actor.0,
+                                    m.queue.len()
+                                )));
+                            };
+                            let state_def =
+                                &self.code.machines[m.machine_id as usize].states[m.state as usize];
+                            if matches!(
+                                state_def.handlers.get(&qe.event_id),
+                                Some(StateActionCode::Defer)
+                            ) {
+                                return Err(VmError::InvalidOperation(format!(
+                                    "inbox index {q_idx} on actor {} is deferred in state '{}'",
+                                    actor.0, state_def.name
+                                )));
+                            }
+                            Some(q_idx)
+                        } else {
+                            self.find_next_dequeue_index(&self.machines[actor_idx])
+                        };
+
+                        if let Some(q_idx) = resolved_idx {
                             let qe = self.machines[actor_idx].queue.remove(q_idx).unwrap();
                             if let Some(ref mut trace) = self.trace {
                                 let mid = self.machines[actor_idx].machine_id;
@@ -2364,10 +2487,44 @@ impl Runtime {
                         cont,
                         cases,
                     } => {
-                        if let Some((q_idx, opt_c_idx)) = Self::find_receive_match_or_halt(
-                            &self.machines[actor_idx].queue,
-                            &cases,
-                        ) {
+                        let resolved_match = if let Some(q_idx) = explicit_inbox_index {
+                            let Some(qe) = self.machines[actor_idx].queue.get(q_idx) else {
+                                self.machines[actor_idx].stage = MachineStage::WaitingReceive {
+                                    frames,
+                                    cont,
+                                    cases,
+                                };
+                                return Err(VmError::InvalidOperation(format!(
+                                    "inbox index {q_idx} out of bounds for actor {} in receive",
+                                    actor.0
+                                )));
+                            };
+                            let matched_case = cases
+                                .iter()
+                                .position(|case| case.events.contains(&qe.event_id));
+                            if let Some(c_idx) = matched_case {
+                                Some((q_idx, Some(c_idx)))
+                            } else if qe.event_id == CODE_EVENT_HALT {
+                                Some((q_idx, None))
+                            } else {
+                                self.machines[actor_idx].stage = MachineStage::WaitingReceive {
+                                    frames,
+                                    cont,
+                                    cases,
+                                };
+                                return Err(VmError::InvalidOperation(format!(
+                                    "inbox index {q_idx} on actor {} does not match any receive case",
+                                    actor.0
+                                )));
+                            }
+                        } else {
+                            Self::find_receive_match_or_halt(
+                                &self.machines[actor_idx].queue,
+                                &cases,
+                            )
+                        };
+
+                        if let Some((q_idx, opt_c_idx)) = resolved_match {
                             let qe = self.machines[actor_idx].queue.remove(q_idx).unwrap();
                             match opt_c_idx {
                                 None => {
@@ -2440,7 +2597,9 @@ impl Runtime {
                                     )
                                 }
                             }
-                        } else if let Some(c_idx) = Self::find_null_receive_case(&cases) {
+                        } else if explicit_inbox_index.is_none()
+                            && let Some(c_idx) = Self::find_null_receive_case(&cases)
+                        {
                             let matched = &cases[c_idx];
                             if let Some(top) = frames.last_mut() {
                                 if let Some(p_reg) = matched.payload_reg {
@@ -2481,6 +2640,13 @@ impl Runtime {
                         )));
                     }
                     MachineStage::Yielded { frames, cont } => {
+                        if explicit_inbox_index.is_some() {
+                            self.machines[actor_idx].stage = MachineStage::Yielded { frames, cont };
+                            return Err(VmError::InvalidOperation(format!(
+                                "actor {} is Yielded and cannot deliver an inbox index",
+                                actor.0
+                            )));
+                        }
                         (actor, actor_idx, ActionKind::Control, frames, cont)
                     }
                 }

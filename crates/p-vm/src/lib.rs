@@ -18,6 +18,7 @@ pub use crate::meta::{
     ActionKind, MachineInstanceId, SendTarget, StepAction, TemperatureSummary, TransitionMeta,
     VmError,
 };
+pub use crate::transport_bag::{BagAction, BagRuntime, TransportMode};
 pub use crate::value::{ForeignBox, StrId, Value};
 
 /// Frozen execution contract implemented by `p_vm::runtime::Runtime` and deterministic mock

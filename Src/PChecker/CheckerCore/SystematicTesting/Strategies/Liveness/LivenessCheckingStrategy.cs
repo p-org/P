@@ -73,6 +73,9 @@ namespace PChecker.SystematicTesting.Strategies.Liveness
         }
 
         /// <inheritdoc/>
+        public virtual bool HasDiverged => SchedulingStrategy.HasDiverged;
+
+        /// <inheritdoc/>
         public virtual string GetDescription()
         {
             return SchedulingStrategy.GetDescription();

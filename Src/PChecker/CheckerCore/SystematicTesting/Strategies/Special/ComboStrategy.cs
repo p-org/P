@@ -90,6 +90,9 @@ namespace PChecker.SystematicTesting.Strategies.Special
         public bool IsFair() => SuffixStrategy.IsFair();
 
         /// <inheritdoc/>
+        public bool HasDiverged => PrefixStrategy.HasDiverged || SuffixStrategy.HasDiverged;
+
+        /// <inheritdoc/>
         public string GetDescription() =>
             string.Format("combo[{0},{1}]", PrefixStrategy.GetDescription(), SuffixStrategy.GetDescription());
 

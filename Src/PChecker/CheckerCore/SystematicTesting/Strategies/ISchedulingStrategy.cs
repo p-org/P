@@ -68,6 +68,13 @@ namespace PChecker.SystematicTesting.Strategies
         string GetDescription();
 
         /// <summary>
+        /// Did the strategy stop scheduling because the program left the schedule that it replays? Then the
+        /// schedule did not end with the program: there is no deadlock to report, and the schedule is not
+        /// fully explored. Only a replay can diverge.
+        /// </summary>
+        bool HasDiverged => false;
+
+        /// <summary>
         /// Resets the scheduling strategy. This is typically invoked by
         /// parent strategies to reset child strategies.
         /// </summary>

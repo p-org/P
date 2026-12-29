@@ -10,32 +10,24 @@ namespace PChecker.Runtime.Values
     {
         private readonly IDictionary<IPValue, IPValue> map = new Dictionary<IPValue, IPValue>();
 
-        private int hashCode;
-        private bool isDirty;
+        // The hash of a frozen map, computed on first use (see GetHashCode).
+        private int? frozenHashCode;
         private bool isFrozen;
 
         public PMap()
         {
-            hashCode = ComputeHashCode();
         }
 
         public PMap(IDictionary<IPValue, IPValue> map)
         {
             this.map = map;
-            hashCode = ComputeHashCode();
         }
 
-        private bool IsDirty
+        private void ThrowIfFrozen()
         {
-            get => isDirty;
-            set
+            if (isFrozen)
             {
-                if (value && isFrozen)
-                {
-                    throw new PFrozenMutationException();
-                }
-
-                isDirty = value;
+                throw new PFrozenMutationException();
             }
         }
 
@@ -51,15 +43,14 @@ namespace PChecker.Runtime.Values
 
         public void Add(KeyValuePair<IPValue, IPValue> item)
         {
-            MutabilityHelper.EnsureFrozen(item.Key);
-            map.Add(item.Key?.Clone(), item.Value?.Clone());
-            IsDirty = true;
+            ThrowIfFrozen();
+            map.Add(MutabilityHelper.FrozenCopy(item.Key), PValues.Clone(item.Value));
         }
 
         public void Clear()
         {
+            ThrowIfFrozen();
             map.Clear();
-            IsDirty = true;
         }
 
         public bool Contains(KeyValuePair<IPValue, IPValue> item)
@@ -77,9 +68,8 @@ namespace PChecker.Runtime.Values
 
         public bool Remove(KeyValuePair<IPValue, IPValue> item)
         {
-            var removed = map.Remove(item.Key);
-            IsDirty = true;
-            return removed;
+            ThrowIfFrozen();
+            return map.Remove(item.Key);
         }
 
         public int Count => map.Count;
@@ -87,9 +77,8 @@ namespace PChecker.Runtime.Values
 
         public void Add(IPValue key, IPValue value)
         {
-            MutabilityHelper.EnsureFrozen(key);
-            map.Add(key?.Clone(), value?.Clone());
-            IsDirty = true;
+            ThrowIfFrozen();
+            map.Add(MutabilityHelper.FrozenCopy(key), PValues.Clone(value));
         }
 
         public bool ContainsKey(IPValue key)
@@ -99,9 +88,8 @@ namespace PChecker.Runtime.Values
 
         public bool Remove(IPValue key)
         {
-            var removed = map.Remove(key);
-            IsDirty = true;
-            return removed;
+            ThrowIfFrozen();
+            return map.Remove(key);
         }
 
         public bool TryGetValue(IPValue key, out IPValue value)
@@ -114,9 +102,15 @@ namespace PChecker.Runtime.Values
             get => map[key];
             set
             {
-                MutabilityHelper.EnsureFrozen(key);
+                ThrowIfFrozen();
+                if (!map.ContainsKey(key))
+                {
+                    // A new key is stored: store a frozen copy, as Add does. Tuples are not
+                    // IPMutableValue but change in place, so every new key is copied.
+                    key = MutabilityHelper.FrozenCopy(key);
+                }
+
                 map[key] = value;
-                IsDirty = true;
             }
         }
 
@@ -134,8 +128,8 @@ namespace PChecker.Runtime.Values
         public IPValue Clone()
         {
             return new PMap(map.ToDictionary(
-                kv => kv.Key?.Clone(),
-                kv => kv.Value?.Clone()));
+                kv => PValues.Clone(kv.Key),
+                kv => PValues.Clone(kv.Value)));
         }
 
         public void Freeze()
@@ -150,23 +144,28 @@ namespace PChecker.Runtime.Values
 
         public PSeq CloneKeys()
         {
-            return new PSeq(map.Keys.Select(v => v.Clone()));
+            return new PSeq(map.Keys.Select(v => PValues.Clone(v)));
         }
 
         public PSeq CloneValues()
         {
-            return new PSeq(map.Values.Select(v => v.Clone()));
+            return new PSeq(map.Values.Select(v => PValues.Clone(v)));
         }
 
+        /// <summary>
+        /// The hash covers the keys only. A map that is not frozen can gain and lose keys, so its hash
+        /// is computed on every call: a cached hash would go stale, and a set or map would then miss
+        /// an element or key equal to it. A frozen map (a set element or map key, or part of one)
+        /// cannot change, so it computes its hash once.
+        /// </summary>
         public override int GetHashCode()
         {
-            if (IsDirty)
+            if (!isFrozen)
             {
-                hashCode = ComputeHashCode();
-                IsDirty = false;
+                return ComputeHashCode();
             }
 
-            return hashCode;
+            return frozenHashCode ??= ComputeHashCode();
         }
 
         private int ComputeHashCode()

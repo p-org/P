@@ -10,32 +10,24 @@ namespace PChecker.Runtime.Values
     {
         private readonly List<IPValue> values = new List<IPValue>();
 
-        private int hashCode;
-        private bool isDirty;
+        // The hash of a frozen sequence, computed on first use (see GetHashCode).
+        private int? frozenHashCode;
         private bool isFrozen;
 
         public PSeq()
         {
-            hashCode = ComputeHashCode();
         }
 
         public PSeq(IEnumerable<IPValue> values)
         {
             this.values = values.ToList();
-            hashCode = ComputeHashCode();
         }
 
-        private bool IsDirty
+        private void ThrowIfFrozen()
         {
-            get => isDirty;
-            set
+            if (isFrozen)
             {
-                if (value && isFrozen)
-                {
-                    throw new PFrozenMutationException();
-                }
-
-                isDirty = value;
+                throw new PFrozenMutationException();
             }
         }
 
@@ -51,7 +43,7 @@ namespace PChecker.Runtime.Values
 
         public IPValue Clone()
         {
-            return new PSeq(values.Select(item => item?.Clone()));
+            return new PSeq(values.Select(item => PValues.Clone(item)));
         }
 
         public bool Equals(IPValue other)
@@ -76,11 +68,7 @@ namespace PChecker.Runtime.Values
             get => values[index];
             set
             {
-                if (isFrozen)
-                {
-                    throw new PFrozenMutationException();
-                }
-
+                ThrowIfFrozen();
                 values[index] = value;
             }
         }
@@ -92,19 +80,19 @@ namespace PChecker.Runtime.Values
 
         public void Add(IPValue item)
         {
-            IsDirty = true;
-            values.Add(item?.Clone());
+            ThrowIfFrozen();
+            values.Add(PValues.Clone(item));
         }
 
         public void Insert(int index, IPValue item)
         {
-            IsDirty = true;
-            values.Insert(index, item?.Clone());
+            ThrowIfFrozen();
+            values.Insert(index, PValues.Clone(item));
         }
 
         public void RemoveAt(int index)
         {
-            IsDirty = true;
+            ThrowIfFrozen();
             values.RemoveAt(index);
         }
 
@@ -118,17 +106,21 @@ namespace PChecker.Runtime.Values
             return other != null && values.SequenceEqual(other.values);
         }
 
+        /// <summary>
+        /// A sequence that is not frozen can change in place, through its indexer or through one of
+        /// its elements (a tuple field, an inner sequence), so its hash is computed on every call: a
+        /// cached hash would go stale, and a set or map would then miss an element or key equal to
+        /// it. A frozen sequence (a set element or map key, or part of one) cannot change, so it
+        /// computes its hash once.
+        /// </summary>
         public override int GetHashCode()
         {
-            if (!IsDirty)
+            if (!isFrozen)
             {
-                return hashCode;
+                return ComputeHashCode();
             }
 
-            hashCode = ComputeHashCode();
-            IsDirty = false;
-
-            return hashCode;
+            return frozenHashCode ??= ComputeHashCode();
         }
 
         public override string ToString()

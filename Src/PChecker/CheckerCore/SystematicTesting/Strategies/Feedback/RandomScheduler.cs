@@ -3,11 +3,14 @@ using System.Linq;
 using PChecker.Generator.Object;
 using PChecker.Random;
 using PChecker.SystematicTesting.Operations;
+using PChecker.SystematicTesting.Strategies;
 
 namespace PChecker.SystematicTesting.Strategies.Probabilistic;
 
 internal class RandomScheduler : IScheduler
 {
+    private protected readonly List<AsyncOperation> EnabledBuffer = new List<AsyncOperation>();
+
     private readonly IRandomValueGenerator _randomValueGenerator;
     public RandomScheduler(IRandomValueGenerator randomValueGenerator)
     {
@@ -16,20 +19,17 @@ internal class RandomScheduler : IScheduler
 
     public bool GetNextOperation(AsyncOperation current, IEnumerable<AsyncOperation> ops, out AsyncOperation next)
     {
-        var enabledOperations = ops.Where(op => op.Status is AsyncOperationStatus.Enabled).ToList();
+        var enabledOperations = EnabledOperations.Collect(ops, EnabledBuffer);
         next = null;
         if (enabledOperations.Count == 0)
         {
             return false;
         }
 
-        if (enabledOperations.Count == 1)
-        {
-            next = enabledOperations[0];
-            return true;
-        }
-        var idx = _randomValueGenerator.Next(enabledOperations.Count);
-        next = enabledOperations[idx];
+        next = enabledOperations.Count == 1
+            ? enabledOperations[0]
+            : enabledOperations[_randomValueGenerator.Next(enabledOperations.Count)];
+        enabledOperations.Clear();
         return true;
     }
 

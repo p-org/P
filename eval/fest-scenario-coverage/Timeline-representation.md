@@ -40,12 +40,13 @@ ExploredTimelines plumbing is unchanged — only the token *content* differs.
   field layout, so its FNV-1a hash (and thus the MinHash and search) is identical
   to before. Verified: `--timeline-repr pairwise` == default (no flag), and the
   full Release regression stays green (756/756).
-- **Fixed a real happens-before bug.** `VectorTime.CompareTo` only iterated
-  `this.Clock.Keys`, so a machine present in the *other* clock but not *this* one
-  was never compared — a genuine `this → other` ordering could be silently
-  misreported as *concurrent*. It now ranges over the **union** of both clocks'
-  keys. (This is the first real consumer of `CompareTo`; surfaced by adversarial
-  review.)
+- **Fixed a real happens-before bug.** `VectorTime.CompareTo` then iterated only
+  the keys of `this` clock (a dictionary, before clocks became arrays), so a
+  machine present in the *other* clock but not *this* one was never compared — a
+  genuine `this → other` ordering could be silently misreported as *concurrent*.
+  It now ranges over the **union** of both clocks' entries: today the longer of
+  the two arrays, where a missing entry counts as 0. (This is the first real
+  consumer of `CompareTo`; surfaced by adversarial review.)
 - **Determinism.** Everything is computed post-hoc from a finished schedule (never
   affects scheduling / record-replay); tokens are FNV-1a hashed (never
   `GetHashCode`); the abstract-timeline string is ordinal-sorted; and `PSet`/`PMap`

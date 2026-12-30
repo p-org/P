@@ -166,7 +166,7 @@ machine Voldchain {
         }
       }
       if (sizeof(choices) > 0) {
-        i = choose(sizeof(choices));
+        i = choose(sizeof(choices) - 1);
         if (choices[i].1 == 0) {
           raise NM, choices[i].0;
         }

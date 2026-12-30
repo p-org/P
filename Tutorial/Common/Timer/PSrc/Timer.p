@@ -30,7 +30,7 @@ machine Timer {
   state TimerStarted {
     entry {
       // Only fire the timer with a chance of 1/10 to avoid livelocks
-      if(choose(10) == 0) {
+      if(choose(9) == 0) {
         send client, eTimeOut;
         goto WaitForTimerRequests;
       } else {

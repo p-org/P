@@ -28,7 +28,7 @@ machine Worker {
     start state Init {
         entry (b: Broker) {
             var unusedPick: int;
-            unusedPick = choose(2);
+            unusedPick = choose(1);
             broker = b;
             send broker, eClaim, this;
             goto Waiting;

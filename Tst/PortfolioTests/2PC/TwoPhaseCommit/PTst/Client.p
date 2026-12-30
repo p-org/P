@@ -69,7 +69,7 @@ machine Client {
   /*  This is an external function (implemented in C#) to randomly choose transaction values
   In P, function declarations without body are considered as foreign functions. */
   fun ChooseRandomTransaction(uniqueId: int): tTrans {
-      return (key = choose(allKeys), val = choose(chooseFrom), transId = uniqueId);
+      return (key = choose(allKeys), val = choose(chooseFrom - 1), transId = uniqueId);
   }
 
 }

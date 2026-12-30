@@ -6,7 +6,7 @@ machine Main {
     start state S {
         entry {
             var k: int;
-            while (choose(2) == 1) { k = 2; }
+            while (choose(1) == 1) { k = 2; }
         }
         ignore e;
     }

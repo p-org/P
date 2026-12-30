@@ -9,7 +9,7 @@ machine TestSingleSwitch {
 machine TestMultipleSwitches {
     start state Init {
         entry {
-            SetupLightSystem(choose(2) + 2); // 2-3 switches
+            SetupLightSystem(choose(1) + 2); // 2-3 switches
         }
     }
 }

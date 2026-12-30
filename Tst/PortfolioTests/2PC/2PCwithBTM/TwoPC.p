@@ -91,7 +91,7 @@ machine TransactionCommit {
       }
 
       if (sizeof(choices) > 0) {
-        choice = choose(sizeof(choices));
+        choice = choose(sizeof(choices) - 1);
         if (choices[choice].0 == 0) {
           raise ePrepare, choices[choice].1;
         }

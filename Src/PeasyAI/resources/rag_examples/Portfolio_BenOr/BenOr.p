@@ -147,7 +147,7 @@ machine BenOr {
         i = i + 1;
       }
       if (sizeof(choices) > 0) {
-        i = choose(sizeof(choices));
+        i = choose(sizeof(choices) - 1);
         choice = choices[i];
         if (choice.0 == 0) {
           raise EvalP1, (process=choice.1, val=choice.2);

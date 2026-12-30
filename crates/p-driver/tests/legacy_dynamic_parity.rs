@@ -4,7 +4,7 @@
 //! Closes the CI blind spot where static compilation alone was tested on `Tst/RegressionTests/`:
 //! 1. All **276 dynamic (`DynamicError` + `Correct`)** cases in `Tst/RegressionTests/`:
 //!    - **138/138 `DynamicError`** caught by `BugFindingEngine`,
-//!    - **135/135 valid `Correct`** pass with 0 bugs across every plan,
+//!    - **134/134 valid `Correct`** pass with 0 bugs across every plan,
 //!    - **3/3 quarantined legacy-broken `Correct`** (`Feature5ModuleSystem/Correct/{Elevator,ElevatorMod,OSR}`)
 //!      verified to compile and reproduce their documented dynamic failure (matching legacy `.NET` `rc=1`).
 //! 2. All **16 valid distributed protocols** in `Tst/PortfolioTests/` plus the 2 valid `.pproj`
@@ -113,8 +113,14 @@ const QUARANTINED_LEGACY_BROKEN_CORRECT: &[&str] = &[
 const ENDLESS_LOOP_IN_ONE_STEP: &[&str] =
     &["Tst/RegressionTests/Liveness/DynamicError/InfiniteLoopInAtomicBlock"];
 
-fn is_quarantined(test_dir: &str) -> bool {
+/// Fixtures that rely on a meaning P 4 changed on purpose, so a bug is expected. `chooseExpr1`
+/// asserts `choose(1) == 0` and `choose(10) < 10`, but in P 4 `choose(n)` includes `n`.
+const MEANING_CHANGED_IN_P4: &[&str] = &["Tst/RegressionTests/Feature3Exprs/Correct/chooseExpr1"];
+
+/// `Correct` fixtures that must fail in P 4.
+fn is_expected_to_fail(test_dir: &str) -> bool {
     QUARANTINED_LEGACY_BROKEN_CORRECT.contains(&test_dir)
+        || MEANING_CHANGED_IN_P4.contains(&test_dir)
 }
 
 /// Longest-processing-time (LPT) dispatch priority so heavy debug-mode fixtures start at t=0
@@ -193,7 +199,7 @@ fn legacy_276_dynamic_regression_parity() {
             "DynamicError" => total_dyn_err += 1,
             "Correct" => {
                 total_correct += 1;
-                if is_quarantined(&case.test_dir) {
+                if is_expected_to_fail(&case.test_dir) {
                     quarantined_count += 1;
                 }
             }
@@ -207,8 +213,8 @@ fn legacy_276_dynamic_regression_parity() {
     assert_eq!(total_dyn_err, 138, "expected 138 DynamicError cases");
     assert_eq!(total_correct, 138, "expected 138 Correct cases");
     assert_eq!(
-        quarantined_count, 3,
-        "expected exactly 3 quarantined legacy-broken Correct fixtures"
+        quarantined_count, 4,
+        "expected 3 legacy-broken Correct fixtures and 1 whose meaning P 4 changed"
     );
 
     // Schedule heaviest cases first (LPT) so worker threads finish balanced without tail latency.
@@ -339,12 +345,12 @@ fn legacy_276_dynamic_regression_parity() {
                                 code.plans.len()
                             ));
                         }
-                    } else if is_quarantined(&case.test_dir) {
+                    } else if is_expected_to_fail(&case.test_dir) {
                         if any_plan_fails_as_expected(&case.test_dir, &code, &registry, &quarantine_cfg) {
                             quarantined_verified.fetch_add(1, Ordering::Relaxed);
                         } else {
                             failures.lock().unwrap().push(format!(
-                                "{} [Quarantined]: unexpectedly passed dynamically; update quarantine list if fixed",
+                                "{} [Expected to fail]: passed dynamically; update the lists above if that is right",
                                 case.test_dir
                             ));
                         }
@@ -387,21 +393,21 @@ fn legacy_276_dynamic_regression_parity() {
     let elapsed = start.elapsed().as_secs_f64();
 
     eprintln!(
-        "[legacy_276_dynamic_regression_parity] DynamicError={caught}/138, Correct={passed}/135, Quarantined={quarantined}/3 (total={}/276, workers={worker_count}) in {elapsed:.2}s",
+        "[legacy_276_dynamic_regression_parity] DynamicError={caught}/138, Correct={passed}/134, ExpectedToFail={quarantined}/4 (total={}/276, workers={worker_count}) in {elapsed:.2}s",
         caught + passed + quarantined
     );
 
     assert!(
         failures.is_empty(),
-        "Legacy 276 dynamic regression parity failed on {} case(s) (DynamicError={caught}/138, Correct={passed}/135, Quarantined={quarantined}/3):\n{}",
+        "Legacy 276 dynamic regression parity failed on {} case(s) (DynamicError={caught}/138, Correct={passed}/134, ExpectedToFail={quarantined}/4):\n{}",
         failures.len(),
         failures.join("\n")
     );
     assert_eq!(caught, 138, "expected 138/138 DynamicError caught");
-    assert_eq!(passed, 135, "expected 135/135 valid Correct passing");
+    assert_eq!(passed, 134, "expected 134/134 valid Correct passing");
     assert_eq!(
-        quarantined, 3,
-        "expected 3/3 quarantined legacy-broken Correct fixtures verified"
+        quarantined, 4,
+        "expected all 4 Correct fixtures that must fail to fail"
     );
 }
 

@@ -292,7 +292,7 @@ fn assume_false_prunes_schedule_without_reporting_bug() {
             start state Init {
                 entry {
                     var x: int;
-                    x = choose(2);
+                    x = choose(1);
                     assume x == 1;
                     assert x == 1;
                 }

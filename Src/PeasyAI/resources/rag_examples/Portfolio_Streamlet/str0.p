@@ -52,7 +52,7 @@ machine Str0 {
         i = i + 1;
       }
       if (sizeof(choices) > 0) {
-        i = choose(sizeof(choices));
+        i = choose(sizeof(choices) - 1);
         raise UpdateNChain, ((node=choices[i].0, next=choices[i].1, e=choices[i].2));
       }
     }
@@ -77,7 +77,7 @@ machine Str0 {
         }
         i = i + 1;
       }
-      chain = Msgs[chains[choose(sizeof(chains))]].chain;
+      chain = Msgs[chains[choose(sizeof(chains) - 1)]].chain;
       i = 0;
       // conditional
       while ((i <= EMAX) && !cond) {
@@ -134,7 +134,7 @@ machine Str0 {
         }
         i = i + 1;
       }
-      i = choose(sizeof(choices));
+      i = choose(sizeof(choices) - 1);
       chain = Msgs[choices[i]].chain;
       if (sizeof(chain) == sizeof(nChain[pld.node]) + 1) {
         if (!((chain=chain, epoch=pld.e, sender=pld.node) in Msgs)) {

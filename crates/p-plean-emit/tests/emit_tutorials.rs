@@ -324,19 +324,16 @@ machine Picker {
     assert_common_invariants("choose_test.p", &emitted);
     let lean = &emitted.protocol_lean;
 
-    // P `choose(n)` is [0, n-1] exclusive, `choose(0) == 0`, `choose(n < 0)` errors ->
-    // `let __choose_0 ← choose (if (n) = (0 : Int) then (0 : Int) else (n) - (1 : Int))`.
+    // `choose(n)` is one of 0 .. n in P and in PLean, so `n` is passed as it is.
     assert!(
-        lean.contains(
-            "let __choose_0 ← choose (if (n) = (0 : Int) then (0 : Int) else (n) - (1 : Int))"
-        ),
-        "expected choose(0)-safe inclusive adjustment in:\n{lean}"
+        lean.contains("let __choose_0 ← choose ((n) : Int)"),
+        "expected `choose(n)` unchanged in:\n{lean}"
     );
     assert!(
         lean.contains("chosen = __choose_0"),
         "expected field assignment `chosen = __choose_0` in:\n{lean}"
     );
-    // Set choose lowers directly without `n - 1`.
+    // So is a set.
     assert!(
         lean.contains("let __choose_1 ← choose (items)"),
         "expected set choose in:\n{lean}"

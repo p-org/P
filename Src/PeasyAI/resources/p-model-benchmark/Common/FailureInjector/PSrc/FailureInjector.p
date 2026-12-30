@@ -40,7 +40,7 @@ machine FailureInjector {
     i = 0;
     while(i < numFailures && sizeof(participants_seq) > 0) {
       // Select a random participant to fail
-      random_index = choose(sizeof(participants_seq));
+      random_index = choose(sizeof(participants_seq) - 1);
       selected_participant = participants_seq[random_index];
       
       // Remove the selected participant from our list

@@ -27,7 +27,7 @@ machine Main {
         entry {
             var x: int;
             new Worker();
-            x = choose(2);
+            x = choose(1);
             assert x == 0, "main bug";
         }
     }

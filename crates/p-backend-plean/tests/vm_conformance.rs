@@ -282,8 +282,7 @@ machine Receiver {
 test tcFifo [main=Main]: { Main, Receiver };
 "#;
 
-/// Protocol 3: `choose(n)` `[0, n-1]` exclusive vs `PLean` `[0, n]` inclusive boundary,
-/// boolean `choose()`, and `choose(0)` error parity.
+/// Protocol 3: `choose(n)` with its upper bound included, boolean `choose()`, and `choose(0)`.
 const PROTO_CHOOSE_P: &str = r#"
 event ePick;
 event ePickZero;
@@ -324,12 +323,8 @@ machine Main {
 test tcChoose [main=Main]: { Main };
 "#;
 
-/// Protocol 3b (executable driver for `choose(n)` `[0, n-1]` exclusive vs `PLean` `[0, n]`
-/// inclusive boundary, boolean `choose()`, and negative-bound `choose(-1)` error parity).
-///
-/// Note: passes `Int`-typed local variables (`n3`, `n1`, `nNeg`) to `choose(...)` so Lean 4
-/// resolves `PChoose Int Int` on `choose (n3 - 1)` (unannotated numeric literals like `3 - 1`
-/// default to `Nat` in Lean 4 without `: Int`).
+/// Protocol 3b (executable driver for `choose(n)` with its upper bound included, boolean
+/// `choose()`, and the error of a negative `choose(-1)`).
 const PROTO_CHOOSE_DRIVER_P: &str = r#"
 event eGoPick;
 event eGoPickOne;
@@ -401,7 +396,7 @@ machine Main {
     entry {
       var nModes : int;
       x = 1;
-      nModes = 2;
+      nModes = 1;
       mode = choose(nModes);
       if (mode == 0) {
         send this, eCheckAssert;
@@ -765,8 +760,7 @@ fn execute_macro_step(
         Err(VmError::AssertionFailed { .. }) => ExpectedError::AssertFail,
         Err(VmError::UnhandledEvent { .. }) => ExpectedError::Unhandled,
         Err(VmError::InvalidOperation(ref msg)) if msg.contains("choose") => {
-            // `choose(n < 0)` lowers in `p-plean-emit` to `choose (if n = 0 then 0 else n - 1)`,
-            // which passes a negative upper bound to `PLean.chooseInt` and throws `.badChoose`.
+            // `PLean.chooseInt` throws `.badChoose` for a negative number.
             ExpectedError::BadChoose
         }
         Err(other) => panic!("unexpected VM error during conformance trace: {other:?}"),
@@ -1098,17 +1092,19 @@ fn p_vm_and_live_plean_fifo_lockstep_differential_conformance() {
     // Also compile the standalone choose protocol to double-check `p-plean-emit` lowering.
     let proto_choose_standalone = compile_shared_protocol("ProtoChooseStandalone", PROTO_CHOOSE_P);
     assert!(
-        proto_choose_standalone.emitted.protocol_lean.contains(
-            "choose (if ((3) : Int) = (0 : Int) then (0 : Int) else ((3) : Int) - (1 : Int))"
-        ),
-        "expected choose(3) inclusive adjustment in PLean emission:\n{}",
+        proto_choose_standalone
+            .emitted
+            .protocol_lean
+            .contains("choose ((3) : Int)"),
+        "expected choose(3) unchanged in PLean emission:\n{}",
         proto_choose_standalone.emitted.protocol_lean
     );
     assert!(
-        proto_choose_standalone.emitted.protocol_lean.contains(
-            "choose (if ((0) : Int) = (0 : Int) then (0 : Int) else ((0) : Int) - (1 : Int))"
-        ),
-        "expected choose(0) == 0 parity lowering in PLean emission:\n{}",
+        proto_choose_standalone
+            .emitted
+            .protocol_lean
+            .contains("choose ((0) : Int)"),
+        "expected choose(0) unchanged in PLean emission:\n{}",
         proto_choose_standalone.emitted.protocol_lean
     );
 
@@ -1193,8 +1189,8 @@ fn p_vm_and_live_plean_fifo_lockstep_differential_conformance() {
         rx_final.fields
     );
 
-    // 2c. Protocol 3: `choose(3)` domain boundary `[0, 2]` + `choose()` + `choose(0)` error parity
-    // First explicitly verify Rust `p-vm` yields strictly `{0, 1, 2}` for `choose(3)` (NEVER `3`!):
+    // 2c. Protocol 3: `choose(3)`, `choose(1)`, `choose()` and `choose(-1)`.
+    // First check that `p-vm` offers exactly 0, 1, 2 and 3 for `choose(3)`:
     let mut observed_choose3: BTreeSet<i64> = BTreeSet::new();
     let mut choose_traces: Vec<RecordedTrace> = Vec::new();
     {
@@ -1210,8 +1206,8 @@ fn p_vm_and_live_plean_fifo_lockstep_differential_conformance() {
         let choices = probe_rt.enabled_actions();
         assert_eq!(
             choices.len(),
-            3,
-            "p-vm choose(3) must offer strictly 3 choices [0, 1, 2], got {choices:?}"
+            4,
+            "p-vm choose(3) must offer 4 choices [0, 1, 2, 3], got {choices:?}"
         );
         for (idx, act) in choices.iter().enumerate() {
             assert_eq!(
@@ -1225,34 +1221,35 @@ fn p_vm_and_live_plean_fifo_lockstep_differential_conformance() {
             branch.step(*act).unwrap();
             let picked = branch.machines()[0].fields[0].as_i64().unwrap();
             assert!(
-                (0..3).contains(&picked),
-                "choose(3) out of [0, 2]: {picked}"
+                (0..=3).contains(&picked),
+                "choose(3) out of [0, 3]: {picked}"
             );
             observed_choose3.insert(picked);
         }
     }
     assert_eq!(
         observed_choose3,
-        BTreeSet::from([0, 1, 2]),
-        "p-vm choose(3) must produce exact set {{0, 1, 2}}"
+        BTreeSet::from([0, 1, 2, 3]),
+        "p-vm choose(3) must produce exact set {{0, 1, 2, 3}}"
     );
 
-    // Record 3 full traces covering every `choose(3)` outcome (0, 1, 2), `choose(1)` == 0,
-    // both `choose()` bool outcomes (false, true), and terminating on `choose(-1)` error parity!
-    for (pick_int, pick_bool, label) in [
-        (0usize, 0usize, "pick0_one0_false_errneg"),
-        (1usize, 1usize, "pick1_one0_true_errneg"),
-        (2usize, 0usize, "pick2_one0_false_errneg"),
+    // Record 4 full traces covering every outcome of `choose(3)`, `choose(1)` and `choose()`,
+    // each ending with the error of `choose(-1)`.
+    for (pick_int, pick_one, pick_bool, label) in [
+        (0usize, 0usize, 0usize, "pick0_one0_false_errneg"),
+        (1usize, 1usize, 1usize, "pick1_one1_true_errneg"),
+        (2usize, 0usize, 1usize, "pick2_one0_true_errneg"),
+        (3usize, 1usize, 0usize, "pick3_one1_false_errneg"),
     ] {
         let tr = record_round_robin_trace(
             label,
             proto_choose.code.clone(),
-            &[pick_int, 0, pick_bool],
+            &[pick_int, pick_one, pick_bool],
             10,
         );
         // Step 1: Boot.entry (sends eGoPick, eGoPickOne, eGoFlip, eGoNeg)
-        // Step 2: eGoPick (`picked = pick_int` in {0, 1, 2})
-        // Step 3: eGoPickOne (`pickedOne = 0`)
+        // Step 2: eGoPick (`picked = pick_int` in {0, 1, 2, 3})
+        // Step 3: eGoPickOne (`pickedOne = pick_one` in {0, 1})
         // Step 4: eGoFlip (`flipped = pick_bool != 0`)
         // Step 5: eGoNeg (`choose(-1)` -> BadChoose parity)
         assert_eq!(tr.steps.len(), 5, "trace {label} should run 5 steps");
@@ -1428,11 +1425,11 @@ theorem fifo_strictly_blocks_out_of_order : checkFifoBlocksOutOfOrder = true := 
         extra_fifo_proofs,
     ));
 
-    // Section 3: ProtoChoose + explicit proof that PLean `choose (3 - 1)` yields EXACTLY `{0, 1, 2}`
-    // across all coin values `c ∈ [0..8]` (NEVER `3`!), matching Rust `p-vm`'s `[0, n-1]` exclusive bound!
+    // Section 3: ProtoChoose + explicit proof that PLean `choose 3` yields exactly `{0, 1, 2, 3}`
+    // across the coin values `0..8`, as `p-vm` does.
     let extra_choose_proofs = "\
-/-- Verify PLean's lowered `choose (3 - 1)` produces strictly `{0, 1, 2}` across coin values\n\
-    `0..8`, never yielding `3`, 100% aligned with Rust `p-vm`'s exclusive `[0, n-1]` bound. -/\n\
+/-- PLean's `choose 3` produces exactly `{0, 1, 2, 3}` across the coin values `0..8`,\n\
+    as `p-vm` does. -/\n\
 def checkChoose3ExactDomain : Bool :=\n\
   match applyControl initWorld 1 (fun _ => 0) with\n\
   | none => false\n\
@@ -1444,13 +1441,13 @@ def checkChoose3ExactDomain : Bool :=\n\
         if w2.error.isNone then some (w2.machines 1).fields.Main_picked else none\n\
       | none => none\n\
     (outcomes.length == 9) &&\n\
-    (outcomes.all fun x => decide (0 ≤ x ∧ x < 3)) &&\n\
+    (outcomes.all fun x => decide (0 ≤ x ∧ x ≤ 3)) &&\n\
     (outcomes.contains (0 : Int)) &&\n\
     (outcomes.contains (1 : Int)) &&\n\
     (outcomes.contains (2 : Int)) &&\n\
-    (!outcomes.contains (3 : Int))\n\
+    (outcomes.contains (3 : Int))\n\
 \n\
-theorem choose3_domain_matches_pvm_exclusive : checkChoose3ExactDomain = true := by decide\n";
+theorem choose3_domain_matches_pvm : checkChoose3ExactDomain = true := by decide\n";
 
     let choose_trace_refs: Vec<&RecordedTrace> = choose_traces.iter().collect();
     check_lean.push_str(&render_module_conformance_section(
@@ -1521,7 +1518,7 @@ theorem choose3_domain_matches_pvm_exclusive : checkChoose3ExactDomain = true :=
         "PASS: p-vm <-> live PLean (NetSem.fifo) differential conformance verified!\n\
          - ProtoLockstep : {} lockstep steps (3 machines, set/map, defer/ignore, receive, goto, halt)\n\
          - ProtoFifo     : {} lockstep steps + out-of-order FIFO blocking proof\n\
-         - ProtoChoose   : {} lockstep steps across 3 traces + exact choose(3)=={{0,1,2}} & choose(-1) error proof\n\
+         - ProtoChoose   : {} lockstep steps across 4 traces + exact choose(3)=={{0,1,2,3}} & choose(-1) error proof\n\
          - ProtoErrors   : {} lockstep steps (AssertionFailed + UnhandledEvent parity)\n\
          - Total         : {} lockstep transitions kernel-checked (`lake build` {:.2}s, total {:.2}s)",
         trace_lockstep.steps.len(),

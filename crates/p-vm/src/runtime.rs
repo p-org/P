@@ -25,7 +25,7 @@ use crate::value::{StringInterner, Value};
 /// Default single-step bytecode instruction budget guarding against infinite loops inside a handler.
 pub const DEFAULT_MAX_INSTRUCTIONS_PER_STEP: usize = 1_000_000;
 
-/// Maximum P `choose(...)` domain size matching PChecker semantics.
+/// Largest `n` in `choose(n)`, and largest collection in `choose(c)`.
 pub const MAX_CHOICES: usize = 10_000;
 
 /// Maximum nested function call depth within a single machine or monitor activation.
@@ -78,7 +78,7 @@ pub struct CallFrame {
 pub enum ChooseDomain {
     /// Boolean domain (`0 => false`, `1 => true`).
     Bool,
-    /// Strictly `[0, n-1]` integer range (`n > 0`).
+    /// The integers `0..count` (`count > 0`). `choose(n)` includes `n`, so its count is `n + 1`.
     Int(usize),
     /// Non-empty sequence/set/map-key domain (`0..values.len()`).
     Values(Vec<Value>),
@@ -89,7 +89,7 @@ impl ChooseDomain {
     pub fn len(&self) -> usize {
         match self {
             ChooseDomain::Bool => 2,
-            ChooseDomain::Int(n) => *n,
+            ChooseDomain::Int(count) => *count,
             ChooseDomain::Values(vs) => vs.len(),
         }
     }
@@ -2279,7 +2279,7 @@ impl Runtime {
                             None => ChooseDomain::Bool,
                             Some(arg_reg) => match &frame.regs[arg_reg as usize] {
                                 Value::Int(0) => {
-                                    // In P runtime semantics (`chooseExpr1`), `choose(0)` evaluates to `0`.
+                                    // Only one possible value, so there is no choice to make.
                                     frame.regs[dst as usize] = Value::Int(0);
                                     continue;
                                 }
@@ -2294,7 +2294,7 @@ impl Runtime {
                                             "choose({n}) exceeds maximum allowed choices ({MAX_CHOICES})"
                                         )));
                                     }
-                                    ChooseDomain::Int(bound)
+                                    ChooseDomain::Int(bound + 1)
                                 }
                                 Value::Seq(rc) | Value::Set(rc) => {
                                     if rc.is_empty() {

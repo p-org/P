@@ -66,7 +66,7 @@ machine ChangRoberts {
         i = i + 1;
       }
       if (sizeof(choices) > 0) {
-        i = choose(sizeof(choices));
+        i = choose(sizeof(choices) - 1);
         if (choices[i].0 == 0) {
           print("n0");
           msgs[choices[i].2] += (sizeof(msgs[choices[i].2]), choices[i].3);

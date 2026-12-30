@@ -890,16 +890,16 @@ P provides the choose primitive to model data nondeterminism in P programs.
 
 Syntax:: choose() or choose(expr)
 expr should either be a int value or a collection.
-1. For choose(x), when x is an integer, choose(x) returns a random value between 0 to x (excluding x).
+1. For choose(x), when x is an integer, choose(x) returns a random integer from 0 to x, including x. To pick an index of a sequence s, write choose(sizeof(s) - 1).
 2. When x is a collection, then choose(x) returns a random element from the collection.
 3. Performing a choose over an empty collection leads to an error. Also, choose from a map value returns a random key from the map.
-4. NOTE that the maximum number of choices allowed in a choose(expr) is 10,000. Performing a choose with an int value greater than 10000 or over a collection with more than 10000 elements leads to an error.
+4. NOTE that the largest integer, and the largest collection size, allowed in a choose(expr) is 10,000. choose of a negative integer is an error. Performing a choose with an int value greater than 10000 or over a collection with more than 10000 elements leads to an error.
 5. Another use case of choose() could be to model nondeterministic behavior within the system itself where the system can randomly choose to timeout or fail or drop messages.
 
 Here is an example of choose:
 <choose_example>
 choose() // returns true or false, is equivalent to $
-choose(10) // returns an integer x, 0 <= x < 10
+choose(10) // returns an integer x, 0 <= x <= 10
 choose(x) // if x is set or seq then returns a value from that collection
 
 choose(10001) // throws a compile-time error
@@ -2293,7 +2293,7 @@ machine TestWithMultipleClients
 
   fun Init_Entry() {
     // multiple clients between (2, 4)
-    SetupClientServerSystem(choose(3) + 2);
+    SetupClientServerSystem(choose(2) + 2);
   }
 }
 
@@ -2600,6 +2600,9 @@ machine CoffeeMakerControlPanel
 
     // grounds door is open cannot handle these requests just ignore them
     ignore eEspressoButtonPressed, eSteamerButtonOn, eSteamerButtonOff;
+
+    // ignore these errors as they are from the previous state
+    ignore eNoBeansError, eNoWaterError;
   }
 
   fun AfterCloseGroundsDoor() {

@@ -42,15 +42,15 @@ fun ReadBankBalance(database: Database, accountId: int) : int {
 
 <pattern_nondeterministic_testing>
 Nondeterministic Testing:
-- Use choose(N) to generate random integers [0, N)
+- Use choose(N) to generate random integers from 0 to N, including N
 - Use $ for nondeterministic boolean choice
 - PChecker explores all possible schedules
 - Use choose() in test drivers to vary system configurations
 
 Example:
   fun HasBeans() : bool { return $; }
-  fun RandomAmount() : int { return choose(100) + 1; }
-  SetupSystem(choose(3) + 2);  // 2 to 4 clients
+  fun RandomAmount() : int { return choose(99) + 1; }
+  SetupSystem(choose(2) + 2);  // 2 to 4 clients
 </pattern_nondeterministic_testing>
 
 <pattern_monitor_initialization>
@@ -87,7 +87,7 @@ Example:
       start state InjectFailures {
           entry {
               // nondeterministically fail some nodes
-              send nodes[choose(sizeof(nodes))], halt;
+              send nodes[choose(sizeof(nodes) - 1)], halt;
           }
       }
   }

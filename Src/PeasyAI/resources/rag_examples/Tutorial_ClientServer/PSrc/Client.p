@@ -85,7 +85,7 @@ machine Client
   fun WithdrawAmount() : int {
     return choose(currentBalance) + 1;
 /* Hint 2: Reduce the number of choices by changing the above line to the following:
-    return ((choose(5) * currentBalance) / 4) + 1;
+    return ((choose(4) * currentBalance) / 4) + 1;
 */
   }
 

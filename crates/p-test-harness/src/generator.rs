@@ -166,14 +166,14 @@ pub fn generate_multi_actor_protocol(seed: u64) -> GeneratedMultiActorProtocol {
 fn gen_symmetric_worker_pool(seed: u64, rng: &mut SplitMix64) -> GeneratedMultiActorProtocol {
     let has_spec = rng.gen_bool(45, 100);
     let use_hot_spec = has_spec && rng.gen_bool(50, 100);
-    let choose_mode = rng.gen_range(4); // 0=none, 1=choose(2), 2=choose(3), 3=dead choose(2)
+    let choose_mode = rng.gen_range(4); // 0=none, 1=choose(1), 2=choose(2), 3=dead choose(1)
     let use_defer = rng.gen_bool(50, 100);
     let use_ignore = rng.gen_bool(50, 100);
     let inject_bug = rng.gen_bool(35, 100);
     let bug_variant = if inject_bug { rng.gen_range(3) } else { 99 };
     let base_weight = 1 + rng.gen_range(3) as i64;
     // Use 3 symmetric workers when no live multi-way choose multiplies the DPOR tree,
-    // and 2 workers when live choose(2)/choose(3) or defer is active so all 7 engines finish fast.
+    // and 2 workers when live choose(1)/choose(2) or defer is active so all 7 engines finish fast.
     let num_workers = if choose_mode == 1 || choose_mode == 2 || use_defer {
         2
     } else {
@@ -304,19 +304,19 @@ fn gen_symmetric_worker_pool(seed: u64, rng: &mut SplitMix64) -> GeneratedMultiA
     s.push_str("            active = true;\n");
     match choose_mode {
         1 => {
-            s.push_str("            pick = choose(2);\n");
+            s.push_str("            pick = choose(1);\n");
             let _ = writeln!(s, "            token = {base_weight} + pick;");
         }
         2 => {
-            s.push_str("            pick = choose(3);\n");
+            s.push_str("            pick = choose(2);\n");
             let _ = writeln!(
                 s,
                 "            if (pick == 0) {{ token = {base_weight}; }} else {{ token = {base_weight} + 1; }}"
             );
         }
         3 => {
-            // Dead choose(2) value (for `PEx+Symmetry` dead-choose reduction!)
-            s.push_str("            pick = choose(2);\n");
+            // Dead choose(1) value (for `PEx+Symmetry` dead-choose reduction!)
+            s.push_str("            pick = choose(1);\n");
             let _ = writeln!(s, "            token = {base_weight};");
         }
         _ => {
@@ -490,7 +490,7 @@ fn gen_concurrent_actors_protocol(seed: u64, rng: &mut SplitMix64) -> GeneratedM
         s.push_str("            sink = c;\n");
         s.push_str("            stepCnt = 1;\n");
         if use_choose && tag_val == 1 {
-            s.push_str("            branch = choose(2);\n");
+            s.push_str("            branch = choose(1);\n");
             s.push_str("            if (branch == 0) {\n");
             s.push_str("                stepCnt = stepCnt + 1;\n");
             s.push_str("            } else {\n");

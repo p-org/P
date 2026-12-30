@@ -1984,21 +1984,13 @@ impl<'a> HandlerExprCtx<'a> {
                 tmp
             }
             HirExprKind::Choose(Some(inner)) => match &inner.ty {
-                // P's `choose(n)` is one of 0 .. n-1 and `choose(0)` is 0. PLean's includes the
-                // upper bound. Both fail for a negative number.
+                // `choose(n)` is one of 0 .. n in both languages, and both fail for a negative number.
                 PType::Int => {
                     let n = self.emit_val(inner);
                     let n_ref = self.bind_if_complex(inner, n, "choose_n", Some("Int"));
                     let tmp = self.fresh_tmp("choose");
-                    if matches!(inner.kind, HirExprKind::Int(_)) {
-                        self.hoisted.push(format!(
-                            "let {tmp} ← choose (if (({n_ref}) : Int) = (0 : Int) then (0 : Int) else (({n_ref}) : Int) - (1 : Int))"
-                        ));
-                    } else {
-                        self.hoisted.push(format!(
-                            "let {tmp} ← choose (if ({n_ref}) = (0 : Int) then (0 : Int) else ({n_ref}) - (1 : Int))"
-                        ));
-                    }
+                    self.hoisted
+                        .push(format!("let {tmp} ← choose (({n_ref}) : Int)"));
                     tmp
                 }
                 PType::Seq(_) => {

@@ -311,15 +311,15 @@ machine Main {
 }
 
 #[test]
-fn choose_is_strictly_exclusive_and_rejects_zero_or_empty() {
-    // 1. choose(4) produces strictly {0, 1, 2, 3}, never 4.
+fn choose_includes_its_upper_bound_and_rejects_negative_too_large_and_empty() {
+    // 1. choose(3) produces exactly {0, 1, 2, 3}.
     let src = r#"
 machine Main {
     var picked: int;
     start state S {
         entry {
-            picked = choose(4);
-            assert picked >= 0 && picked < 4;
+            picked = choose(3);
+            assert picked >= 0 && picked <= 3;
         }
     }
 }
@@ -350,8 +350,7 @@ machine Main {
         vec![Value::Int(0), Value::Int(1), Value::Int(2), Value::Int(3)]
     );
 
-    // 2. choose(0) evaluates to 0 (matching `Feature3Exprs/Correct/chooseExpr1`),
-    // while negative or > 10_000 bounds return InvalidOperation.
+    // 2. choose(0) evaluates to 0, while negative or > 10_000 bounds return InvalidOperation.
     let src_zero = r#"
 machine Main {
     var out: int;
@@ -387,6 +386,23 @@ machine Main {
         rt_neg.step(act),
         Err(VmError::InvalidOperation(_))
     ));
+
+    // The largest allowed argument is 10_000 itself, which gives 10_001 choices.
+    let src_max = r#"
+machine Main {
+    start state S {
+        entry {
+            var x: int;
+            x = choose(10000);
+        }
+    }
+}
+"#;
+    let code_max = compile_p_sources(&[("choose_max.p", src_max)]);
+    let mut rt_max = Runtime::new(code_max, 0, Arc::new(ForeignRegistry::new())).unwrap();
+    let act = rt_max.enabled_actions()[0];
+    rt_max.step(act).expect("choose(10000) is allowed");
+    assert_eq!(rt_max.enabled_actions().len(), 10_001);
 
     let src_big = r#"
 machine Main {
@@ -778,7 +794,7 @@ machine Main {
     start state S {
         entry {
             readField = 5;
-            writeOnlyField = choose(2);
+            writeOnlyField = choose(1);
             assert readField == 5;
         }
     }
@@ -1127,7 +1143,7 @@ machine Worker {
         entry {
             var k: string;
             var n: int;
-            n = choose(3);
+            n = choose(2);
             k = format("w{0}_{1}", id, n);
             notes[k] = default(seq[int]);
             notes[k] += (0, count);
@@ -1343,7 +1359,7 @@ machine Main {
     start state S {
         entry {
             var x: int;
-            x = choose(2);
+            x = choose(1);
             assert x != 1, "boom on 1";
         }
     }
@@ -1667,7 +1683,7 @@ machine Worker {
         }
         exit {
             var x: int;
-            x = choose(2);
+            x = choose(1);
             announce eCleanup;
         }
     }
@@ -1681,7 +1697,7 @@ test tc [main=Worker]:
     let mut rt = Runtime::new(code.clone(), 0, reg.clone()).unwrap();
     let worker_id = rt.machines()[0].id;
 
-    // Step 1: Worker runs entry -> `raise halt` -> pushes `exit` with `HaltAfterExit`, suspends on `choose(2)`.
+    // Step 1: Worker runs entry -> `raise halt` -> pushes `exit` with `HaltAfterExit`, suspends on `choose(1)`.
     rt.step(StepAction::RunActor(worker_id)).unwrap();
     assert!(
         !rt.machines()[0].halted,
@@ -2736,7 +2752,7 @@ machine Main {
     var x: int;
     start state S {
         entry {
-            x = choose(2);
+            x = choose(1);
             assert x == 0 || x == 1;
         }
     }

@@ -133,7 +133,7 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
      - **Layer 3 — `Steps/*.lean` + `Verify.lean` *(user-owned, never clobbered)***: manual step lemmas for hard consensus obligations, ending with `#pverify M`.
    - Emits machines, states, handlers, and `receive` statements in strictly deterministic source-span order so `PLean`'s positional `receive` obligation names (`<M>.<S>.recv<k>_<ev>` in `PLean/Commands/Obligations.lean`) remain stable across re-exports.
    - Applies all **6 Semantic Fidelity Contract lowerings**:
-     - `choose(n)` lowered to `assert (n > 0); let x ← choose (n - 1)` (fixing `PLean` `[0, n]` inclusive vs. P `[0, n-1]` exclusive).
+     - `choose(n)` lowered to `choose n`. P 4 includes `n`, as `PLean` does (P 3 excluded it).
      - Auto-synthesizes `MachineRef` kind invariants (`is_<Machine>`) from typed Core IR (eliminating manual boilerplate like `grant_to_node` in `DistributedLock.lean`).
      - Lowers `is_ghost: true` declarations/sends to standard `PLean` `var`/`event`/`send` (dropping `.p`'s `ghost` keyword while `p-vm`/`p-rust-emit` strip them completely).
      - Lowers `init-condition` -> `init-holds`, machine/state `is` (`is_<Machine> m s` / `stateOf m s = some <Machine>.<State>_st`), `PLean` loop invariants (`done_with`/`decreasing`/`new_sends`), `≺`, `received`, `stateOf`, `option[T]`, named `paxiom`, and `-- @p-span file:line:col` markers.

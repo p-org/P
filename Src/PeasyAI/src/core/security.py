@@ -14,7 +14,7 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# Maximum sizes for inputs that will be passed to the LLM or stored in memory.
+# Maximum sizes for inputs that are written to disk or stored in memory.
 MAX_DESIGN_DOC_BYTES = 500_000       # 500 KB
 MAX_CODE_BYTES = 200_000             # 200 KB
 MAX_TRACE_LOG_BYTES = 1_000_000      # 1 MB

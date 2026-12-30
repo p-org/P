@@ -16,14 +16,14 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Set
 import hashlib
 
+from ..services.base import ResourceLoader
 from .embeddings import EmbeddingProvider, get_embedding_provider
 from .vector_store import VectorStore, Document, SearchResult
 
 logger = logging.getLogger(__name__)
 
 # ── Locate the resources directory bundled with this package ──────────
-_PACKAGE_ROOT = Path(__file__).parent.parent.parent.parent  # PeasyAI/
-RESOURCES_DIR = _PACKAGE_ROOT / "resources"
+RESOURCES_DIR = ResourceLoader().resources_path
 RAG_EXAMPLES_DIR = RESOURCES_DIR / "rag_examples"
 CONTEXT_FILES_DIR = RESOURCES_DIR / "context_files"
 
@@ -126,17 +126,18 @@ class PCorpus:
             return 0
 
         total = 0
-        for p_file in dir_path.rglob("*.p"):
-            if "PGenerated" in str(p_file) or "PCheckerOutput" in str(p_file):
-                continue
-            proj = project_name
-            if proj is None:
-                for parent in p_file.parents:
-                    pproj_files = list(parent.glob("*.pproj"))
-                    if pproj_files:
-                        proj = pproj_files[0].stem
-                        break
-            total += self.index_p_file(str(p_file), proj)
+        with self.vector_store.batch():
+            for p_file in dir_path.rglob("*.p"):
+                if "PGenerated" in str(p_file) or "PCheckerOutput" in str(p_file):
+                    continue
+                proj = project_name
+                if proj is None:
+                    for parent in p_file.parents:
+                        pproj_files = list(parent.glob("*.pproj"))
+                        if pproj_files:
+                            proj = pproj_files[0].stem
+                            break
+                total += self.index_p_file(str(p_file), proj)
         return total
 
     def index_bundled_resources(self) -> int:
@@ -151,6 +152,10 @@ class PCorpus:
         This method is self-contained and does NOT require the broader
         P repository to be present on disk.
         """
+        with self.vector_store.batch():
+            return self._index_bundled_resources()
+
+    def _index_bundled_resources(self) -> int:
         total = 0
 
         # ── 1. Curated P code examples ─────────────────────────────

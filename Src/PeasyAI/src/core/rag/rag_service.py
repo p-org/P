@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
-from .p_corpus import PCorpus, PExample
+from .p_corpus import CONTEXT_FILES_DIR, PCorpus, PExample
 from .vector_store import SearchResult
 
 logger = logging.getLogger(__name__)
@@ -196,7 +196,7 @@ class RAGService:
             return self._doc_cache[guide_name]
         
         # Try to locate the resources directory
-        resources_dir = Path(__file__).parent.parent.parent.parent / "resources" / "context_files"
+        resources_dir = CONTEXT_FILES_DIR
         guide_path = resources_dir / guide_name
         
         if guide_path.exists():

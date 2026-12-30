@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from .base import BaseService, ServiceResult, EventCallback, ResourceLoader
 from ..compilation.environment import EnvironmentDetector
 from ..compilation.error_parser import PCompilerErrorParser, parse_compilation_output
-from ..llm import LLMProvider
 
 logger = logging.getLogger(__name__)
 
@@ -67,14 +66,6 @@ class CompilationService(BaseService):
     - PChecker execution via P 4.0 ``p check --json``
     - Result analysis
     """
-    
-    def __init__(
-        self,
-        llm_provider: Optional[LLMProvider] = None,
-        resource_loader: Optional[ResourceLoader] = None,
-        callbacks: Optional[EventCallback] = None,
-    ):
-        super().__init__(llm_provider, resource_loader, callbacks)
     
     def compile(self, project_path: str) -> CompilationResult:
         """

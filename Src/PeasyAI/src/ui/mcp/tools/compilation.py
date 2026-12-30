@@ -35,12 +35,26 @@ class PCheckParams(BaseModel):
     )
 
 
+def _describe_failures(result) -> Dict[str, Any]:
+    """Say, for each failed test, what went wrong and how to get there."""
+    failures: Dict[str, Any] = {}
+    for test in result.failed_tests:
+        report = result.reports.get(test)
+        if report is None:
+            failures[test] = {"output": result.trace_logs.get(test, "")[-4000:]}
+        elif report.get("bug"):
+            failures[test] = {**report["bug"], "replay": report.get("replay")}
+        else:
+            failures[test] = {"lints": report.get("lints", [])}
+    return failures
+
+
 def register_compilation_tools(mcp, get_services, with_metadata):
     """Register compilation tools."""
 
     @mcp.tool(
         name="peasy-ai-compile",
-        description="Compile a P project and return compilation results. The project directory must contain a .pproj file. On failure, the response includes ALL parsed errors with file, line, and message details (P compiler 3.0+ defaults to multi-error mode). Use peasy-ai-fix-compile-error or peasy-ai-fix-all to resolve compilation errors."
+        description="Compile a P project and return compilation results. The project directory must contain a .pproj file. On failure, the response includes ALL parsed errors with file, line, and message details."
     )
     def p_compile(params: PCompileParams) -> Dict[str, Any]:
         logger.info(f"[TOOL] peasy-ai-compile: {params.path}")
@@ -97,7 +111,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
 
     @mcp.tool(
         name="peasy-ai-check",
-        description="Run PChecker on a compiled P project to verify correctness via model checking. The project must compile successfully first (use peasy-ai-compile). Explores random schedules to find concurrency bugs like deadlocks, assertion failures, and unhandled events. On failure, use peasy-ai-fix-checker-error or peasy-ai-fix-bug to diagnose and fix the bug."
+        description="Run PChecker on a compiled P project to verify correctness via model checking. The project must compile successfully first (use peasy-ai-compile). Explores random schedules to find concurrency bugs like deadlocks, assertion failures, and unhandled events. For each failed test, 'bugs' has the message, the place in the code, the steps that lead to the bug and a replay string."
     )
     def p_check(params: PCheckParams) -> Dict[str, Any]:
         logger.info(f"[TOOL] peasy-ai-check: {params.path}")
@@ -123,6 +137,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
             "test_results": result.test_results,
             "passed_tests": result.passed_tests,
             "failed_tests": result.failed_tests,
+            "bugs": _describe_failures(result),
             "inconclusive_tests": getattr(result, "inconclusive_tests", {}),
             "error": result.error
         }

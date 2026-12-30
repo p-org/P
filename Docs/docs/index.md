@@ -32,7 +32,7 @@ P is a state-machine-based programming language for formally modeling and specif
 
     ---
 
-    Generate P state machines, specifications, and test drivers from design documents using AI. Integrates with **Cursor** and **Claude Code** via MCP with **20** tools and **14** resources, backed directly by P 4.0's versioned `--json` CLI contracts (`CompileReport` v1 & `CheckReport` v2), ensemble generation, auto-fix pipeline, and 1,200+ RAG examples.
+    Lets **Cursor** and **Claude Code** compile and check the P programs that they write, read the language guides and search example programs, via MCP with **9** tools and **14** resources. It needs no API keys.
 
     [:octicons-arrow-right-24: Get started with PeasyAI](getstarted/peasyai.md)
 
@@ -62,7 +62,7 @@ P is a state-machine-based programming language for formally modeling and specif
 
     ---
 
-    AI-powered code generation from design documents. Generates types, machines, specs, and tests with structured P 4.0 auto-fix and human-in-the-loop support (zero `.NET` dependency).
+    An MCP server that gives coding agents the P compiler and checker, the language guides and example programs.
 
 -   :material-shield-check-outline:{ .lg .middle } **Unified P Checker, PEx & PLean**
 

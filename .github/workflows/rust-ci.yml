@@ -58,7 +58,7 @@ jobs:
         env:
           PATH: "${{ github.workspace }}/target/debug:${{ env.PATH }}"
         run: |
-          python3 -m pip install --quiet pytest pydantic pyyaml whatthepatch
+          python3 -m pip install --quiet pytest pydantic
           python3 -m pytest Src/PeasyAI/tests/test_p4_json_contracts.py Src/PeasyAI/tests/test_error_parsers.py Src/PeasyAI/tests/test_mcp_contracts.py -v
 
   # ============================================================================

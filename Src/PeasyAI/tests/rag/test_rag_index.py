@@ -1,5 +1,4 @@
-import pytest
-import os
+import json
 from pathlib import Path
 import sys
 
@@ -91,3 +90,18 @@ def test_corpus_index_bundled_resources(tmp_path):
     count = corpus.index_bundled_resources()
     assert count > 0, "Should index at least some bundled resources"
     assert corpus.count() > 0
+
+
+def test_batch_writes_the_file_once(tmp_path, monkeypatch):
+    path = tmp_path / "batch.json"
+    store = VectorStore(persist_path=str(path))
+    writes = []
+    dump = json.dump
+    monkeypatch.setattr("core.rag.vector_store.json.dump", lambda *a, **k: (writes.append(1), dump(*a, **k)))
+    with store.batch(), store.batch():
+        for i in range(3):
+            store.add(Document(id=str(i), content="", embedding=[1.0], metadata={}))
+        assert not path.exists()
+    # The inner batch does not write; the outer one does.
+    assert len(writes) == 1
+    assert VectorStore(persist_path=str(path)).count() == 3

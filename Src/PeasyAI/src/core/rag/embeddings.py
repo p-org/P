@@ -1,12 +1,7 @@
 """
-Embedding Providers for RAG.
-
-Supports multiple embedding backends:
-- OpenAI embeddings (via Snowflake Cortex or direct)
-- Local sentence-transformers (for offline use)
+Embeddings for the example search, computed locally with sentence-transformers.
 """
 
-import os
 import logging
 from abc import ABC, abstractmethod
 from typing import List, Optional
@@ -35,102 +30,6 @@ class EmbeddingProvider(ABC):
     def dimension(self) -> int:
         """Return embedding dimension."""
         pass
-
-
-class OpenAIEmbeddings(EmbeddingProvider):
-    """OpenAI-compatible embeddings (works with Snowflake Cortex)."""
-    
-    def __init__(self, model: str = "text-embedding-3-small"):
-        self.model = model
-        self._dimension = 1536  # Default for text-embedding-3-small
-        self._client = None
-    
-    def _get_client(self):
-        if self._client is None:
-            try:
-                import httpx
-            except ImportError:
-                logger.warning("httpx not installed, using hash-based fallback embeddings")
-                return None
-            
-            api_key = os.environ.get("OPENAI_API_KEY", "")
-            base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
-            
-            # Adjust for embeddings endpoint
-            if "cortex" in base_url.lower():
-                # Snowflake Cortex doesn't support embeddings via OpenAI API
-                # Fall back to simple hash-based embeddings
-                logger.warning("Cortex doesn't support embeddings, using local fallback")
-                return None
-            
-            self._client = httpx.Client(
-                base_url=base_url,
-                headers={"Authorization": f"Bearer {api_key}"},
-                timeout=30.0
-            )
-        return self._client
-    
-    def embed(self, text: str) -> List[float]:
-        client = self._get_client()
-        if client is None:
-            return self._fallback_embed(text)
-        
-        try:
-            response = client.post(
-                "/embeddings",
-                json={"input": text, "model": self.model}
-            )
-            response.raise_for_status()
-            return response.json()["data"][0]["embedding"]
-        except Exception as e:
-            logger.warning(f"OpenAI embedding failed: {e}, using fallback")
-            return self._fallback_embed(text)
-    
-    def embed_batch(self, texts: List[str]) -> List[List[float]]:
-        client = self._get_client()
-        if client is None:
-            return [self._fallback_embed(t) for t in texts]
-        
-        try:
-            response = client.post(
-                "/embeddings",
-                json={"input": texts, "model": self.model}
-            )
-            response.raise_for_status()
-            data = response.json()["data"]
-            return [d["embedding"] for d in sorted(data, key=lambda x: x["index"])]
-        except Exception as e:
-            logger.warning(f"OpenAI batch embedding failed: {e}, using fallback")
-            return [self._fallback_embed(t) for t in texts]
-    
-    def _fallback_embed(self, text: str) -> List[float]:
-        """Simple hash-based embedding fallback."""
-        # Create a deterministic pseudo-embedding from text hash
-        import hashlib
-        import struct
-        
-        # Hash the text
-        h = hashlib.sha256(text.encode()).digest()
-        
-        # Extend to full dimension using repeated hashing
-        embedding = []
-        seed = h
-        while len(embedding) < self._dimension:
-            seed = hashlib.sha256(seed).digest()
-            # Unpack as floats, normalize to [-1, 1]
-            for i in range(0, len(seed), 4):
-                if len(embedding) >= self._dimension:
-                    break
-                val = struct.unpack('f', seed[i:i+4])[0]
-                # Normalize
-                val = max(-1.0, min(1.0, val / 1e38))
-                embedding.append(val)
-        
-        return embedding[:self._dimension]
-    
-    @property
-    def dimension(self) -> int:
-        return self._dimension
 
 
 class LocalEmbeddings(EmbeddingProvider):
@@ -254,18 +153,8 @@ _default_provider: Optional[EmbeddingProvider] = None
 
 
 def get_embedding_provider() -> EmbeddingProvider:
-    """Get the default embedding provider."""
+    """Get the default embedding provider. It runs on this machine and sends nothing out."""
     global _default_provider
-    
     if _default_provider is None:
-        # Try to use local embeddings first (faster, no API calls)
-        try:
-            from sentence_transformers import SentenceTransformer
-            _default_provider = CachedEmbeddings(LocalEmbeddings())
-            logger.info("Using local sentence-transformers for embeddings")
-        except ImportError:
-            # Fall back to OpenAI-compatible
-            _default_provider = CachedEmbeddings(OpenAIEmbeddings())
-            logger.info("Using OpenAI-compatible embeddings")
-    
+        _default_provider = CachedEmbeddings(LocalEmbeddings())
     return _default_provider

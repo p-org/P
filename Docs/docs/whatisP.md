@@ -45,35 +45,23 @@ The underlying model of computation is communicating state machines (or [actors]
 
 ---
 
-### :material-robot-outline:{ .lg } 2. PeasyAI — AI-Assisted Code Generation
+### :material-robot-outline:{ .lg } 2. PeasyAI — P for Coding Agents
 
-[**PeasyAI**](getstarted/peasyai.md) accelerates P development by automatically generating P program models and specification monitors from design documents.
+[**PeasyAI**](getstarted/peasyai.md) is an MCP server that gives coding agents such as Cursor and Claude Code the P toolchain.
 
 <div class="grid cards" markdown>
 
--   :material-code-braces:{ .lg .middle } **Generation**
+-   :material-tools:{ .lg .middle } **Compile and Check**
 
     ---
 
-    Generates types, state machines, safety specs, and test drivers from plain-text design documents using ensemble generation (best-of-N candidate selection)
+    Compiles and checks the programs that the agent writes, and returns each bug with the steps that lead to it
 
--   :material-tools:{ .lg .middle } **Auto-Fix Pipeline**
-
-    ---
-
-    Iteratively resolves compilation errors and PChecker failures, with human-in-the-loop fallback when automated fixing is insufficient
-
--   :material-database-search:{ .lg .middle } **RAG-Enhanced**
+-   :material-database-search:{ .lg .middle } **Guides and Examples**
 
     ---
 
-    1,200+ indexed P code examples improve generation quality through retrieval-augmented generation
-
--   :material-connection:{ .lg .middle } **IDE Integration**
-
-    ---
-
-    Integrates with **Cursor** and **Claude Code** via MCP, providing 27 tools and 14 resources
+    Serves the P language guides and searches example programs on your machine
 
 </div>
 

@@ -4,6 +4,7 @@
 pub mod bugfinding;
 pub mod explicit;
 pub mod fest;
+pub mod limits;
 pub mod quality;
 pub mod report;
 
@@ -18,9 +19,11 @@ pub use crate::fest::{
     FeedbackObserver, SCENARIO_COVERAGE_VERSION, ScenarioCoverageReport, ScenarioEntry,
     TimelineRepr,
 };
+pub use crate::limits::{LimitHit, LimitKind, LimitLog};
 pub use crate::quality::{CoverageAggregator, LintOutcome, ShrinkResult};
 pub use crate::report::{
-    BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CoverageSummary, ExecutionTrace,
-    TraceStep,
+    BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CoverageSummary, EXIT_INCONCLUSIVE,
+    ExecutionTrace, Exploration, InfiniteRunCheck, LivenessSummary, TraceStep, Verdict,
+    exit_code_for,
 };
 pub use p_vm::TransportMode;

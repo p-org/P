@@ -50,8 +50,9 @@ machine Main {
     );
     assert_eq!(rc_pex, 0, "stderr: {}", host.stderr);
     let val: serde_json::Value = serde_json::from_str(&host.stdout).expect("valid JSON");
-    assert_eq!(val["schema_version"], 1);
+    assert_eq!(val["schema_version"], 2);
     assert_eq!(val["ok"], true);
+    assert_eq!(val["verdict"], "pass");
 
     // 2. Auto hybrid mode
     host.stdout.clear();

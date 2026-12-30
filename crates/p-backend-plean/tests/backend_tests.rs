@@ -1,15 +1,17 @@
 use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use p_backend_plean::check::CheckFacts;
+use p_backend_plean::runner::{ProofFacts, decide_verdict};
 use p_backend_plean::{
     DEFAULT_TSTACK_KB, LEAN_TOOLCHAIN, PLeanBackendOptions, SpanIndex, build_plean_path,
     build_verify_report, discover_plean_root, export_lean, export_project_to_lean,
     parse_lean_error_diagnostics, parse_span_markers, plean_required_in_env, prepare_workspace,
     resolve_lake_binary, verify_emitted_lean, verify_p_project,
 };
-use p_driver::verify::ObligationStatus;
+use p_driver::verify::{ObligationStatus, VerifyReport, VerifyVerdict};
 use p_driver::{CompileOptions, MemHost};
 use p_plean_emit::EmittedLean;
 
@@ -84,6 +86,7 @@ fn sample_emitted(module_name: &str, body: &str) -> EmittedLean {
         protocol_lean: body.to_string(),
         span_markers: Vec::new(),
         diagnostics: Vec::new(),
+        ..EmittedLean::default()
     }
 }
 
@@ -316,12 +319,12 @@ error: AutoVerify.lean:5:0: #pverify CexT: 8 obligations, 4 proved (2 trusting t
         false,
     );
 
-    assert_eq!(report.schema_version, 1);
+    assert_eq!(report.schema_version, 2);
     assert!(!report.ok);
     assert!(!report.leanchecker_ok);
     assert_eq!(report.mode, "auto");
     assert_eq!(report.assumptions.integer_semantics, "unbounded_Z");
-    assert_eq!(report.assumptions.transport, "fifo");
+    assert_eq!(report.assumptions.transport, "any_order");
 
     // 8 real obligations (all 3 asides skipped, appendix fake skipped).
     assert_eq!(report.obligations.len(), 8);
@@ -419,9 +422,9 @@ error: AutoVerify.lean:5:0: #pverify CexT: 8 obligations, 4 proved (2 trusting t
 
     // Verify JSON serialization carries all Contract 3 fields.
     let json_val: serde_json::Value = serde_json::from_str(&report.to_json_pretty()).unwrap();
-    assert_eq!(json_val["schema_version"], 1);
+    assert_eq!(json_val["schema_version"], 2);
     assert_eq!(json_val["assumptions"]["integer_semantics"], "unbounded_Z");
-    assert_eq!(json_val["assumptions"]["transport"], "fifo");
+    assert_eq!(json_val["assumptions"]["transport"], "any_order");
     assert_eq!(json_val["crush_sorry_count"], 2);
 }
 
@@ -534,7 +537,7 @@ end PingPongTrivial
     assert_eq!(report.manual_count, 0);
     assert_eq!(report.crush_sorry_count, 0);
     assert_eq!(report.assumptions.integer_semantics, "unbounded_Z");
-    assert_eq!(report.assumptions.transport, "fifo");
+    assert_eq!(report.assumptions.transport, "any_order");
 
     // Confirm `-- @p-span` back-mapping attached `.p` file/line to parsed obligations.
     let base_ob = report
@@ -648,11 +651,36 @@ fn verify_p_project_propagates_compile_errors() {
     assert_eq!(report.module, "BadModel");
     assert_eq!(report.mode, "auto");
     assert_eq!(report.assumptions.integer_semantics, "unbounded_Z");
-    assert_eq!(report.assumptions.transport, "fifo");
+    assert_eq!(report.assumptions.transport, "any_order");
     assert!(
         !report.diagnostics.is_empty(),
         "expected compile diagnostic in VerifyReport"
     );
+}
+
+#[test]
+fn releases_of_observed_events_map_to_the_source() {
+    let idx = SpanIndex::from_protocol_lean(
+        "\
+pmodule M
+  -- @p-span m.p:3:1
+  observe eGo (p' : Int) {
+    ghost.W = { n := p' }
+  }
+  -- @p-span m.p:7:1
+  Theorem T {
+    -- @p-span m.p:8:1
+    invariant one : True
+  }
+end M
+",
+    );
+    let line = |ob: &str, detail| idx.lookup_obligation(ob, detail).map(|m| m.source_line);
+    assert_eq!(line("emit_send.eGo_safe", None), Some(3));
+    assert_eq!(line("emit_announce.eGo_safe", None), Some(3));
+    assert_eq!(line("emit_send.eGo_correct_T", None), Some(7));
+    let detail = Some("goal 1 (invariant `one`)");
+    assert_eq!(line("emit_send.eGo_correct_T", detail), Some(8));
 }
 
 #[test]
@@ -740,8 +768,211 @@ end SpaceMod
     assert!(auto_lean.contains("#gen_module M6_DistributedLock"));
 }
 
+/// Compiles `src` and verifies it, writing `companions` next to the generated `Protocol.lean`.
+fn verify_source(
+    test_name: &str,
+    plean_root: &Path,
+    src: &str,
+    companions: &[(&str, &str)],
+) -> VerifyReport {
+    let out_dir = fresh_scratch_dir(test_name);
+    for (name, text) in companions {
+        fs::write(out_dir.join(name), text).unwrap();
+    }
+    let mut host = MemHost::new();
+    host.add_file("/work/M.p", src);
+    let compile_opts = CompileOptions {
+        pfiles: vec!["/work/M.p".to_string()],
+        project_name: Some("Mod".to_string()),
+        ..CompileOptions::default()
+    };
+    let backend_opts = PLeanBackendOptions {
+        plean_root: plean_root.to_path_buf(),
+        out_dir,
+        module_name: Some("Mod".to_string()),
+        auto_verify: companions.is_empty(),
+        jobs: 1,
+        tstack_kb: Some(DEFAULT_TSTACK_KB),
+        json: true,
+    };
+    verify_p_project(&host, &compile_opts, &backend_opts)
+}
+
+/// Name, P source and companion files.
+type Verification<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+/// Runs independent verifications side by side; each has its own workspace.
+fn verify_all<'a>(plean_root: &Path, cases: &'a [Verification<'a>]) -> Vec<VerifyReport> {
+    std::thread::scope(|scope| {
+        let running: Vec<_> = cases
+            .iter()
+            .map(|(name, src, companions)| {
+                scope.spawn(move || verify_source(name, plean_root, src, companions))
+            })
+            .collect();
+        running.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+fn unproved(report: &VerifyReport) -> Vec<&str> {
+    (report.claims.iter())
+        .filter(|c| !c.proved)
+        .map(|c| c.name.as_str())
+        .collect()
+}
+
+const COUNTER: &str = "event e;
+machine Main { var n: int; start state S { entry { n = 1; } ignore e; } }
+init-condition forall (m: Main) :: m.n == 0;
+";
+
 #[test]
-fn fa4_backend_soundness_rejects_undeclared_axioms_and_module_mismatch() {
+fn live_every_invariant_counts_towards_the_verdict() {
+    let _guard = LAKE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(root) = require_live_plean_or_skip("live_every_invariant_counts_towards_the_verdict")
+    else {
+        return;
+    };
+    let falsehood = format!("{COUNTER}invariant wrong: forall (m: Main) :: m.n != 1;\n");
+    let mutual = format!(
+        "{COUNTER}invariant low: forall (m: Main) :: m.n >= 0;\ninvariant high: forall (m: Main) :: m.n < 5;\n"
+    );
+    let partial = format!(
+        "{COUNTER}invariant good: forall (m: Main) :: m.n < 5;\ninvariant wrong: forall (m: Main) :: m.n != 1;\nProof {{ prove good; }}\n"
+    );
+    let all = format!(
+        "{COUNTER}invariant good: forall (m: Main) :: m.n < 5;\ninvariant wrong: forall (m: Main) :: m.n != 1;\nProof {{ prove *; }}\n"
+    );
+    let reports = verify_all(
+        &root,
+        &[
+            ("claims_false", &falsehood, &[]),
+            ("claims_mutual", &mutual, &[]),
+            ("claims_partial", &partial, &[]),
+            ("claims_all", &all, &[]),
+        ],
+    );
+    assert_eq!(reports[0].verdict, VerifyVerdict::Failed);
+    assert_eq!(unproved(&reports[0]), ["wrong"]);
+    assert_eq!(
+        reports[1].verdict,
+        VerifyVerdict::Proved,
+        "{}",
+        reports[1].render_text()
+    );
+    assert_eq!(
+        reports[2].verdict,
+        VerifyVerdict::Incomplete,
+        "{}",
+        reports[2].render_text()
+    );
+    assert!(!reports[2].ok);
+    assert_eq!(unproved(&reports[2]), ["wrong"]);
+    assert_eq!(reports[3].verdict, VerifyVerdict::Failed);
+}
+
+#[test]
+fn live_companion_files_cannot_weaken_the_claim() {
+    let _guard = LAKE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(root) = require_live_plean_or_skip("live_companion_files_cannot_weaken_the_claim")
+    else {
+        return;
+    };
+    // `t == 2` is false when the assertion runs.
+    let src = "event e: int;
+machine Main { var t: int; start state S { entry { t = 1; assert t == 2; } on e do (x: int) { } } }
+";
+    let good = format!("{COUNTER}invariant good: forall (m: Main) :: m.n < 5;\n");
+    let reports = verify_all(
+        &root,
+        &[
+            (
+                "weak_only",
+                src,
+                &[(
+                    "Verify.lean",
+                    "import Protocol\n#gen_module Mod\n#pwf Mod\nset_option pverify.only \"nothing\" in\n#pverify Mod\n",
+                )],
+            ),
+            (
+                "weak_other",
+                src,
+                &[(
+                    "Verify.lean",
+                    "import Protocol\npmodule Other\nsystem s\nevent a\nmachine M { start state S { ignore a } }\nend Other\n#gen_module Other\n#pwf Other\n#pverify Other\n",
+                )],
+            ),
+            (
+                "weak_init",
+                src,
+                &[(
+                    "Verify.lean",
+                    "import Protocol\npmodule Mod\ninit-holds False\nend Mod\n#gen_module Mod\n#pwf Mod\n#pverify Mod\n",
+                )],
+            ),
+            (
+                "weak_axiom",
+                src,
+                &[(
+                    "Verify.lean",
+                    "import Protocol\npmodule Mod\npaxiom cheat : False\nend Mod\n#gen_module Mod\n#pwf Mod\n#pverify Mod\n",
+                )],
+            ),
+            // Neither of these is contradictory, so PLean itself has nothing to complain about.
+            (
+                "weak_quiet_init",
+                "event e;
+machine Main { var n: int; start state S { ignore e; } }
+init-condition forall (m: Main) :: m.n < 9;
+invariant low: forall (m: Main) :: m.n < 5;
+",
+                &[(
+                    "Verify.lean",
+                    "import Protocol\npmodule Mod\ninit-holds ∀ m : Main, m.n < 3\nend Mod\n#gen_module Mod\n#pwf Mod\n#pverify Mod\n",
+                )],
+            ),
+            (
+                "weak_quiet_axiom",
+                "event e;
+pure lim(): int;
+machine Main { var n: int; start state S { ignore e; } }
+init-condition forall (m: Main) :: m.n < lim();
+invariant low: forall (m: Main) :: m.n < 5;
+",
+                &[(
+                    "Verify.lean",
+                    "import Protocol\npmodule Mod\npaxiom cheat : lim < 3\nend Mod\n#gen_module Mod\n#pwf Mod\n#pverify Mod\n",
+                )],
+            ),
+            (
+                "weak_honest",
+                &good,
+                &[(
+                    "Verify.lean",
+                    "import Protocol\n#gen_module Mod\n#pwf Mod\n#pverify Mod\n",
+                )],
+            ),
+        ],
+    );
+    for r in &reports[..4] {
+        assert!(!r.ok, "a weakened claim passed:\n{}", r.render_text());
+    }
+    for (r, why) in [
+        (&reports[0], "do not prove 'Mod.safe'"),
+        (&reports[1], "do not prove 'Mod.safe'"),
+        (&reports[4], "change the system"),
+        (&reports[5], "'Mod.cheat', which the P model does not state"),
+    ] {
+        let text = r.render_text();
+        assert_eq!(r.verdict, VerifyVerdict::Incomplete, "{text}");
+        assert!(text.contains(why), "{text}");
+    }
+    let text = reports[6].render_text();
+    assert_eq!(reports[6].verdict, VerifyVerdict::Proved, "{text}");
+}
+
+#[test]
+fn counterexamples_and_windows_paths_in_lean_messages_are_parsed() {
     let protocol_lean = "\
 import PLean
 open PLean Std.WP
@@ -758,75 +989,7 @@ pmodule SoundMod
 end SoundMod
 ";
 
-    // 1. Undeclared Lean axiom (`axiom cheat : False`) in `.safe assumes:` MUST fail report.ok.
-    let cheat_txt = "\
-#pverify SoundMod: 1 obligations, 1 proved (0 trusting the solver), 0 failed (10 ms, 1 at a time)
-  ✓ M.S.ePing_safe (5 ms) [norm]
-  SoundMod.safe assumes: paxiom `declared_ok`, `cheat`
-";
-    let cheat_rep = build_verify_report(
-        "SoundMod",
-        false,
-        Some(cheat_txt),
-        "",
-        protocol_lean,
-        true,
-        true,
-    );
-    assert!(
-        !cheat_rep.ok,
-        "undeclared Lean axiom `cheat` must force report.ok = false"
-    );
-    assert!(
-        cheat_rep
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("undeclared Lean axiom `cheat`")),
-        "expected undeclared axiom diagnostic: {:?}",
-        cheat_rep.diagnostics
-    );
-
-    // 2. Declared paxiom + pinstance without undeclared axioms MUST pass.
-    let declared_txt = "\
-#pverify SoundMod: 1 obligations, 1 proved (0 trusting the solver), 0 failed (10 ms, 1 at a time)
-  ✓ M.S.ePing_safe (5 ms) [norm]
-  SoundMod.safe assumes: paxiom `declared_ok`, pinstance `Foreign_inhabited`
-";
-    let declared_rep = build_verify_report(
-        "SoundMod",
-        false,
-        Some(declared_txt),
-        "",
-        protocol_lean,
-        true,
-        true,
-    );
-    assert!(
-        declared_rep.ok,
-        "declared paxiom/pinstance should be accepted: {:?}",
-        declared_rep.diagnostics
-    );
-
-    // 3. Companion Verify.lean running `#pverify OtherMod` instead of `#pverify SoundMod` MUST fail.
-    let wrong_mod_txt = "\
-#pverify OtherMod: 1 obligations, 1 proved (0 trusting the solver), 0 failed
-  ✓ M.S.ePing_safe (5 ms) [norm]
-";
-    let wrong_mod_rep = build_verify_report(
-        "SoundMod",
-        false,
-        Some(wrong_mod_txt),
-        "",
-        protocol_lean,
-        true,
-        true,
-    );
-    assert!(
-        !wrong_mod_rep.ok,
-        "module name mismatch must force report.ok = false"
-    );
-
-    // 4. Lean stdout fallback counterexample lines with `info: AutoVerify.lean:5:0:       ...`
+    // Lean stdout fallback counterexample lines with `info: AutoVerify.lean:5:0:       ...`
     //    must preserve counterexample body lines, and Windows-style `C:\\...` paths must parse.
     let stdout_cex = "\
 info: AutoVerify.lean:5:0: #pverify SoundMod: 1 obligations, 0 proved (0 trusting the solver), 1 failed
@@ -863,19 +1026,32 @@ error: C:\\work\\Protocol.lean:10:4: type mismatch
         "Windows colon path error line should back-map to PSrc/M.p: {:?}",
         cex_rep.diagnostics
     );
+}
 
-    // 5. `declaration uses 'sorry'` warning in Lean stdout MUST fail report.ok.
-    let sorry_rep = build_verify_report(
-        "SoundMod",
-        false,
-        Some(declared_txt),
-        "warning: Verify.lean:3:0: declaration uses 'sorry'\n",
-        protocol_lean,
-        true,
-        true,
-    );
-    assert!(
-        !sorry_rep.ok,
-        "Lean sorry warning in companion proof must force report.ok = false"
-    );
+#[test]
+fn only_axioms_of_the_model_are_accepted() {
+    let mut emitted = sample_emitted("SoundMod", "");
+    emitted.axioms = vec!["declared_ok".to_string()];
+    let verdict = |axioms: &[&str], safe: bool| {
+        let mut report = VerifyReport::new("SoundMod");
+        report.set_verdict(VerifyVerdict::Incomplete);
+        let facts = ProofFacts {
+            check: CheckFacts {
+                safe,
+                complete: true,
+                axioms: axioms.iter().map(|a| a.to_string()).collect(),
+                ..CheckFacts::default()
+            },
+            ..ProofFacts::default()
+        };
+        decide_verdict(&mut report, &emitted, "SoundMod", &facts);
+        report.verdict
+    };
+    let declared = ["propext", "SoundMod.declared_ok"];
+    assert_eq!(verdict(&declared, true), VerifyVerdict::Proved);
+    for ax in ["cheat", "SoundMod.cheat", "declared_ok", "sorryAx"] {
+        assert_eq!(verdict(&[ax], true), VerifyVerdict::Incomplete, "{ax}");
+    }
+    // The proof files verified another module.
+    assert_eq!(verdict(&[], false), VerifyVerdict::Incomplete);
 }

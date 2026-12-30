@@ -10,7 +10,7 @@ use p_vm::replay::{CoverageSnapshot, CoverageTracker, TraceEvent, TraceEventKind
 use p_vm::runtime::{MachineStage, Runtime, RuntimeConfig};
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmError, VmStepper};
 
-use crate::quality::shrink::classify_vm_error;
+use crate::quality::shrink::{LivenessTracker, classify_vm_error};
 use crate::report::{BugCategory, BugSummary, ExecutionTrace, TraceStep};
 
 /// Maximum number of trace steps embedded directly in `BugSummary::shrunk_trace_summary`.
@@ -43,7 +43,7 @@ pub fn replay_for_bug_report(
     ) {
         Ok(rt) => rt,
         Err(err) => {
-            let category = classify_vm_error(&err).unwrap_or(expected_category);
+            let category = classify_vm_error(&err).bug().unwrap_or(expected_category);
             let message = format_vm_error(&code, None, &err);
             let step = TraceStep {
                 step: 0,
@@ -77,19 +77,19 @@ pub fn replay_for_bug_report(
         }
     };
 
-    let mut liveness = crate::quality::shrink::LivenessTracker::new(&rt);
+    let mut liveness = LivenessTracker::new(&rt);
+    let mut stuck: Option<(MachineInstanceId, usize)> = None;
     let mut triggered_err: Option<VmError> = None;
-    let mut liveness_by_threshold: Option<(MachineInstanceId, usize)> = None;
     let mut executed_steps = 0usize;
 
     for &action in actions {
         match rt.step(action) {
             Ok(meta) => {
                 executed_steps += 1;
-                if let Some((mon_id, streak)) = liveness.observe(&rt, &meta.cold_visited_monitors)
-                    && streak >= liveness_threshold
-                {
-                    liveness_by_threshold = Some((mon_id, streak));
+                stuck = liveness
+                    .observe(&rt, &meta)
+                    .filter(|&(_, streak)| streak > liveness_threshold);
+                if stuck.is_some() {
                     break;
                 }
             }
@@ -109,91 +109,81 @@ pub fn replay_for_bug_report(
 
     let mut steps = convert_recorded_events(&code, &rt, &recorded.events);
 
-    let (category, message, failing_machine, state, event, sender, raw_span) = if let Some(
-        ref err,
-    ) = triggered_err
-    {
-        extract_vm_error_details(&code, &rt, &recorded.events, err, expected_category)
-    } else if liveness_by_threshold.is_some()
-        || (expected_category != BugCategory::Deadlock
-            && rt.enabled_actions().is_empty()
-            && rt.has_hot_monitor())
-    {
-        let (m_label, st_name, sp) = if let Some((mon_id, _)) = liveness_by_threshold {
-            let (st, span) = instance_state_and_span(&code, &rt, mon_id);
-            (Some(format_instance(&rt, mon_id)), st, span)
+    let (category, message, failing_machine, state, event, sender, raw_span) =
+        if let Some(ref err) = triggered_err {
+            extract_vm_error_details(&code, &rt, &recorded.events, err, expected_category)
+        } else if stuck.is_some() || (rt.enabled_actions().is_empty() && rt.has_hot_monitor()) {
+            let (m_label, st_name, sp) = match stuck {
+                Some((id, _)) => {
+                    let (st, sp) = instance_state_and_span(&code, &rt, id);
+                    (Some(format_instance(&rt, id)), st, sp)
+                }
+                None => find_hot_monitor_info(&code, &rt),
+            };
+            let msg = if let Some((_, streak)) = stuck {
+                stuck_hot_message(
+                    m_label.as_deref(),
+                    st_name.as_deref(),
+                    streak,
+                    liveness_threshold,
+                )
+            } else {
+                match (&m_label, &st_name) {
+                    (Some(m), Some(s)) => format!(
+                        "Liveness violation: monitor {m} ended in hot state '{s}' at termination"
+                    ),
+                    _ => {
+                        "Liveness violation: monitor ended in hot state at termination".to_string()
+                    }
+                }
+            };
+            steps.push(TraceStep {
+                step: executed_steps,
+                kind: "error".to_string(),
+                machine: m_label.clone().unwrap_or_else(|| "Monitor".to_string()),
+                state: st_name.clone(),
+                event: None,
+                target: None,
+                payload: None,
+                detail: Some(msg.clone()),
+            });
+            (
+                BugCategory::LivenessViolation,
+                msg,
+                m_label,
+                st_name,
+                None,
+                None,
+                sp,
+            )
+        } else if rt.enabled_actions().is_empty() && rt.is_deadlocked() {
+            let (m_label, st_name, sp) = find_deadlocked_machine_info(&code, &rt);
+            let msg = deadlock_message(&code, &rt);
+            steps.push(TraceStep {
+                step: executed_steps,
+                kind: "error".to_string(),
+                machine: m_label.clone().unwrap_or_else(|| "System".to_string()),
+                state: st_name.clone(),
+                event: None,
+                target: None,
+                payload: None,
+                detail: Some(msg.clone()),
+            });
+            (BugCategory::Deadlock, msg, m_label, st_name, None, None, sp)
         } else {
-            find_hot_monitor_info(&code, &rt)
+            let msg = fallback_message.to_string();
+            steps.push(TraceStep {
+                step: executed_steps,
+                kind: "error".to_string(),
+                machine: "System".to_string(),
+                state: None,
+                event: None,
+                target: None,
+                payload: None,
+                detail: Some(msg.clone()),
+            });
+            (expected_category, msg, None, None, None, None, None)
         };
-        let msg = if let Some((_, hot_streak)) = liveness_by_threshold {
-            match (&m_label, &st_name) {
-                (Some(m), Some(s)) => format!(
-                    "Liveness violation: monitor {m} remained in hot state '{s}' for {hot_streak} consecutive steps (threshold {liveness_threshold})"
-                ),
-                _ => format!(
-                    "Liveness violation: monitor remained in hot state for {hot_streak} consecutive steps (threshold {liveness_threshold})"
-                ),
-            }
-        } else {
-            match (&m_label, &st_name) {
-                (Some(m), Some(s)) => format!(
-                    "Liveness violation: monitor {m} ended in hot state '{s}' at termination"
-                ),
-                _ => "Liveness violation: monitor ended in hot state at termination".to_string(),
-            }
-        };
-        steps.push(TraceStep {
-            step: executed_steps,
-            kind: "error".to_string(),
-            machine: m_label.clone().unwrap_or_else(|| "Monitor".to_string()),
-            state: st_name.clone(),
-            event: None,
-            target: None,
-            payload: None,
-            detail: Some(msg.clone()),
-        });
-        (
-            BugCategory::LivenessViolation,
-            msg,
-            m_label,
-            st_name,
-            None,
-            None,
-            sp,
-        )
-    } else if rt.enabled_actions().is_empty() && rt.is_deadlocked() {
-        let (m_label, st_name, sp) = find_deadlocked_machine_info(&code, &rt);
-        let msg = match (&m_label, &st_name) {
-            (Some(m), Some(s)) => {
-                format!("Deadlock detected: machine {m} is stuck in state '{s}'")
-            }
-            _ => "Deadlock detected: no enabled actions remain".to_string(),
-        };
-        steps.push(TraceStep {
-            step: executed_steps,
-            kind: "error".to_string(),
-            machine: m_label.clone().unwrap_or_else(|| "System".to_string()),
-            state: st_name.clone(),
-            event: None,
-            target: None,
-            payload: None,
-            detail: Some(msg.clone()),
-        });
-        (BugCategory::Deadlock, msg, m_label, st_name, None, None, sp)
-    } else {
-        let msg = fallback_message.to_string();
-        steps.push(TraceStep {
-            step: executed_steps,
-            kind: "error".to_string(),
-            machine: "System".to_string(),
-            state: None,
-            event: None,
-            target: None,
-            payload: None,
-            detail: Some(msg.clone()),
-        });
-        (expected_category, msg, None, None, None, None, None)
-    };
 
     let json_span = raw_span.and_then(|sp| span_to_json(sp, sm));
     let summary_steps = compact_summary_steps(&steps);
@@ -218,6 +208,52 @@ pub fn replay_for_bug_report(
     };
 
     (trace, summary, cov)
+}
+
+/// Message for a spec that a fair schedule left hot for more than `threshold` steps.
+pub(crate) fn stuck_hot_message(
+    monitor: Option<&str>,
+    state: Option<&str>,
+    streak: usize,
+    threshold: usize,
+) -> String {
+    let monitor = monitor.map(|m| format!(" {m}")).unwrap_or_default();
+    let state = state
+        .map(|s| format!(" (currently in '{s}')"))
+        .unwrap_or_default();
+    format!(
+        "Liveness violation: monitor{monitor} was hot for {streak} steps without reaching a cold state{state}; the threshold is {threshold}"
+    )
+}
+
+/// Describes where a run hit a limit: the error, and the machine that was running with its state.
+pub(crate) fn limit_detail(
+    code: &Code,
+    rt: Option<&Runtime>,
+    running: Option<MachineInstanceId>,
+    err: &VmError,
+) -> String {
+    let what = format_vm_error(code, rt, err);
+    match (rt, failing_machine(err), running) {
+        (Some(rt), None, Some(id)) => match instance_state_and_span(code, rt, id).0 {
+            Some(state) => {
+                format!("{} was running in state '{state}'", format_instance(rt, id))
+            }
+            None => what,
+        },
+        _ => what,
+    }
+}
+
+/// The machine that an error is about, if it names one.
+pub(crate) fn failing_machine(err: &VmError) -> Option<MachineInstanceId> {
+    match err {
+        VmError::AssertionFailed { machine, .. }
+        | VmError::UnhandledEvent { machine, .. }
+        | VmError::NullTarget { machine }
+        | VmError::QueueOverflow { machine } => Some(*machine),
+        VmError::Deadlock | VmError::InvalidOperation(_) => None,
+    }
 }
 
 fn compact_summary_steps(steps: &[TraceStep]) -> Vec<TraceStep> {
@@ -248,14 +284,14 @@ fn span_to_json(span: Span, sm: Option<&SourceMap>) -> Option<JsonSpan> {
     })
 }
 
-fn format_instance(rt: &Runtime, id: MachineInstanceId) -> String {
+pub(crate) fn format_instance(rt: &Runtime, id: MachineInstanceId) -> String {
     match rt.machine_name(id) {
         Some(name) => format!("{name}({})", id.0),
         None => format!("Machine({})", id.0),
     }
 }
 
-fn instance_state_and_span(
+pub(crate) fn instance_state_and_span(
     code: &Code,
     rt: &Runtime,
     id: MachineInstanceId,
@@ -319,6 +355,34 @@ pub fn find_deadlocked_machine_info(
     (None, None, None)
 }
 
+/// Describes a deadlock: which machine is stuck, and what it waits for (SEMANTICS 9.3).
+pub(crate) fn deadlock_message(code: &Code, rt: &Runtime) -> String {
+    let (Some(machine), Some(state), _) = find_deadlocked_machine_info(code, rt) else {
+        return "Deadlock detected: no enabled actions remain".to_string();
+    };
+    let mut text = format!("Deadlock detected: machine {machine} is stuck in state '{state}'");
+    let cases = rt.machines().iter().find_map(|m| match &m.stage {
+        MachineStage::WaitingReceive { cases, .. } if !m.halted => Some(cases),
+        _ => None,
+    });
+    let mut events: Vec<&str> = Vec::new();
+    for &event in cases.into_iter().flatten().flat_map(|case| &case.events) {
+        let name = code.event_name(event);
+        if !events.contains(&name) {
+            events.push(name);
+        }
+    }
+    if let Some((last, others)) = events.split_last() {
+        text.push_str(", waiting in `receive` for ");
+        if !others.is_empty() {
+            text.push_str(&others.join(", "));
+            text.push_str(" or ");
+        }
+        text.push_str(last);
+    }
+    text
+}
+
 #[allow(clippy::type_complexity)]
 fn extract_vm_error_details(
     code: &Code,
@@ -335,7 +399,7 @@ fn extract_vm_error_details(
     Option<String>,
     Option<Span>,
 ) {
-    let category = classify_vm_error(err).unwrap_or(fallback_category);
+    let category = classify_vm_error(err).bug().unwrap_or(fallback_category);
     let message = format_vm_error(code, Some(rt), err);
 
     let (machine_id, mut state, mut event) = match err {

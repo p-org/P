@@ -2,17 +2,36 @@
 
 use std::fmt::Write;
 
-use p_checker::{BugCategory, CheckReport, ExecutionTrace, TraceStep};
+use p_checker::{BugCategory, CheckReport, ExecutionTrace, TraceStep, Verdict};
 
 /// Renders a concise, human-readable summary of a `p check` run.
 pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -> String {
     let mut out = String::new();
-    let status = if report.ok { "PASS" } else { "FAIL" };
+    let ex = &report.exploration;
+    let mut facts = vec![format!("mode: {}", report.mode)];
+    if let Some(n) = ex.states {
+        facts.push(format!("states: {n}"));
+    }
+    if let Some(n) = ex.transitions {
+        facts.push(format!("transitions: {n}"));
+    }
+    if let Some(n) = ex.max_depth {
+        facts.push(format!("depth: {n}"));
+    }
+    if ex.states.is_none() || report.schedules_explored > 0 {
+        facts.push(format!("schedules: {}", report.schedules_explored));
+    }
+    facts.push(format!("bugs: {}", report.bugs_found));
     let _ = writeln!(
         out,
-        "[{status}] {} (mode: {}, schedules: {}, bugs: {})",
-        report.test_case, report.mode, report.schedules_explored, report.bugs_found
+        "[{}] {} ({})",
+        status_label(report),
+        report.test_case,
+        facts.join(", ")
     );
+    for note in report.notes() {
+        let _ = writeln!(out, "  {note}");
+    }
 
     if !report.lints.is_empty() {
         let _ = writeln!(out, "Lints ({}):", report.lints.len());
@@ -62,6 +81,9 @@ pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -
             "  Trace:    {} shrunk step(s) (original: {} step(s))",
             bug.shrunk_steps, bug.original_steps
         );
+        if let Some(spec) = &report.replay {
+            let _ = writeln!(out, "  Replay:   --strategy {spec}");
+        }
         if let Some(path) = &bug.full_trace_path {
             let _ = writeln!(out, "  Saved to: {path}");
         }
@@ -83,17 +105,32 @@ pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -
         }
     }
 
-    let cov = &report.coverage;
-    let _ = writeln!(
-        out,
-        "Coverage: statements {:.1}%, branches {:.1}% (uncovered states: {}, uncovered handlers: {})",
-        cov.statements_pct,
-        cov.branches_pct,
-        cov.uncovered_states.len(),
-        cov.uncovered_handlers.len()
-    );
+    if let Some(cov) = &report.coverage {
+        let sampled = match cov.schedules_sampled {
+            Some(n) if n < report.schedules_explored => format!(", in the first {n} schedule(s)"),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "Coverage{sampled}: statements {:.1}%, branches {:.1}% (uncovered states: {}, uncovered handlers: {})",
+            cov.statements_pct,
+            cov.branches_pct,
+            cov.uncovered_states.len(),
+            cov.uncovered_handlers.len()
+        );
+    }
 
     out
+}
+
+/// The word in brackets that starts the summary line.
+pub(crate) fn status_label(report: &CheckReport) -> &'static str {
+    match report.verdict {
+        _ if report.ok => "PASS",
+        Verdict::Incomplete => "INCOMPLETE",
+        Verdict::AllRunsDiscarded => "NOTHING CHECKED",
+        _ => "FAIL",
+    }
 }
 
 fn category_label(cat: BugCategory) -> &'static str {
@@ -103,7 +140,6 @@ fn category_label(cat: BugCategory) -> &'static str {
         BugCategory::AssertionFailure => "assertion_failure",
         BugCategory::Deadlock => "deadlock",
         BugCategory::LivenessViolation => "liveness_violation",
-        BugCategory::QueueOverflow => "queue_overflow",
     }
 }
 

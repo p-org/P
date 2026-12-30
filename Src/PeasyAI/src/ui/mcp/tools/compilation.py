@@ -123,6 +123,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
             "test_results": result.test_results,
             "passed_tests": result.passed_tests,
             "failed_tests": result.failed_tests,
+            "inconclusive_tests": getattr(result, "inconclusive_tests", {}),
             "error": result.error
         }
         coverage = getattr(result, "coverage", None)

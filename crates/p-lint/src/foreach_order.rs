@@ -193,6 +193,7 @@ fn expr_has_side_effect(expr: &HirExpr) -> bool {
         | HirExprKind::Sizeof(inner)
         | HirExprKind::Cast { expr: inner, .. }
         | HirExprKind::Inflight(inner)
+        | HirExprKind::Unsent(inner)
         | HirExprKind::Sent(inner)
         | HirExprKind::Received(inner)
         | HirExprKind::StateOf(inner)

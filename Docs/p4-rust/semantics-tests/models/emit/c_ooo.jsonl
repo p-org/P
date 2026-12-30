@@ -1,0 +1,2 @@
+{"timestamp_ns":20,"seq":1,"event":"eB","payload":{"key":"k","amt":5}}
+{"timestamp_ns":10,"seq":0,"event":"eA","payload":{"key":"k","amt":5}}

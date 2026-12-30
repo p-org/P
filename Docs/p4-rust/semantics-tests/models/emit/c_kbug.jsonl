@@ -1,0 +1,2 @@
+{"key": "hostA", "event": "eReq", "payload": {"id": 1, "node": "a"}}
+{"key": "hostB", "event": "eReq", "payload": {"id": 1, "node": "b"}}

@@ -110,6 +110,7 @@ fn expr_uses_ghost_or_verif_inner(
         | HirExprKind::Is { .. }
         | HirExprKind::Targets { .. }
         | HirExprKind::Inflight(_)
+        | HirExprKind::Unsent(_)
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::StateOf(_)
@@ -1247,6 +1248,7 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
         | HirExprKind::Is { .. }
         | HirExprKind::Targets { .. }
         | HirExprKind::Inflight(_)
+        | HirExprKind::Unsent(_)
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::StateOf(_)

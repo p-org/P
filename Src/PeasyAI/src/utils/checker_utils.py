@@ -1,6 +1,6 @@
 """P 4.0 PChecker execution utilities.
 
-Invokes the Rust ``p check --json`` CLI, parses versioned ``CheckReport`` v1
+Invokes the Rust ``p check --json`` CLI, parses versioned ``CheckReport``
 JSON output directly without scraping legacy .NET trace logs, and persists
 reports under ``<project_path>/.peasyai/last_check/<test>.report.json`` so
 downstream fixers (``peasy-ai-fix-bug``, ``FixCheckerErrorsStep``) can always
@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from core.compilation.checker_error_parser import (
     CheckReport,
     PCheckerErrorParser,
+    describe_inconclusive,
+    is_check_report,
 )
 from core.compilation.environment import EnvironmentDetector
 from utils import file_utils
@@ -39,7 +41,7 @@ def _parse_json_check_output(stdout_text: str) -> Optional[Dict[str, Any]]:
         return None
     try:
         data = json.loads(stripped)
-        if isinstance(data, dict) and data.get("schema_version") == 1 and "ok" in data:
+        if is_check_report(data):
             return data
     except json.JSONDecodeError:
         return None
@@ -73,7 +75,7 @@ def persist_check_report(
     test_name: str,
     report_dict: Dict[str, Any],
 ) -> Optional[Path]:
-    """Persist a P 4.0 ``CheckReport`` v1 dict under ``.peasyai/last_check/<tc>.report.json``."""
+    """Persist a P 4.0 ``CheckReport`` dict under ``.peasyai/last_check/<tc>.report.json``."""
     try:
         report_dir = get_last_check_dir(project_path)
         report_dir.mkdir(parents=True, exist_ok=True)
@@ -114,8 +116,9 @@ def find_latest_check_reports(
       2. ``<project_path>/PCheckerOutput/BugFinding*/*.report.json`` and ``*.check.json``
       3. Legacy fallback: ``<project_path>/PCheckerOutput/BugFinding*/*_0_0.txt`` and ``*.txt``
 
-    When ``failing_only=True``, valid P 4.0 ``CheckReport`` v1 JSON reports with
-    ``ok == True`` are excluded so fixers only inspect failing runs.
+    When ``failing_only=True``, valid P 4.0 ``CheckReport`` JSON reports with
+    ``ok == True`` are excluded so fixers only inspect failing runs. So are reports of checks that
+    stopped at a limit or checked nothing: they show no bug to fix.
     """
     project = Path(project_path)
     json_candidates: List[Path] = []
@@ -179,7 +182,7 @@ def find_latest_check_reports(
 
         if failing_only:
             parsed = _parse_json_check_output(content)
-            if parsed is not None and bool(parsed.get("ok")):
+            if parsed is not None and (parsed.get("ok") or describe_inconclusive(parsed)):
                 continue
 
         results.append((candidate, content))
@@ -257,7 +260,7 @@ def run_pchecker_json(
     max_steps: int = 10000,
     persist_report: bool = True,
 ) -> Optional[CheckReport]:
-    """Run a single PChecker test case and return a parsed ``CheckReport`` v1."""
+    """Run a single PChecker test case and return a parsed ``CheckReport``."""
     _, result = run_pchecker_test_case(
         test_name=test_name,
         project_path=project_path,
@@ -327,9 +330,12 @@ def try_pchecker_with_reports(
         ``(results, reports, trace_dicts, trace_logs)`` where:
         - ``results`` maps every run test name to pass/fail ``bool``.
         - ``reports`` maps EVERY run test (passing AND failing) to its parsed
-          P 4.0 ``CheckReport`` v1 dict so callers always have coverage/lints.
+          P 4.0 ``CheckReport`` dict so callers always have coverage/lints.
         - ``trace_dicts`` maps failing tests to their report/trace dicts.
         - ``trace_logs`` maps failing tests to serialized JSON/text trace logs.
+
+        A test whose check stopped at a limit or checked nothing is ``False`` in ``results``, but
+        it has no entry in ``trace_dicts`` and ``trace_logs``: there is no bug to look at.
     """
     if not captured_streams_output_dir:
         timestamp = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
@@ -368,28 +374,30 @@ def try_pchecker_with_reports(
 
         if result_obj is None:
             timeout_report = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "ok": False,
+                "verdict": "incomplete",
                 "test_case": current_test,
                 "mode": "bugfinding",
-                "schedules_explored": 0,
-                "bugs_found": 1,
+                "limits": [
+                    {
+                        "limit": "time",
+                        "bound": None if timeout is None else int(timeout * 1000),
+                        "detail": "`p check` gave no result in time",
+                    }
+                ],
+                "exploration": {"exhaustive": False},
+                "bugs_found": 0,
                 "lints": [],
-                "bug": {
-                    "category": "unknown",
-                    "message": "PChecker timed out",
-                    "shrunk_trace_summary": [],
-                },
+                "bug": None,
                 "coverage": None,
                 "scenarios": None,
             }
             reports[current_test] = timeout_report
-            trace_dicts[current_test] = timeout_report
-            trace_logs[current_test] = json.dumps(timeout_report, indent=2)
             if persist_reports:
                 persist_check_report(project_path, current_test, timeout_report)
             if out_dir:
-                file_utils.write_file(f"{out_dir}/report.json", trace_logs[current_test])
+                file_utils.write_file(f"{out_dir}/report.json", json.dumps(timeout_report, indent=2))
             continue
 
         stdout_text = _decode_stream(result_obj.stdout)
@@ -401,12 +409,12 @@ def try_pchecker_with_reports(
                 persist_check_report(project_path, current_test, report_dict)
             if out_dir:
                 file_utils.write_file(f"{out_dir}/report.json", json.dumps(report_dict, indent=2))
-            if not is_pass:
+            if not is_pass and describe_inconclusive(report_dict) is None:
                 trace_dicts[current_test] = report_dict
                 trace_logs[current_test] = json.dumps(report_dict, indent=2)
             continue
 
-        # Fallback only if the binary did not emit JSON CheckReport v1
+        # Fallback only if the binary did not emit JSON CheckReport
         if not is_pass:
             bug_finding_dir = f"{project_path}/PCheckerOutput/BugFinding"
             trace_json_files = glob(f"{bug_finding_dir}/*.trace.json")

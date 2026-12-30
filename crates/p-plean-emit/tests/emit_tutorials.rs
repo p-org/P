@@ -554,11 +554,8 @@ machine Client {
     let lean = &e1.protocol_lean;
     // Container equality in handler uses `==` (never `=`)
     assert!(lean.contains("(seen == expected)"));
-    // Value-returning `srv = new Server()` -> `PLean.H.new (PLean.MachineState.fresh Server.start_st G.none)`
-    assert!(
-        lean.contains("PLean.H.new (PLean.MachineState.fresh Server.start_st G.none)"),
-        "expected value-returning H.new in:\n{lean}"
-    );
+    // `x = new Server()` needs the reference, which `pnew` does not return.
+    assert!(lean.contains("PLean.H.new (PLean.MachineState.fresh Server.start_st"));
     // Statement `new Server();` -> `pnew Server`
     assert!(lean.contains("pnew Server"));
     // `receive` syntax
@@ -740,7 +737,7 @@ machine M {
     assert!(
         v0101
             .iter()
-            .any(|d| d.message.contains("tuple element assignment")),
+            .any(|d| d.message.contains("element of a tuple")),
         "expected V0101 for TupleIndex lvalue assignment, got: {v0101:?}"
     );
     assert!(
@@ -753,9 +750,167 @@ machine M {
     );
 }
 
+fn emit_with_diagnostics(src: &str) -> EmittedLean {
+    let (sm, core) = compile_source("claims.p", src);
+    emit_protocol_lean(&sm, &core, &EmitOptions::default())
+}
+
+fn error_messages(emitted: &EmittedLean) -> Vec<&str> {
+    (emitted.diagnostics.iter())
+        .filter(|d| d.severity == p_diag::Severity::Error)
+        .map(|d| d.message.as_str())
+        .collect()
+}
+
+const TWO_INVARIANTS: &str = "machine M { var n: int; start state S { } }
+invariant a: forall (m: M) :: m.n == 0;
+Lemma L { invariant b: forall (m: M) :: m.n < 5; }
+";
+
+#[test]
+fn every_invariant_is_a_claim_and_is_proved_by_default() {
+    let plain = emit_with_diagnostics(TWO_INVARIANTS);
+    let claims: Vec<_> = (plain.claims.iter())
+        .map(|c| (c.name.as_str(), c.lean_name.as_str()))
+        .collect();
+    assert_eq!(claims, [("a", "a_prop"), ("b", "b")]);
+    assert!(plain.protocol_lean.contains("prove a using L ;"));
+    assert!(plain.protocol_lean.contains("prove L using a ;"));
+
+    let star = emit_with_diagnostics(&format!("{TWO_INVARIANTS}Proof {{ prove *; }}"));
+    assert!(star.protocol_lean.contains("prove a ;"));
+    assert!(star.protocol_lean.contains("prove L ;"));
+
+    let one = emit_with_diagnostics(&format!("{TWO_INVARIANTS}Proof {{ prove L; }}"));
+    assert_eq!(
+        one.claims.len(),
+        2,
+        "an unproved invariant is still a claim"
+    );
+    assert!(!one.protocol_lean.contains("prove a"));
+}
+
+#[test]
+fn specs_run_when_an_observed_event_is_released() {
+    let src = "event e: int; event f; event quiet;
+spec W observes e, f { var n: int; start state S {
+  on e do (x: int) { assert x > n; n = x; }
+  on f do { n = 0; } } }
+machine M { start state S { entry { send this, e, 1; send this, f; send this, quiet; } } }
+invariant w: forall (a: e) :: unsent a ==> W.n == 0;
+invariant q: forall (a: quiet) :: !(unsent a);
+";
+    let lean = emit_with_diagnostics(src).protocol_lean;
+    let observe = &lean[lean.find("observe e (p' : Int) {").expect("e is observed")..];
+    assert!(observe.contains("ghost assert (") && observe.contains("ghost.W = { "));
+    assert!(lean.contains("observe f {"));
+    assert!(!lean.contains("observe quiet"));
+    // The handler only sends: PLean decides when the events leave.
+    let machine = &lean[lean.find("machine M {").unwrap()..];
+    let machine = &machine[..machine.find("Theorem").unwrap()];
+    assert!(!machine.contains("ghost") && !machine.contains("receive"));
+    assert_eq!(machine.matches("send this.ref").count(), 3);
+    assert!(lean.contains("unsent a s"));
+
+    // Without a spec that is verified, nothing ever waits.
+    let no_spec = "event e; machine M { start state S { } }
+invariant q: forall (a: e) :: !(unsent a);
+";
+    let lean = emit_with_diagnostics(no_spec).protocol_lean;
+    assert!(!lean.contains("unsent") && lean.contains("False"));
+}
+
+#[test]
+fn repeated_prove_directives_merge_their_premises() {
+    let src = "machine M { var n: int; start state S { } }
+Lemma A { invariant a: forall (m: M) :: m.n == 0; }
+Lemma B { invariant b: forall (m: M) :: m.n < 5; }
+Theorem T { invariant t: forall (m: M) :: m.n < 9; }
+Proof { prove T using A; prove A; prove B; prove T using B; }
+";
+    let emitted = emit_with_diagnostics(src);
+    assert!(emitted.protocol_lean.contains("prove T using A, B ;"));
+    assert_eq!(emitted.protocol_lean.matches("prove T").count(), 1);
+}
+
+#[test]
+fn constructs_the_proof_would_skip_are_reported() {
+    let spec_state = emit_with_diagnostics(
+        "event e;
+spec W observes e { var n: int; start state S { on e do { n = n + 1; } } }
+machine M { start state S { } }
+invariant w: W.n == 0;
+",
+    );
+    assert!(spec_state.claims[0].meaningless.is_none());
+    assert!(spec_state.has_specs);
+    // The claim is about the times between handlers, and the report says so.
+    assert_eq!(spec_state.not_covered.len(), 1);
+    assert!(!spec_state.not_covered[0].blocks_pass);
+    assert!(spec_state.not_covered[0].what.contains("('w')"));
+
+    let looping_spec = emit_with_diagnostics(
+        "event e;
+spec W observes e { var n: int; start state S { on e do { while (n < 3) { n = n + 1; } } } }
+machine M { start state S { } }
+invariant w: W.n == 0;
+",
+    );
+    assert!(looping_spec.claims[0].meaningless.is_some());
+    assert!(
+        looping_spec
+            .not_covered
+            .iter()
+            .any(|n| n.blocks_pass && n.what.contains("'W'"))
+    );
+
+    let foreign = emit_with_diagnostics(
+        "fun f(x: int) return (r: int); requires x > 0; ensures r > 1;
+machine M { start state S { } }
+",
+    );
+    // `requires` is checked at each call, unless it reads other machines.
+    assert!(
+        !foreign
+            .not_covered
+            .iter()
+            .any(|n| n.what.contains("requires"))
+    );
+    assert!(
+        foreign
+            .not_covered
+            .iter()
+            .any(|n| !n.blocks_pass && n.what.contains("ensures"))
+    );
+
+    let looping = emit_with_diagnostics(
+        "event e;
+machine M { var n: int; start state S { entry {
+  while (n < 3) invariant forall (o: M) :: o.n >= 0; { n = n + 1; }
+} } }
+",
+    );
+    assert!(
+        looping
+            .not_covered
+            .iter()
+            .any(|n| n.blocks_pass && n.what.contains("loop invariant"))
+    );
+
+    let new_exists = emit_with_diagnostics(
+        "event e: int;
+machine M { var n: int; start state S { entry {
+  while (n < 3) invariant exists new (x: e) :: x.payload == 1; { n = n + 1; }
+} ignore e; } }
+",
+    );
+    assert!(error_messages(&new_exists).is_empty());
+    assert!(new_exists.protocol_lean.contains("(¬ (new_sends x =>"));
+}
+
 #[test]
 fn fa4_emitter_soundness_regressions() {
-    // 1. Div/Mod emit `Int.tdiv`/`Int.tmod` with divisor `≠ 0` assert, enum sorted by min value,
+    // 1. Division truncates and checks that the divisor is not 0, enum sorted by min value,
     //    `on e goto T with { if (cond) return; }` forwards entry payload, `foreach` mutated var
     //    copies via `__iter_`, and global `param` lowers to `function`.
     let src_ok = r#"
@@ -771,7 +926,7 @@ machine Worker {
             var q: int;
             var r: int;
             var x: int;
-            q = n / 2;
+            q = n / LIMIT;
             r = n % 2;
             total = q + r;
             foreach (x in items) {
@@ -803,11 +958,11 @@ machine Worker {
         "global param must emit as uninterpreted function (H12):\n{lean}"
     );
     assert!(
-        lean.contains("Int.tdiv") && lean.contains("Int.tmod") && lean.contains("≠ (0 : Int)"),
-        "div/mod must use truncated Int.tdiv/Int.tmod with != 0 guard (C1/C7):\n{lean}"
+        lean.contains("assert ((LIMIT : Int) ≠ 0)") && lean.contains("if n ≥ 0 then"),
+        "division must truncate and check for 0 (C1/C7):\n{lean}"
     );
     assert!(
-        lean.contains("let __ev_arg := n") && lean.contains("goto Done, __ev_arg"),
+        lean.contains("let payload := n") && lean.contains("goto Done, payload"),
         "on e goto T with early return must forward original event payload (C6):\n{lean}"
     );
     assert!(
@@ -816,16 +971,10 @@ machine Worker {
     );
 
     // 2. Unsound constructs MUST emit V0101 (`V_UNSUPPORTED_PLEAN`):
-    //    - non-ghost `spec` monitor (`C2`)
     //    - `on null` / `on halt` (`H10`)
     //    - `set[set[int]]` insertion (`C5`)
     let src_bad = r#"
 event ePing;
-spec Mon observes ePing {
-    start state S {
-        on ePing do {}
-    }
-}
 machine M {
     var nested: set[set[int]];
     start state S {
@@ -846,11 +995,6 @@ machine M {
         .filter(|d| d.code == Some(p_diag::codes::V_UNSUPPORTED_PLEAN))
         .collect();
     assert!(
-        errs.iter()
-            .any(|d| d.message.contains("spec") || d.message.contains("monitor")),
-        "expected V0101 for non-ghost spec monitor (C2): {errs:?}"
-    );
-    assert!(
         errs.iter().any(|d| d.message.contains("null")),
         "expected V0101 for `on null` (H10): {errs:?}"
     );
@@ -860,7 +1004,7 @@ machine M {
     );
     assert!(
         errs.iter()
-            .any(|d| d.message.contains("set") && d.message.contains("unsound")),
+            .any(|d| d.message.contains("set or map inside a set")),
         "expected V0101 for set[set[int]] insertion (C5): {errs:?}"
     );
 }

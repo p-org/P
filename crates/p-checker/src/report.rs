@@ -1,11 +1,17 @@
-//! Canonical `CheckReport` and `ExecutionTrace` IR (Contract 2, `schema_version = 1`).
+//! Canonical `CheckReport` and `ExecutionTrace` IR (Contract 2, `schema_version = 2`).
 //!
 //! Single data model rendered by 4 pure views (text, `--json`/`--ndjson`, Mermaid, `--legacy-output`).
 
 use p_diag::{JsonDiagnostic, JsonSpan};
 use serde::{Deserialize, Serialize};
 
-pub const CHECK_SCHEMA_VERSION: u32 = 1;
+use crate::limits::LimitHit;
+
+/// Version of the `CheckReport` JSON shape.
+///
+/// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
+/// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
+pub const CHECK_SCHEMA_VERSION: u32 = 2;
 
 /// Exact bug categories aligned with `Src/PeasyAI` (no regex scraping).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,7 +22,6 @@ pub enum BugCategory {
     AssertionFailure,
     Deadlock,
     LivenessViolation,
-    QueueOverflow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,35 +75,301 @@ pub struct CoverageSummary {
     pub branches_pct: f64,
     pub uncovered_handlers: Vec<String>,
     pub uncovered_states: Vec<String>,
+    /// Set if only the first schedules were measured, plus the failing one.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub schedules_sampled: Option<usize>,
+}
+
+/// What a check concluded. Only [`Verdict::Pass`] is a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// No bug. For an exhaustive mode: every behaviour of the model was explored. For random
+    /// testing: every requested schedule was run, which says nothing about other schedules.
+    Pass,
+    /// A bug was found.
+    Bug,
+    /// No bug, but the check stopped at a limit named in [`CheckReport::limits`].
+    Incomplete,
+    /// No bug, but every run was discarded by a false `assume`, so nothing was checked.
+    AllRunsDiscarded,
+    /// `--expect-bug` was given and the check finished without finding one.
+    ExpectedBugNotFound,
+    /// The check did not run: compile error, unknown test, or blocking lints (see `lints`).
+    NotRun,
+}
+
+/// How much a check covered. Counts that an engine does not have are left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Exploration {
+    /// `true` only if every behaviour of the model was explored, up to the reductions in use.
+    pub exhaustive: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub states: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub transitions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub max_depth: Option<usize>,
+    /// Runs (random testing) or steps (exhaustive search) ended by a false `assume`.
+    #[serde(skip_serializing_if = "is_zero", default)]
+    pub discarded_by_assume: usize,
+    /// Random schedules that were still running when they reached `step_bound`.
+    #[serde(skip_serializing_if = "is_zero", default)]
+    pub schedules_cut_at_step_bound: usize,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub step_bound: Option<usize>,
+}
+
+/// How infinite runs were checked against `hot` states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfiniteRunCheck {
+    /// Every fair cycle of the state graph was examined.
+    Cycles,
+    /// A spec that stays hot for more than `threshold` steps of a fair schedule is reported.
+    Threshold,
+    /// Not examined; `reason` says why.
+    NotChecked,
+}
+
+/// What was checked about specs with `hot` states. Absent if the test attaches no such spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LivenessSummary {
+    pub infinite_runs: InfiniteRunCheck,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub threshold: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reason: Option<String>,
+}
+
+impl CheckReport {
+    /// One sentence per thing that the reader must know to judge the verdict: what was covered,
+    /// what was not, and why. Used by the text views.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let ex = &self.exploration;
+        match self.verdict {
+            Verdict::Pass if ex.exhaustive => {
+                notes.push("Every behaviour of the model was explored.".to_string());
+            }
+            Verdict::Pass => notes.push(format!(
+                "Random testing: {} schedule(s) showed no bug; other schedules were not tried.",
+                self.schedules_explored
+            )),
+            Verdict::Incomplete => {
+                notes.push("The check did not finish, so this is not a pass.".to_string());
+            }
+            Verdict::AllRunsDiscarded => notes.push(
+                "Every run was discarded by a false `assume`, so nothing was checked.".to_string(),
+            ),
+            Verdict::ExpectedBugNotFound => {
+                notes.push("A bug was expected (--expect-bug), but none was found.".to_string());
+            }
+            Verdict::Bug if self.ok => {
+                notes.push("A bug was expected (--expect-bug) and found.".to_string());
+            }
+            Verdict::Bug | Verdict::NotRun => {}
+        }
+        for hit in &self.limits {
+            notes.push(hit.describe());
+        }
+        if ex.states.is_some() && self.schedules_explored > 0 && self.verdict != Verdict::Bug {
+            notes.push(format!(
+                "What the search left open was sampled with {} random schedule(s).",
+                self.schedules_explored
+            ));
+        }
+        if let (true, Some(bound)) = (ex.schedules_cut_at_step_bound > 0, ex.step_bound) {
+            notes.push(format!(
+                "{} schedule(s) were still running at the step bound ({bound}).",
+                ex.schedules_cut_at_step_bound
+            ));
+        } else if ex.schedules_cut_at_step_bound > 0 {
+            notes.push(format!(
+                "{} schedule(s) were still running at the step bound.",
+                ex.schedules_cut_at_step_bound
+            ));
+        }
+        if ex.discarded_by_assume > 0 && self.verdict != Verdict::AllRunsDiscarded {
+            notes.push(format!(
+                "{} {} ended by a false `assume`.",
+                ex.discarded_by_assume,
+                if ex.states.is_some() {
+                    "step(s)"
+                } else {
+                    "schedule(s)"
+                }
+            ));
+        }
+        if let Some(live) = &self.liveness
+            && live.infinite_runs == InfiniteRunCheck::NotChecked
+        {
+            notes.push(format!(
+                "Liveness was checked only where runs end, not for specs that stay hot forever: {}.",
+                live.reason.as_deref().unwrap_or("not supported here")
+            ));
+        }
+        notes
+    }
+}
+
+impl LivenessSummary {
+    pub fn cycles() -> Self {
+        Self {
+            infinite_runs: InfiniteRunCheck::Cycles,
+            threshold: None,
+            reason: None,
+        }
+    }
+
+    pub fn threshold(steps: usize) -> Self {
+        Self {
+            infinite_runs: InfiniteRunCheck::Threshold,
+            threshold: Some(steps),
+            reason: None,
+        }
+    }
+
+    pub fn not_checked(reason: impl Into<String>) -> Self {
+        Self {
+            infinite_runs: InfiniteRunCheck::NotChecked,
+            threshold: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // signature required by serde
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckReport {
     pub schema_version: u32,
+    /// `true` for a pass, or for a bug that `--expect-bug` asked for.
     pub ok: bool,
+    pub verdict: Verdict,
     pub test_case: String,
     pub mode: String,
+    /// Random schedules run; 0 (and absent from JSON) if the mode has no schedules.
+    #[serde(skip_serializing_if = "is_zero", default)]
     pub schedules_explored: usize,
+    /// Limits that cut the check short. Never empty when `verdict` is `incomplete`.
+    #[serde(default)]
+    pub limits: Vec<LimitHit>,
+    #[serde(default)]
+    pub exploration: Exploration,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub liveness: Option<LivenessSummary>,
     pub bugs_found: usize,
     pub lints: Vec<JsonDiagnostic>,
     pub bug: Option<BugSummary>,
-    pub coverage: CoverageSummary,
+    /// Value for `--strategy` that runs the failing schedule again, given the same limits.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub replay: Option<String>,
+    /// `None` if this engine did not measure coverage.
+    pub coverage: Option<CoverageSummary>,
     pub scenarios: Option<serde_json::Value>,
 }
 
 impl CheckReport {
-    pub fn passed(test_case: impl Into<String>, schedules_explored: usize) -> Self {
+    /// A report without findings; [`Self::settle`] decides the verdict once the rest is filled in.
+    pub fn new(test_case: impl Into<String>, mode: impl Into<String>) -> Self {
         Self {
             schema_version: CHECK_SCHEMA_VERSION,
             ok: true,
+            verdict: Verdict::Pass,
             test_case: test_case.into(),
-            mode: "bugfinding".to_string(),
-            schedules_explored,
+            mode: mode.into(),
+            schedules_explored: 0,
+            limits: Vec::new(),
+            exploration: Exploration::default(),
+            liveness: None,
             bugs_found: 0,
             lints: Vec::new(),
             bug: None,
-            coverage: CoverageSummary::default(),
+            replay: None,
+            coverage: None,
             scenarios: None,
         }
     }
+
+    pub fn passed(test_case: impl Into<String>, schedules_explored: usize) -> Self {
+        Self {
+            schedules_explored,
+            ..Self::new(test_case, "bugfinding")
+        }
+    }
+
+    /// The report of a check that did not run, for the reasons in `lints`.
+    pub fn not_run(
+        test_case: impl Into<String>,
+        mode: impl Into<String>,
+        lints: Vec<JsonDiagnostic>,
+    ) -> Self {
+        Self {
+            ok: false,
+            verdict: Verdict::NotRun,
+            lints,
+            ..Self::new(test_case, mode)
+        }
+    }
+
+    /// Sets `verdict` and `ok` from what was found, in order of what the user must know first:
+    /// a bug stands even if the search was cut short; nothing else counts if it was.
+    #[must_use]
+    pub fn settle(mut self, all_runs_discarded: bool) -> Self {
+        self.verdict = if self.bugs_found > 0 {
+            Verdict::Bug
+        } else if !self.limits.is_empty() {
+            Verdict::Incomplete
+        } else if all_runs_discarded {
+            Verdict::AllRunsDiscarded
+        } else {
+            Verdict::Pass
+        };
+        self.ok = self.verdict == Verdict::Pass;
+        self
+    }
+
+    /// Applies `--expect-bug`: a real bug is success, and a finished check without one is
+    /// failure. A check that proved nothing keeps its verdict. No bug is ever made up.
+    pub fn apply_expect_bug(&mut self, expect_bug: bool) {
+        if !expect_bug {
+            return;
+        }
+        match self.verdict {
+            Verdict::Bug => self.ok = true,
+            Verdict::Pass => {
+                self.verdict = Verdict::ExpectedBugNotFound;
+                self.ok = false;
+            }
+            Verdict::Incomplete
+            | Verdict::AllRunsDiscarded
+            | Verdict::ExpectedBugNotFound
+            | Verdict::NotRun => {}
+        }
+    }
 }
+
+/// Exit code of `p check` for a finished set of reports.
+///
+/// `0`: every report is ok. `1`: a bug, an expected bug that is missing, or a check that did not
+/// run. `3`: none of these, but at least one check did not finish or checked nothing.
+pub fn exit_code_for<'a>(reports: impl IntoIterator<Item = &'a CheckReport>) -> i32 {
+    let mut code = 0;
+    for report in reports {
+        if report.ok {
+            continue;
+        }
+        match report.verdict {
+            Verdict::Incomplete | Verdict::AllRunsDiscarded => code = EXIT_INCONCLUSIVE,
+            _ => return 1,
+        }
+    }
+    code
+}
+
+/// Exit code when no bug was found but the check cannot be called a pass.
+pub const EXIT_INCONCLUSIVE: i32 = 3;

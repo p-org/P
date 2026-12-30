@@ -12,10 +12,12 @@ use p_checker::bugfinding::scheduler::Scheduler;
 use p_checker::explicit::dpor::{ActorDporReduction, run_source_set_dpor};
 use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::explicit::symmetry::ChooseSymmetryReduction;
-use p_checker::quality::shrink::{DEFAULT_MAX_SHRINK_REPLAYS, classify_vm_error, shrink_bug_trace};
+use p_checker::quality::shrink::{
+    DEFAULT_MAX_SHRINK_REPLAYS, LivenessTracker, classify_vm_error, shrink_bug_trace,
+};
 use p_checker::{
     BugCategory, BugFindingEngine, CheckConfig, CheckOutcome, ExplicitConfig, ExplicitMode,
-    ExplicitOutcome, StateKeyMode, Strategy, TransportMode,
+    ExplicitOutcome, StateKeyMode, Strategy, TransportMode, Verdict,
 };
 use p_diag::{Diagnostic, LabelStyle, Severity};
 use p_driver::{CompileOptions, MemHost, compile};
@@ -851,14 +853,21 @@ fn run_check_or_conformance_mode(
                         report.engines_run.push("bugfinding".to_string());
                     }
                     eng if eng.is_explicit() => {
-                        let exp_out = run_explicit_engine(
+                        let limits = ExplicitConfig {
+                            max_states: dirs.max_states,
+                            max_depth: dirs.max_depth.unwrap_or(dirs.max_steps.min(1000)),
+                            max_queue_size: dirs.max_queue_size,
+                            transport_mode: transport,
+                            check_liveness: dirs.liveness,
+                            shrink_bug_trace: dirs.verify_shrink,
+                            ..ExplicitConfig::default()
+                        };
+                        let exp_out = run_explicit_engine_with(
                             core,
                             Arc::clone(&code),
                             plan_idx,
                             eng,
-                            transport,
-                            dirs.max_steps.min(1000),
-                            dirs.verify_shrink,
+                            limits,
                         );
                         let eng_label = format!("{}({:?})", eng.as_str(), transport);
                         verify_outcome_matches(
@@ -913,7 +922,7 @@ fn run_check_or_conformance_mode(
     Ok(())
 }
 
-/// Runs a single explicit `PEx` engine variant (`Pex`, `PexDpor`, `PexSymmetry`, `PexScalarset`,
+/// Runs a single explicit `PEx` engine variant (`Pex`, `PexDpor`, `PexAmple`, `PexSymmetry`, `PexScalarset`,
 /// `PexBfs`, `PexIddfs`, `PexExact`) under `transport`.
 pub fn run_explicit_engine(
     core: &CoreProgram,
@@ -924,25 +933,46 @@ pub fn run_explicit_engine(
     max_depth: usize,
     shrink: bool,
 ) -> ExplicitOutcome {
+    let limits = ExplicitConfig {
+        max_states: 100_000,
+        max_depth,
+        transport_mode: transport,
+        shrink_bug_trace: shrink,
+        ..ExplicitConfig::default()
+    };
+    run_explicit_engine_with(core, code, plan_idx, engine, limits)
+}
+
+/// Runs a single explicit `PEx` engine variant. `limits` gives the bounds and the transport; its
+/// `check_liveness` can only turn the cycle check off.
+pub fn run_explicit_engine_with(
+    core: &CoreProgram,
+    code: Arc<Code>,
+    plan_idx: usize,
+    engine: EngineKind,
+    limits: ExplicitConfig,
+) -> ExplicitOutcome {
+    let transport = limits.transport_mode;
     let has_hot_spec = code.machines.iter().any(|m| {
         m.kind == MachineKind::Spec && m.states.iter().any(|s| s.temperature == Temperature::Hot)
     });
-    let check_liveness = transport == TransportMode::ReceiverFifo
+    let check_liveness = limits.check_liveness
+        && transport == TransportMode::ReceiverFifo
         && has_hot_spec
         && matches!(
             engine,
-            EngineKind::Pex | EngineKind::PexDpor | EngineKind::PexSymmetry | EngineKind::PexExact
+            EngineKind::Pex
+                | EngineKind::PexDpor
+                | EngineKind::PexAmple
+                | EngineKind::PexSymmetry
+                | EngineKind::PexExact
         );
 
     let mut cfg = ExplicitConfig {
         mode: ExplicitMode::Dfs,
         state_key_mode: StateKeyMode::Hash128,
-        max_states: 100_000,
-        max_depth,
-        transport_mode: transport,
         check_liveness,
-        shrink_bug_trace: shrink,
-        ..ExplicitConfig::default()
+        ..limits
     };
 
     let reg = Arc::new(ForeignRegistry::new());
@@ -967,11 +997,11 @@ pub fn run_explicit_engine(
             cfg.check_liveness = false;
             ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
         }
-        EngineKind::PexDpor => {
+        EngineKind::PexDpor | EngineKind::PexAmple => {
             cfg.enable_dpor = true;
             if transport == TransportMode::UnorderedBag {
                 ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
-            } else if !cfg.check_liveness {
+            } else if !cfg.check_liveness && engine == EngineKind::PexDpor {
                 run_source_set_dpor(core, code, plan_idx, reg, &cfg)
             } else {
                 let mut red = ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
@@ -1000,8 +1030,40 @@ fn verify_outcome_matches(
     dirs: &TestDirectives,
     outcome: &CheckOutcome,
 ) -> Result<(), String> {
+    let report = &outcome.report;
+    if let Some(note) = &dirs.expect_note {
+        let notes = report.notes();
+        if !notes.iter().any(|n| contains_ci(n, note)) {
+            return Err(format!(
+                "'{name}' [{engine_label}, {transport:?}] expected a note containing '{note}', got {notes:#?}"
+            ));
+        }
+    }
     match expected {
+        ExpectVerdict::Incomplete(_) | ExpectVerdict::Discarded => {
+            let as_expected = match expected {
+                ExpectVerdict::Incomplete(limit) => {
+                    report.verdict == Verdict::Incomplete
+                        && report.limits.iter().any(|hit| hit.limit == limit)
+                }
+                _ => report.verdict == Verdict::AllRunsDiscarded,
+            };
+            if !as_expected || report.ok {
+                return Err(format!(
+                    "'{name}' [{engine_label}, {transport:?}] expected {expected:?}, got {:?} (limits {:?}, bug {:#?})",
+                    report.verdict, report.limits, report.bug
+                ));
+            }
+            Ok(())
+        }
         ExpectVerdict::Pass => {
+            if !report.ok && report.bug.is_none() {
+                return Err(format!(
+                    "'{name}' [{engine_label}, {transport:?}] expected PASS, got {:?}: {:?}",
+                    report.verdict,
+                    report.notes()
+                ));
+            }
             if !outcome.report.ok || outcome.report.bug.is_some() {
                 return Err(format!(
                     "'{name}' [{engine_label}, {transport:?}] expected PASS, but found bug: {:#?}",
@@ -1022,7 +1084,7 @@ fn verify_outcome_matches(
                     "'{name}' [{engine_label}] reported bug {bug:?} yet ok=true"
                 ));
             }
-            if !exp_bug.matches(bug.category, &bug.message) {
+            if !exp_bug.matches(bug.category) {
                 return Err(format!(
                     "'{name}' [{engine_label}, {transport:?}] expected bug {exp_bug:?}, got {:?} ('{}')",
                     bug.category, bug.message
@@ -1230,15 +1292,15 @@ fn verify_bug_replay_and_shrink(
                     RuntimeConfig::default(),
                 )
                 .map_err(|e| format!("verify-replay init failed: {e:?}"))?;
-                let mut hot_streak = 0usize;
+                let mut liveness = LivenessTracker::new(&rt);
+                let mut hot_for_too_long = false;
                 for &act in &captured.actions {
-                    rt.step(act)
+                    let meta = rt
+                        .step(act)
                         .map_err(|e| format!("verify-replay step failed: {e:?}"))?;
-                    if rt.has_hot_monitor() {
-                        hot_streak += 1;
-                    } else {
-                        hot_streak = 0;
-                    }
+                    hot_for_too_long |= liveness
+                        .observe(&rt, &meta)
+                        .is_some_and(|(_, n)| n > liveness_threshold);
                 }
                 match target_cat {
                     BugCategory::Deadlock if !rt.is_deadlocked() => {
@@ -1247,7 +1309,7 @@ fn verify_bug_replay_and_shrink(
                         ));
                     }
                     BugCategory::LivenessViolation
-                        if !(rt.has_hot_monitor() || hot_streak >= liveness_threshold) =>
+                        if !(rt.has_hot_monitor() || hot_for_too_long) =>
                     {
                         return Err(format!(
                             "verify-replay failed for '{name}': end state did not exhibit liveness violation"
@@ -1288,7 +1350,7 @@ fn verify_bug_replay_and_shrink(
         ) {
             Ok(rt) => rt,
             Err(err) => {
-                if classify_vm_error(&err) != Some(target_cat) {
+                if classify_vm_error(&err).bug() != Some(target_cat) {
                     return Err(format!(
                         "verify-shrink init error mismatch for '{name}': got {err:?}, expected {target_cat:?}"
                     ));
@@ -1299,7 +1361,7 @@ fn verify_bug_replay_and_shrink(
         };
 
         let mut reproduced = false;
-        let mut hot_streak = 0usize;
+        let mut liveness = LivenessTracker::new(&rt);
         for (i, &act) in shrunk.actions.iter().enumerate() {
             let enabled = rt.enabled_actions();
             if !enabled.contains(&act) {
@@ -1308,23 +1370,24 @@ fn verify_bug_replay_and_shrink(
                 ));
             }
             match rt.step(act) {
-                Ok(_) => {
-                    if rt.has_hot_monitor() {
-                        hot_streak += 1;
-                        if target_cat == BugCategory::LivenessViolation
-                            && hot_streak >= liveness_threshold
-                        {
-                            reproduced = true;
-                            break;
-                        }
-                    } else {
-                        hot_streak = 0;
+                Ok(meta) => {
+                    let hot_for = liveness.observe(&rt, &meta).map_or(0, |(_, n)| n);
+                    if target_cat == BugCategory::LivenessViolation && hot_for > liveness_threshold
+                    {
+                        reproduced = true;
+                        break;
                     }
                 }
                 Err(err) => {
-                    if classify_vm_error(&err) != Some(target_cat) {
+                    if classify_vm_error(&err).bug() != Some(target_cat) {
                         return Err(format!(
                             "verify-shrink wrong bug category for '{name}': got {err:?}, expected {target_cat:?}"
+                        ));
+                    }
+                    if captured.vm_error.as_ref() != Some(&err) {
+                        return Err(format!(
+                            "verify-shrink replaced the bug for '{name}': got {err:?}, expected {:?}",
+                            captured.vm_error
                         ));
                     }
                     reproduced = true;
@@ -1416,7 +1479,7 @@ fn run_scheduled_capture(
     ) {
         Ok(rt) => rt,
         Err(err) => {
-            if classify_vm_error(&err) == Some(target_cat) {
+            if classify_vm_error(&err).bug() == Some(target_cat) {
                 return Some(CapturedBugTrace {
                     actions: Vec::new(),
                     vm_error: Some(err),
@@ -1428,7 +1491,7 @@ fn run_scheduled_capture(
 
     let mut sched = Scheduler::new(&strategy, seed, max_steps);
     let mut actions = Vec::new();
-    let mut hot_streak = 0usize;
+    let mut liveness = LivenessTracker::new(&rt);
 
     for step in 0..max_steps {
         let enabled = rt.enabled_actions();
@@ -1451,23 +1514,17 @@ fn run_scheduled_capture(
         actions.push(act);
         match rt.step(act) {
             Ok(meta) => {
-                sched.on_step(&enabled, &meta);
-                if rt.has_hot_monitor() {
-                    hot_streak += 1;
-                    if target_cat == BugCategory::LivenessViolation
-                        && hot_streak >= liveness_threshold
-                    {
-                        return Some(CapturedBugTrace {
-                            actions,
-                            vm_error: None,
-                        });
-                    }
-                } else {
-                    hot_streak = 0;
+                sched.on_step(&enabled, &meta, rt.is_mid_handler(meta.actor));
+                let hot_for = liveness.observe(&rt, &meta).map_or(0, |(_, n)| n);
+                if target_cat == BugCategory::LivenessViolation && hot_for > liveness_threshold {
+                    return Some(CapturedBugTrace {
+                        actions,
+                        vm_error: None,
+                    });
                 }
             }
             Err(err) => {
-                if classify_vm_error(&err) == Some(target_cat) {
+                if classify_vm_error(&err).bug() == Some(target_cat) {
                     return Some(CapturedBugTrace {
                         actions,
                         vm_error: Some(err),
@@ -1529,7 +1586,7 @@ fn bfs_capture_actions(
                     }
                 }
                 Err(err) => {
-                    if classify_vm_error(&err) == Some(target_cat) {
+                    if classify_vm_error(&err).bug() == Some(target_cat) {
                         return Some(CapturedBugTrace {
                             actions: next_path,
                             vm_error: Some(err),

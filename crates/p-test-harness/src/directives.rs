@@ -1,6 +1,6 @@
 //! Inline `//@` header directive and `//~` line-anchored diagnostic expectation parser.
 
-use p_checker::BugCategory;
+use p_checker::{BugCategory, LimitKind};
 
 /// Primary execution mode for a directive-driven `.p` test file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +42,10 @@ impl TestMode {
 pub enum EngineKind {
     BugFinding,
     Pex,
+    /// `--dpor --no-liveness` (source sets), or `--dpor` if the cycle check is needed.
     PexDpor,
+    /// `--dpor` (ample sets), whether or not the model has hot states.
+    PexAmple,
     PexSymmetry,
     PexScalarset,
     PexBfs,
@@ -58,6 +61,7 @@ impl EngineKind {
             "bugfinding" => Ok(Self::BugFinding),
             "pex" => Ok(Self::Pex),
             "pex+dpor" => Ok(Self::PexDpor),
+            "pex+ample" => Ok(Self::PexAmple),
             "pex+symmetry" => Ok(Self::PexSymmetry),
             "pex+scalarset" => Ok(Self::PexScalarset),
             "pex+bfs" => Ok(Self::PexBfs),
@@ -66,7 +70,7 @@ impl EngineKind {
             "rust-emit" => Ok(Self::RustEmit),
             "observe" => Ok(Self::Observe),
             other => Err(format!(
-                "unknown engine '{other}' in //@ engines (expected bugfinding, pex, pex+dpor, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact, rust-emit, observe)"
+                "unknown engine '{other}' in //@ engines (expected bugfinding, pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact, rust-emit, observe)"
             )),
         }
     }
@@ -76,6 +80,7 @@ impl EngineKind {
             Self::BugFinding => "bugfinding",
             Self::Pex => "pex",
             Self::PexDpor => "pex+dpor",
+            Self::PexAmple => "pex+ample",
             Self::PexSymmetry => "pex+symmetry",
             Self::PexScalarset => "pex+scalarset",
             Self::PexBfs => "pex+bfs",
@@ -92,6 +97,7 @@ impl EngineKind {
             self,
             Self::Pex
                 | Self::PexDpor
+                | Self::PexAmple
                 | Self::PexSymmetry
                 | Self::PexScalarset
                 | Self::PexBfs
@@ -101,59 +107,43 @@ impl EngineKind {
     }
 }
 
-/// Expected bug classification, matching `p_checker::BugCategory` plus `InfiniteLoop`.
+/// Expected bug classification, matching `p_checker::BugCategory`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExpectedBug {
-    Category(BugCategory),
-    InfiniteLoop,
-}
+pub struct ExpectedBug(pub BugCategory);
 
 impl ExpectedBug {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         match trimmed {
-            "AssertionFailure" | "assertion_failure" => {
-                Ok(Self::Category(BugCategory::AssertionFailure))
-            }
-            "UnhandledEvent" | "unhandled_event" => Ok(Self::Category(BugCategory::UnhandledEvent)),
-            "NullTarget" | "null_target" => Ok(Self::Category(BugCategory::NullTarget)),
-            "Deadlock" | "deadlock" => Ok(Self::Category(BugCategory::Deadlock)),
-            "LivenessViolation" | "liveness_violation" => {
-                Ok(Self::Category(BugCategory::LivenessViolation))
-            }
-            "QueueOverflow" | "queue_overflow" => Ok(Self::Category(BugCategory::QueueOverflow)),
-            "InfiniteLoop" | "infinite_loop" => Ok(Self::InfiniteLoop),
+            "AssertionFailure" | "assertion_failure" => Ok(Self(BugCategory::AssertionFailure)),
+            "UnhandledEvent" | "unhandled_event" => Ok(Self(BugCategory::UnhandledEvent)),
+            "NullTarget" | "null_target" => Ok(Self(BugCategory::NullTarget)),
+            "Deadlock" | "deadlock" => Ok(Self(BugCategory::Deadlock)),
+            "LivenessViolation" | "liveness_violation" => Ok(Self(BugCategory::LivenessViolation)),
             other => Err(format!(
-                "unknown BugCategory '{other}' (expected AssertionFailure | UnhandledEvent | NullTarget | Deadlock | LivenessViolation | QueueOverflow | InfiniteLoop)"
+                "unknown BugCategory '{other}' (expected AssertionFailure | UnhandledEvent | NullTarget | Deadlock | LivenessViolation)"
             )),
         }
     }
 
-    pub fn matches(self, actual: BugCategory, message: &str) -> bool {
-        match self {
-            Self::Category(c) => actual == c,
-            Self::InfiniteLoop => {
-                actual == BugCategory::AssertionFailure
-                    && (message.to_ascii_lowercase().contains("instruction")
-                        || message.to_ascii_lowercase().contains("infinite")
-                        || message.to_ascii_lowercase().contains("loop"))
-            }
-        }
+    pub fn matches(self, actual: BugCategory) -> bool {
+        self.0 == actual
     }
 
     pub fn canonical_category(self) -> BugCategory {
-        match self {
-            Self::Category(c) => c,
-            Self::InfiniteLoop => BugCategory::AssertionFailure,
-        }
+        self.0
     }
 }
 
-/// Expected verification verdict (`pass` or `bug(<Category>)`).
+/// Expected verification verdict (`pass`, `bug(<Category>)`, `incomplete(<limit>)` or `discarded`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectVerdict {
     Pass,
     Bug(ExpectedBug),
+    /// The check stopped at this limit without finding a bug.
+    Incomplete(LimitKind),
+    /// Every run was discarded by a false `assume`.
+    Discarded,
 }
 
 impl ExpectVerdict {
@@ -165,8 +155,19 @@ impl ExpectVerdict {
         if let Some(rest) = s.strip_prefix("bug(").and_then(|r| r.strip_suffix(')')) {
             return Ok(Self::Bug(ExpectedBug::parse(rest)?));
         }
+        if s.eq_ignore_ascii_case("discarded") {
+            return Ok(Self::Discarded);
+        }
+        if let Some(rest) = s
+            .strip_prefix("incomplete(")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            return LimitKind::parse(rest.trim())
+                .map(Self::Incomplete)
+                .ok_or_else(|| format!("unknown limit '{rest}' in `incomplete(..)`"));
+        }
         Err(format!(
-            "invalid expectation '{s}' (expected `pass` or `bug(<BugCategory>)`)"
+            "invalid expectation '{s}' (expected `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)` or `discarded`)"
         ))
     }
 }
@@ -217,8 +218,18 @@ pub struct TestDirectives {
     pub expect_machine: Option<String>,
     pub expect_state: Option<String>,
     pub expect_message: Option<String>,
+    /// Substring that one of the report's notes must contain.
+    pub expect_note: Option<String>,
     pub schedules: usize,
     pub max_steps: usize,
+    /// Depth bound of the explicit engines (default: `max-steps`, at most 1000).
+    pub max_depth: Option<usize>,
+    /// State bound of the explicit engines.
+    pub max_states: usize,
+    /// Inbox length beyond which the explicit engines cut a run.
+    pub max_queue_size: Option<usize>,
+    /// `false` turns the cycle check of the explicit engines off (`--no-liveness`).
+    pub liveness: bool,
     pub verify_fmt: Option<bool>,
     pub verify_lsp: bool,
     pub verify_replay: bool,
@@ -239,8 +250,13 @@ impl Default for TestDirectives {
             expect_machine: None,
             expect_state: None,
             expect_message: None,
+            expect_note: None,
             schedules: 40,
             max_steps: 1500,
+            max_depth: None,
+            max_states: 100_000,
+            max_queue_size: None,
+            liveness: true,
             verify_fmt: None,
             verify_lsp: false,
             verify_replay: true,
@@ -393,6 +409,18 @@ fn parse_header_directive(
             }
             dirs.expect_message = Some(val.to_string());
         }
+        "expect-note" => {
+            if val.is_empty() {
+                return Err(format!("line {line_no}: empty //@ expect-note"));
+            }
+            dirs.expect_note = Some(val.to_string());
+        }
+        "max-depth" => dirs.max_depth = Some(parse_count(val, line_no, "max-depth")?),
+        "max-states" => dirs.max_states = parse_count(val, line_no, "max-states")?,
+        "max-queue-size" => {
+            dirs.max_queue_size = Some(parse_count(val, line_no, "max-queue-size")?);
+        }
+        "liveness" => dirs.liveness = parse_bool(val, line_no, "liveness")?,
         "schedules" => {
             let n = val.parse::<usize>().map_err(|_| {
                 format!("line {line_no}: invalid //@ schedules '{val}' (expected positive integer)")
@@ -423,6 +451,15 @@ fn parse_header_directive(
     }
 
     Ok(())
+}
+
+fn parse_count(val: &str, line_no: u32, key: &str) -> Result<usize, String> {
+    match val.parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!(
+            "line {line_no}: invalid //@ {key} '{val}' (expected positive integer)"
+        )),
+    }
 }
 
 fn parse_bool(val: &str, line_no: u32, key: &str) -> Result<bool, String> {
@@ -639,7 +676,7 @@ machine Main { start state S {} }
         assert_eq!(d.transport.fifo, Some(ExpectVerdict::Pass));
         assert_eq!(
             d.transport.bag,
-            Some(ExpectVerdict::Bug(ExpectedBug::Category(
+            Some(ExpectVerdict::Bug(ExpectedBug(
                 BugCategory::AssertionFailure
             )))
         );
@@ -648,6 +685,26 @@ machine Main { start state S {} }
         assert_eq!(d.expect_message.as_deref(), Some("invariant broken"));
         assert_eq!(d.schedules, 25);
         assert_eq!(d.max_steps, 800);
+    }
+
+    #[test]
+    fn parses_limits_and_inconclusive_verdicts() {
+        let src = "//@ mode: check\n//@ transport: fifo=incomplete(queue), bag=discarded\n\
+                   //@ max-depth: 7\n//@ max-states: 9\n//@ max-queue-size: 2\n\
+                   //@ liveness: false\n//@ expect-note: where runs end\n";
+        let d = parse_directives(src).expect("limit directives");
+        assert_eq!(
+            d.transport.fifo,
+            Some(ExpectVerdict::Incomplete(LimitKind::Queue))
+        );
+        assert_eq!(d.transport.bag, Some(ExpectVerdict::Discarded));
+        assert_eq!((d.max_depth, d.max_states), (Some(7), 9));
+        assert_eq!(d.max_queue_size, Some(2));
+        assert!(!d.liveness);
+        assert_eq!(d.expect_note.as_deref(), Some("where runs end"));
+
+        assert!(parse_directives("//@ mode: check\n//@ expect: incomplete(patience)\n").is_err());
+        assert!(parse_directives("//@ mode: check\n//@ max-depth: 0\n").is_err());
     }
 
     #[test]

@@ -87,9 +87,16 @@ impl MonValue {
         Self::Set(Arc::new(Vec::new()))
     }
 
+    /// Orders two values as [`Value::cmp_by_content`] does.
+    fn cmp_by_content(&self, other: &Self, strings: &StringInterner) -> Ordering {
+        cmp_values(self, other, &|a: StrId, b: StrId| {
+            strings.get(a).cmp(strings.get(b))
+        })
+    }
+
     fn set_from_iter(iter: impl IntoIterator<Item = MonValue>, strings: &StringInterner) -> Self {
         let mut v: Vec<MonValue> = iter.into_iter().collect();
-        v.sort_by(|a, b| a.cmp_canonical(b, strings));
+        v.sort_by(|a, b| a.cmp_by_content(b, strings));
         v.dedup();
         Self::Set(Arc::new(v))
     }
@@ -327,7 +334,7 @@ impl MonValue {
         };
         if arc
             .last()
-            .is_none_or(|last| last.cmp_canonical(&val, strings) == Ordering::Less)
+            .is_none_or(|last| last.cmp_by_content(&val, strings).is_lt())
         {
             Arc::make_mut(arc).push(val);
             return Ok(());
@@ -377,7 +384,7 @@ impl MonValue {
         };
         if arc
             .last()
-            .is_none_or(|(last_k, _)| last_k.cmp_canonical(&key, strings) == Ordering::Less)
+            .is_none_or(|(last_k, _)| last_k.cmp_by_content(&key, strings).is_lt())
         {
             Arc::make_mut(arc).push((key, val));
             return Ok(());
@@ -400,7 +407,7 @@ impl MonValue {
         };
         if arc
             .last()
-            .is_none_or(|(last_k, _)| last_k.cmp_canonical(&key, strings) == Ordering::Less)
+            .is_none_or(|(last_k, _)| last_k.cmp_by_content(&key, strings).is_lt())
         {
             Arc::make_mut(arc).push((key, val));
             return Ok(());
@@ -655,81 +662,79 @@ impl Hash for MonValue {
     }
 }
 
-impl MonValue {
-    /// Canonical total ordering using lexicographical string order (matching `p-rust-emit`
-    /// `BTreeSet<String>` / `BTreeMap<String, V>` instead of intern-ID order).
-    fn cmp_canonical(&self, other: &Self, strings: &StringInterner) -> Ordering {
-        match (self, other) {
-            (MonValue::Null, MonValue::Null) => Ordering::Equal,
-            (MonValue::Bool(a), MonValue::Bool(b)) => a.cmp(b),
-            (MonValue::Int(a), MonValue::Int(b)) => a.cmp(b),
-            (MonValue::Float(a), MonValue::Float(b)) => {
-                let fa = f64::from_bits(norm_float_bits(*a));
-                let fb = f64::from_bits(norm_float_bits(*b));
-                fa.total_cmp(&fb)
-            }
-            (MonValue::Str(a), MonValue::Str(b)) => {
-                if a == b {
-                    Ordering::Equal
-                } else {
-                    strings.get(*a).cmp(strings.get(*b))
-                }
-            }
-            (MonValue::Event(a), MonValue::Event(b)) => a.cmp(b),
-            (MonValue::Enum(ea, va), MonValue::Enum(eb, vb)) => ea.cmp(eb).then_with(|| va.cmp(vb)),
-            (MonValue::Machine(a), MonValue::Machine(b)) => a.cmp(b),
-            (MonValue::Seq(a), MonValue::Seq(b))
-            | (MonValue::Set(a), MonValue::Set(b))
-            | (MonValue::Tuple(a), MonValue::Tuple(b)) => {
-                if Arc::ptr_eq(a, b) {
-                    Ordering::Equal
-                } else {
-                    cmp_slice_canonical(a, b, strings)
-                }
-            }
-            (MonValue::NamedTuple(a), MonValue::NamedTuple(b)) => {
-                if Arc::ptr_eq(a, b) {
-                    Ordering::Equal
-                } else {
-                    a.0.cmp(&b.0)
-                        .then_with(|| cmp_slice_canonical(&a.1, &b.1, strings))
-                }
-            }
-            (MonValue::Map(a), MonValue::Map(b)) => {
-                if Arc::ptr_eq(a, b) {
-                    Ordering::Equal
-                } else {
-                    for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
-                        let c = ka
-                            .cmp_canonical(kb, strings)
-                            .then_with(|| va.cmp_canonical(vb, strings));
-                        if c != Ordering::Equal {
-                            return c;
-                        }
-                    }
-                    a.len().cmp(&b.len())
-                }
-            }
-            (MonValue::Foreign(a), MonValue::Foreign(b)) => {
-                if Arc::ptr_eq(a, b) {
-                    Ordering::Equal
-                } else {
-                    a.cmp(b)
-                }
-            }
-            _ => self.tag().cmp(&other.tag()),
+/// Orders two values by content, comparing strings with `str_cmp`.
+///
+/// `MonValue` deliberately has no `Ord` implementation: a [`StrId`] reflects when a string was
+/// first created, so ordering by it would make the iteration order of sets and maps depend on
+/// the history of the run.
+fn cmp_values<F>(lhs: &MonValue, rhs: &MonValue, str_cmp: &F) -> Ordering
+where
+    F: Fn(StrId, StrId) -> Ordering,
+{
+    match (lhs, rhs) {
+        (MonValue::Null, MonValue::Null) => Ordering::Equal,
+        (MonValue::Bool(a), MonValue::Bool(b)) => a.cmp(b),
+        (MonValue::Int(a), MonValue::Int(b)) => a.cmp(b),
+        (MonValue::Float(a), MonValue::Float(b)) => {
+            let fa = f64::from_bits(norm_float_bits(*a));
+            let fb = f64::from_bits(norm_float_bits(*b));
+            fa.total_cmp(&fb)
         }
-    }
-}
-
-fn cmp_slice_canonical(a: &[MonValue], b: &[MonValue], strings: &StringInterner) -> Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
-        let c = x.cmp_canonical(y, strings);
-        if c != Ordering::Equal {
-            return c;
+        (MonValue::Str(a), MonValue::Str(b)) => {
+            if a == b {
+                Ordering::Equal
+            } else {
+                str_cmp(*a, *b)
+            }
         }
+        (MonValue::Event(a), MonValue::Event(b)) => a.cmp(b),
+        (MonValue::Enum(ea, va), MonValue::Enum(eb, vb)) => ea.cmp(eb).then_with(|| va.cmp(vb)),
+        (MonValue::Machine(a), MonValue::Machine(b)) => a.cmp(b),
+        (MonValue::Seq(a), MonValue::Seq(b))
+        | (MonValue::Set(a), MonValue::Set(b))
+        | (MonValue::Tuple(a), MonValue::Tuple(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return Ordering::Equal;
+            }
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| cmp_values(x, y, str_cmp))
+                .find(|ord| ord.is_ne())
+                .unwrap_or_else(|| a.len().cmp(&b.len()))
+        }
+        (MonValue::NamedTuple(a), MonValue::NamedTuple(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return Ordering::Equal;
+            }
+            a.0.cmp(&b.0).then_with(|| {
+                a.1.iter()
+                    .zip(b.1.iter())
+                    .map(|(x, y)| cmp_values(x, y, str_cmp))
+                    .find(|ord| ord.is_ne())
+                    .unwrap_or_else(|| a.1.len().cmp(&b.1.len()))
+            })
+        }
+        (MonValue::Map(a), MonValue::Map(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return Ordering::Equal;
+            }
+            a.iter()
+                .zip(b.iter())
+                .map(|((ka, va), (kb, vb))| {
+                    cmp_values(ka, kb, str_cmp).then_with(|| cmp_values(va, vb, str_cmp))
+                })
+                .find(|ord| ord.is_ne())
+                .unwrap_or_else(|| a.len().cmp(&b.len()))
+        }
+        (MonValue::Foreign(a), MonValue::Foreign(b)) => {
+            if Arc::ptr_eq(a, b) {
+                Ordering::Equal
+            } else {
+                a.cmp(b)
+            }
+        }
+        _ => lhs.tag().cmp(&rhs.tag()),
     }
-    a.len().cmp(&b.len())
 }
 
 #[inline]
@@ -746,18 +751,7 @@ fn find_in_sorted_set(
     key: &MonValue,
     strings: &StringInterner,
 ) -> Result<usize, usize> {
-    if slice.len() <= LINEAR_SCAN_THRESHOLD {
-        for (i, item) in slice.iter().enumerate() {
-            match item.cmp_canonical(key, strings) {
-                Ordering::Equal => return Ok(i),
-                Ordering::Greater => return Err(i),
-                Ordering::Less => {}
-            }
-        }
-        Err(slice.len())
-    } else {
-        slice.binary_search_by(|item| item.cmp_canonical(key, strings))
-    }
+    find_sorted(slice, |item| item.cmp_by_content(key, strings))
 }
 
 #[inline]
@@ -766,9 +760,14 @@ fn find_in_sorted_map(
     key: &MonValue,
     strings: &StringInterner,
 ) -> Result<usize, usize> {
+    find_sorted(slice, |(k, _)| k.cmp_by_content(key, strings))
+}
+
+#[inline]
+fn find_sorted<E>(slice: &[E], cmp: impl Fn(&E) -> Ordering) -> Result<usize, usize> {
     if slice.len() <= LINEAR_SCAN_THRESHOLD {
-        for (i, (k, _)) in slice.iter().enumerate() {
-            match k.cmp_canonical(key, strings) {
+        for (i, item) in slice.iter().enumerate() {
+            match cmp(item) {
                 Ordering::Equal => return Ok(i),
                 Ordering::Greater => return Err(i),
                 Ordering::Less => {}
@@ -776,7 +775,7 @@ fn find_in_sorted_map(
         }
         Err(slice.len())
     } else {
-        slice.binary_search_by(|(k, _)| k.cmp_canonical(key, strings))
+        slice.binary_search_by(cmp)
     }
 }
 
@@ -1601,6 +1600,25 @@ impl VmMonitor {
                             && let Some(dst) = popped.return_dst
                         {
                             caller.regs[dst as usize] = ret_val;
+                        }
+                    }
+                    Instr::CheckPayload(ev_reg, opt_payload) => {
+                        // A `null` or non-event value is reported by the instruction that follows.
+                        if let MonValue::Event(ev_id) = frame.regs[ev_reg as usize]
+                            && ev_id != CODE_EVENT_NULL
+                            && let Some(ev) = self.shared.code.events.get(ev_id as usize)
+                        {
+                            let payload = opt_payload
+                                .map(|r| frame.regs[r as usize].clone())
+                                .unwrap_or(MonValue::Null);
+                            let ty = &self.shared.code.types[ev.payload_ty as usize];
+                            if !self.value_matches_type(&payload, ty) {
+                                return Err(format!(
+                                    "payload {} does not match the payload type of event '{}'",
+                                    payload.format_display(&self.strings, &self.shared.code),
+                                    ev.name
+                                ));
+                            }
                         }
                     }
                     Instr::Raise(ev_reg, opt_payload) => {

@@ -1,0 +1,155 @@
+# P 4 Execution Rules
+
+**Status:** proposal. [`FORMAL_SEMANTICS.md`](FORMAL_SEMANTICS.md) states the same rules formally. This is the one definition that the checker, the emitted Rust, PObserve and Lean must all follow. The language update plan (not published yet) says what the language looks like; this file says what a program does.
+
+**[D]** marks a decision by the project owner. **[P3]** marks behaviour taken from the P 3 checker. A rule marked **tested** held on hundreds of small random programs in a reference interpreter that explores every interleaving (`semantics-tests/`). That is evidence, not proof. The main results are also proved in Lean; see `FORMAL_SEMANTICS.md`, C4.
+
+## 1. State
+
+- **A machine** has a kind, a name, a current state, fields, a buffer, and a status: starting, ready, running, waiting in `receive`, crashed, or halted.
+- **A message** has a sender, target, event and payload, a position in the global send order, and a mark that says whether its target has taken it.
+- **A machine's name** is its creator plus how many machines that creator had made before. It is not a global counter, because a counter would reveal the schedule.
+- **Also part of the state:** each attached spec, the history of sends and announcements, and how many faults have been used.
+
+## 2. Steps
+
+- **2.1 Segments.** A machine takes input only when it starts a handler, runs entry code, fires an action, runs `on idle` or `on restart`, or resumes a `receive`. From one such point to the next is a *segment*. Nothing another machine does can change what a segment computes, except through an assertion or `assume` that reads a spec's state. **[D]**
+- **2.1a Setup code** of a test is one uninterrupted segment, and a sender of its own. It may not use `receive`. The machines it creates start afterwards.
+- **2.2 Interleaving.** `send`, `announce` and `new` are the *visible operations*. Other machines may run before any of them. **[D]** They may also run before an `assume`, and before an assertion that reads shared state. `choose` and `$` are not such points.
+- **2.2a `send all ts, e, x`** evaluates `ts` and `x` once, then does one `send` per machine: in order for a `seq`, in any order for a `set`. A checker may use one order for a set if the sender cannot crash any more, nobody observes `e`, and no target needs the switch in 2.4.
+- **2.3 Specs at a send.** A `send` or `announce` runs every attached spec that observes the event, one after another, to completion, before anything else in the system happens. **[D] [P3]**
+- **2.4 Then the message enters the buffer.** If the target has a `queue` buffer, or its kind has `on idle` or `case idle`, other machines may run between 2.3 and this. This switch is never skipped. **[P3]**
+- **2.5 `goto s, x`** ends the handler. In the same segment, the exit code runs, then the `with` function. The entry code of `s` is a new segment, and the machine takes nothing before it.
+- **2.5a** `return` inside a `receive` case ends the whole handler. **[P3]**
+- **2.6 `raise e`** ends the handler. The same machine handles `e` at once, in the same segment. Specs do not see it. If the state ignores `e`, nothing happens. If the state defers `e` or has no handler for it, that is an error. (P 3 silently drops a deferred one.)
+- **2.7 `new M(x)`** gives the name at once. M's entry code is M's own first segment.
+- **2.8 `halt`.**
+  - `raise halt` follows the current state's rule for `halt`. If there is none, the exit code runs and the machine stops for good. **[P3]** Its buffer is discarded. Later sends to it are dropped, but specs still see them.
+  - `send m, halt` is an ordinary message. A state may handle, ignore or defer it. Otherwise the machine halts as above.
+  - A machine waiting in `receive` also takes `halt`. The rest of the waiting handler is abandoned, then the current state's rule for `halt` applies. **[P3]** If the state defers `halt`, that is an error. (P 3 abandons the `receive` and drops the `halt`.)
+- **2.9 `assume c`** with `c` false ends the run without a verdict. Bugs found before it still count. If every run ends this way, the result is not PASS.
+
+**What a checker may skip.** Trying a switch before every visible operation is correct but slow. A checker needs the switch only: **(proved in Lean)**
+
+- before a `send` or `announce` whose order matters to someone: a spec observes the event, an invariant or `reachable` uses it with `before`, or it is visible in a refinement test;
+- before a `send` to a `queue` target, or to a kind with `on idle` or `case idle`;
+- before `new`, in refinement tests only;
+- before an `assume` that follows a visible operation;
+- before an assertion or `assume` that reads shared state. For this list it counts as a visible operation.
+
+The first of these in a segment may be skipped too, except in a segment started by `on idle` or `case idle`. "First" means that no `send`, `announce` or `new` came before it.
+
+If a segment fails, a checker that skips switches may report that failure instead of another bug. The verdict is the same. `expect violation X` therefore needs every switch.
+
+## 3. Buffers
+
+- **3.1** Each machine has a `bag` (the default), `perSender` or `queue` buffer. **[D]**
+- **3.2 What can be taken.** Only a ready or waiting machine takes messages. Skip messages the machine cannot take now: deferred ones or, in `receive`, those that match no case and are not `halt`. Then `bag` offers any message, `perSender` the oldest from each sender, and `queue` the oldest. "Oldest" follows the order of entering the buffer.
+- **3.3** Taking a message with no handler is an error, except `halt`.
+- **3.4 Each kind allows more than the one before:** `queue`, then `perSender`, then `bag`. This covers machine states, messages, errors, deadlocks and what specs see. It says nothing about liveness. **Tested**, also with crashes, loss and duplication.
+- **3.5 `on idle`** and `case idle` start only if no message can be taken. A message may arrive after it starts, before its first visible operation.
+
+## 4. Actions
+
+- **4.1** An action belongs to a state. It may fire when the machine is ready in that state and its `when` condition holds. Ready means not running, not waiting in `receive`, and no entry code pending. **[D]**
+- **4.2** `when` reads only the machine's own fields, with no choice and no effects.
+- **4.3** A plain action may never fire. A `fair action` follows section 8.
+
+## 5. Specs
+
+- **5.1** Specs have no buffer and cannot send or create. They run only at 2.3 and at the start of a test, before its setup code.
+- **5.2** A spec's own `goto` and `raise` finish at once, entry code included.
+- **5.3** A spec with no handler for an event it observes is an error, unless its state ignores the event. **[P3]** A spec sees only `send` and `announce` from the modules it is attached to. It never sees `raise`, deliveries, loss, duplicates, crashes or restarts. `check S in M` requires that M can send everything S observes. **[D]**
+- **5.4 `hot` and `cold`** are judged after every 2.3, not only at the end of a handler.
+
+## 6. Invariants
+
+- **6.1** Invariants are checked when no machine is in the middle of a segment. Pending entry code does not prevent it.
+- **6.2 `forall (m: M)`** covers every machine that has been created, including halted and crashed ones, but not the test's own machine or machines with a field that was never assigned. Halted ones keep their last fields; crashed ones show the reset fields.
+- **6.3** `sent e`: sent with `send`, not `announce`. `received e`: its target took it. `inflight e`: a copy waits in a buffer. A lost message was sent and is neither of the others. The same holds for messages that `halt` discards and for messages sent to a halted machine. `unsent e`, for proofs only: a handler has sent or announced `e`, but it has not left yet, so no spec has seen it and nobody can take it. `sent e` and `inflight e` are already true for such a message. Between handlers (6.1) nothing is `unsent`.
+- **6.3a `forall (e: E)` and `exists (e: E)`** in a property range over the messages sent so far (`sent e`), not over every message that could exist. The same holds for `(e: event)`. If the property already limits `e` with `sent`, `inflight`, `received` or `unsent`, only that limit applies. If it asks about `unsent e` in any other way, `e` also ranges over the announcements that wait: they are `unsent` but never `sent`. In a loop invariant, `forall new (e: E)` ranges over what the loop has sent.
+- **6.4 A handler may be treated as one step** when proving facts about machine states, `sent`, `inflight`, `received` and whether any error can occur. **Tested** for `bag` and `perSender`. It needs:
+  - no `on idle` or `case idle`;
+  - no `assume` after a visible operation;
+  - every handler terminates;
+  - results are compared up to machine names and message positions;
+  - with crashes, a crash step that can cut the handler after any prefix.
+
+  Two more limits:
+  - It is false for `queue` taken alone. A proof for `bag` still covers `queue`, by 3.4.
+  - It says that *some* error can occur, not which one. One handler's proof means nothing until all handlers are proved.
+- **6.5 It is not enough** for facts that use a spec's variables or `before`. Those need the outbox (section 11).
+
+## 7. Faults
+
+Faults happen only where a test asks for them. Limits count the whole run. **[D]**
+
+- **7.1 A crash** can happen to any machine that is not halted or already crashed, between any two statements, also just after a message was taken and before anything else. A checker must offer one before each visible operation, each write to a `durable` field, each `assume`, each `halt`, the end of the start state's entry code, and the end of the exit code of a `halt`, **even where section 2 lets it skip a switch**. **Tested:** without this, no crash ever cuts a broadcast short under the default buffer.
+- **7.2 After a crash,** `durable` fields keep the values written so far and all others are reset. The machine is back in its start state. The unfinished handler and pending entry code are lost. Waiting messages stay in the buffer. If the sender crashes between 2.3 and 2.4, the message still arrives.
+- **7.3 Restart** runs `on restart` at any later time, or never. Without `on restart`, a crash is permanent. If the start state's entry code has never finished, a restart runs it again instead, with its original argument. Otherwise `on restart` would find durable fields that were never set.
+- **7.4 `lose e`** removes a waiting message. **`duplicate e`** adds a second copy from the same sender, at any place after the original. (At the end only, a checker that skips switches would miss the order `x, x, y` from a sender of `x` and `y`. **Tested.**) Specs see neither.
+
+## 8. Fairness and liveness
+
+- **8.1 When a step counts as available.** For taking messages, `on idle`, `case idle` and `fair action`, look only at moments when the machine is ready or waiting, and only if there are infinitely many. Finishing a segment, entry code and restarts are judged at every moment. Otherwise a machine that pauses in a handler would switch off its own actions for an instant, and a `fair action` might never have to fire.
+- **8.2 Weak fairness:** a step that is available at almost all of those moments is eventually taken. **Strong fairness:** a step that is available infinitely often is eventually taken.
+- **8.3 Weak:** finishing a segment, entry code, `on idle`, `case idle`, and each `fair action` counted separately. **Strong:** taking each message, unless a property names something weaker. **None:** plain actions, faults, and restarts unless a `fairness` block names them.
+- **8.4** `$` and `choose` promise nothing: the same result may come up forever. `$$`, if reached infinitely often, gives each result infinitely often.
+- **8.5 A liveness bug** is a fair infinite run in which a spec is hot infinitely often and cold only finitely often, or a run that ends with a hot spec. **[P3]** Random testing may report the first kind only under a fair scheduler.
+
+## 9. End of a run
+
+- **9.1** When no *required* step is possible, the run may end here. A checker judges every such point, and also continues with the steps that are not required. Required: finishing a segment, entry code, taking a message, `on idle`, `case idle`, and `fair action`. Not required: plain actions, crashes, restarts, loss and duplication.
+- **9.2** At the end, a machine waiting in `receive` is a deadlock, and a hot spec is a liveness bug. Deferred messages, crashed machines and ready machines are fine. **[P3]**
+- **9.3 So** a machine that waits in `receive` for something only a plain action sends, or for a crashed machine, is reported as a deadlock. **[D]** The report names what the machine waits for and the step that could have helped.
+- **9.4** A checker that stops at a limit has not finished. That is a separate result, never PASS.
+
+## 10. Values
+
+- **10.1 Evaluation is strictly left to right, and each expression is evaluated once.** For `a[i] = e`: `i`, then `e`, then the write. For `x += e`: read `x`, then `e`, then the write. A method evaluates its receiver once. `&&`, `||`, `==>` and `if (c) a else b` skip what they do not need. `m.get(k, d)` always evaluates `d`. The message of an `assert` is evaluated only if the assertion fails.
+- **10.2 Values are copied** by assignment, calls, sends and `for`. A `for` loop runs over the collection as it was when the loop began. `if (var l = opt)` binds a read-only copy.
+- **10.3 Sets and maps iterate in one order, fixed by their values:** numbers by size, strings by content, `false` before `true`, enums by value, `none` before `some`, tuples field by field, sequences and other collections element by element, machines by name. Values of different types inside `any` go by type first. The order never depends on when something was inserted or created.
+- **10.4 Integers** are 64 bits and wrap. Division rounds toward zero; dividing by zero is an error. Lean uses unbounded integers, and its report says so.
+- **10.5 Errors:** an index out of range (read or write), a missing map key, a wrong cast from `any`, and an event whose payload does not have the declared type. The last one is checked when the event is held in a variable. Also errors: `insertNew` on an existing key, two equal keys in a map literal, `value()` of `none`, and `first`, `last`, `popFront`, `popBack` or `choose` on something empty. Inside an invariant, a missing map key gives the default value instead.
+- **10.6 Collection queries** (`forall`, `exists`, `{ e for x in s }`) have bodies without side effects or choices. If the body fails for any element, the query is an error, whatever the order.
+- **10.7 Named tuples** keep their field names inside `any`.
+
+## 11. Lean
+
+**What the emitter does today.** A module with specs uses PLean's outbox (`PLean.Semantics.Outbox`), so the proof covers every order that specs can see:
+
+- Each spec is `ghost` state. `observe e { … }` holds its assertions and what it does to that state.
+- A handler still runs in one step. What it sent, announced and created then waits in the machine's outbox, in order. An `emit` step releases one observed event, runs the specs that observe it, and releases the unobserved entries that follow. If nothing came before the first observed event, it leaves with the handler. That these shortcuts hide no order is argued, not proved.
+- Every invariant is proved to hold also while events wait. An invariant that is true only between handlers has to say so, with `unsent e` (6.3). The report claims an invariant that reads a spec only for the times that 6.1 names.
+- Without specs, nothing changes: the handler is one step, as 6.4 allows.
+- Not covered, and reported so: specs with loops, `announce` in a loop, sends of events held in variables, and spec assertions that quantify over machines or messages.
+- Not possible to say in an invariant: which machine sent an event. If two events of one handler wait and a spec needs them in order, the proof may need that.
+
+The outbox below is the full plan. Faults, `durable` fields and `assume` are not in PLean yet.
+
+PLean must reach the same states, errors and spec event orders as sections 2 to 7.
+
+- **A handler fills an ordered outbox.** Its entries are sends, announcements, new machines, writes to `durable` fields, `halt`, every `assume`, and every assertion or ghost update that reads a spec's state or other shared state.
+- **An `emit` step** performs the next entry. For a send, it runs the specs and then puts the message in the network.
+- **Until its outbox is empty,** a machine starts no handler, resumes no `receive`, and runs no entry code or action.
+- **A crash** drops what is left in the outbox.
+- **Tested:** the outbox gives the same machine states, errors and spec orders as section 2 on 107 random programs. Treating the handler as one step gives the wrong spec order in 17 of them. Those programs had no `assume`.
+
+## 12. Refinement and composition
+
+- **12.0 Refinement:** every visible trace of the implementation, limited to the abstraction's events and machines, is a trace of the abstraction. A message is hidden only if both ends are inside the component.
+- **12.1** A visible trace lists visible sends, announcements and creations, in the order of 2.3, with the event, payload and target. A creation is listed with its constructor argument. For a `perSender` target it also has the sender.
+- **12.2** For comparison, a machine is named by its interface and its number among the visible creations of that interface. The name of section 1 would reveal a hidden creator.
+- **12.3** Both systems must try the switches of section 2 at every visible operation, or a system may fail to refine itself.
+- **12.4** Results for components carry over to the whole for `bag`, and for `perSender` if the sender is compared, when no machine has `on idle` or `case idle`. **Tested** on small systems. They are **not** claimed for `queue` **[D]**, because 2.4 lets messages arrive in another order than the visible one.
+- **12.5** `refines` together with `faults` is an error until someone defines it.
+
+## 13. Emitted Rust
+
+A handler returns all its effects at once, in order. The host must store `durable` fields, still-deferred messages and the effects not yet released together, before it releases any effect. After a restart it releases the rest. If a handler fails, it returns the effects so far along with the error.
+
+## Not settled
+
+- How a Lean proof talks about messages still in an outbox.
+- Fairness was tested on one small family of programs only.
+- Section 12 was tested by simulation on a few hand-written systems. The ModP proofs would have to be redone for these rules.

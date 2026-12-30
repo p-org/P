@@ -4,19 +4,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_diag::{Diagnostic, codes};
 use p_ir::CoreProgram;
 use p_ir::p_sema::hir::{HirExpr, HirExprKind, IsTarget};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{
-    BinOp, CastKind, EventId, InterfaceId, MachineId, PureId, QuantKind, UnaryOp, VarId,
+    BinOp, EnumId, EventId, FunId, InterfaceId, MachineId, PureId, QuantKind, UnaryOp, VarId,
 };
-use p_span::Span;
 
-use crate::types::{
-    TypeRegistry, contains_extensional_container, has_nested_extensional_container,
-    is_extensional_container, sanitize_ident,
-};
+use crate::checks::children;
+use crate::specs::{Specs, compares_containers};
+use crate::types::{TypeRegistry, is_extensional_container, sanitize_ident};
 
 /// Shared analysis metadata about pure functions & spec singleton references.
 pub(crate) struct PureMeta {
@@ -29,6 +26,11 @@ pub(crate) struct PureMeta {
     pub(crate) prop_pures: BTreeSet<PureId>,
     /// Spec monitors referenced via `HirExprKind::SpecRef(mid)` in specifications.
     pub(crate) spec_refs_used: BTreeSet<MachineId>,
+    /// Lean names that a binder or local must not hide.
+    pub(crate) global_names: BTreeSet<String>,
+    pub(crate) module_name: String,
+    /// The specs that are part of the proof.
+    pub(crate) specs: Specs,
 }
 
 impl PureMeta {
@@ -39,7 +41,7 @@ impl PureMeta {
 
         for p in &core.pures {
             if let Some(body) = &p.body {
-                let uses_state = expr_uses_world_state(body);
+                let uses_state = expr_uses_world_state(core, body);
                 if uses_state {
                     state_dep_pures.insert(p.id);
                     if matches!(p.ret, PType::Bool) {
@@ -104,6 +106,9 @@ impl PureMeta {
             inlined_pures,
             prop_pures,
             spec_refs_used,
+            global_names: crate::checks::global_names(core).into_keys().collect(),
+            module_name: String::new(),
+            specs: Specs::default(),
         }
     }
 }
@@ -116,6 +121,7 @@ fn expr_has_prop_subexpr(e: &HirExpr, prop_pures: &BTreeSet<PureId>) -> bool {
         HirExprKind::Quant { .. }
         | HirExprKind::NewSends { .. }
         | HirExprKind::Inflight(_)
+        | HirExprKind::Unsent(_)
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::Targets { .. }
@@ -194,6 +200,7 @@ fn collect_pure_callees(e: &HirExpr, out: &mut BTreeSet<PureId>) {
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)
@@ -235,6 +242,7 @@ pub(crate) fn expr_uses_global_world_in_loop(e: &HirExpr) -> bool {
     match &e.kind {
         HirExprKind::MachineFieldAccess { .. }
         | HirExprKind::Inflight(_)
+        | HirExprKind::Unsent(_)
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::StateOf(_)
@@ -285,17 +293,18 @@ pub(crate) fn expr_uses_global_world_in_loop(e: &HirExpr) -> bool {
     }
 }
 
-fn expr_uses_world_state(e: &HirExpr) -> bool {
+pub(crate) fn expr_uses_world_state(core: &CoreProgram, e: &HirExpr) -> bool {
     match &e.kind {
         HirExprKind::MachineFieldAccess { .. }
         | HirExprKind::Inflight(_)
+        | HirExprKind::Unsent(_)
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::StateOf(_)
         | HirExprKind::SpecRef(_) => true,
         HirExprKind::Is { expr, target } => {
             matches!(target, IsTarget::Machine(_) | IsTarget::State(_, _))
-                || expr_uses_world_state(expr)
+                || expr_uses_world_state(core, expr)
         }
         HirExprKind::Unary { expr, .. }
         | HirExprKind::FieldAccess { base: expr, .. }
@@ -304,7 +313,7 @@ fn expr_uses_world_state(e: &HirExpr) -> bool {
         | HirExprKind::Keys(expr)
         | HirExprKind::Values(expr)
         | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. } => expr_uses_world_state(expr),
+        | HirExprKind::Cast { expr, .. } => expr_uses_world_state(core, expr),
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {
             base: lhs,
@@ -313,17 +322,24 @@ fn expr_uses_world_state(e: &HirExpr) -> bool {
         | HirExprKind::Targets {
             expr: lhs,
             target: rhs,
-        } => expr_uses_world_state(lhs) || expr_uses_world_state(rhs),
+        } => expr_uses_world_state(core, lhs) || expr_uses_world_state(core, rhs),
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_uses_world_state),
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_uses_world_state(x)),
-        HirExprKind::Choose(Some(x)) => expr_uses_world_state(x),
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            expr_uses_world_state(body)
+        | HirExprKind::PureCall { args: es, .. } => {
+            es.iter().any(|x| expr_uses_world_state(core, x))
         }
+        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_uses_world_state(core, x)),
+        HirExprKind::Choose(Some(x)) => expr_uses_world_state(core, x),
+        // `forall (x: machine)` is about the machines that exist.
+        HirExprKind::Quant { binders, body, .. } => {
+            (binders.iter())
+                .filter_map(|v| core.vars.get(v.0 as usize))
+                .any(|v| matches!(v.ty, PType::Machine))
+                || expr_uses_world_state(core, body)
+        }
+        HirExprKind::NewSends { body, .. } => expr_uses_world_state(core, body),
         _ => false,
     }
 }
@@ -343,6 +359,7 @@ fn expr_calls_any_pure(e: &HirExpr, pures: &BTreeSet<PureId>) -> bool {
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)
@@ -369,6 +386,26 @@ fn expr_calls_any_pure(e: &HirExpr, pures: &BTreeSet<PureId>) -> bool {
     }
 }
 
+/// The spec monitors whose state `e` reads, directly or through pure functions.
+pub(crate) fn collect_spec_refs_transitive(
+    core: &CoreProgram,
+    e: &HirExpr,
+    out: &mut BTreeSet<MachineId>,
+) {
+    collect_spec_refs_expr(e, out);
+    let mut seen = BTreeSet::new();
+    let mut work = BTreeSet::new();
+    collect_pure_callees(e, &mut work);
+    while let Some(pid) = work.pop_first() {
+        if seen.insert(pid)
+            && let Some(body) = core.pures.get(pid.0 as usize).and_then(|p| p.body.as_ref())
+        {
+            collect_spec_refs_expr(body, out);
+            collect_pure_callees(body, &mut work);
+        }
+    }
+}
+
 fn collect_spec_refs_expr(e: &HirExpr, out: &mut BTreeSet<MachineId>) {
     match &e.kind {
         HirExprKind::SpecRef(mid) => {
@@ -384,6 +421,7 @@ fn collect_spec_refs_expr(e: &HirExpr, out: &mut BTreeSet<MachineId>) {
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)
@@ -464,41 +502,18 @@ pub(crate) fn resolve_interface_payload_type(
     core.vars.get(pvid.0 as usize).map(|v| v.ty.clone())
 }
 
-/// Returns `true` if comparing `lhs` and `rhs` with `==`/`!=` would compare a nested `PSet`/`PMap`
-/// structurally (by update history) rather than extensionally (`C5`).
-///
-/// Exception: comparing a top-level `PMap<K, V>` or `PSet<T>` directly against its empty default
-/// (`default(map[...])` / `default(set[...])`) is sound because `PMap.Equiv m PMap.empty` checks
-/// `∀ k, m.get k = none` without ever comparing inner values!
-fn is_unsound_composite_eq(lhs: &HirExpr, rhs: &HirExpr) -> bool {
-    let is_empty_default = |e: &HirExpr| {
-        matches!(
-            e.kind,
-            HirExprKind::Default(PType::Set(_) | PType::Map(_, _))
-        )
-    };
-    if (is_extensional_container(&lhs.ty) && is_empty_default(rhs))
-        || (is_extensional_container(&rhs.ty) && is_empty_default(lhs))
-    {
-        return false;
-    }
-    has_nested_extensional_container(&lhs.ty) || has_nested_extensional_container(&rhs.ty)
-}
-
-fn push_unsupported(diags: &mut Vec<Diagnostic>, span: Span, msg: impl Into<String>) {
-    diags.push(Diagnostic::error(span, msg).with_code(codes::V_UNSUPPORTED_PLEAN));
-}
-
-fn is_atomic_handler_expr(e: &HirExpr) -> bool {
-    matches!(
-        e.kind,
+/// Whether a second copy of `e` costs nothing and reads the same value.
+fn is_atomic(e: &HirExpr) -> bool {
+    match &e.kind {
         HirExprKind::Var(_)
-            | HirExprKind::Int(_)
-            | HirExprKind::Bool(_)
-            | HirExprKind::Null
-            | HirExprKind::EnumElem(_, _)
-            | HirExprKind::This(_)
-    )
+        | HirExprKind::Int(_)
+        | HirExprKind::Bool(_)
+        | HirExprKind::Null
+        | HirExprKind::EnumElem(_, _)
+        | HirExprKind::This(_) => true,
+        HirExprKind::FieldAccess { base, .. } => is_atomic(base),
+        _ => int_literal(e).is_some(),
+    }
 }
 
 /// Returns `true` if `ev` has a `NamedTuple` payload containing a field literally named `field`.
@@ -518,55 +533,82 @@ fn is_machine_like_type(ty: &PType) -> bool {
     )
 }
 
-/// Returns `true` if casting `src_ty` -> `target` with `kind` is a sound widening / identity cast
-/// that needs no runtime check in PLean.
-fn is_safe_widening_cast(src_ty: &PType, target: &PType) -> bool {
-    if src_ty == target {
-        return true;
-    }
-    // Machine / Interface / EventSet upcast to generic `machine` is always sound.
-    if matches!(target, PType::Machine) && is_machine_like_type(src_ty) {
-        return true;
-    }
-    // `null` to any machine/interface/option type is valid.
-    if matches!(src_ty, PType::Null)
-        && (is_machine_like_type(target) || matches!(target, PType::Option(_)))
-    {
-        return true;
-    }
-    false
+/// What a cast does in Lean.
+pub(crate) enum Cast {
+    /// Both types have the same values in Lean.
+    None,
+    IntToFloat,
+    FloatToInt,
+    EnumToInt(EnumId),
+    /// Fails for a number that no element has.
+    IntToEnum(EnumId),
 }
 
-fn emit_enum_to_int(core: &CoreProgram, eid: p_ir::p_sema::EnumId, val_str: &str) -> String {
-    let Some(en) = core.enums.get(eid.0 as usize) else {
-        return "(0 : Int)".to_string();
-    };
-    let ename = sanitize_ident(&en.name);
-    let arms: Vec<String> = en
-        .elements
-        .iter()
-        .map(|(n, v)| format!("| {ename}.{} => ({v} : Int)", sanitize_ident(n)))
+/// `None` if Lean cannot express the cast or the check that comes with it.
+pub(crate) fn cast_of(from: &PType, to: &PType) -> Option<Cast> {
+    if matches!(from, PType::Any | PType::Data) || matches!(to, PType::Any | PType::Data) {
+        return None;
+    }
+    match (from, to) {
+        _ if from == to => Some(Cast::None),
+        (PType::Int, PType::Float) => Some(Cast::IntToFloat),
+        (PType::Float, PType::Int) => Some(Cast::FloatToInt),
+        (PType::Enum(e), PType::Int) => Some(Cast::EnumToInt(*e)),
+        (PType::Int, PType::Enum(e)) => Some(Cast::IntToEnum(*e)),
+        (PType::Null, PType::Option(_)) => Some(Cast::None),
+        (PType::Null, t) if is_machine_like_type(t) => Some(Cast::None),
+        (t, PType::Machine) if is_machine_like_type(t) => Some(Cast::None),
+        _ => None,
+    }
+}
+
+/// `value` after the cast. A number that no element has must have been ruled out before.
+fn emit_cast(core: &CoreProgram, cast: &Cast, value: String) -> String {
+    match cast {
+        Cast::None => value,
+        Cast::IntToFloat => format!("(Float.ofInt ({value}))"),
+        Cast::FloatToInt => format!("((Float.toInt64 ({value})).toInt)"),
+        Cast::EnumToInt(e) => {
+            // The solver does not look into a 'match'.
+            let mut values = enum_values(core, *e).into_iter().rev();
+            let last = values.next().map_or(0, |(_, n)| n);
+            values.fold(format!("({last} : Int)"), |rest, (name, n)| {
+                format!("(if ({value}) = {name} then ({n} : Int) else {rest})")
+            })
+        }
+        Cast::IntToEnum(e) => {
+            let mut values = enum_values(core, *e).into_iter().rev();
+            let last = values
+                .next()
+                .map_or("default".to_string(), |(name, _)| name);
+            values.fold(last, |rest, (name, n)| {
+                format!("(if ({value}) = ({n} : Int) then {name} else {rest})")
+            })
+        }
+    }
+}
+
+/// The condition for `Cast::IntToEnum`.
+pub(crate) fn is_enum_value(core: &CoreProgram, e: EnumId, n: &str) -> String {
+    let any: Vec<String> = (enum_values(core, e).iter())
+        .map(|(_, v)| format!("({n}) = ({v} : Int)"))
         .collect();
-    format!("(match ({val_str}) with {})", arms.join(" "))
+    format!("({})", any.join(" ∨ "))
 }
 
-fn emit_int_to_enum_pure(core: &CoreProgram, eid: p_ir::p_sema::EnumId, int_str: &str) -> String {
-    let Some(en) = core.enums.get(eid.0 as usize) else {
-        return "default".to_string();
+fn enum_values(core: &CoreProgram, e: EnumId) -> Vec<(String, i64)> {
+    let Some(en) = core.enums.get(e.0 as usize) else {
+        return Vec::new();
     };
     let ename = sanitize_ident(&en.name);
-    let default_name = en
-        .elements
-        .iter()
-        .min_by_key(|(_, v)| *v)
-        .map(|(n, _)| format!("{ename}.{}", sanitize_ident(n)))
-        .unwrap_or_else(|| format!("(default : {ename})"));
-    let mut acc = default_name;
-    for (n, v) in en.elements.iter().rev() {
-        let ctor = format!("{ename}.{}", sanitize_ident(n));
-        acc = format!("(if ({int_str}) = ({v} : Int) then {ctor} else {acc})");
-    }
-    acc
+    (en.elements.iter())
+        .map(|(n, v)| (format!("{ename}.{}", sanitize_ident(n)), *v))
+        .collect()
+}
+
+/// The type of the other side, which says whether `null` is a machine or an empty option.
+fn null_type<'t>(e: &HirExpr, other: &'t HirExpr) -> Option<&'t PType> {
+    matches!(e.kind, HirExprKind::Null).then_some(&other.ty)
 }
 
 fn expected_in_elem_type(rhs_ty: &PType) -> Option<&PType> {
@@ -582,7 +624,6 @@ pub(crate) struct SpecExprCtx<'a> {
     core: &'a CoreProgram,
     types: &'a TypeRegistry,
     pures: &'a PureMeta,
-    diags: &'a mut Vec<Diagnostic>,
     /// Global state binder name (`Some("s")` inside `invariant` / `init-holds` / state-dep `pure`;
     /// `None` inside stateless `paxiom` / stateless `pure`).
     state_binder: Option<&'static str>,
@@ -598,6 +639,10 @@ pub(crate) struct SpecExprCtx<'a> {
     active_names: BTreeSet<String>,
     /// Active stack of inlined `PureId`s (guards against cycles).
     inline_stack: Vec<PureId>,
+    /// In code that a spec runs, where sets and maps are compared by content.
+    spec_code: bool,
+    /// In an `init-condition`: every spec still has its first state.
+    initial: bool,
 }
 
 impl<'a> SpecExprCtx<'a> {
@@ -605,7 +650,6 @@ impl<'a> SpecExprCtx<'a> {
         core: &'a CoreProgram,
         types: &'a TypeRegistry,
         pures: &'a PureMeta,
-        diags: &'a mut Vec<Diagnostic>,
         state_binder: Option<&'static str>,
         in_loop_inv: bool,
     ) -> Self {
@@ -613,11 +657,11 @@ impl<'a> SpecExprCtx<'a> {
         if let Some(sb) = state_binder {
             active_names.insert(sb.to_string());
         }
+        active_names.extend(pures.global_names.iter().cloned());
         Self {
             core,
             types,
             pures,
-            diags,
             state_binder,
             in_loop_inv,
             wrapper_binders: BTreeMap::new(),
@@ -625,7 +669,25 @@ impl<'a> SpecExprCtx<'a> {
             var_renames: BTreeMap::new(),
             active_names,
             inline_stack: Vec::new(),
+            spec_code: false,
+            initial: false,
         }
+    }
+
+    /// The code of a spec, over its state `w` and the payload `p`.
+    pub(crate) fn for_spec_code(mut self) -> Self {
+        self.active_names.extend(["w".to_string(), "p".to_string()]);
+        self.spec_code = true;
+        self
+    }
+
+    pub(crate) fn for_initial_state(mut self) -> Self {
+        self.initial = true;
+        self
+    }
+
+    fn ghost(&self) -> Option<String> {
+        (!self.initial).then(|| format!("{}.ghost", self.state_var()))
     }
 
     /// Recursively expands all inlined pure calls inside `e` before substituting into an outer
@@ -752,6 +814,9 @@ impl<'a> SpecExprCtx<'a> {
             HirExprKind::Inflight(inner) => {
                 HirExprKind::Inflight(Box::new(self.expand_inlined_pures_in_expr(inner)))
             }
+            HirExprKind::Unsent(inner) => {
+                HirExprKind::Unsent(Box::new(self.expand_inlined_pures_in_expr(inner)))
+            }
             HirExprKind::Sent(inner) => {
                 HirExprKind::Sent(Box::new(self.expand_inlined_pures_in_expr(inner)))
             }
@@ -811,7 +876,7 @@ impl<'a> SpecExprCtx<'a> {
         self
     }
 
-    fn var_name(&self, vid: VarId) -> String {
+    pub(crate) fn var_name(&self, vid: VarId) -> String {
         if let Some(n) = self.var_renames.get(&vid) {
             return n.clone();
         }
@@ -860,6 +925,7 @@ impl<'a> SpecExprCtx<'a> {
     fn is_inherently_prop(&self, e: &HirExpr) -> bool {
         match &e.kind {
             HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_)
             | HirExprKind::Targets { .. }
@@ -929,11 +995,24 @@ impl<'a> SpecExprCtx<'a> {
                 _ => {}
             }
         }
-        format!("decide ({})", self.emit_prop(e))
+        format!("decide ({})", self.emit_prop_open(e))
     }
 
-    /// Emits `e` as a Lean `Prop` term.
+    /// Emits `e` as a Lean `Prop` term that can stand inside a larger one.
+    ///
+    /// A Lean binder reaches as far to the right as it can: without parentheses, `(exists x :: A)
+    /// ==> B` becomes `∃ x, (A → B)`, which is a much weaker claim.
     pub(crate) fn emit_prop(&mut self, e: &HirExpr) -> String {
+        let prop = self.emit_prop_open(e);
+        if ["∀", "∃", "new_sends"].iter().any(|b| prop.starts_with(b)) {
+            format!("({prop})")
+        } else {
+            prop
+        }
+    }
+
+    /// Emits `e` as a Lean `Prop` term for a place where nothing follows it.
+    pub(crate) fn emit_prop_open(&mut self, e: &HirExpr) -> String {
         match &e.kind {
             HirExprKind::Bool(true) => "True".to_string(),
             HirExprKind::Bool(false) => "False".to_string(),
@@ -944,28 +1023,21 @@ impl<'a> SpecExprCtx<'a> {
                 if !self.is_inherently_prop(expr) && matches!(expr.ty, PType::Bool) {
                     format!("({} = false)", self.emit_val(expr))
                 } else {
-                    format!("¬ ({})", self.emit_prop(expr))
+                    format!("¬ ({})", self.emit_prop_open(expr))
                 }
             }
             HirExprKind::Binary { op, lhs, rhs } => match op {
-                BinOp::And => format!("({} ∧ {})", self.emit_prop(lhs), self.emit_prop(rhs)),
-                BinOp::Or => format!("({} ∨ {})", self.emit_prop(lhs), self.emit_prop(rhs)),
-                BinOp::Implies => format!("({} → {})", self.emit_prop(lhs), self.emit_prop(rhs)),
-                BinOp::Iff => format!("({} ↔ {})", self.emit_prop(lhs), self.emit_prop(rhs)),
-                BinOp::Eq => self.emit_spec_eq(lhs, rhs, false, e.span),
-                BinOp::Ne => self.emit_spec_eq(lhs, rhs, true, e.span),
+                BinOp::And => self.join(lhs, "∧", rhs),
+                BinOp::Or => self.join(lhs, "∨", rhs),
+                BinOp::Implies => self.join(lhs, "→", rhs),
+                BinOp::Iff => self.join(lhs, "↔", rhs),
+                BinOp::Eq => self.emit_spec_eq(lhs, rhs, false),
+                BinOp::Ne => self.emit_spec_eq(lhs, rhs, true),
                 BinOp::Lt => format!("({} < {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Le => format!("({} ≤ {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Gt => format!("({} > {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Ge => format!("({} ≥ {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::In => {
-                    if contains_extensional_container(&lhs.ty) {
-                        push_unsupported(
-                            self.diags,
-                            e.span,
-                            "container membership (`in`) on elements containing `set`/`map` is unsound in PLean (structural update-history equality)",
-                        );
-                    }
                     let exp_elem = expected_in_elem_type(&rhs.ty);
                     let l = self.emit_ref_expected(lhs, exp_elem);
                     let r = match &rhs.kind {
@@ -982,6 +1054,11 @@ impl<'a> SpecExprCtx<'a> {
             HirExprKind::Inflight(inner) => {
                 format!("(inflight {} {})", self.emit_val(inner), self.state_var())
             }
+            HirExprKind::Unsent(inner) if self.pures.specs.has_state() => {
+                format!("(unsent {} {})", self.emit_val(inner), self.state_var())
+            }
+            // Without specs nothing is released later than sent.
+            HirExprKind::Unsent(_) => "False".to_string(),
             HirExprKind::Sent(inner) => {
                 format!("(sent {} {})", self.emit_val(inner), self.state_var())
             }
@@ -1015,6 +1092,9 @@ impl<'a> SpecExprCtx<'a> {
                     format!("(is_{m_name} {} {})", self.emit_ref(expr), self.state_var())
                 }
                 IsTarget::State(mid, sid) => {
+                    if let Some(spec) = self.pures.specs.lowered.get(mid) {
+                        return spec.is_in_state(self.ghost().as_deref(), *sid);
+                    }
                     let m_name = self
                         .core
                         .machines
@@ -1042,7 +1122,7 @@ impl<'a> SpecExprCtx<'a> {
                 let saved_active = self.active_names.clone();
                 let saved_renames = self.var_renames.clone();
                 let bname = self.alloc_binder_name(*binder);
-                let body_str = self.emit_prop(body);
+                let body_str = self.emit_prop_open(body);
                 self.active_names = saved_active;
                 self.var_renames = saved_renames;
                 format!("new_sends {bname} => {body_str}")
@@ -1062,6 +1142,7 @@ impl<'a> SpecExprCtx<'a> {
                 let saved_events = self.event_binders.clone();
 
                 let mut binder_strs = Vec::with_capacity(binders.len());
+                let mut exist = Vec::new();
                 for &vid in binders {
                     let bname = self.alloc_binder_name(vid);
                     let ty = self
@@ -1082,31 +1163,58 @@ impl<'a> SpecExprCtx<'a> {
                             }
                             PType::EventInstance(eid) => {
                                 self.event_binders.insert(vid, eid);
+                                if !self.in_loop_inv && !says_sent(*kind, body, vid) {
+                                    exist.push(self.occurred(&bname, body, vid));
+                                }
                                 self.types.format_quant_binder_type(self.core, &ty)
                             }
-                            _ => self.types.format_quant_binder_type(self.core, &ty),
+                            _ => {
+                                // A quantifier over events ranges over the messages sent so far.
+                                if matches!(ty, PType::Event)
+                                    && !self.in_loop_inv
+                                    && !says_sent(*kind, body, vid)
+                                {
+                                    exist.push(self.occurred(&bname, body, vid));
+                                }
+                                // PLean adds this condition for a machine kind, not for a bare
+                                // reference, which could be to a machine never created.
+                                if matches!(ty, PType::Machine) && !self.in_loop_inv {
+                                    exist.push(format!(
+                                        "stateOf {bname} {} ≠ none",
+                                        self.state_var()
+                                    ));
+                                }
+                                self.types.format_quant_binder_type(self.core, &ty)
+                            }
                         }
                     };
                     binder_strs.push(format!("({bname} : {ty_str})"));
                 }
 
-                let body_str = self.emit_prop(body);
+                let body_str = self.emit_prop_open(body);
 
                 self.active_names = saved_active;
                 self.var_renames = saved_renames;
                 self.wrapper_binders = saved_wrappers;
                 self.event_binders = saved_events;
 
-                let q = match kind {
-                    QuantKind::Forall => "∀",
-                    QuantKind::Exists => "∃",
+                let (q, connective) = match kind {
+                    QuantKind::Forall => ("∀", "→"),
+                    QuantKind::Exists => ("∃", "∧"),
                 };
-                format!("{q} {}, {body_str}", binder_strs.join(" "))
+                let guard: String = (exist.iter())
+                    .map(|g| format!("{g} {connective} "))
+                    .collect();
+                if guard.is_empty() {
+                    format!("{q} {}, {body_str}", binder_strs.join(" "))
+                } else {
+                    format!("{q} {}, {guard}({body_str})", binder_strs.join(" "))
+                }
             }
             HirExprKind::PureCall { pure, args } => {
                 if let Some(inlined) = self.try_inline_pure(*pure, args) {
                     self.inline_stack.push(*pure);
-                    let res = self.emit_prop(&inlined);
+                    let res = self.emit_prop_open(&inlined);
                     self.inline_stack.pop();
                     res
                 } else if self.pures.prop_pures.contains(pure) {
@@ -1116,6 +1224,26 @@ impl<'a> SpecExprCtx<'a> {
                 }
             }
             _ => format!("({} = true)", self.emit_val(e)),
+        }
+    }
+
+    /// `(lhs op rhs)`. The closing parenthesis ends a binder on the right.
+    fn join(&mut self, lhs: &HirExpr, op: &str, rhs: &HirExpr) -> String {
+        format!(
+            "({} {op} {})",
+            self.emit_prop(lhs),
+            self.emit_prop_open(rhs)
+        )
+    }
+
+    /// What a quantifier over events ranges over: the messages sent so far. If the property asks
+    /// whether `e` is `unsent`, also the announcements that wait, which are never `sent`.
+    fn occurred(&self, name: &str, body: &HirExpr, e: VarId) -> String {
+        let s = self.state_var();
+        if self.pures.specs.has_state() && asks_unsent(self.core, body, e, &mut Vec::new()) {
+            format!("(sent {name} {s} ∨ unsent {name} {s})")
+        } else {
+            format!("sent {name} {s}")
         }
     }
 
@@ -1145,7 +1273,7 @@ impl<'a> SpecExprCtx<'a> {
             layers.push((bname, ev_guard));
         }
 
-        let mut acc = self.emit_prop(body);
+        let mut acc = self.emit_prop_open(body);
         for (bname, ev_guard) in layers.into_iter().rev() {
             match kind {
                 QuantKind::Forall => {
@@ -1174,15 +1302,7 @@ impl<'a> SpecExprCtx<'a> {
         acc
     }
 
-    fn emit_spec_eq(&mut self, lhs: &HirExpr, rhs: &HirExpr, negated: bool, span: Span) -> String {
-        if is_unsound_composite_eq(lhs, rhs) {
-            push_unsupported(
-                self.diags,
-                span,
-                "equality (`==`/`!=`) on composite types containing `set`/`map` is unsound in PLean (structural update-history equality)",
-            );
-        }
-
+    fn emit_spec_eq(&mut self, lhs: &HirExpr, rhs: &HirExpr, negated: bool) -> String {
         // Proposition equivalence (`a == b` where either side is a Prop expression).
         if self.is_inherently_prop(lhs) || self.is_inherently_prop(rhs) {
             let l = self.emit_prop(lhs);
@@ -1194,20 +1314,34 @@ impl<'a> SpecExprCtx<'a> {
             };
         }
 
+        if self.spec_code {
+            // The code only runs if the key is there, and then the two forms mean the same. Which
+            // one the solver can use depends on the invariants.
+            for (lookup, other) in [(rhs, lhs), (lhs, rhs)] {
+                if let HirExprKind::Index { base, index } = &lookup.kind
+                    && matches!(base.ty, PType::Map(..))
+                    && !compares_containers(lhs, rhs)
+                {
+                    let (m, k) = (self.emit_val(base), self.emit_ref(index));
+                    let (value, looked_up) = (self.emit_val(other), self.emit_val(lookup));
+                    return if negated {
+                        format!("({looked_up} ≠ {value} ∨ {m}.get {k} ≠ some ({value}))")
+                    } else {
+                        format!("({looked_up} = {value} ∨ {m}.get {k} = some ({value}))")
+                    };
+                }
+            }
+        }
+        if self.spec_code && compares_containers(lhs, rhs) {
+            let eq = format!("{} == {}", self.emit_val(lhs), self.emit_val(rhs));
+            return format!("(({eq}) = {})", !negated);
+        }
+
         // Wrapper `<M>` vs `PLean.MachineRef` normalization:
         // If both sides are bare wrapper binders of the SAME machine, keep `n1 = n2`;
         // if only one side is a wrapper binder (or different machines), project `.ref`.
         let op = if negated { "≠" } else { "=" };
-        let l_exp = if matches!(lhs.kind, HirExprKind::Null) {
-            Some(&rhs.ty)
-        } else {
-            None
-        };
-        let r_exp = if matches!(rhs.kind, HirExprKind::Null) {
-            Some(&lhs.ty)
-        } else {
-            None
-        };
+        let (l_exp, r_exp) = (null_type(lhs, rhs), null_type(rhs, lhs));
         match (self.is_wrapper_expr(lhs), self.is_wrapper_expr(rhs)) {
             (Some(m1), Some(m2)) if m1 == m2 => {
                 format!(
@@ -1283,16 +1417,7 @@ impl<'a> SpecExprCtx<'a> {
                 }
             }
             HirExprKind::String(s) => format!("{s:?}"),
-            HirExprKind::Format { template, args } => {
-                if !args.is_empty() {
-                    push_unsupported(
-                        self.diags,
-                        e.span,
-                        "`format(...)` with arguments in a value expression is not supported by PLean deductive verification",
-                    );
-                }
-                format!("{template:?}")
-            }
+            HirExprKind::Format { template, .. } => format!("{template:?}"),
             HirExprKind::This(_) => "this.ref".to_string(),
             HirExprKind::SpecRef(mid) => {
                 let m_name = self
@@ -1356,6 +1481,11 @@ impl<'a> SpecExprCtx<'a> {
                     .get(var.0 as usize)
                     .map(|v| sanitize_ident(&v.name))
                     .unwrap_or_else(|| format!("f_{}", var.0));
+                if let HirExprKind::SpecRef(mid) = base.kind
+                    && let Some(spec) = self.pures.specs.lowered.get(&mid)
+                {
+                    return format!("({})", spec.field(self.ghost().as_deref(), &field_name));
+                }
                 if !self.in_loop_inv
                     && self.state_binder.is_some()
                     && self.is_wrapper_expr(base) == Some(*machine)
@@ -1424,24 +1554,8 @@ impl<'a> SpecExprCtx<'a> {
                 format_tuple_projection(&b, *index, len)
             }
             HirExprKind::Index { base, index } => {
-                if matches!(base.ty, PType::Set(_)) {
-                    push_unsupported(
-                        self.diags,
-                        e.span,
-                        "indexing a `set` by integer position (`s[i]`) is not supported by PLean deductive verification",
-                    );
-                }
                 let exp_key = match &base.ty {
-                    PType::Map(k, _) => {
-                        if contains_extensional_container(k) {
-                            push_unsupported(
-                                self.diags,
-                                e.span,
-                                "map key lookup with a key type containing `set`/`map` is unsound in PLean (structural update-history equality)",
-                            );
-                        }
-                        Some(k.as_ref())
-                    }
+                    PType::Map(k, _) => Some(k.as_ref()),
                     _ => None,
                 };
                 let b = self.emit_val(base);
@@ -1449,6 +1563,12 @@ impl<'a> SpecExprCtx<'a> {
                 let dflt = self.types.default_expr(self.core, &e.ty);
                 match &base.ty {
                     PType::Map(_, _) => format!("(({b}.get {idx}).getD {dflt})"),
+                    PType::Seq(_)
+                        if self.spec_code || int_literal(index).is_some_and(|n| n >= 0) =>
+                    {
+                        format!("(({b}).getD ({idx} : Int).toNat {dflt})")
+                    }
+                    // `toNat` turns a negative index into the first one.
                     PType::Seq(_) => format!(
                         "(if (0 : Int) ≤ ({idx}) then ({b}).getD ({idx}).toNat {dflt} else {dflt})"
                     ),
@@ -1535,125 +1655,25 @@ impl<'a> SpecExprCtx<'a> {
                 }
                 BinOp::Sub => format!("({} - {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Mul => format!("({} * {})", self.emit_val(lhs), self.emit_val(rhs)),
-                BinOp::Div => {
-                    if matches!(lhs.ty, PType::Int) || matches!(e.ty, PType::Int) {
-                        format!(
-                            "(Int.tdiv ({}) ({}))",
-                            self.emit_val(lhs),
-                            self.emit_val(rhs)
-                        )
-                    } else {
-                        format!("({} / {})", self.emit_val(lhs), self.emit_val(rhs))
-                    }
+                BinOp::Div | BinOp::Mod => {
+                    truncating(*op, lhs, &self.emit_val(lhs), &self.emit_val(rhs))
                 }
-                BinOp::Mod => {
-                    if matches!(lhs.ty, PType::Float)
-                        || matches!(rhs.ty, PType::Float)
-                        || matches!(e.ty, PType::Float)
-                    {
-                        push_unsupported(
-                            self.diags,
-                            e.span,
-                            "floating-point modulo (`%`) is not supported by PLean deductive verification",
-                        );
-                        format!("({} % {})", self.emit_val(lhs), self.emit_val(rhs))
-                    } else if matches!(lhs.ty, PType::Int) || matches!(e.ty, PType::Int) {
-                        format!(
-                            "(Int.tmod ({}) ({}))",
-                            self.emit_val(lhs),
-                            self.emit_val(rhs)
-                        )
-                    } else {
-                        format!("({} % {})", self.emit_val(lhs), self.emit_val(rhs))
-                    }
-                }
-                BinOp::Eq | BinOp::Ne
-                    if is_extensional_container(&lhs.ty) || is_extensional_container(&rhs.ty) =>
-                {
-                    if is_unsound_composite_eq(lhs, rhs) {
-                        push_unsupported(
-                            self.diags,
-                            e.span,
-                            "equality (`==`/`!=`) on composite types containing `set`/`map` is unsound in PLean (structural update-history equality)",
-                        );
-                    }
-                    let op_str = if matches!(op, BinOp::Eq) { "==" } else { "!=" };
-                    format!("({} {op_str} {})", self.emit_val(lhs), self.emit_val(rhs))
+                // PLean compares sets and maps by content only with `==`.
+                BinOp::Eq | BinOp::Ne if compares_containers(lhs, rhs) => {
+                    let sym = if *op == BinOp::Eq { "==" } else { "!=" };
+                    format!("({} {sym} {})", self.emit_val(lhs), self.emit_val(rhs))
                 }
                 _ => format!("(decide ({}))", self.emit_prop(e)),
             },
-            HirExprKind::Cast { expr, kind, target } => {
-                self.emit_spec_cast(expr, *kind, target, e.span)
+            HirExprKind::Cast { expr, target, .. } => {
+                let value = self.emit_ref_expected(expr, Some(target));
+                match cast_of(&expr.ty, target) {
+                    Some(cast) => emit_cast(self.core, &cast, value),
+                    None => value,
+                }
             }
             _ => format!("(decide ({}))", self.emit_prop(e)),
         }
-    }
-
-    fn emit_spec_cast(
-        &mut self,
-        expr: &HirExpr,
-        kind: CastKind,
-        target: &PType,
-        span: Span,
-    ) -> String {
-        if matches!(expr.ty, PType::Any | PType::Data) || matches!(target, PType::Any | PType::Data)
-        {
-            push_unsupported(
-                self.diags,
-                span,
-                "casts involving `any` or `data` are not supported by PLean deductive verification",
-            );
-            return self.emit_ref(expr);
-        }
-        if matches!(target, PType::Option(_)) && !matches!(expr.ty, PType::Option(_)) {
-            if matches!(expr.kind, HirExprKind::Null) {
-                return "none".to_string();
-            }
-            return format!("(some {})", self.emit_ref(expr));
-        }
-        if let PType::Option(inner) = &expr.ty
-            && inner.as_ref() == target
-        {
-            return format!("(({}).get!)", self.emit_val(expr));
-        }
-        if matches!(expr.ty, PType::Int) && matches!(target, PType::Float) {
-            return format!("(Float.ofInt ({}))", self.emit_val(expr));
-        }
-        if matches!(expr.ty, PType::Float) && matches!(target, PType::Int) {
-            return format!("((Float.toInt64 ({})).toInt)", self.emit_val(expr));
-        }
-        if let PType::Enum(eid) = expr.ty
-            && matches!(target, PType::Int)
-        {
-            let v = self.emit_val(expr);
-            return emit_enum_to_int(self.core, eid, &v);
-        }
-        if matches!(expr.ty, PType::Int)
-            && let PType::Enum(eid) = target
-        {
-            let v = self.emit_val(expr);
-            return emit_int_to_enum_pure(self.core, *eid, &v);
-        }
-        if is_safe_widening_cast(&expr.ty, target) {
-            return self.emit_ref_expected(expr, Some(target));
-        }
-        if matches!(kind, CastKind::As) || expr.ty != *target {
-            push_unsupported(
-                self.diags,
-                span,
-                format!(
-                    "unchecked narrowing cast (`{:?}` {} `{:?}`) is not supported by PLean deductive verification",
-                    expr.ty,
-                    if matches!(kind, CastKind::As) {
-                        "as"
-                    } else {
-                        "to"
-                    },
-                    target
-                ),
-            );
-        }
-        self.emit_ref(expr)
     }
 }
 
@@ -1678,18 +1698,15 @@ fn expr_contains_extensional_eq(e: &HirExpr) -> bool {
     }
 }
 
-/// Handler expression lowerer with monadic hoisting for `choose(n)`, `choose(c)`, `$`, `new`,
-/// div/mod zero checks, option unwraps, enum coercions, and short-circuiting `&&`/`||`.
+/// Handler expression lowerer. What needs statements of its own (`choose`, `$`, `new`, foreign
+/// calls, checks for division and casts) is hoisted before the enclosing statement.
 pub(crate) struct HandlerExprCtx<'a> {
-    core: &'a CoreProgram,
+    pub(crate) core: &'a CoreProgram,
     types: &'a TypeRegistry,
     pures: &'a PureMeta,
     var_renames: &'a BTreeMap<VarId, String>,
     tmp_counter: &'a mut usize,
-    pub(crate) diags: &'a mut Vec<Diagnostic>,
-    loop_depth: usize,
-    /// Monadic `do`-elements hoisted immediately before the enclosing statement.
-    /// Individual entries may contain embedded `\n` for nested `if (...) then do` blocks.
+    /// Lines to write before the enclosing statement.
     pub(crate) hoisted: Vec<String>,
 }
 
@@ -1700,8 +1717,6 @@ impl<'a> HandlerExprCtx<'a> {
         pures: &'a PureMeta,
         var_renames: &'a BTreeMap<VarId, String>,
         tmp_counter: &'a mut usize,
-        diags: &'a mut Vec<Diagnostic>,
-        loop_depth: usize,
     ) -> Self {
         Self {
             core,
@@ -1709,8 +1724,6 @@ impl<'a> HandlerExprCtx<'a> {
             pures,
             var_renames,
             tmp_counter,
-            diags,
-            loop_depth,
             hoisted: Vec::new(),
         }
     }
@@ -1721,8 +1734,7 @@ impl<'a> HandlerExprCtx<'a> {
         format!("__{prefix}_{id}")
     }
 
-    /// Evaluates a non-atomic expression once into a `let` temporary so hoisted checks and
-    /// subsequent uses never duplicate side effects or fallible index reads (`C1`, `C4`, `H1`).
+    /// Names the value of `e` if it is used more than once, so that it is computed once.
     pub(crate) fn bind_if_complex(
         &mut self,
         e: &HirExpr,
@@ -1730,7 +1742,7 @@ impl<'a> HandlerExprCtx<'a> {
         prefix: &str,
         ty_annot: Option<&str>,
     ) -> String {
-        if is_atomic_handler_expr(e) {
+        if is_atomic(e) {
             return rendered;
         }
         let tmp = self.fresh_tmp(prefix);
@@ -1743,7 +1755,7 @@ impl<'a> HandlerExprCtx<'a> {
         tmp
     }
 
-    fn var_name(&self, vid: VarId) -> String {
+    pub(crate) fn var_name(&self, vid: VarId) -> String {
         if let Some(n) = self.var_renames.get(&vid) {
             return n.clone();
         }
@@ -1754,40 +1766,9 @@ impl<'a> HandlerExprCtx<'a> {
             .unwrap_or_else(|| format!("v_{}", vid.0))
     }
 
-    /// Formats a short-circuiting `if` block into `self.hoisted` when the RHS of `&&`/`||`/`==>`
-    /// produced hoisted monadic statements (`C9`).
-    fn emit_short_circuit_block(
-        &mut self,
-        init_bool_expr: String,
-        branch_on_true: bool,
-        rhs_hoisted: Vec<String>,
-        rhs_bool_expr: String,
-    ) -> String {
-        let tmp = self.fresh_tmp("sc");
-        let mut block = String::new();
-        block.push_str(&format!("let mut {tmp} : Bool := {init_bool_expr}\n"));
-        if branch_on_true {
-            block.push_str(&format!("if ({tmp}) then do\n"));
-        } else {
-            block.push_str(&format!("if !({tmp}) then do\n"));
-        }
-        for item in rhs_hoisted {
-            for line in item.lines() {
-                block.push_str("  ");
-                block.push_str(line);
-                block.push('\n');
-            }
-        }
-        block.push_str(&format!("  {tmp} := {rhs_bool_expr}"));
-        self.hoisted.push(block);
-        tmp
-    }
-
     /// Emits `e` as a `Bool` expression suitable for `if (...)` guards and boolean values.
     ///
-    /// Uses `==` / `!=` for extensional container equality (`PSet` / `PMap`), `decide (...)`
-    /// for `Prop` comparisons (`>`, `<`, `=`, `∈`), and short-circuiting `if` blocks whenever
-    /// the RHS of `&&`/`||` hoists monadic effects (`C9`).
+    /// Uses `==` / `!=` for sets and maps, and `decide (...)` for `Prop` comparisons.
     pub(crate) fn emit_bool(&mut self, e: &HirExpr) -> String {
         match &e.kind {
             HirExprKind::Bool(b) => if *b { "true" } else { "false" }.to_string(),
@@ -1796,118 +1777,21 @@ impl<'a> HandlerExprCtx<'a> {
                 expr,
             } => format!("!({})", self.emit_bool(expr)),
             HirExprKind::Binary { op, lhs, rhs } => match op {
-                BinOp::And => {
-                    let l = self.emit_bool(lhs);
-                    let saved = self.hoisted.len();
-                    let r = self.emit_bool(rhs);
-                    if self.hoisted.len() == saved {
-                        format!("({l} && {r})")
+                BinOp::And | BinOp::Or => self.emit_lazy(*op, lhs, rhs, false),
+                BinOp::Implies => format!("decide {}", self.emit_lazy(*op, lhs, rhs, true)),
+                BinOp::Eq | BinOp::Ne => {
+                    let eq = self.emit_eq(*op, lhs, rhs);
+                    if compares_containers(lhs, rhs) {
+                        eq
                     } else {
-                        let rhs_hoisted: Vec<String> = self.hoisted.drain(saved..).collect();
-                        self.emit_short_circuit_block(format!("({l})"), true, rhs_hoisted, r)
-                    }
-                }
-                BinOp::Or => {
-                    let l = self.emit_bool(lhs);
-                    let saved = self.hoisted.len();
-                    let r = self.emit_bool(rhs);
-                    if self.hoisted.len() == saved {
-                        format!("({l} || {r})")
-                    } else {
-                        let rhs_hoisted: Vec<String> = self.hoisted.drain(saved..).collect();
-                        self.emit_short_circuit_block(format!("({l})"), false, rhs_hoisted, r)
-                    }
-                }
-                BinOp::Eq => {
-                    if is_unsound_composite_eq(lhs, rhs) {
-                        push_unsupported(
-                            self.diags,
-                            e.span,
-                            "equality (`==`/`!=`) on composite types containing `set`/`map` is unsound in PLean (structural update-history equality)",
-                        );
-                    }
-                    let l_exp = if matches!(lhs.kind, HirExprKind::Null) {
-                        Some(&rhs.ty)
-                    } else {
-                        None
-                    };
-                    let r_exp = if matches!(rhs.kind, HirExprKind::Null) {
-                        Some(&lhs.ty)
-                    } else {
-                        None
-                    };
-                    let l = self.emit_val_expected(lhs, l_exp);
-                    let r = self.emit_val_expected(rhs, r_exp);
-                    if is_extensional_container(&lhs.ty) || is_extensional_container(&rhs.ty) {
-                        format!("({l} == {r})")
-                    } else {
-                        format!("decide ({l} = {r})")
-                    }
-                }
-                BinOp::Ne => {
-                    if is_unsound_composite_eq(lhs, rhs) {
-                        push_unsupported(
-                            self.diags,
-                            e.span,
-                            "equality (`==`/`!=`) on composite types containing `set`/`map` is unsound in PLean (structural update-history equality)",
-                        );
-                    }
-                    let l_exp = if matches!(lhs.kind, HirExprKind::Null) {
-                        Some(&rhs.ty)
-                    } else {
-                        None
-                    };
-                    let r_exp = if matches!(rhs.kind, HirExprKind::Null) {
-                        Some(&lhs.ty)
-                    } else {
-                        None
-                    };
-                    let l = self.emit_val_expected(lhs, l_exp);
-                    let r = self.emit_val_expected(rhs, r_exp);
-                    if is_extensional_container(&lhs.ty) || is_extensional_container(&rhs.ty) {
-                        format!("({l} != {r})")
-                    } else {
-                        format!("decide ({l} ≠ {r})")
+                        format!("decide {eq}")
                     }
                 }
                 BinOp::Lt => format!("decide ({} < {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Le => format!("decide ({} ≤ {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Gt => format!("decide ({} > {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Ge => format!("decide ({} ≥ {})", self.emit_val(lhs), self.emit_val(rhs)),
-                BinOp::In => {
-                    if contains_extensional_container(&lhs.ty) {
-                        push_unsupported(
-                            self.diags,
-                            e.span,
-                            "container membership (`in`) on elements containing `set`/`map` is unsound in PLean (structural update-history equality)",
-                        );
-                    }
-                    let exp_elem = expected_in_elem_type(&rhs.ty);
-                    let l = self.emit_val_expected(lhs, exp_elem);
-                    let r = match &rhs.kind {
-                        HirExprKind::Keys(inner) => {
-                            format!("({}).keySet", self.emit_val(inner))
-                        }
-                        _ => self.emit_val(rhs),
-                    };
-                    format!("decide ({l} ∈ {r})")
-                }
-                BinOp::Implies => {
-                    let l = self.emit_prop(lhs);
-                    let saved = self.hoisted.len();
-                    let r = self.emit_prop(rhs);
-                    if self.hoisted.len() == saved {
-                        format!("decide ({l} → {r})")
-                    } else {
-                        let rhs_hoisted: Vec<String> = self.hoisted.drain(saved..).collect();
-                        self.emit_short_circuit_block(
-                            format!("!(decide ({l}))"),
-                            false,
-                            rhs_hoisted,
-                            format!("decide ({r})"),
-                        )
-                    }
-                }
+                BinOp::In => format!("decide {}", self.emit_in(lhs, rhs)),
                 BinOp::Iff => {
                     format!("decide ({} ↔ {})", self.emit_prop(lhs), self.emit_prop(rhs))
                 }
@@ -1920,27 +1804,85 @@ impl<'a> HandlerExprCtx<'a> {
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
             | HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_) => {
-                let mut sc = SpecExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    self.diags,
-                    Some("s"),
-                    true,
-                )
-                .with_var_renames(self.var_renames.clone());
+                let mut sc = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
+                    .with_var_renames(self.var_renames.clone());
                 format!("decide ({})", sc.emit_prop(e))
             }
             _ => self.emit_val(e),
         }
     }
 
+    /// Emits `lhs && rhs`, `lhs || rhs` or `lhs ==> rhs`, as a `Prop` or a `Bool`. If `rhs` needs
+    /// statements of its own, they run only when P would evaluate `rhs`.
+    fn emit_lazy(&mut self, op: BinOp, lhs: &HirExpr, rhs: &HirExpr, prop: bool) -> String {
+        let l = self.emit_truth(lhs, prop);
+        let before = std::mem::take(&mut self.hoisted);
+        let r = self.emit_truth(rhs, prop);
+        let needed = std::mem::replace(&mut self.hoisted, before);
+        if needed.is_empty() {
+            return match (op, prop) {
+                (BinOp::And, true) => format!("({l} ∧ {r})"),
+                (BinOp::And, false) => format!("({l} && {r})"),
+                (BinOp::Or, true) => format!("({l} ∨ {r})"),
+                (BinOp::Or, false) => format!("({l} || {r})"),
+                _ => format!("({l} → {r})"),
+            };
+        }
+        let tmp = self.fresh_tmp("lazy");
+        let (runs, skipped) = match op {
+            BinOp::And => (l, "false"),
+            BinOp::Or if prop => (format!("¬ ({l})"), "true"),
+            BinOp::Or => (format!("!({l})"), "true"),
+            _ => (l, "true"),
+        };
+        self.hoisted
+            .push(format!("let {tmp} : Bool ← if ({runs}) then do"));
+        for line in needed {
+            self.hoisted.push(format!("    {line}"));
+        }
+        let r = if prop { format!("decide ({r})") } else { r };
+        self.hoisted.push(format!("    pure ({r})"));
+        self.hoisted.push(format!("  else pure {skipped}"));
+        if prop { format!("({tmp} = true)") } else { tmp }
+    }
+
+    fn emit_truth(&mut self, e: &HirExpr, prop: bool) -> String {
+        if prop {
+            self.emit_prop(e)
+        } else {
+            self.emit_bool(e)
+        }
+    }
+
+    /// `lhs == rhs` or `lhs != rhs`: a `Bool` for sets and maps, which PLean compares by content
+    /// only with `==`, and a `Prop` for everything else.
+    fn emit_eq(&mut self, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -> String {
+        let l = self.emit_val_expected(lhs, null_type(lhs, rhs));
+        let r = self.emit_val_expected(rhs, null_type(rhs, lhs));
+        let sym = match (op, compares_containers(lhs, rhs)) {
+            (BinOp::Eq, true) => "==",
+            (BinOp::Eq, false) => "=",
+            (_, true) => "!=",
+            (_, false) => "≠",
+        };
+        format!("({l} {sym} {r})")
+    }
+
+    fn emit_in(&mut self, lhs: &HirExpr, rhs: &HirExpr) -> String {
+        let l = self.emit_val_expected(lhs, expected_in_elem_type(&rhs.ty));
+        let r = match &rhs.kind {
+            HirExprKind::Keys(inner) => format!("({}).keySet", self.emit_val(inner)),
+            _ => self.emit_val(rhs),
+        };
+        format!("({l} ∈ {r})")
+    }
+
     /// Emits `e` as a decidable `Prop` expression for `assert (...)` and `while (...)`.
     ///
     /// Never uses `=` on `PSet`/`PMap` (uses `(a == b) = true` instead, respecting `ExtEq.lean`).
-    /// Short-circuits `&&`, `||`, and `==>` whenever their RHS hoists monadic effects (`C9`).
     pub(crate) fn emit_prop(&mut self, e: &HirExpr) -> String {
         match &e.kind {
             HirExprKind::Bool(true) => "True".to_string(),
@@ -1950,132 +1892,21 @@ impl<'a> HandlerExprCtx<'a> {
                 expr,
             } => format!("¬ ({})", self.emit_prop(expr)),
             HirExprKind::Binary { op, lhs, rhs } => match op {
-                BinOp::And => {
-                    let l = self.emit_prop(lhs);
-                    let saved = self.hoisted.len();
-                    let r = self.emit_prop(rhs);
-                    if self.hoisted.len() == saved {
-                        format!("({l} ∧ {r})")
-                    } else {
-                        let rhs_hoisted: Vec<String> = self.hoisted.drain(saved..).collect();
-                        let tmp = self.emit_short_circuit_block(
-                            format!("decide ({l})"),
-                            true,
-                            rhs_hoisted,
-                            format!("decide ({r})"),
-                        );
-                        format!("({tmp} = true)")
-                    }
-                }
-                BinOp::Or => {
-                    let l = self.emit_prop(lhs);
-                    let saved = self.hoisted.len();
-                    let r = self.emit_prop(rhs);
-                    if self.hoisted.len() == saved {
-                        format!("({l} ∨ {r})")
-                    } else {
-                        let rhs_hoisted: Vec<String> = self.hoisted.drain(saved..).collect();
-                        let tmp = self.emit_short_circuit_block(
-                            format!("decide ({l})"),
-                            false,
-                            rhs_hoisted,
-                            format!("decide ({r})"),
-                        );
-                        format!("({tmp} = true)")
-                    }
-                }
-                BinOp::Implies => {
-                    let l = self.emit_prop(lhs);
-                    let saved = self.hoisted.len();
-                    let r = self.emit_prop(rhs);
-                    if self.hoisted.len() == saved {
-                        format!("({l} → {r})")
-                    } else {
-                        let rhs_hoisted: Vec<String> = self.hoisted.drain(saved..).collect();
-                        let tmp = self.emit_short_circuit_block(
-                            format!("!(decide ({l}))"),
-                            false,
-                            rhs_hoisted,
-                            format!("decide ({r})"),
-                        );
-                        format!("({tmp} = true)")
-                    }
-                }
+                BinOp::And | BinOp::Or | BinOp::Implies => self.emit_lazy(*op, lhs, rhs, true),
                 BinOp::Iff => format!("({} ↔ {})", self.emit_prop(lhs), self.emit_prop(rhs)),
-                BinOp::Eq => {
-                    if is_unsound_composite_eq(lhs, rhs) {
-                        push_unsupported(
-                            self.diags,
-                            e.span,
-                            "equality (`==`/`!=`) on composite types containing `set`/`map` is unsound in PLean (structural update-history equality)",
-                        );
-                    }
-                    let l_exp = if matches!(lhs.kind, HirExprKind::Null) {
-                        Some(&rhs.ty)
+                BinOp::Eq | BinOp::Ne => {
+                    let eq = self.emit_eq(*op, lhs, rhs);
+                    if compares_containers(lhs, rhs) {
+                        format!("({eq} = true)")
                     } else {
-                        None
-                    };
-                    let r_exp = if matches!(rhs.kind, HirExprKind::Null) {
-                        Some(&lhs.ty)
-                    } else {
-                        None
-                    };
-                    let l = self.emit_val_expected(lhs, l_exp);
-                    let r = self.emit_val_expected(rhs, r_exp);
-                    if is_extensional_container(&lhs.ty) || is_extensional_container(&rhs.ty) {
-                        format!("(({l} == {r}) = true)")
-                    } else {
-                        format!("({l} = {r})")
-                    }
-                }
-                BinOp::Ne => {
-                    if is_unsound_composite_eq(lhs, rhs) {
-                        push_unsupported(
-                            self.diags,
-                            e.span,
-                            "equality (`==`/`!=`) on composite types containing `set`/`map` is unsound in PLean (structural update-history equality)",
-                        );
-                    }
-                    let l_exp = if matches!(lhs.kind, HirExprKind::Null) {
-                        Some(&rhs.ty)
-                    } else {
-                        None
-                    };
-                    let r_exp = if matches!(rhs.kind, HirExprKind::Null) {
-                        Some(&lhs.ty)
-                    } else {
-                        None
-                    };
-                    let l = self.emit_val_expected(lhs, l_exp);
-                    let r = self.emit_val_expected(rhs, r_exp);
-                    if is_extensional_container(&lhs.ty) || is_extensional_container(&rhs.ty) {
-                        format!("(({l} != {r}) = true)")
-                    } else {
-                        format!("({l} ≠ {r})")
+                        eq
                     }
                 }
                 BinOp::Lt => format!("({} < {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Le => format!("({} ≤ {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Gt => format!("({} > {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Ge => format!("({} ≥ {})", self.emit_val(lhs), self.emit_val(rhs)),
-                BinOp::In => {
-                    if contains_extensional_container(&lhs.ty) {
-                        push_unsupported(
-                            self.diags,
-                            e.span,
-                            "container membership (`in`) on elements containing `set`/`map` is unsound in PLean (structural update-history equality)",
-                        );
-                    }
-                    let exp_elem = expected_in_elem_type(&rhs.ty);
-                    let l = self.emit_val_expected(lhs, exp_elem);
-                    let r = match &rhs.kind {
-                        HirExprKind::Keys(inner) => {
-                            format!("({}).keySet", self.emit_val(inner))
-                        }
-                        _ => self.emit_val(rhs),
-                    };
-                    format!("({l} ∈ {r})")
-                }
+                BinOp::In => self.emit_in(lhs, rhs),
                 _ => format!("({} = true)", self.emit_val(e)),
             },
             HirExprKind::PureCall { pure, .. } if self.pures.prop_pures.contains(pure) => {
@@ -2085,17 +1916,11 @@ impl<'a> HandlerExprCtx<'a> {
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
             | HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_) => {
-                let mut sc = SpecExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    self.diags,
-                    Some("s"),
-                    true,
-                )
-                .with_var_renames(self.var_renames.clone());
+                let mut sc = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
+                    .with_var_renames(self.var_renames.clone());
                 sc.emit_prop(e)
             }
             _ => format!("({} = true)", self.emit_val(e)),
@@ -2142,16 +1967,7 @@ impl<'a> HandlerExprCtx<'a> {
                 }
             }
             HirExprKind::String(s) => format!("{s:?}"),
-            HirExprKind::Format { template, args } => {
-                if !args.is_empty() {
-                    push_unsupported(
-                        self.diags,
-                        e.span,
-                        "`format(...)` with arguments in a value expression is not supported by PLean deductive verification",
-                    );
-                }
-                format!("{template:?}")
-            }
+            HirExprKind::Format { template, .. } => format!("{template:?}"),
             HirExprKind::This(_) => "this.ref".to_string(),
             HirExprKind::SpecRef(mid) => {
                 let m_name = self
@@ -2168,11 +1984,8 @@ impl<'a> HandlerExprCtx<'a> {
                 tmp
             }
             HirExprKind::Choose(Some(inner)) => match &inner.ty {
-                // Semantic Fidelity Contract #1 + `H1` (`choose(0)` parity):
-                // In P (`p-vm`), `choose(0) == 0`, `choose(n > 0) ∈ [0, n-1]`, and `choose(n < 0)`
-                // errors. In PLean, `chooseInt m` returns `[0, m]` for `m >= 0` and throws
-                // `.badChoose` for `m < 0`. Mapping `n` to `if n = 0 then 0 else n - 1` matches
-                // all three regimes (`n == 0`, `n > 0`, `n < 0`) identically!
+                // P's `choose(n)` is one of 0 .. n-1 and `choose(0)` is 0. PLean's includes the
+                // upper bound. Both fail for a negative number.
                 PType::Int => {
                     let n = self.emit_val(inner);
                     let n_ref = self.bind_if_complex(inner, n, "choose_n", Some("Int"));
@@ -2210,23 +2023,17 @@ impl<'a> HandlerExprCtx<'a> {
                 }
             },
             HirExprKind::New { interface, args } => {
-                // `H2`: PLean's `Loop.lean` frame analysis only tracks `pnew` statements for
-                // `spawnFixed`; `PLean.H.new` inside a loop body would trigger an unprovable frame.
-                if self.loop_depth > 0 {
-                    push_unsupported(
-                        self.diags,
-                        e.span,
-                        "value-returning `new` expression inside a loop body is not supported by PLean deductive verification",
-                    );
-                }
+                // `checks` refuses this inside a loop, where PLean only expects `pnew`.
                 let m_name = resolve_interface_machine_name(self.core, *interface);
-                let payload_ty = resolve_interface_payload_type(self.core, *interface);
                 let tmp = self.fresh_tmp("new");
                 if args.is_empty() {
+                    // `pnew` does not return the reference.
+                    let module = &self.pures.module_name;
                     self.hoisted.push(format!(
-                        "let {tmp} ← PLean.H.new (PLean.MachineState.fresh {m_name}.start_st G.none)"
+                        "let {tmp} ← PLean.H.new (PLean.MachineState.fresh {m_name}.start_st {module}.G.none)"
                     ));
                 } else {
+                    let payload_ty = resolve_interface_payload_type(self.core, *interface);
                     let arg_str = self.emit_payload_arg_expected(args, payload_ty.as_ref());
                     self.hoisted.push(format!(
                         "let {tmp} ← PLean.H.new (PLean.MachineState.fresh {m_name}.start_st ({m_name}.start_garg ({arg_str})))"
@@ -2300,24 +2107,8 @@ impl<'a> HandlerExprCtx<'a> {
             }
             // PLean's `#gen_module` (`rewriteIndexReads`) rewrites `c[i]` to `(← PLean.cindex c i)`.
             HirExprKind::Index { base, index } => {
-                if matches!(base.ty, PType::Set(_)) {
-                    push_unsupported(
-                        self.diags,
-                        e.span,
-                        "indexing a `set` by integer position (`s[i]`) is not supported by PLean deductive verification",
-                    );
-                }
                 let exp_key = match &base.ty {
-                    PType::Map(k, _) => {
-                        if contains_extensional_container(k) {
-                            push_unsupported(
-                                self.diags,
-                                e.span,
-                                "map key lookup with a key type containing `set`/`map` is unsound in PLean (structural update-history equality)",
-                            );
-                        }
-                        Some(k.as_ref())
-                    }
+                    PType::Map(k, _) => Some(k.as_ref()),
                     _ => None,
                 };
                 let b = self.emit_val(base);
@@ -2340,40 +2131,9 @@ impl<'a> HandlerExprCtx<'a> {
                 PType::Seq(_) => format!("(Int.ofNat ({}).length)", self.emit_val(inner)),
                 _ => format!("(Int.ofNat ({}).card)", self.emit_val(inner)),
             },
-            HirExprKind::Call { fun, args } => {
-                let f_info = self.core.funs.get(fun.0 as usize);
-                let fname = f_info
-                    .map(|f| sanitize_ident(&f.name))
-                    .unwrap_or_else(|| format!("fun_{}", fun.0));
-                if args.is_empty() {
-                    fname
-                } else {
-                    let arg_strs: Vec<String> = args
-                        .iter()
-                        .enumerate()
-                        .map(|(i, a)| {
-                            let exp_p = f_info
-                                .and_then(|f| f.params.get(i))
-                                .and_then(|vid| self.core.vars.get(vid.0 as usize))
-                                .map(|v| &v.ty);
-                            self.emit_val_expected(a, exp_p)
-                        })
-                        .collect();
-                    format!("({fname} {})", arg_strs.join(" "))
-                }
-            }
+            HirExprKind::Call { fun, args } => self.emit_foreign_call(*fun, args),
             HirExprKind::PureCall { pure, args } => {
                 let p_info = self.core.pures.get(pure.0 as usize);
-                if self.pures.state_dep_pures.contains(pure) {
-                    let raw_name = p_info.map(|p| p.name.as_str()).unwrap_or("<unknown>");
-                    push_unsupported(
-                        self.diags,
-                        e.span,
-                        format!(
-                            "call to state-dependent pure function '{raw_name}' inside a handler is not supported by PLean deductive verification"
-                        ),
-                    );
-                }
                 let pname = p_info
                     .map(|p| sanitize_ident(&p.name))
                     .unwrap_or_else(|| format!("pure_{}", pure.0));
@@ -2414,48 +2174,42 @@ impl<'a> HandlerExprCtx<'a> {
                 }
                 BinOp::Sub => format!("({} - {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Mul => format!("({} * {})", self.emit_val(lhs), self.emit_val(rhs)),
-                BinOp::Div => {
-                    if matches!(lhs.ty, PType::Int) || matches!(e.ty, PType::Int) {
-                        let l = self.emit_val(lhs);
-                        let r = self.emit_val(rhs);
-                        let r_ref = self.bind_if_complex(rhs, r, "div_rhs", Some("Int"));
-                        self.hoisted.push(format!("assert (({r_ref}) ≠ (0 : Int))"));
-                        format!("(Int.tdiv ({l}) ({r_ref}))")
-                    } else {
-                        format!("({} / {})", self.emit_val(lhs), self.emit_val(rhs))
+                BinOp::Div | BinOp::Mod if is_integer(lhs) => {
+                    let l = self.emit_val(lhs);
+                    let l = self.bind_if_complex(lhs, l, "lhs", Some("Int"));
+                    let r = self.emit_val(rhs);
+                    let r = self.bind_if_complex(rhs, r, "rhs", Some("Int"));
+                    if !matches!(int_literal(rhs), Some(n) if n != 0) {
+                        self.hoisted.push(format!("assert (({r} : Int) ≠ 0)"));
                     }
+                    truncating(*op, lhs, &l, &r)
                 }
-                BinOp::Mod => {
-                    if matches!(lhs.ty, PType::Float)
-                        || matches!(rhs.ty, PType::Float)
-                        || matches!(e.ty, PType::Float)
-                    {
-                        push_unsupported(
-                            self.diags,
-                            e.span,
-                            "floating-point modulo (`%`) is not supported by PLean deductive verification",
-                        );
-                        format!("({} % {})", self.emit_val(lhs), self.emit_val(rhs))
-                    } else if matches!(lhs.ty, PType::Int) || matches!(e.ty, PType::Int) {
-                        let l = self.emit_val(lhs);
-                        let r = self.emit_val(rhs);
-                        let r_ref = self.bind_if_complex(rhs, r, "mod_rhs", Some("Int"));
-                        self.hoisted.push(format!("assert (({r_ref}) ≠ (0 : Int))"));
-                        format!("(Int.tmod ({l}) ({r_ref}))")
-                    } else {
-                        format!("({} % {})", self.emit_val(lhs), self.emit_val(rhs))
-                    }
+                BinOp::Div | BinOp::Mod => {
+                    truncating(*op, lhs, &self.emit_val(lhs), &self.emit_val(rhs))
                 }
                 _ => self.emit_bool(e),
             },
-            HirExprKind::Cast { expr, kind, target } => {
-                self.emit_handler_cast(expr, *kind, target, e.span)
+            HirExprKind::Cast { expr, target, .. } => {
+                let mut value = self.emit_val_expected(expr, Some(target));
+                let Some(cast) = cast_of(&expr.ty, target) else {
+                    return value;
+                };
+                if let Cast::EnumToInt(_) = cast {
+                    value = self.bind_if_complex(expr, value, "enum", None);
+                }
+                if let Cast::IntToEnum(e) = cast {
+                    value = self.bind_if_complex(expr, value, "enum", Some("Int"));
+                    let valid = is_enum_value(self.core, e, &value);
+                    self.hoisted.push(format!("assert {valid}"));
+                }
+                emit_cast(self.core, &cast, value)
             }
             HirExprKind::StateOf(inner) => format!("(stateOf {} s)", self.emit_val(inner)),
             HirExprKind::Quant { .. }
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
             | HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_)
             | HirExprKind::NewSends { .. } => self.emit_bool(e),
@@ -2463,87 +2217,36 @@ impl<'a> HandlerExprCtx<'a> {
         }
     }
 
-    fn emit_handler_cast(
-        &mut self,
-        expr: &HirExpr,
-        kind: CastKind,
-        target: &PType,
-        span: Span,
-    ) -> String {
-        if matches!(expr.ty, PType::Any | PType::Data) || matches!(target, PType::Any | PType::Data)
+    /// A call of a foreign function can return anything its type allows, each time.
+    pub(crate) fn emit_foreign_call(&mut self, fun: FunId, args: &[HirExpr]) -> String {
+        let Some(f) = self.core.funs.get(fun.0 as usize) else {
+            return format!("fun_{}", fun.0);
+        };
+        let params: BTreeMap<VarId, HirExpr> =
+            f.params.iter().copied().zip(args.iter().cloned()).collect();
+        for r in f
+            .requires
+            .iter()
+            .filter(|r| can_check_at_call(self.core, r))
         {
-            push_unsupported(
-                self.diags,
-                span,
-                "casts involving `any` or `data` are not supported by PLean deductive verification",
-            );
-            return self.emit_val(expr);
+            let cond = self.emit_prop(&subst_hir_expr(r, &params));
+            self.hoisted.push(format!("assert ({cond})"));
         }
-        if matches!(target, PType::Option(_)) && !matches!(expr.ty, PType::Option(_)) {
-            if matches!(expr.kind, HirExprKind::Null) {
-                return "none".to_string();
-            }
-            return format!("(some {})", self.emit_val(expr));
-        }
-        if let PType::Option(inner) = &expr.ty
-            && inner.as_ref() == target
-        {
-            let v = self.emit_val(expr);
-            let opt_ref = self.bind_if_complex(expr, v, "opt", None);
-            self.hoisted
-                .push(format!("assert (({opt_ref}).isSome = true)"));
-            return format!("(({opt_ref}).get!)");
-        }
-        if matches!(expr.ty, PType::Int) && matches!(target, PType::Float) {
-            return format!("(Float.ofInt ({}))", self.emit_val(expr));
-        }
-        if matches!(expr.ty, PType::Float) && matches!(target, PType::Int) {
-            return format!("((Float.toInt64 ({})).toInt)", self.emit_val(expr));
-        }
-        if let PType::Enum(eid) = expr.ty
-            && matches!(target, PType::Int)
-        {
-            let v = self.emit_val(expr);
-            return emit_enum_to_int(self.core, eid, &v);
-        }
-        if matches!(expr.ty, PType::Int)
-            && let PType::Enum(eid) = target
-        {
-            let v = self.emit_val(expr);
-            let i_ref = self.bind_if_complex(expr, v, "enum_i", Some("Int"));
-            if let Some(en) = self.core.enums.get(eid.0 as usize)
-                && !en.elements.is_empty()
-            {
-                let valid_checks: Vec<String> = en
-                    .elements
-                    .iter()
-                    .map(|(_, val)| format!("(({i_ref}) = ({val} : Int))"))
-                    .collect();
-                self.hoisted
-                    .push(format!("assert ({})", valid_checks.join(" ∨ ")));
-            }
-            return emit_int_to_enum_pure(self.core, *eid, &i_ref);
-        }
-        if is_safe_widening_cast(&expr.ty, target) {
-            return self.emit_val_expected(expr, Some(target));
-        }
-        if matches!(kind, CastKind::As) || expr.ty != *target {
-            push_unsupported(
-                self.diags,
-                span,
-                format!(
-                    "unchecked narrowing cast (`{:?}` {} `{:?}`) is not supported by PLean deductive verification",
-                    expr.ty,
-                    if matches!(kind, CastKind::As) {
-                        "as"
-                    } else {
-                        "to"
-                    },
-                    target
-                ),
-            );
-        }
-        self.emit_val(expr)
+        let arg_strs: Vec<String> = (args.iter().enumerate())
+            .map(|(i, a)| {
+                let ty = (f.params.get(i))
+                    .and_then(|v| self.core.vars.get(v.0 as usize))
+                    .map(|v| &v.ty);
+                self.emit_val_expected(a, ty)
+            })
+            .collect();
+        let call = self.fresh_tmp("call");
+        self.hoisted.push(format!("let {call} ← PLean.H.anyNumber"));
+        let fname = sanitize_ident(&f.name);
+        format!(
+            "({})",
+            [vec![fname], arg_strs, vec![call]].concat().join(" ")
+        )
     }
 
     /// Formats a payload argument list for `send`, `announce`, `goto`, `raise`, `pnew`, `H.new`.
@@ -2601,6 +2304,36 @@ impl<'a> HandlerExprCtx<'a> {
     }
 }
 
+/// A handler sees only its own machine, so it cannot check a condition on the whole system.
+pub(crate) fn can_check_at_call(core: &CoreProgram, requires: &HirExpr) -> bool {
+    !expr_uses_world_state(core, requires)
+}
+
+fn is_integer(e: &HirExpr) -> bool {
+    !matches!(e.ty, PType::Float)
+}
+
+fn int_literal(e: &HirExpr) -> Option<i64> {
+    match &e.kind {
+        HirExprKind::Int(n) => Some(*n),
+        HirExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => int_literal(expr)?.checked_neg(),
+        _ => None,
+    }
+}
+
+/// P's `/` and `%` round towards zero. Lean's leave a remainder that is never negative, which is
+/// the same for a dividend that is not negative.
+fn truncating(op: BinOp, lhs: &HirExpr, l: &str, r: &str) -> String {
+    let sym = if op == BinOp::Div { "/" } else { "%" };
+    if !is_integer(lhs) || int_literal(lhs).is_some_and(|n| n >= 0) {
+        return format!("({l} {sym} {r})");
+    }
+    format!("(if {l} ≥ 0 then {l} {sym} {r} else -((-{l}) {sym} {r}))")
+}
+
 fn format_tuple_projection(base: &str, index: usize, len: usize) -> String {
     if len <= 1 {
         return base.to_string();
@@ -2613,6 +2346,56 @@ fn format_tuple_projection(base: &str, index: usize, len: usize) -> String {
         format!("({base}){twos}")
     } else {
         format!("({base}){twos}.1")
+    }
+}
+
+/// Whether `x` asks if event `e` is `unsent`, itself or through a `pure` function.
+fn asks_unsent(core: &CoreProgram, x: &HirExpr, e: VarId, seen: &mut Vec<PureId>) -> bool {
+    let is_e = |a: &HirExpr| matches!(a.kind, HirExprKind::Var(v) if v == e);
+    let here = match &x.kind {
+        HirExprKind::Unsent(m) => is_e(m),
+        HirExprKind::PureCall { pure, args } if !seen.contains(pure) => {
+            seen.push(*pure);
+            core.pures.get(pure.0 as usize).is_some_and(|p| {
+                p.body.as_ref().is_some_and(|b| {
+                    (args.iter().zip(&p.params))
+                        .any(|(a, param)| is_e(a) && asks_unsent(core, b, *param, seen))
+                })
+            })
+        }
+        _ => false,
+    };
+    here || (children(x).into_iter()).any(|c| asks_unsent(core, c, e, seen))
+}
+
+/// Whether the body of a quantifier over event `e` already says that `e` was sent: `sent e && ..
+/// ==> ..` under `forall`, `sent e && ..` under `exists`.
+fn says_sent(kind: QuantKind, body: &HirExpr, e: VarId) -> bool {
+    fn conjunct(x: &HirExpr, e: VarId) -> bool {
+        match &x.kind {
+            HirExprKind::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } => conjunct(lhs, e) || conjunct(rhs, e),
+            HirExprKind::Sent(m)
+            | HirExprKind::Inflight(m)
+            | HirExprKind::Received(m)
+            | HirExprKind::Unsent(m) => matches!(m.kind, HirExprKind::Var(v) if v == e),
+            _ => false,
+        }
+    }
+    match (kind, &body.kind) {
+        (
+            QuantKind::Forall,
+            HirExprKind::Binary {
+                op: BinOp::Implies,
+                lhs,
+                ..
+            },
+        ) => conjunct(lhs, e),
+        (QuantKind::Forall, _) => false,
+        (QuantKind::Exists, _) => conjunct(body, e),
     }
 }
 
@@ -2711,6 +2494,7 @@ fn subst_hir_expr(expr: &HirExpr, map: &BTreeMap<VarId, HirExpr>) -> HirExpr {
             target: Box::new(subst_hir_expr(target, map)),
         },
         HirExprKind::Inflight(inner) => HirExprKind::Inflight(Box::new(subst_hir_expr(inner, map))),
+        HirExprKind::Unsent(inner) => HirExprKind::Unsent(Box::new(subst_hir_expr(inner, map))),
         HirExprKind::Sent(inner) => HirExprKind::Sent(Box::new(subst_hir_expr(inner, map))),
         HirExprKind::Received(inner) => HirExprKind::Received(Box::new(subst_hir_expr(inner, map))),
         HirExprKind::StateOf(inner) => HirExprKind::StateOf(Box::new(subst_hir_expr(inner, map))),

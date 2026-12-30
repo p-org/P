@@ -3160,6 +3160,45 @@ impl<'a> BodyChecker<'a> {
                     span: *sp,
                 })
             }
+            Expr::Unsent(inner, sp) => {
+                if !self.verif_mode {
+                    if self.has_callable("unsent") {
+                        let callee_id = Ident::new(SmolStr::new_static("unsent"), *sp);
+                        return self.check_call_expr(
+                            &callee_id,
+                            std::slice::from_ref(inner.as_ref()),
+                            *sp,
+                        );
+                    }
+                    self.diag.report(
+                        Diagnostic::error(
+                            *sp,
+                            "'unsent' expression is only allowed in verification specifications",
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                    let _ = self.check_expr(inner)?;
+                    return Ok(err_expr(*sp));
+                }
+                let hi = self.check_expr(inner)?;
+                if !hi.ty.is_error() && !matches!(hi.ty, PType::Event | PType::EventInstance(_)) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            hi.span,
+                            format!(
+                                "'unsent' requires an event instance, found '{}'",
+                                format_type(&hi.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Unsent(Box::new(hi)),
+                    ty: PType::Bool,
+                    span: *sp,
+                })
+            }
             Expr::StateOf(inner, sp) => {
                 if !self.verif_mode {
                     if self.has_callable("stateOf") {
@@ -3331,6 +3370,9 @@ impl<'a> BodyChecker<'a> {
             | Expr::Quant { .. } => true,
             Expr::Received(inner, _) => {
                 !self.has_callable("received") || self.expr_uses_verif_syntax(inner)
+            }
+            Expr::Unsent(inner, _) => {
+                !self.has_callable("unsent") || self.expr_uses_verif_syntax(inner)
             }
             Expr::StateOf(inner, _) => {
                 !self.has_callable("stateOf") || self.expr_uses_verif_syntax(inner)

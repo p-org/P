@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_ir::CoreProgram;
 use p_ir::p_sema::hir::{HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStmt};
 use p_ir::p_sema::ty::PType;
+use p_ir::{CoreProgram, IrEnum};
 use smol_str::SmolStr;
 
 /// Normalized structural key for PLean types.
@@ -348,6 +348,7 @@ impl TypeRegistry {
             | HirExprKind::Values(expr)
             | HirExprKind::Sizeof(expr)
             | HirExprKind::Inflight(expr)
+            | HirExprKind::Unsent(expr)
             | HirExprKind::Sent(expr)
             | HirExprKind::Received(expr)
             | HirExprKind::StateOf(expr)
@@ -561,12 +562,8 @@ impl TypeRegistry {
             }
             PType::Enum(eid) => {
                 if let Some(en) = core.enums.get(eid.0 as usize) {
-                    if let Some((min_name, _)) = en.elements.iter().min_by_key(|(_, val)| *val) {
-                        return format!(
-                            "{}.{}",
-                            sanitize_ident(&en.name),
-                            sanitize_ident(min_name)
-                        );
+                    if let Some((first, _)) = enum_elements(en).first() {
+                        return format!("{}.{}", sanitize_ident(&en.name), sanitize_ident(first));
                     }
                     return format!("(default : {})", sanitize_ident(&en.name));
                 }
@@ -615,6 +612,14 @@ impl TypeRegistry {
             i += 1;
         }
     }
+}
+
+/// The elements of an enum as Lean declares them. A variable starts with the smallest element in
+/// P and with the first one in Lean, so that one goes first.
+pub(crate) fn enum_elements(en: &IrEnum) -> Vec<&(SmolStr, i64)> {
+    let mut out: Vec<_> = en.elements.iter().collect();
+    out.sort_by_key(|(_, value)| *value);
+    out
 }
 
 pub(crate) fn normalize_type(core: &CoreProgram, ty: &PType) -> NormType {
@@ -666,35 +671,6 @@ pub(crate) fn normalize_type(core: &CoreProgram, ty: &PType) -> NormType {
 /// Returns `true` if `ty` is a P container whose equality in handlers must use `==` (not `=`).
 pub(crate) fn is_extensional_container(ty: &PType) -> bool {
     matches!(ty, PType::Set(_) | PType::Map(_, _))
-}
-
-/// Returns `true` if `ty` is or transitively contains a `PSet` or `PMap`.
-pub(crate) fn contains_extensional_container(ty: &PType) -> bool {
-    match ty {
-        PType::Set(_) | PType::Map(_, _) => true,
-        PType::Option(inner) | PType::Seq(inner) => contains_extensional_container(inner),
-        PType::Tuple(elems) => elems.iter().any(contains_extensional_container),
-        PType::NamedTuple(fields) => fields
-            .iter()
-            .any(|(_, fty)| contains_extensional_container(fty)),
-        _ => false,
-    }
-}
-
-/// Returns `true` if structural equality on `ty` would compare a nested `PSet` or `PMap` by
-/// update history rather than extensionally (`(set[T], U)`, `seq[set[T]]`, `option[map[K, V]]`,
-/// `set[set[T]]`, `map[K, set[V]]`, `map[set[K], V]`, etc.).
-pub(crate) fn has_nested_extensional_container(ty: &PType) -> bool {
-    match ty {
-        PType::Set(elem) => contains_extensional_container(elem),
-        PType::Map(k, v) => contains_extensional_container(k) || contains_extensional_container(v),
-        PType::Option(inner) | PType::Seq(inner) => contains_extensional_container(inner),
-        PType::Tuple(elems) => elems.iter().any(contains_extensional_container),
-        PType::NamedTuple(fields) => fields
-            .iter()
-            .any(|(_, fty)| contains_extensional_container(fty)),
-        _ => false,
-    }
 }
 
 /// Sanitizes a P identifier into a valid Lean 4 identifier that does not collide with

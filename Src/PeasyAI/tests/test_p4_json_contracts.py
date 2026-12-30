@@ -9,13 +9,14 @@ Covers:
 4. Live smoke test against the compiled Rust `p` binary when present.
 """
 
+import importlib.util
 import json
 import os
 import stat
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -41,6 +42,7 @@ from core.compilation.checker_error_parser import (
     CheckReport,
     CheckerErrorCategory,
     PCheckerErrorParser,
+    describe_inconclusive,
     parse_check_report,
 )
 from core.services.compilation import CompilationService
@@ -105,8 +107,10 @@ class TestFrozenFixtures:
         raw = (FIXTURES_DIR / "check_ok.json").read_text(encoding="utf-8")
         report = parse_check_report(raw)
         assert isinstance(report, CheckReport)
-        assert report.schema_version == 1
+        assert report.schema_version == 2
         assert report.ok is True
+        assert report.verdict == "pass"
+        assert not report.inconclusive
         assert report.test_case == "tcSingleClient"
         assert report.mode == "bugfinding"
         assert report.schedules_explored == 100
@@ -119,11 +123,70 @@ class TestFrozenFixtures:
         assert report.coverage.uncovered_handlers == []
         assert report.coverage.uncovered_states == []
 
+    def test_check_incomplete_fixture_is_neither_pass_nor_bug(self):
+        raw = (FIXTURES_DIR / "check_incomplete.json").read_text(encoding="utf-8")
+        report = parse_check_report(raw)
+        assert report.ok is False
+        assert report.verdict == "incomplete"
+        assert report.inconclusive
+        assert report.bug is None
+        assert report.limits == [{"limit": "depth", "bound": 500}]
+        assert report.exploration["states"] == 501
+        reason = describe_inconclusive(json.loads(raw))
+        assert "depth (500)" in reason and "inconclusive" in reason
+
+    def test_v1_check_reports_on_disk_are_still_read(self):
+        payload = {
+            "schema_version": 1, "ok": True, "test_case": "tcOld", "mode": "bugfinding",
+            "schedules_explored": 10, "bugs_found": 0, "lints": [], "bug": None,
+            "coverage": None, "scenarios": None,
+        }
+        report = parse_check_report(payload)
+        assert report.verdict == "pass"
+        assert not report.inconclusive
+        with pytest.raises(ValueError):
+            parse_check_report({**payload, "schema_version": 3})
+
+    def test_inconclusive_checks_are_reported_but_not_sent_to_the_fixer(self, tmp_path, monkeypatch):
+        from utils import checker_utils
+
+        incomplete = json.loads((FIXTURES_DIR / "check_incomplete.json").read_text(encoding="utf-8"))
+        bug = json.loads((FIXTURES_DIR / "check_bug.json").read_text(encoding="utf-8"))
+        outputs = {
+            "tcSingleClient": (json.dumps(incomplete), 3),
+            "tcMultipleClients": (json.dumps(bug), 1),
+        }
+
+        def fake_run(cmd, **kwargs):
+            if "--list-tests" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "\n".join([*outputs, "tcSlow"]).encode(), b"")
+            test = cmd[cmd.index("-tc") + 1]
+            if test == "tcSlow":
+                raise subprocess.TimeoutExpired(cmd, 1)
+            out, code = outputs[test]
+            return subprocess.CompletedProcess(cmd, code, out.encode(), b"")
+
+        monkeypatch.setattr(checker_utils.subprocess, "run", fake_run)
+        res = CompilationService().run_checker(str(tmp_path), timeout=1)
+        assert res.success is False
+        assert res.test_results == {"tcSingleClient": False, "tcMultipleClients": False, "tcSlow": False}
+        assert res.failed_tests == ["tcMultipleClients"]
+        assert set(res.inconclusive_tests) == {"tcSingleClient", "tcSlow"}
+        assert "depth (500)" in res.inconclusive_tests["tcSingleClient"]
+        assert "time (1000)" in res.inconclusive_tests["tcSlow"]
+        assert "tcSingleClient" in res.error
+        assert list(res.trace_logs) == ["tcMultipleClients"]
+
+        failing = checker_utils.find_latest_check_reports(str(tmp_path), failing_only=True)
+        assert [json.loads(text)["test_case"] for _, text in failing] == ["tcMultipleClients"]
+
     def test_check_bug_fixture(self):
         raw = (FIXTURES_DIR / "check_bug.json").read_text(encoding="utf-8")
         report = parse_check_report(raw)
-        assert report.schema_version == 1
+        assert report.schema_version == 2
         assert report.ok is False
+        assert report.verdict == "bug"
+        assert report.replay == "replay:42:random"
         assert report.test_case == "tcMultipleClients"
         assert report.schedules_explored == 42
         assert report.bugs_found == 1
@@ -258,7 +321,7 @@ class TestJsonCliWiring:
 
         assert results == {"tcSingleClient": True, "tcMultipleClients": False}
         assert "tcSingleClient" not in trace_dicts
-        assert trace_dicts["tcMultipleClients"]["schema_version"] == 1
+        assert trace_dicts["tcMultipleClients"]["schema_version"] == 2
         assert trace_dicts["tcMultipleClients"]["bug"]["category"] == "unhandled_event"
         parsed = PCheckerErrorParser().parse_report(trace_logs["tcMultipleClients"])
         assert parsed.ok is False
@@ -413,9 +476,9 @@ test tcPassB [main=DriverB]: union { Worker }, { DriverB };
         assert check_res.test_results == {"tcPassA": True}
         assert check_res.passed_tests == ["tcPassA"]
         assert check_res.failed_tests == []
-        # Passing CheckReport v1 and coverage must be populated
+        # Passing CheckReport v2 and coverage must be populated
         assert "tcPassA" in check_res.reports
-        assert check_res.reports["tcPassA"]["schema_version"] == 1
+        assert check_res.reports["tcPassA"]["schema_version"] == 2
         assert check_res.reports["tcPassA"]["ok"] is True
         assert "tcPassA" in check_res.coverage
         assert check_res.coverage["tcPassA"]["statements_pct"] > 0.0
@@ -424,7 +487,7 @@ test tcPassB [main=DriverB]: union { Worker }, { DriverB };
         persisted = proj / ".peasyai" / "last_check" / "tcPassA.report.json"
         assert persisted.is_file()
         persisted_data = json.loads(persisted.read_text(encoding="utf-8"))
-        assert persisted_data["schema_version"] == 1
+        assert persisted_data["schema_version"] == 2
         assert persisted_data["ok"] is True
         assert persisted_data["test_case"] == "tcPassA"
 
@@ -509,7 +572,7 @@ test tcUnhandledCancel [main=Client]: union { Server }, { Client };
             persisted = proj / ".peasyai" / "last_check" / "tcUnhandledCancel.report.json"
             assert persisted.is_file()
             report_json = json.loads(persisted.read_text(encoding="utf-8"))
-            assert report_json["schema_version"] == 1
+            assert report_json["schema_version"] == 2
             assert report_json["ok"] is False
             assert report_json["bug"]["category"] == "unhandled_event"
 
@@ -555,7 +618,7 @@ class TestP4CheckToFixAndCodeFixers:
         res = step.execute({"project_path": str(tmp_path), "checker_success": False})
         assert res.status == StepStatus.COMPLETED
         parsed = json.loads(captured["trace_log"])
-        assert parsed["schema_version"] == 1
+        assert parsed["schema_version"] == 2
         assert parsed["bug"]["category"] == "unhandled_event"
 
     def test_pipelines_identify_error_category_handles_p4_json_without_index_error(self):
@@ -571,8 +634,9 @@ class TestP4CheckToFixAndCodeFixers:
             ("null_target", pipelines.ErrorCategories.EXCEPTION),
         ):
             payload = json.dumps({
-                "schema_version": 1,
+                "schema_version": 2,
                 "ok": False,
+                "verdict": "bug",
                 "test_case": "tcDemo",
                 "bug": {"category": cat_str, "message": f"synthetic {cat_str}"},
             })
@@ -912,9 +976,15 @@ machine MultiState {
         assert ev_recv.sender == "Client(1)"
         assert ev_recv.receiver == "Server(2)"
 
-    def test_pchecker_mode_passing_fix_and_empty_failed_tests_no_crash(self):
+    def test_pchecker_mode_passing_fix_and_empty_failed_tests_no_crash(self, monkeypatch):
         """FA6-18: Passing fix (no entry in trace_logs) and empty failed_tests must not raise KeyError/IndexError."""
         from contextlib import nullcontext
+
+        # The module draws a web page. Its logic is tested here also where those optional packages
+        # are not installed, as in the CI job for the JSON contracts.
+        for name in ("streamlit", "st_diff_viewer", "streamlit_scrollable_textbox"):
+            if importlib.util.find_spec(name) is None:
+                monkeypatch.setitem(sys.modules, name, MagicMock())
         from core.modes import pchecker_mode
 
         mode = object.__new__(pchecker_mode.PCheckerMode)

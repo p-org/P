@@ -252,7 +252,7 @@ fn feed_cont(h: &mut Hasher128, cont: &TransitionCont, strings: &StringInterner)
             h.write_u32_val(*target);
             feed_value(h, payload, strings);
         }
-        TransitionCont::AfterExitToHalt => h.write_u8_val(3),
+        TransitionCont::HaltAfterExit => h.write_u8_val(3),
     }
 }
 
@@ -368,6 +368,20 @@ fn hash_machine_instance(
         }
         MachineStage::Yielded { frames, cont } => {
             h.write_u8_val(4);
+            feed_frames(&mut h, frames, strings);
+            feed_cont(&mut h, cont, strings);
+        }
+        MachineStage::SendInFlight {
+            target,
+            event_id,
+            payload,
+            frames,
+            cont,
+        } => {
+            h.write_u8_val(5);
+            h.write_u32_val(target.0);
+            h.write_u32_val(*event_id);
+            feed_value(&mut h, payload, strings);
             feed_frames(&mut h, frames, strings);
             feed_cont(&mut h, cont, strings);
         }

@@ -88,8 +88,10 @@ pub struct PreparedRunnerCrate {
 /// Result of compiling and executing a P project with external Rust `.rs` foreign files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForeignRunResult {
-    /// `true` iff compilation succeeded and `bugs_found == 0`.
+    /// `true` iff the check passed (see [`p_checker::CheckReport::ok`]).
     pub ok: bool,
+    /// Exit code that `p check` reports for this result.
+    pub exit_code: i32,
     /// Name of the executed test case / plan.
     pub test_case: String,
     /// Number of schedules explored by `BugFindingEngine`.
@@ -449,6 +451,7 @@ pub fn run_with_foreign_rs(
 
     Ok(ForeignRunResult {
         ok: report.ok,
+        exit_code: p_checker::exit_code_for([&report]),
         test_case: report.test_case,
         schedules_explored: report.schedules_explored,
         bugs_found: report.bugs_found,

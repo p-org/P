@@ -16,6 +16,7 @@ use crate::runtime::{
     CallFrame, ChooseDomain, MachineInstance, MachineStage, MonitorInstance, QueuedEvent, Runtime,
     RuntimeConfig, TransitionCont,
 };
+use crate::transport_bag::TransportMode;
 use crate::value::{CANONICAL_NAN_BITS, ForeignBox, StrId, StringInterner, Value};
 
 const CODEC_MAGIC: [u8; 4] = *b"PVM1";
@@ -200,7 +201,7 @@ impl Encoder {
                 self.write_u32(*target);
                 self.write_value(payload);
             }
-            TransitionCont::AfterExitToHalt => self.write_u8(3),
+            TransitionCont::HaltAfterExit => self.write_u8(3),
         }
     }
 
@@ -507,7 +508,7 @@ impl<'a> Decoder<'a> {
                 let payload = self.read_value(strings, registry, foreign_decoder)?;
                 Ok(TransitionCont::AfterTransitionFn { target, payload })
             }
-            3 => Ok(TransitionCont::AfterExitToHalt),
+            3 => Ok(TransitionCont::HaltAfterExit),
             t => Err(format!("invalid TransitionCont tag {t}")),
         }
     }
@@ -571,7 +572,10 @@ pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
     enc.write_var_u64(rt.step_count);
     enc.write_opt_usize(rt.config.max_queue_size);
     enc.write_opt_usize(rt.config.max_instructions_per_step);
-    enc.write_u8(u8::from(rt.config.yield_on_comm));
+    enc.write_u8(match rt.config.transport {
+        TransportMode::ReceiverFifo => 0,
+        TransportMode::UnorderedBag => 1,
+    });
 
     // Encode dynamic strings appended after the compile-time interner seed.
     let base_len = if rt.code.strings.is_empty() {
@@ -657,6 +661,20 @@ pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
             }
             MachineStage::Yielded { frames, cont } => {
                 enc.write_u8(4);
+                enc.write_frames(frames);
+                enc.write_cont(cont);
+            }
+            MachineStage::SendInFlight {
+                target,
+                event_id,
+                payload,
+                frames,
+                cont,
+            } => {
+                enc.write_u8(5);
+                enc.write_u32(target.0);
+                enc.write_u32(*event_id);
+                enc.write_value(payload);
                 enc.write_frames(frames);
                 enc.write_cont(cont);
             }
@@ -785,6 +803,20 @@ pub fn encode_state_key(rt: &Runtime, respect_unhashed: bool) -> Box<[u8]> {
             }
             MachineStage::Yielded { frames, cont } => {
                 buf.push(4);
+                sk_encode_frames(&mut buf, frames, strings);
+                sk_encode_cont(&mut buf, cont, strings);
+            }
+            MachineStage::SendInFlight {
+                target,
+                event_id,
+                payload,
+                frames,
+                cont,
+            } => {
+                buf.push(5);
+                sk_write_var_u64(&mut buf, target.0 as u64);
+                sk_write_var_u64(&mut buf, *event_id as u64);
+                sk_encode_value(&mut buf, payload, strings);
                 sk_encode_frames(&mut buf, frames, strings);
                 sk_encode_cont(&mut buf, cont, strings);
             }
@@ -933,7 +965,7 @@ fn sk_encode_cont(
             sk_write_var_u64(buf, *target as u64);
             sk_encode_value(buf, payload, strings);
         }
-        TransitionCont::AfterExitToHalt => buf.push(3),
+        TransitionCont::HaltAfterExit => buf.push(3),
     }
 }
 
@@ -1004,15 +1036,15 @@ pub fn decode_canonical_with(
     let step_count = dec.read_var_u64()?;
     let max_queue_size = dec.read_opt_usize()?;
     let max_instructions_per_step = dec.read_opt_usize()?;
-    let yield_on_comm = match dec.read_u8()? {
-        0 => false,
-        1 => true,
-        b => return Err(format!("invalid yield_on_comm flag {b}")),
+    let transport = match dec.read_u8()? {
+        0 => TransportMode::ReceiverFifo,
+        1 => TransportMode::UnorderedBag,
+        t => return Err(format!("invalid TransportMode tag {t}")),
     };
     let config = RuntimeConfig {
         max_queue_size,
         max_instructions_per_step,
-        yield_on_comm,
+        transport,
     };
 
     let mut strings = code.make_interner();
@@ -1131,6 +1163,23 @@ pub fn decode_canonical_with(
                 let frames = dec.read_frames(&code, &strings, &registry, foreign_decoder)?;
                 let cont = dec.read_cont(&strings, &registry, foreign_decoder)?;
                 MachineStage::Yielded { frames, cont }
+            }
+            5 => {
+                let target = dec.read_u32()?;
+                let event_id = dec.read_u32()?;
+                if (event_id as usize) >= code.events.len() {
+                    return Err(format!("invalid event_id {event_id} in snapshot"));
+                }
+                let payload = dec.read_value(&strings, &registry, foreign_decoder)?;
+                let frames = dec.read_frames(&code, &strings, &registry, foreign_decoder)?;
+                let cont = dec.read_cont(&strings, &registry, foreign_decoder)?;
+                MachineStage::SendInFlight {
+                    target: MachineInstanceId(target),
+                    event_id,
+                    payload,
+                    frames,
+                    cont,
+                }
             }
             t => return Err(format!("invalid MachineStage tag {t}")),
         };

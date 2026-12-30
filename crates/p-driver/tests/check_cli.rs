@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use p_checker::{BugCategory, CHECK_SCHEMA_VERSION, CheckReport};
+use p_checker::{BugCategory, CHECK_SCHEMA_VERSION, CheckReport, InfiniteRunCheck};
 use p_driver::{Host, MemHost, run_cli};
 
 struct FsTestHost {
@@ -142,7 +142,7 @@ fn all_four_report_views_on_buggy_program_via_memhost() {
     assert!(host.stdout.contains("unhandled_event"));
     assert!(host.stdout.contains("Coverage:"));
 
-    // 2. JSON view (Contract 2 CheckReport v1) + `--legacy-output`
+    // 2. JSON view (Contract 2 CheckReport v2) + `--legacy-output`
     let mut host = MemHost::new();
     host.add_file("/work/Bug.p", src);
     let rc = run_cli(
@@ -162,7 +162,7 @@ fn all_four_report_views_on_buggy_program_via_memhost() {
         &mut host,
     );
     assert_eq!(rc, 1);
-    let report: CheckReport = serde_json::from_str(&host.stdout).expect("valid CheckReport v1");
+    let report: CheckReport = serde_json::from_str(&host.stdout).expect("valid CheckReport v2");
     assert_eq!(report.schema_version, CHECK_SCHEMA_VERSION);
     assert!(!report.ok);
     assert_eq!(report.test_case, "tcBug");
@@ -580,11 +580,15 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
         assert!(rep.bugs_found >= 1);
     }
 
-    // 5. `--no-liveness` disables hot-monitor liveness check in `--dpor` mode!
+    // 5. `--no-liveness` turns the search for hot cycles off, and the report says so.
     let hot_src = r#"
         event eNever;
+        event eTick;
         machine Main {
-            start state S { entry {} }
+            start state S {
+                entry { send this, eTick; }
+                on eTick do { send this, eTick; }
+            }
         }
         spec HotMon observes eNever {
             start hot state Stuck {
@@ -620,8 +624,17 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
     );
     assert_eq!(
         rc_nolive, 0,
-        "--dpor --no-liveness must run safety-only Source-Set DPOR and pass: {}",
+        "--dpor --no-liveness must not look for hot cycles: {}",
         host.stdout
+    );
+    let rep: CheckReport = serde_json::from_str(&host.stdout).expect("check json");
+    let liveness = rep.liveness.expect("the model has a hot state");
+    assert_eq!(liveness.infinite_runs, InfiniteRunCheck::NotChecked);
+    assert!(
+        liveness
+            .reason
+            .unwrap_or_default()
+            .contains("--no-liveness")
     );
 
     // 6. `merge-scenario-coverage <dir>` ignores unrelated `.json` files in directories (P1-7)!
@@ -757,7 +770,7 @@ fn fa6_10_to_14_cli_driver_hardening_regressions() {
         assert_eq!(rc_empty_pf, 2, "empty -pf must exit 2");
     }
 
-    // FA6-14: `--mutation --json` includes `schema_version: 1` and `ok` boolean.
+    // FA6-14: `--mutation --json` includes the schema version of check reports and an `ok` boolean.
     {
         let mut host = MemHost::new();
         host.add_file(
@@ -771,7 +784,7 @@ fn fa6_10_to_14_cli_driver_hardening_regressions() {
         assert!(rc == 0 || rc == 1, "unexpected rc={rc}");
         let v: serde_json::Value =
             serde_json::from_str(&host.stdout).expect("valid MutationReportJson");
-        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["schema_version"], p_checker::CHECK_SCHEMA_VERSION);
         assert!(v["ok"].is_boolean());
     }
 }

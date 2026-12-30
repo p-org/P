@@ -8,7 +8,9 @@
 //! 2. Strictly zero-I/O, WASM-safe, and deterministic (never iterates hash maps) so PLean's
 //!    positional `<M>.<S>.recv<k>_<ev>` obligation names stay stable across re-exports.
 
+mod checks;
 mod expr;
+mod specs;
 mod stmt;
 pub mod types;
 mod verif;
@@ -18,13 +20,17 @@ pub use crate::types::sanitize_module_name;
 
 use p_diag::Diagnostic;
 use p_ir::CoreProgram;
+use p_ir::p_sema::MachineKind;
+use p_ir::p_sema::hir::HirStmt;
 use p_ir::p_sema::ty::PType;
 use p_span::{SourceMap, Span};
 
 use crate::expr::PureMeta;
 use crate::stmt::emit_machine;
-use crate::types::{TypeRegistry, sanitize_ident};
-use crate::verif::{emit_axioms, emit_functions, emit_inits, emit_invariants_and_proofs};
+use crate::types::{TypeRegistry, enum_elements, sanitize_ident};
+use crate::verif::{
+    assumed_machines, emit_axioms, emit_functions, emit_inits, emit_invariants_and_proofs,
+};
 use crate::writer::LeanWriter;
 
 /// Options controlling `p-ir -> Protocol.lean` emission.
@@ -56,21 +62,58 @@ pub struct SpanMarker {
     pub span: Span,
 }
 
+/// One `invariant` of the P model that a verification run has to account for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeanClaim {
+    /// Name in the P model.
+    pub name: String,
+    /// Name of its definition inside the generated `pmodule`.
+    pub lean_name: String,
+    pub span: Span,
+    /// Set when a Lean proof of the definition would say nothing about the P model, and why.
+    pub meaningless: Option<String>,
+}
+
+/// Something the P model states that the generated Lean does not check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotCovered {
+    pub what: String,
+    pub span: Span,
+    /// `true` for a claim the user asked to have verified (it then prevents a PASS);
+    /// `false` for a limit of `p verify` that every report states.
+    pub blocks_pass: bool,
+}
+
 /// Output of pure `p-plean-emit` lowering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EmittedLean {
     pub module_name: String,
     pub protocol_lean: String,
     pub span_markers: Vec<SpanMarker>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Every invariant of the model, proved or not.
+    pub claims: Vec<LeanClaim>,
+    /// Names of the emitted `paxiom`s.
+    pub axioms: Vec<String>,
+    pub not_covered: Vec<NotCovered>,
+    /// Specs are part of the module, so their assertions need a proof too.
+    pub has_specs: bool,
+    /// `pure` functions without a body whose values are taken to be machines that exist.
+    pub assumed_machines: Vec<String>,
 }
 
 /// Emits a read-only `Protocol.lean` (`pmodule <M> ... end <M>`) without `#gen_module`.
 pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions) -> EmittedLean {
     let module_name = sanitize_module_name(&opts.module_name);
     let mut types = TypeRegistry::build(core);
-    let pures = PureMeta::analyze(core);
     let mut diagnostics = Vec::new();
+    let mut axioms = Vec::new();
+    checks::check_model(core, &mut diagnostics);
+    let mut not_covered = not_covered_declarations(core);
+    let specs = specs::lower_specs(core, &types, &mut not_covered);
+    let mut pures = PureMeta::analyze(core);
+    pures.specs = specs;
+    pures.module_name = module_name.clone();
     let mut w = LeanWriter::new(sm, opts.emit_span_markers);
 
     w.writeln(
@@ -80,34 +123,30 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
     w.blank();
     w.writeln("open PLean Std.WP");
     w.blank();
+    if core.funs.iter().any(|f| f.is_foreign) {
+        ANY_NUMBER.lines().for_each(|l| w.writeln(l));
+        w.blank();
+    }
     w.writeln(&format!("pmodule {module_name}"));
     w.indent();
     w.blank();
     w.writeln("system s");
 
-    // 1. Foreign types (`H8`: with Inhabited + DecidableEq pinstances), enums (`C11`: sorted by
-    //    numeric value so Lean's `deriving Inhabited` picks the minimum-value variant matching
-    //    `p-vm`), and synthesized named-tuple structures.
+    // 1. Foreign types, enums, and synthesized named-tuple structures.
     let mut emitted_types = false;
     if !core.foreign_types.is_empty() || !core.enums.is_empty() || !types.named_tuples.is_empty() {
         w.blank();
     }
     for ft in &core.foreign_types {
-        let tname = sanitize_ident(ft);
-        w.writeln(&format!("type {tname}"));
-        let inh_name = types.claim_unique_name(&format!("{tname}_inhabited"));
-        let dec_name = types.claim_unique_name(&format!("{tname}_decEq"));
-        w.writeln(&format!("pinstance {inh_name} : Inhabited {tname}"));
-        w.writeln(&format!("pinstance {dec_name} : DecidableEq {tname}"));
+        w.writeln(&format!("type {}", sanitize_ident(ft)));
         emitted_types = true;
     }
     for en in &core.enums {
         let ename = sanitize_ident(&en.name);
         w.span_marker(format!("enum:{ename}"), en.span);
-        // Sort stably by numeric value so the first variant is the minimum numeric value (`C11`).
-        let mut ordered = en.elements.clone();
-        ordered.sort_by_key(|(_, val)| *val);
-        let variants: Vec<String> = ordered.iter().map(|(n, _)| sanitize_ident(n)).collect();
+        let variants: Vec<String> = (enum_elements(en).iter())
+            .map(|(n, _)| sanitize_ident(n))
+            .collect();
         w.writeln(&format!("enum {ename} {{ {} }}", variants.join(", ")));
         emitted_types = true;
     }
@@ -144,7 +183,7 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
         }
     }
 
-    // 3. Pure functions, global `param`s (`H12`), foreign global functions, and singleton spec references.
+    // 3. Pure functions, global `param`s, foreign global functions, and singleton spec references.
     let has_emitted_pure = core
         .pures
         .iter()
@@ -162,30 +201,34 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
             .any(|fid| core.funs.get(fid.0 as usize).is_some_and(|f| f.is_foreign))
     {
         w.blank();
-        let _ = emit_functions(&mut w, core, &types, &pures, &mut diagnostics);
+        let _ = emit_functions(&mut w, core, &types, &pures);
     }
 
     // 4. Axioms (`axiom` / `paxiom` -> `paxiom`).
     if !core.verif.axioms.is_empty() {
         w.blank();
-        let _ = emit_axioms(&mut w, core, &mut types, &pures, &mut diagnostics);
+        axioms = emit_axioms(&mut w, core, &mut types, &pures);
     }
 
     // 5. Machines & Spec monitors in deterministic order.
+    pures.specs.emit_declarations(&mut w, core);
     for m in &core.machines {
-        w.blank();
         emit_machine(&mut w, core, &types, &pures, m, &mut diagnostics);
     }
 
     // 6. Initial conditions (`init-condition` / `init-holds` -> `init-holds`, or default field
     //    initialization when invariants exist without explicit `init-condition`).
-    if !core.verif.inits.is_empty() || !core.verif.invariants.is_empty() {
+    let assumed_machines = assumed_machines(core, &types);
+    if !core.verif.inits.is_empty()
+        || !core.verif.invariants.is_empty()
+        || !assumed_machines.is_empty()
+    {
         w.blank();
-        let _ = emit_inits(&mut w, core, &types, &pures, &mut diagnostics);
+        let _ = emit_inits(&mut w, core, &types, &pures);
     }
 
     // 7. Invariants, Lemma/Theorem groups, auto MachineRef kind invariants, and Proof blocks.
-    emit_invariants_and_proofs(
+    let claims = emit_invariants_and_proofs(
         &mut w,
         core,
         &mut types,
@@ -193,6 +236,22 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
         opts.auto_machine_kind_invariants,
         &mut diagnostics,
     );
+
+    if pures.specs.has_state()
+        && let reading = verif::invariants_reading_specs(core)
+        && let Some(first) = reading.first()
+    {
+        let names: Vec<String> = reading.iter().map(|i| format!("'{}'", i.name)).collect();
+        not_covered.push(NotCovered {
+            what: format!(
+                "invariants that read a spec ({}) are proved for the times when no machine is in \
+                 the middle of a handler",
+                names.join(", ")
+            ),
+            span: first.span,
+            blocks_pass: false,
+        });
+    }
 
     w.blank();
     w.dedent();
@@ -204,6 +263,117 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
         protocol_lean,
         span_markers,
         diagnostics,
+        claims,
+        axioms,
+        not_covered,
+        has_specs: pures.specs.has_state(),
+        assumed_machines,
+    }
+}
+
+/// The unknown input of a foreign call. PLean's own choices are all bounded.
+const ANY_NUMBER: &str = "\
+namespace PLean.H
+variable {S E F G W : Type}
+@[inline] def anyNumber : HandlerM S E F G W Nat := coin
+@[spec] theorem anyNumber_spec {post : Nat → HState S E F G W → Prop} {epost : PError → Prop} :
+    Triple (anyNumber) (fun hs => ∀ n, post n hs.tick) post epost := by
+  unfold anyNumber coin; vcgen; rename_i h; exact h _
+end PLean.H";
+
+/// Declarations that PLean's safety theorem never mentions.
+fn not_covered_declarations(core: &CoreProgram) -> Vec<NotCovered> {
+    let mut out = Vec::new();
+    for m in &core.machines {
+        if m.kind == MachineKind::Scenario {
+            out.push(NotCovered {
+                what: format!("scenario '{}' is not verified", m.name),
+                span: m.span,
+                blocks_pass: false,
+            });
+        }
+    }
+    for f in &core.funs {
+        collect_dropped_loop_invariants(&f.body, &mut out);
+        if f.is_foreign && !(f.requires.iter()).all(|r| expr::can_check_at_call(core, r)) {
+            out.push(NotCovered {
+                what: format!(
+                    "'requires' of foreign function '{}' is not checked at its calls",
+                    f.name
+                ),
+                span: f.span,
+                blocks_pass: true,
+            });
+        }
+        if f.is_foreign && !f.ensures.is_empty() {
+            out.push(NotCovered {
+                what: format!(
+                    "'ensures' of foreign function '{}' is not available to the proof",
+                    f.name
+                ),
+                span: f.span,
+                blocks_pass: false,
+            });
+        }
+    }
+    for p in &core.plans {
+        for (iid, mid) in &p.interface_def {
+            if let Some(i) = core.interfaces.get(iid.0 as usize)
+                && let Some(m) = core.machines.get(mid.0 as usize)
+                && i.implicit_machine.is_some_and(|own| own != *mid)
+            {
+                out.push(NotCovered {
+                    what: format!(
+                        "test '{}' runs machine '{}' in place of '{}'; the proof is about '{}'",
+                        p.name, m.name, i.name, i.name
+                    ),
+                    span: m.span,
+                    blocks_pass: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn collect_dropped_loop_invariants(stmts: &[HirStmt], out: &mut Vec<NotCovered>) {
+    for s in stmts {
+        match s {
+            HirStmt::Block(ss, _) => collect_dropped_loop_invariants(ss, out),
+            HirStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_dropped_loop_invariants(std::slice::from_ref(then_branch), out);
+                if let Some(e) = else_branch {
+                    collect_dropped_loop_invariants(std::slice::from_ref(e), out);
+                }
+            }
+            HirStmt::While {
+                invariants, body, ..
+            }
+            | HirStmt::Foreach {
+                invariants, body, ..
+            } => {
+                for inv in invariants {
+                    if expr::expr_uses_global_world_in_loop(&inv.body) {
+                        let what = "a loop invariant that reads other machines or messages in \
+                                    flight, which PLean cannot check";
+                        // A helper inlined twice has the same invariant twice.
+                        if !out.iter().any(|n| n.span == inv.span) {
+                            out.push(NotCovered {
+                                what: what.into(),
+                                span: inv.span,
+                                blocks_pass: true,
+                            });
+                        }
+                    }
+                }
+                collect_dropped_loop_invariants(std::slice::from_ref(body), out);
+            }
+            _ => {}
+        }
     }
 }
 

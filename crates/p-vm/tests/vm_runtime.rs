@@ -597,7 +597,7 @@ machine Main {
     let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
     // Run Main entry (creates Worker, yields before `send this, ePing`, then sends ePing to self).
     let main_id = rt.machines()[0].id;
-    rt.step(StepAction::RunActor(main_id)).unwrap();
+    rt.run_handler(StepAction::RunActor(main_id)).unwrap();
     // Run Worker entry first so Worker halts!
     let worker_id = rt.machines()[1].id;
     rt.step(StepAction::RunActor(worker_id)).unwrap();
@@ -1366,6 +1366,79 @@ machine Main {
     );
 }
 
+#[test]
+fn handler_pauses_between_sends_and_between_specs_and_enqueue() {
+    let src = r#"
+event eSeen;
+event eHidden;
+
+spec Count observes eSeen {
+    var n: int;
+    start state S {
+        on eSeen do { n = n + 1; }
+    }
+}
+
+machine Box {
+    start state S {
+        ignore eSeen, eHidden;
+    }
+}
+
+machine Main {
+    start state S {
+        entry {
+            var b: machine;
+            b = new Box();
+            send b, eSeen;
+            send b, eHidden;
+            send b, eSeen;
+        }
+    }
+}
+
+test tc [main=Main]: assert Count in { Main, Box };
+"#;
+    let code = compile_p_sources(&[("pauses.p", src)]);
+    let reg = Arc::new(ForeignRegistry::new());
+    let mut rt = Runtime::new(code.clone(), 0, reg.clone()).unwrap();
+    let main_id = rt.machines()[0].id;
+
+    // (messages in Box, times the spec ran, sends listed by the step, specs ran in the step)
+    let expected = [
+        (0, 0, 0, false), // new Box, then a pause before the first observed send
+        (0, 1, 0, true),  // the spec runs, the message is not in the queue yet
+        (1, 1, 1, false), // it is now; pause before the next send
+        (2, 1, 1, false), // nothing observes eHidden, so it is one step
+        (2, 2, 0, true),
+        (3, 2, 1, false),
+    ];
+    for (i, (queued, seen, sends, specs_ran)) in expected.into_iter().enumerate() {
+        assert!(i == 0 || rt.is_mid_handler(main_id), "step {i}");
+        let before = rt.state_hash_u128();
+        let meta = rt.step(StepAction::RunActor(main_id)).unwrap();
+        assert_eq!(rt.machines()[1].queue.len(), queued, "step {i}");
+        assert_eq!(rt.monitors()[0].fields[0], Value::Int(seen), "step {i}");
+        assert_eq!(meta.sends.len(), sends, "step {i}");
+        assert_eq!(meta.reads_shared_spec, specs_ran, "step {i}");
+        assert_eq!(
+            matches!(rt.machines()[0].stage, MachineStage::SendInFlight { .. }),
+            specs_ran,
+            "step {i}"
+        );
+
+        // Every pause is part of the state: hash, full hash and canonical encoding agree.
+        assert_ne!(rt.state_hash_u128(), before, "step {i}");
+        assert_eq!(incremental_state_hash(&mut rt), hash_full(&rt), "step {i}");
+        let bytes = encode_canonical(&rt);
+        let mut back = decode_canonical(code.clone(), reg.clone(), &bytes).unwrap();
+        assert_eq!(encode_canonical(&back), bytes, "step {i}");
+        assert_eq!(back.state_hash_u128(), rt.state_hash_u128(), "step {i}");
+        assert_eq!(back.enabled_actions(), rt.enabled_actions(), "step {i}");
+    }
+    assert!(!rt.is_mid_handler(main_id));
+}
+
 // ============================================================================
 // 6. DF-2 Formal Semantics, Bisimulation & Telemetry Regression Suite
 // ============================================================================
@@ -1576,7 +1649,7 @@ machine Main {
 #[test]
 fn c2_unhandled_halt_executes_exit_handler_and_survives_codec_roundtrip() {
     // Unhandled `raise halt;` AND sent `halt` must run `exit { announce eCleanup; }` before halting,
-    // and `TransitionCont::AfterExitToHalt` must survive canonical codec & hashing if `exit` suspends.
+    // and `TransitionCont::HaltAfterExit` must survive canonical codec & hashing if `exit` suspends.
     let src = r#"
 event eCleanup;
 
@@ -1608,7 +1681,7 @@ test tc [main=Worker]:
     let mut rt = Runtime::new(code.clone(), 0, reg.clone()).unwrap();
     let worker_id = rt.machines()[0].id;
 
-    // Step 1: Worker runs entry -> `raise halt` -> pushes `exit` with `AfterExitToHalt`, suspends on `choose(2)`.
+    // Step 1: Worker runs entry -> `raise halt` -> pushes `exit` with `HaltAfterExit`, suspends on `choose(2)`.
     rt.step(StepAction::RunActor(worker_id)).unwrap();
     assert!(
         !rt.machines()[0].halted,
@@ -1617,14 +1690,14 @@ test tc [main=Worker]:
     assert!(matches!(
         rt.machines()[0].stage,
         MachineStage::WaitingChoose {
-            cont: TransitionCont::AfterExitToHalt,
+            cont: TransitionCont::HaltAfterExit,
             ..
         }
     ));
 
-    // Codec round-trip + full/incremental hash parity while suspended in `AfterExitToHalt`!
+    // Codec round-trip + full/incremental hash parity while suspended in `HaltAfterExit`!
     let bytes = encode_canonical(&rt);
-    let mut decoded = decode_canonical(code, reg, &bytes).expect("decode AfterExitToHalt");
+    let mut decoded = decode_canonical(code, reg, &bytes).expect("decode HaltAfterExit");
     assert_eq!(decoded.state_hash_u128(), rt.state_hash_u128());
     assert_eq!(hash_full(&decoded), hash_full(&rt));
     assert_eq!(
@@ -1632,7 +1705,7 @@ test tc [main=Worker]:
         encode_state_key(&rt, true)
     );
 
-    // Step 2: resolve choose -> `exit` announces `eCleanup` -> `AfterExitToHalt` halts Worker!
+    // Step 2: resolve choose -> `exit` announces `eCleanup` -> `HaltAfterExit` halts Worker!
     let meta = decoded
         .step(StepAction::Choose {
             actor: worker_id,
@@ -1654,7 +1727,7 @@ test tc [main=Worker]:
 }
 
 #[test]
-fn c3_halt_during_waiting_receive_honors_on_halt_ignore_halt_and_exit() {
+fn c3_halt_during_waiting_receive_follows_the_rule_of_the_state() {
     // (a) Exact FA-2 C3 counterexample: Worker blocked in `receive` inside state with `on halt goto Cleanup;`.
     let src_goto = r#"
 event eNever;
@@ -1725,7 +1798,8 @@ test tc [main=Main]:
         }
     );
 
-    // (b) `ignore halt;` in enclosing state keeps Worker in WaitingReceive so subsequent `eResume` succeeds!
+    // (b) Taking `halt` abandons the waiting handler, also if the state ignores `halt`: Worker is
+    //     idle again and `eResume` has no handler (`Docs/p4-rust/SEMANTICS.md`, 2.8).
     let src_ign = r#"
 event eResume;
 machine Worker {
@@ -1759,22 +1833,20 @@ machine Main {
         .unwrap();
     rt_i.step(StepAction::RunActor(MachineInstanceId(1)))
         .unwrap();
-    // Main sends halt (yields), Worker consumes & ignores halt while remaining in WaitingReceive!
+    // Main sends halt (yields), Worker takes and ignores it.
     rt_i.step(StepAction::RunActor(MachineInstanceId(0)))
         .unwrap();
     rt_i.step(StepAction::RunActor(MachineInstanceId(1)))
         .unwrap();
     assert!(!rt_i.machines()[1].halted);
-    assert!(matches!(
-        rt_i.machines()[1].stage,
-        MachineStage::WaitingReceive { .. }
-    ));
-    // Main sends eResume, Worker wakes up and sets `resumed = true`.
+    assert!(matches!(rt_i.machines()[1].stage, MachineStage::Idle));
     rt_i.step(StepAction::RunActor(MachineInstanceId(0)))
         .unwrap();
-    rt_i.step(StepAction::RunActor(MachineInstanceId(1)))
-        .unwrap();
-    assert_eq!(rt_i.machines()[1].fields[0], Value::Bool(true));
+    assert!(matches!(
+        rt_i.step(StepAction::RunActor(MachineInstanceId(1))),
+        Err(VmError::UnhandledEvent { .. })
+    ));
+    assert_eq!(rt_i.machines()[1].fields[0], Value::Bool(false));
 
     // (c) Incoming `halt` while `exit` is blocked in `receive` must halt immediately without double-running `exit`!
     let src_exit_recv = r#"
@@ -1992,7 +2064,7 @@ machine Main {
 }
 
 #[test]
-fn c7_goto_and_raise_inside_exit_or_transition_fn_rejected_while_raise_halt_halts_once() {
+fn c7_goto_and_raise_inside_exit_or_transition_fn_rejected() {
     let reg = Arc::new(ForeignRegistry::new());
 
     // Base program with `S1 -> S2` (via entry goto or `on eGo goto S2 with { ... }`), `exit`, and `S3`.
@@ -2108,7 +2180,7 @@ machine Main {
         "expected goto-in-tf error, got {err3:?}"
     );
 
-    // 4. `Instr::Raise(halt)` inside `exit` halts immediately without double-entering `exit`!
+    // 4. `raise halt` inside `exit` is no exception.
     let mut c_halt_exit: Code = (*base_code).clone();
     let c_halt = c_halt_exit.consts.len() as u32;
     c_halt_exit
@@ -2132,10 +2204,13 @@ machine Main {
         f.spans.push(sp);
     }
     let mut rt4 = Runtime::new(Arc::new(c_halt_exit), 0, reg).unwrap();
-    rt4.step(StepAction::RunActor(rt4.machines()[0].id))
-        .unwrap();
-    assert!(rt4.machines()[0].halted);
-    assert_eq!(rt4.machines()[0].fields[0], Value::Int(1));
+    let err4 = rt4
+        .step(StepAction::RunActor(rt4.machines()[0].id))
+        .unwrap_err();
+    assert!(
+        matches!(err4, VmError::InvalidOperation(ref s) if s.contains("raise")),
+        "expected raise-in-exit error, got {err4:?}"
+    );
 }
 
 #[test]
@@ -2181,10 +2256,11 @@ test tc [main=Main]:
 }
 
 #[test]
-fn h2_and_m4_dynamic_event_payload_materialization_validation_receives_and_monitor_announce() {
+fn h2_and_m4_dynamic_event_payload_validation_receives_and_monitor_announce() {
     let reg = Arc::new(ForeignRegistry::new());
 
-    // 1. Dynamic `event`-var send with omitted payload materializes `default(int) == 0`, not null!
+    // 1. A send of an event held in a variable must have the declared payload: leaving it out is
+    //    an error, not a default value (`Docs/p4-rust/SEMANTICS.md`, 10.5).
     let src_default = r#"
 event eNum: int;
 machine Main {
@@ -2209,10 +2285,13 @@ machine Main {
         reg.clone(),
     )
     .unwrap();
-    while let Some(act) = rt_def.enabled_actions().first().copied() {
-        rt_def.step(act).unwrap();
-    }
-    assert_eq!(rt_def.machines()[0].fields[0], Value::Int(10));
+    let err_def = rt_def
+        .step(StepAction::RunActor(MachineInstanceId(0)))
+        .unwrap_err();
+    assert!(
+        matches!(err_def, VmError::InvalidOperation(ref s) if s.contains("payload")),
+        "expected a payload error, got {err_def:?}"
+    );
 
     // 2. Dynamic `event`-var send with wrong payload type rejected!
     let src_bad_payload = r#"
@@ -2295,13 +2374,11 @@ machine Main {
         reg.clone(),
     )
     .unwrap();
-    let main_ul = rt_ul.machines()[0].id;
-    // Step 1: Main creates Target (yields before send).
-    rt_ul.step(StepAction::RunActor(main_ul)).unwrap();
-    // Step 2: Main executes `send t, eForbidden` -> rejected!
-    let err_ul = rt_ul.step(StepAction::RunActor(main_ul)).unwrap_err();
+    let err_ul = rt_ul
+        .step(StepAction::RunActor(MachineInstanceId(0)))
+        .unwrap_err();
     assert!(
-        matches!(err_ul, VmError::InvalidOperation(ref s) if s.contains("cannot receive")),
+        matches!(err_ul, VmError::InvalidOperation(ref s) if s.contains("receives set")),
         "expected explicit receives violation, got {err_ul:?}"
     );
 

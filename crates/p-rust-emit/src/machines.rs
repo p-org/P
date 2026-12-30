@@ -637,7 +637,10 @@ fn emit_machine(
                                     }
                                     if !has_explicit_halt {
                                         w.block("Event::Halt =>", |w| {
-                                            w.writeln("self.run_exit(effects)?;");
+                                            // A machine that halts leaves its state.
+                                            if st.exit.is_some() {
+                                                w.writeln("self.run_exit(effects)?;");
+                                            }
                                             if uses_defer {
                                                 w.writeln("self.deferred.clear();");
                                             }

@@ -27,6 +27,11 @@ pub use p_plean_emit::EmitOptions as PLeanEmitOptions;
 pub use p_rust_emit::{EmittedRust, RustEmitOptions};
 
 pub const JSON_SCHEMA_VERSION: u32 = 1;
+/// Version of the `p verify --json` report.
+///
+/// 2: `verdict`, `claims`, `not_covered`, `assumptions.axioms` and `assumptions.existing_machines`;
+/// `assumptions.transport` is `any_order`.
+pub const VERIFY_SCHEMA_VERSION: u32 = 2;
 
 /// Pure CLI dispatcher invoked by `p-cli` (and directly testable with [`MemHost`]).
 pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> i32 {

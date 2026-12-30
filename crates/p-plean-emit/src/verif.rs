@@ -3,34 +3,41 @@
 //! auto-synthesized `MachineRef` kind invariants, and `Proof` blocks (omitting `prove default;`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 
-use p_diag::Diagnostic;
+use p_diag::{Diagnostic, codes};
 use p_ir::CoreProgram;
 use p_ir::p_sema::hir::{
     HirExpr, HirExprKind, HirInvariant, HirInvariantGroup, HirProofBlock, HirStmt, IsTarget,
     VarRole,
 };
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, EventId, InvariantGroupKind, MachineId, QuantKind, VarId};
+use p_ir::p_sema::{BinOp, EventId, InvariantGroupKind, MachineId, MachineKind, QuantKind, VarId};
 use p_span::Span;
 
-use crate::expr::{PureMeta, SpecExprCtx};
+use crate::LeanClaim;
+use crate::expr::{PureMeta, SpecExprCtx, collect_spec_refs_transitive};
 use crate::types::{TypeRegistry, sanitize_ident};
 use crate::writer::LeanWriter;
 
-/// Emits `function` declarations for all `pure` declarations, global `param`s (`H12`),
+/// Tells the calls of a foreign function apart.
+const FOREIGN_CALL_PARAM: &str = "__call";
+
+/// Emits `function` declarations for all `pure` declarations, global `param`s,
 /// foreign global functions, and singleton `spec` monitor references used in specifications.
 pub(crate) fn emit_functions(
     w: &mut LeanWriter<'_>,
     core: &CoreProgram,
     types: &TypeRegistry,
     pures: &PureMeta,
-    diags: &mut Vec<Diagnostic>,
 ) -> bool {
     let mut emitted = false;
 
     // Singleton references for `spec` monitors referenced in invariants (`StrongConsistency.kv`).
     for &mid in &pures.spec_refs_used {
+        if pures.specs.lowered.contains_key(&mid) {
+            continue;
+        }
         if let Some(m) = core.machines.get(mid.0 as usize) {
             let m_name = sanitize_ident(&m.name);
             w.writeln(&format!("function {m_name}_ref : PLean.MachineRef"));
@@ -38,7 +45,7 @@ pub(crate) fn emit_functions(
         }
     }
 
-    // Global `param` constants (`VarRole::GlobalParam`) lowered as uninterpreted Lean `function`s (`H12`).
+    // Global `param` constants are uninterpreted functions: the proof covers every value.
     for v in &core.vars {
         if v.role != VarRole::GlobalParam {
             continue;
@@ -61,34 +68,14 @@ pub(crate) fn emit_functions(
         let is_state_dep = pures.state_dep_pures.contains(&p.id);
         let is_prop = pures.prop_pures.contains(&p.id);
 
-        // Alpha-rename parameters colliding with the state binder `s` or earlier params (`H9`).
-        let mut used_param_names = BTreeSet::new();
+        let (mut binders, names) = param_binders(
+            core,
+            types,
+            &p.params,
+            if is_state_dep { &["s"] } else { &[] },
+        );
         if is_state_dep {
-            used_param_names.insert("s".to_string());
-        }
-        let mut param_renames = BTreeMap::new();
-        let mut binders = Vec::with_capacity(p.params.len() + usize::from(is_state_dep));
-        if is_state_dep {
-            binders.push("(s : GW)".to_string());
-        }
-        for &vid in &p.params {
-            if let Some(v) = core.vars.get(vid.0 as usize) {
-                let base = sanitize_ident(&v.name);
-                let vn = if used_param_names.insert(base.clone()) {
-                    base
-                } else {
-                    let mut cand = format!("{base}_");
-                    let mut n = 1usize;
-                    while !used_param_names.insert(cand.clone()) {
-                        cand = format!("{base}_{n}");
-                        n += 1;
-                    }
-                    param_renames.insert(vid, cand.clone());
-                    cand
-                };
-                let vt = types.format_ptype(core, &v.ty, false);
-                binders.push(format!("({vn} : {vt})"));
-            }
+            binders.insert(0, "(s : GW)".to_string());
         }
 
         let ret_ty = if is_prop {
@@ -105,10 +92,9 @@ pub(crate) fn emit_functions(
 
         if let Some(body) = &p.body {
             let sb = if is_state_dep { Some("s") } else { None };
-            let mut sc = SpecExprCtx::new(core, types, pures, diags, sb, false)
-                .with_var_renames(param_renames);
+            let mut sc = SpecExprCtx::new(core, types, pures, sb, false).with_var_renames(names);
             let body_str = if is_prop {
-                sc.emit_prop(body)
+                sc.emit_prop_open(body)
             } else if matches!(p.ret, PType::Bool) {
                 sc.emit_bool_val(body)
             } else {
@@ -131,39 +117,40 @@ pub(crate) fn emit_functions(
         }
         let fname = sanitize_ident(&f.name);
         w.span_marker(format!("fun:{fname}"), f.span);
-        let mut binders = Vec::with_capacity(f.params.len());
-        let mut used = BTreeSet::new();
-        for &vid in &f.params {
-            if let Some(v) = core.vars.get(vid.0 as usize) {
-                let base = sanitize_ident(&v.name);
-                let vn = if used.insert(base.clone()) {
-                    base
-                } else {
-                    let mut cand = format!("{base}_");
-                    let mut n = 1usize;
-                    while !used.insert(cand.clone()) {
-                        cand = format!("{base}_{n}");
-                        n += 1;
-                    }
-                    cand
-                };
-                let vt = types.format_ptype(core, &v.ty, false);
-                binders.push(format!("({vn} : {vt})"));
-            }
-        }
+        // Two calls with the same arguments can return different values, so every call passes a
+        // number of its own (`HandlerExprCtx::emit_foreign_call`).
+        let (mut binders, _) = param_binders(core, types, &f.params, &[FOREIGN_CALL_PARAM]);
         let ret_ty = types.format_ptype(core, &f.ret, false);
-        if binders.is_empty() {
-            w.writeln(&format!("function {fname} : {ret_ty}"));
-        } else {
-            w.writeln(&format!(
-                "function {fname} {} : {ret_ty}",
-                binders.join(" ")
-            ));
-        }
+        binders.push(format!("({FOREIGN_CALL_PARAM} : Nat)"));
+        w.writeln(&format!(
+            "function {fname} {} : {ret_ty}",
+            binders.join(" ")
+        ));
         emitted = true;
     }
 
     emitted
+}
+
+/// `(<name> : <type>)` for every parameter, and the names, which are all different.
+fn param_binders(
+    core: &CoreProgram,
+    types: &TypeRegistry,
+    params: &[VarId],
+    taken: &[&str],
+) -> (Vec<String>, BTreeMap<VarId, String>) {
+    let mut used: BTreeSet<String> = taken.iter().map(|n| n.to_string()).collect();
+    let (mut binders, mut names) = (Vec::new(), BTreeMap::new());
+    for v in (params.iter()).filter_map(|id| core.vars.get(id.0 as usize)) {
+        let mut name = sanitize_ident(&v.name);
+        while !used.insert(name.clone()) {
+            name.push('_');
+        }
+        let ty = types.format_ptype(core, &v.ty, false);
+        binders.push(format!("({name} : {ty})"));
+        names.insert(v.id, name);
+    }
+    (binders, names)
 }
 
 /// Emits `paxiom` declarations from `core.verif.axioms` in deterministic order.
@@ -172,9 +159,8 @@ pub(crate) fn emit_axioms(
     core: &CoreProgram,
     types: &mut TypeRegistry,
     pures: &PureMeta,
-    diags: &mut Vec<Diagnostic>,
-) -> bool {
-    let mut emitted = false;
+) -> Vec<String> {
+    let mut emitted = Vec::new();
     for (idx, ax) in core.verif.axioms.iter().enumerate() {
         let name = match &ax.name {
             Some(n) => sanitize_ident(n),
@@ -182,10 +168,10 @@ pub(crate) fn emit_axioms(
         };
         w.span_marker(format!("paxiom:{name}"), ax.span);
         // PLean axioms are stateless (`state_binder = None`).
-        let mut sc = SpecExprCtx::new(core, types, pures, diags, None, false);
-        let body = sc.emit_prop(&ax.body);
+        let mut sc = SpecExprCtx::new(core, types, pures, None, false);
+        let body = sc.emit_prop_open(&ax.body);
         w.writeln(&format!("paxiom {name} : {body}"));
-        emitted = true;
+        emitted.push(name);
     }
     emitted
 }
@@ -202,19 +188,22 @@ pub(crate) fn emit_inits(
     core: &CoreProgram,
     types: &TypeRegistry,
     pures: &PureMeta,
-    diags: &mut Vec<Diagnostic>,
 ) -> bool {
     let mut emitted = false;
     for (idx, ic) in core.verif.inits.iter().enumerate() {
         w.span_marker(format!("init:{idx}"), ic.span);
-        let mut sc = SpecExprCtx::new(core, types, pures, diags, Some("s"), false);
-        let body = sc.emit_prop(&ic.body);
+        let mut sc = SpecExprCtx::new(core, types, pures, Some("s"), false).for_initial_state();
+        let body = sc.emit_prop_open(&ic.body);
         w.writeln(&format!("init-holds ({body})"));
         emitted = true;
     }
 
     if !emitted && !core.verif.invariants.is_empty() {
-        for m in &core.machines {
+        for m in core
+            .machines
+            .iter()
+            .filter(|m| m.kind == MachineKind::Machine)
+        {
             let m_name = sanitize_ident(&m.name);
             let mut clauses = Vec::new();
             for &vid in &m.fields {
@@ -237,7 +226,77 @@ pub(crate) fn emit_inits(
         }
     }
 
+    for f in pure_machines(core, types) {
+        w.writeln(&format!("init-holds ({})", f.prop));
+        emitted = true;
+    }
+
     emitted
+}
+
+/// A `pure` function without a body whose value is a machine or a set of machines.
+struct PureMachines {
+    name: String,
+    prop: String,
+}
+
+/// A value of type `machine` is a machine that exists. PLean's references do not have to be, and
+/// for a function without a body nothing else says so.
+fn pure_machines(core: &CoreProgram, types: &TypeRegistry) -> Vec<PureMachines> {
+    let is_machine = |t: &PType| matches!(t, PType::Machine | PType::NamedMachine(_));
+    let mut out = Vec::new();
+    for p in core.pures.iter().filter(|p| p.body.is_none()) {
+        let in_set = match &p.ret {
+            t if is_machine(t) => false,
+            PType::Set(t) if is_machine(t) => true,
+            _ => continue,
+        };
+        let name = sanitize_ident(&p.name);
+        let (mut binders, mut guards, mut args) = (String::new(), String::new(), String::new());
+        for (i, v) in p
+            .params
+            .iter()
+            .filter_map(|v| core.vars.get(v.0 as usize))
+            .enumerate()
+        {
+            let _ = write!(
+                binders,
+                " (a{i} : {})",
+                types.format_ptype(core, &v.ty, false)
+            );
+            let _ = write!(args, " a{i}");
+            if is_machine(&v.ty) {
+                let _ = write!(guards, "stateOf a{i} s ≠ none → ");
+            }
+        }
+        if in_set {
+            binders += " (r : PLean.MachineRef)";
+            let _ = write!(guards, "r ∈ ({name}{args}) → ");
+        }
+        let value = if in_set {
+            "r".to_string()
+        } else {
+            format!("({name}{args})")
+        };
+        let all = if binders.is_empty() {
+            String::new()
+        } else {
+            format!("∀{binders}, ")
+        };
+        out.push(PureMachines {
+            name: p.name.to_string(),
+            prop: format!("{all}{guards}stateOf {value} s ≠ none"),
+        });
+    }
+    out
+}
+
+/// The `pure` functions whose values the proof takes to be machines that exist.
+pub(crate) fn assumed_machines(core: &CoreProgram, types: &TypeRegistry) -> Vec<String> {
+    pure_machines(core, types)
+        .into_iter()
+        .map(|p| p.name)
+        .collect()
 }
 
 fn is_default_init_field_type(ty: &PType) -> bool {
@@ -263,21 +322,16 @@ pub(crate) fn emit_invariants_and_proofs(
     pures: &PureMeta,
     auto_machine_kind_invariants: bool,
     diags: &mut Vec<Diagnostic>,
-) {
-    // Identify standalone invariant names referenced as `prove` targets or covered by `prove *`
-    // or programs with no non-`default` Proof directives (`C3`), so we wrap them in a
-    // `Theorem <name> { ... }` (required by PLean `#pverify` `allTargets`).
+) -> Vec<LeanClaim> {
+    // Identify standalone invariant names referenced as `prove` targets so we wrap them
+    // in a `Theorem <name> { ... }` (required by PLean `Verify.lean:265`). Without any proof
+    // directive, and with `prove *`, every invariant is proved.
+    let prove_everything = !has_proof_directives(core)
+        || (core.verif.proofs.iter()).any(|pb| pb.items.iter().any(|i| i.prove_all));
+    let mut claims: Vec<LeanClaim> = Vec::new();
     let mut proved_names: BTreeSet<String> = BTreeSet::new();
-    let mut has_prove_all = false;
-    let mut has_non_default_proof = false;
     for pb in &core.verif.proofs {
         for item in &pb.items {
-            if !item.prove_default {
-                has_non_default_proof = true;
-            }
-            if item.prove_all {
-                has_prove_all = true;
-            }
             for t in &item.targets {
                 proved_names.insert(sanitize_ident(t));
             }
@@ -286,7 +340,6 @@ pub(crate) fn emit_invariants_and_proofs(
             }
         }
     }
-    let wrap_all_standalone = has_prove_all || !has_non_default_proof;
 
     // Build deterministic source-span ordered list of top-level verification items.
     enum VerifItem<'a> {
@@ -329,9 +382,10 @@ pub(crate) fn emit_invariants_and_proofs(
                     if let Some(inv) = core.verif.invariants.get(iid.0 as usize) {
                         let iname = sanitize_ident(&inv.name);
                         w.span_marker(format!("invariant:{iname}"), inv.span);
-                        let mut sc = SpecExprCtx::new(core, types, pures, diags, Some("s"), false);
-                        let body = sc.emit_prop(&inv.body);
+                        let mut sc = SpecExprCtx::new(core, types, pures, Some("s"), false);
+                        let body = sc.emit_prop_open(&inv.body);
                         w.writeln(&format!("invariant {iname} : {body}"));
+                        claims.push(claim(core, pures, inv, iname.clone()));
                         member_to_group.insert(format!("{gname}_{iname}"), gname.clone());
                         member_to_group
                             .entry(iname)
@@ -346,14 +400,15 @@ pub(crate) fn emit_invariants_and_proofs(
             }
             VerifItem::Standalone(inv) => {
                 let iname = sanitize_ident(&inv.name);
-                let mut sc = SpecExprCtx::new(core, types, pures, diags, Some("s"), false);
-                let body = sc.emit_prop(&inv.body);
-                if proved_names.contains(&iname) || wrap_all_standalone {
+                let mut sc = SpecExprCtx::new(core, types, pures, Some("s"), false);
+                let body = sc.emit_prop_open(&inv.body);
+                if prove_everything || proved_names.contains(&iname) {
                     let inner_name = types.claim_unique_name(&format!("{iname}_prop"));
                     w.span_marker(format!("invariant:{iname}"), inv.span);
                     w.writeln(&format!("Theorem {iname} {{"));
                     w.indent();
                     w.writeln(&format!("invariant {inner_name} : {body}"));
+                    claims.push(claim(core, pures, inv, inner_name));
                     w.dedent();
                     w.writeln("}");
                     if declared_group_set.insert(iname.clone()) {
@@ -362,6 +417,7 @@ pub(crate) fn emit_invariants_and_proofs(
                 } else {
                     w.span_marker(format!("invariant:{iname}"), inv.span);
                     w.writeln(&format!("invariant {iname} : {body}"));
+                    claims.push(claim(core, pures, inv, iname));
                 }
             }
         }
@@ -381,9 +437,24 @@ pub(crate) fn emit_invariants_and_proofs(
         None
     };
 
-    // Emit `Proof` blocks in deterministic source-span order, omitting redundant `prove default;`,
-    // merging premises across clauses targeting the same group (`M5`), and synthesizing a `Proof`
-    // block when no non-`default` directives exist (`C3`).
+    let facts = pure_machines(core, types);
+    let facts_group = (!facts.is_empty()).then(|| {
+        let group = types.claim_unique_name("auto_pure_machines");
+        w.blank();
+        w.writeln(&format!("Lemma {group} {{"));
+        w.indent();
+        for f in facts {
+            let name = types.claim_unique_name(&format!("auto_exists_{}", sanitize_ident(&f.name)));
+            w.writeln(&format!("invariant {name} : {}", f.prop));
+        }
+        w.dedent();
+        w.writeln("}");
+        declared_group_set.insert(group.clone());
+        declared_groups.push(group.clone());
+        group
+    });
+
+    // Emit `Proof` blocks in deterministic source-span order, omitting redundant `prove default;`.
     emit_proofs(
         w,
         core,
@@ -391,8 +462,49 @@ pub(crate) fn emit_invariants_and_proofs(
         &declared_group_set,
         &member_to_group,
         auto_group.as_deref(),
-        has_non_default_proof,
+        facts_group.as_deref(),
+        diags,
     );
+    claims
+}
+
+/// Whether some `Proof` block asks for more than the redundant `prove default;`.
+fn has_proof_directives(core: &CoreProgram) -> bool {
+    (core.verif.proofs.iter()).any(|pb| pb.items.iter().any(|i| !i.prove_default))
+}
+
+/// The invariants that read a spec. They are proved about the state between two handlers and
+/// while events wait to be released, not about a machine in the middle of a handler.
+pub(crate) fn invariants_reading_specs(core: &CoreProgram) -> Vec<&HirInvariant> {
+    (core.verif.invariants.iter())
+        .filter(|inv| {
+            let mut specs = BTreeSet::new();
+            collect_spec_refs_transitive(core, &inv.body, &mut specs);
+            !specs.is_empty()
+        })
+        .collect()
+}
+
+fn claim(core: &CoreProgram, pures: &PureMeta, inv: &HirInvariant, lean_name: String) -> LeanClaim {
+    let mut specs = BTreeSet::new();
+    collect_spec_refs_transitive(core, &inv.body, &mut specs);
+    specs.retain(|s| !pures.specs.lowered.contains_key(s));
+    let names: Vec<&str> = specs
+        .iter()
+        .filter_map(|mid| core.machines.get(mid.0 as usize))
+        .map(|m| m.name.as_str())
+        .collect();
+    LeanClaim {
+        name: inv.name.to_string(),
+        lean_name,
+        span: inv.span,
+        meaningless: (!names.is_empty()).then(|| {
+            format!(
+                "it reads the state of spec {}, which the Lean model does not connect to the real spec",
+                names.join(", ")
+            )
+        }),
+    }
 }
 
 struct SynthKindInv {
@@ -913,6 +1025,7 @@ fn expr_has_machine_set_field_is(
 
 type SpanSortKey = (u32, u32, u8, u32);
 
+#[allow(clippy::too_many_arguments)]
 fn emit_proofs(
     w: &mut LeanWriter<'_>,
     core: &CoreProgram,
@@ -920,7 +1033,8 @@ fn emit_proofs(
     declared_group_set: &BTreeSet<String>,
     member_to_group: &BTreeMap<String, String>,
     auto_group: Option<&str>,
-    has_non_default_proof: bool,
+    facts_group: Option<&str>,
+    diags: &mut Vec<Diagnostic>,
 ) {
     let mut proof_blocks: Vec<(SpanSortKey, &HirProofBlock)> = core
         .verif
@@ -930,83 +1044,91 @@ fn emit_proofs(
         .collect();
     proof_blocks.sort_by_key(|(k, _)| *k);
 
-    // Pass 1: collect target first-occurrence positions and merge `using` premises across
-    // multiple clauses / `Proof` blocks targeting the same group (`M5`).
-    let mut target_first_block: BTreeMap<String, usize> = BTreeMap::new();
-    let mut block_targets: Vec<Vec<String>> = vec![Vec::new(); proof_blocks.len()];
-    let mut merged_premises: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut merged_premises_seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Without any proof directive every invariant is proved, each assuming the others: the
+    // legacy verifier did the same, and an induction may need all of them at once.
+    if !has_proof_directives(core) {
+        if declared_groups.is_empty() {
+            return;
+        }
+        w.blank();
+        w.writeln("Proof {");
+        w.indent();
+        for g in declared_groups {
+            let others: Vec<&str> = (declared_groups.iter())
+                .filter(|o| *o != g)
+                .map(String::as_str)
+                .collect();
+            write_prove(w, g, &others);
+        }
+        w.dedent();
+        w.writeln("}");
+        return;
+    }
 
-    for (block_idx, (_, pb)) in proof_blocks.iter().enumerate() {
+    let mut resolve = |n: &str, span: Span| {
+        if n == "default" {
+            return None;
+        }
+        let found = resolve_group(n, declared_group_set, member_to_group);
+        if found.is_none() {
+            diags.push(
+                Diagnostic::error(
+                    span,
+                    format!("'{n}' in this proof is not an invariant, lemma or theorem"),
+                )
+                .with_code(codes::V_UNSUPPORTED_PLEAN),
+            );
+        }
+        found
+    };
+
+    // PLean accepts one `prove` per target, so the premises of repeated ones are merged into the
+    // first. A premise can only help: every target is proved for the same final theorem.
+    let mut blocks: Vec<(&HirProofBlock, Vec<String>)> = Vec::new();
+    let mut premises_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (_, pb) in proof_blocks {
+        let mut targets_here: Vec<String> = Vec::new();
         for item in &pb.items {
             // Contract 3: omit redundant `prove default;`.
             if item.prove_default {
                 continue;
             }
-            let excludes: BTreeSet<String> = item
-                .excludes
-                .iter()
-                .filter_map(|n| resolve_group(n, declared_group_set, member_to_group))
+            let excludes: BTreeSet<String> = (item.excludes.iter())
+                .filter_map(|n| resolve(n, item.span))
                 .collect();
-
-            let raw_premises: Vec<String> = if item.premises_all {
-                declared_groups.to_vec()
-            } else {
-                item.premises
-                    .iter()
-                    .filter_map(|n| resolve_group(n, declared_group_set, member_to_group))
-                    .collect()
-            };
-
             let targets: Vec<String> = if item.prove_all {
-                declared_groups
-                    .iter()
+                (declared_groups.iter())
                     .filter(|g| !excludes.contains(*g))
                     .cloned()
                     .collect()
             } else {
-                item.targets
-                    .iter()
-                    .filter_map(|raw_tgt| {
-                        let tgt = resolve_group(raw_tgt, declared_group_set, member_to_group)?;
-                        if tgt == "default" { None } else { Some(tgt) }
-                    })
+                (item.targets.iter())
+                    .filter_map(|n| resolve(n, item.span))
                     .collect()
             };
-
+            let premises: Vec<String> = if item.premises_all {
+                declared_groups.to_vec()
+            } else {
+                (item.premises.iter())
+                    .filter_map(|n| resolve(n, item.span))
+                    .collect()
+            };
             for tgt in targets {
-                if !target_first_block.contains_key(&tgt) {
-                    target_first_block.insert(tgt.clone(), block_idx);
-                    block_targets[block_idx].push(tgt.clone());
+                if !premises_of.contains_key(&tgt) {
+                    targets_here.push(tgt.clone());
                 }
-                let seen_p = merged_premises_seen.entry(tgt.clone()).or_default();
-                let prems = merged_premises.entry(tgt.clone()).or_default();
-                for p in &raw_premises {
-                    if p != "default"
-                        && p != &tgt
-                        && !excludes.contains(p)
-                        && seen_p.insert(p.clone())
-                    {
-                        prems.push(p.clone());
-                    }
-                }
+                premises_of.entry(tgt.clone()).or_default().extend(
+                    (premises.iter())
+                        .filter(|p| **p != tgt && !excludes.contains(*p))
+                        .cloned(),
+                );
             }
         }
+        blocks.push((pb, targets_here));
     }
 
-    // Pass 2: emit each `Proof` block with merged premises.
-    let mut emitted_any_proof = false;
-    for (block_idx, (_, pb)) in proof_blocks.iter().enumerate() {
-        let mut directives: Vec<String> = Vec::new();
-        for tgt in &block_targets[block_idx] {
-            let premises = merged_premises.get(tgt).map(Vec::as_slice).unwrap_or(&[]);
-            if premises.is_empty() {
-                directives.push(format!("prove {tgt} ;"));
-            } else {
-                directives.push(format!("prove {tgt} using {} ;", premises.join(", ")));
-            }
-        }
-        if directives.is_empty() {
+    for (pb, targets) in &blocks {
+        if targets.is_empty() {
             continue;
         }
         w.blank();
@@ -1022,44 +1144,37 @@ fn emit_proofs(
             w.writeln("Proof {");
         }
         w.indent();
-        for d in directives {
-            w.writeln(&d);
+        for tgt in targets {
+            // Premises keep the order in which the model declares them.
+            let wanted = &premises_of[tgt];
+            let premises: Vec<&str> = (declared_groups.iter())
+                .filter(|g| wanted.contains(*g) || (facts_group == Some(g.as_str()) && *g != tgt))
+                .map(String::as_str)
+                .collect();
+            write_prove(w, tgt, &premises);
         }
         w.dedent();
         w.writeln("}");
-        emitted_any_proof = true;
     }
 
-    // `C3`: When there are no non-`default` proof directives and declared groups exist (including
-    // wrapped standalone invariants), emit a `Proof` block proving every declared group so
-    // `invariant bad : false;` is never vacuously skipped by `#pverify`.
-    if !has_non_default_proof && !declared_groups.is_empty() {
-        let mut directives: Vec<String> = Vec::new();
-        for g in declared_groups {
-            if !target_first_block.contains_key(g) {
-                directives.push(format!("prove {g} ;"));
-            }
+    for ag in auto_group.into_iter().chain(facts_group) {
+        if premises_of.contains_key(ag) || premises_of.is_empty() {
+            continue;
         }
-        if !directives.is_empty() {
-            w.blank();
-            w.writeln("Proof {");
-            w.indent();
-            for d in directives {
-                w.writeln(&d);
-            }
-            w.dedent();
-            w.writeln("}");
-        }
-    } else if emitted_any_proof
-        && let Some(ag) = auto_group
-        && !target_first_block.contains_key(ag)
-    {
         w.blank();
         w.writeln("Proof {");
         w.indent();
-        w.writeln(&format!("prove {ag} ;"));
+        write_prove(w, ag, &[]);
         w.dedent();
         w.writeln("}");
+    }
+}
+
+fn write_prove(w: &mut LeanWriter<'_>, target: &str, premises: &[&str]) {
+    if premises.is_empty() {
+        w.writeln(&format!("prove {target} ;"));
+    } else {
+        w.writeln(&format!("prove {target} using {} ;", premises.join(", ")));
     }
 }
 

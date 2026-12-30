@@ -1,10 +1,7 @@
 //! Pass 4: Verification constructs (`pure`, `invariant`, `Lemma`/`Theorem`, `axiom`/`paxiom`,
 //! `init-condition`/`init-holds`, `Proof` blocks) and **`ghost` isolation** enforcement.
 
-use std::collections::{BTreeSet, VecDeque};
-
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
-use p_span::Span;
 use p_syntax::ast::{Expr, ProgramFile, ProofPremises, ProofTarget, TopDecl};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -236,7 +233,8 @@ pub fn check_verification_and_ghosts(
         prog.funs[f_idx].ensures = henss;
     }
 
-    // 7. Record and validate `Proof` blocks (including semantic references & cycle detection).
+    // 7. Record and validate `Proof` blocks (including semantic references). Lemmas may use each
+    //    other: a premise is assumed only in the state before the step, so this is induction.
     for &(file_idx, decl_idx) in &ast_index.proof_asts {
         let TopDecl::ProofBlock(pb) = &files[file_idx].decls[decl_idx] else {
             continue;
@@ -300,7 +298,6 @@ pub fn check_verification_and_ghosts(
             span: pb.span,
         });
     }
-    detect_proof_cycles(prog, &members_by_name, diag)?;
 
     // 8. Enforce `ghost` isolation across all function bodies and concrete machine handlers:
     //    - Concrete code must NEVER read a `ghost` variable or reference/send/announce/raise/handle a `ghost` event.
@@ -407,171 +404,6 @@ fn record_proof_expr_refs(
         }
         _ => {}
     }
-}
-
-fn detect_proof_cycles(
-    prog: &Program,
-    members_by_name: &FxHashMap<SmolStr, Vec<InvariantId>>,
-    diag: &mut DiagnosticBag,
-) -> Result<(), StrictAbort> {
-    let n = prog.verif.invariants.len();
-    if n == 0 || prog.verif.proofs.is_empty() {
-        return Ok(());
-    }
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-    let mut edge_span: FxHashMap<(usize, usize), Span> = FxHashMap::default();
-
-    for pb in &prog.verif.proofs {
-        for item in &pb.items {
-            if item.prove_default {
-                continue;
-            }
-            let mut excl: BTreeSet<usize> = BTreeSet::new();
-            for name in &item.excludes {
-                if let Some(ids) = members_by_name.get(name) {
-                    for id in ids {
-                        excl.insert(id.0 as usize);
-                    }
-                }
-            }
-            let mut goals: BTreeSet<usize> = BTreeSet::new();
-            if item.prove_all {
-                for i in 0..n {
-                    if !excl.contains(&i) {
-                        goals.insert(i);
-                    }
-                }
-            } else {
-                for name in &item.targets {
-                    if let Some(ids) = members_by_name.get(name) {
-                        for id in ids {
-                            goals.insert(id.0 as usize);
-                        }
-                    }
-                }
-            }
-            let mut prems: BTreeSet<usize> = BTreeSet::new();
-            if item.premises_all {
-                for i in 0..n {
-                    if !excl.contains(&i) {
-                        prems.insert(i);
-                    }
-                }
-            } else {
-                for name in &item.premises {
-                    if let Some(ids) = members_by_name.get(name) {
-                        for id in ids {
-                            let idx = id.0 as usize;
-                            if !excl.contains(&idx) {
-                                prems.insert(idx);
-                            }
-                        }
-                    }
-                }
-            }
-            for &g in &goals {
-                for &p in &prems {
-                    adj[g].insert(p);
-                    edge_span.entry((g, p)).or_insert(item.span);
-                }
-            }
-        }
-    }
-
-    // Kahn's topological sort on directed (goal -> premise) graph.
-    let mut in_deg = vec![0usize; n];
-    for nbrs in &adj {
-        for &v in nbrs {
-            in_deg[v] += 1;
-        }
-    }
-    let mut queue: VecDeque<usize> = VecDeque::new();
-    for (u, &deg) in in_deg.iter().enumerate() {
-        if deg == 0 {
-            queue.push_back(u);
-        }
-    }
-    let mut removed = vec![false; n];
-    let mut visited = 0usize;
-    while let Some(u) = queue.pop_front() {
-        removed[u] = true;
-        visited += 1;
-        for &v in &adj[u] {
-            in_deg[v] -= 1;
-            if in_deg[v] == 0 {
-                queue.push_back(v);
-            }
-        }
-    }
-    if visited == n {
-        return Ok(());
-    }
-
-    // Peel sinks (out-degree 0 in the residual graph) so only true cycle participants remain.
-    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut out_deg = vec![0usize; n];
-    for u in 0..n {
-        if removed[u] {
-            continue;
-        }
-        for &v in &adj[u] {
-            if !removed[v] {
-                out_deg[u] += 1;
-                rev[v].push(u);
-            }
-        }
-    }
-    for u in 0..n {
-        if !removed[u] && out_deg[u] == 0 {
-            queue.push_back(u);
-        }
-    }
-    while let Some(u) = queue.pop_front() {
-        if removed[u] {
-            continue;
-        }
-        removed[u] = true;
-        for &pred in &rev[u] {
-            if !removed[pred] {
-                out_deg[pred] -= 1;
-                if out_deg[pred] == 0 {
-                    queue.push_back(pred);
-                }
-            }
-        }
-    }
-
-    let mut cycle_names: Vec<String> = Vec::new();
-    let mut first_span = Span::DUMMY;
-    for u in 0..n {
-        if !removed[u] {
-            cycle_names.push(prog.verif.invariants[u].name.to_string());
-            if first_span.is_dummy() {
-                for &v in &adj[u] {
-                    if !removed[v]
-                        && let Some(&sp) = edge_span.get(&(u, v))
-                    {
-                        first_span = sp;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if first_span.is_dummy() {
-        first_span = prog.verif.proofs[0].span;
-    }
-    diag.report(
-        Diagnostic::error(
-            first_span,
-            format!(
-                "cyclic proof dependency involving invariant(s): {}",
-                cycle_names.join(", ")
-            ),
-        )
-        .with_code(codes::E_PROOF_ERROR),
-    )?;
-    Ok(())
 }
 
 fn check_verif_expr(
@@ -963,6 +795,7 @@ fn expr_reads_ghost(expr: &HirExpr, prog: &Program) -> bool {
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)
@@ -1059,6 +892,7 @@ fn forbid_side_effects_in_ghost_expr(
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)
@@ -1152,6 +986,7 @@ fn forbid_ghost_reads(
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)

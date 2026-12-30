@@ -265,6 +265,8 @@ def _basic_trace_analysis(trace_content: str, project_path: str, services) -> Di
     import json
     import re
 
+    from core.compilation.checker_error_parser import is_check_report
+
     category = "unknown"
     error_msg = "Unknown error"
     machine = None
@@ -276,7 +278,7 @@ def _basic_trace_analysis(trace_content: str, project_path: str, services) -> Di
     if stripped.startswith("{"):
         try:
             data = json.loads(stripped)
-            if isinstance(data, dict) and data.get("schema_version") == 1 and isinstance(data.get("bug"), dict):
+            if is_check_report(data) and isinstance(data.get("bug"), dict):
                 parsed_json = data["bug"]
         except json.JSONDecodeError:
             parsed_json = None
@@ -486,8 +488,10 @@ If the auto-fix fails, returns requires_manual_fix=true with step-by-step guidan
 
         project_path = Path(params.project_path)
 
-        # Locate failing P 4.0 CheckReport v1 JSON reports first (.peasyai/last_check/),
+        # Locate failing P 4.0 CheckReport JSON reports first (.peasyai/last_check/),
         # falling back gracefully to PCheckerOutput/BugFinding*/ (.report.json / .txt).
+        from core.compilation import PCheckerErrorParser as _ReportParser
+        from core.compilation.checker_error_parser import describe_inconclusive
         from utils import checker_utils
 
         all_traces: List[Tuple[Path, str]] = checker_utils.find_latest_check_reports(
@@ -503,12 +507,17 @@ If the auto-fix fails, returns requires_manual_fix=true with step-by-step guidan
                 failing_only=False,
             )
             if any_reports:
+                parser = _ReportParser()
+                inconclusive = []
+                for path, content in any_reports:
+                    data = parser._decode_json(content)
+                    reason = describe_inconclusive(data)
+                    if reason:
+                        inconclusive.append(f"{data.get('test_case') or path.name}: {reason}")
                 payload = {
                     "success": False,
-                    "error": (
-                        "No failing PChecker reports found. "
-                        "The latest run passed all checked tests."
-                    ),
+                    "error": "No failing PChecker reports found. "
+                    + (" ".join(inconclusive) or "The latest run passed all checked tests."),
                 }
             else:
                 payload = {

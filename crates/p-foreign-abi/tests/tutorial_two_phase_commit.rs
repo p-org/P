@@ -125,6 +125,11 @@ fn tutorial_two_phase_commit_pproj_passes_with_ignore_foreign_files() {
 
     // Multi-client 2PC without failures triggers the real, documented concurrency bug in
     // `PTst/Client.p` (Docs/docs/tutorial/twophasecommit.md:240-242).
+    // About one random schedule in 250 shows it.
+    let cfg = CheckConfig {
+        schedules: 3_000,
+        ..cfg
+    };
     let multi = harness
         .check_bugfinding(Some("tcMultipleClientsNoFailure"), &cfg)
         .expect("check_bugfinding failed for tcMultipleClientsNoFailure");

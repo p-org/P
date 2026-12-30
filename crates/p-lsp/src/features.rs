@@ -1149,6 +1149,7 @@ fn collect_expr_quant_binders(expr: &HirExpr, out: &mut Vec<VarId>) {
         | HirExprKind::Sizeof(inner)
         | HirExprKind::Cast { expr: inner, .. }
         | HirExprKind::Inflight(inner)
+        | HirExprKind::Unsent(inner)
         | HirExprKind::Sent(inner)
         | HirExprKind::Received(inner)
         | HirExprKind::StateOf(inner)
@@ -1469,6 +1470,7 @@ fn expr_references_sym(expr: &HirExpr, sym: SymbolRef) -> bool {
         | HirExprKind::Sizeof(inner)
         | HirExprKind::Cast { expr: inner, .. }
         | HirExprKind::Inflight(inner)
+        | HirExprKind::Unsent(inner)
         | HirExprKind::Sent(inner)
         | HirExprKind::Received(inner)
         | HirExprKind::StateOf(inner)

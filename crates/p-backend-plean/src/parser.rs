@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use p_diag::{JsonDiagnostic, JsonSpan, Severity, codes};
-use p_driver::verify::{ObligationStatus, VerifyAssumptions, VerifyObligation, VerifyReport};
+use p_driver::verify::{
+    ObligationStatus, VerifyAssumptions, VerifyObligation, VerifyReport, VerifyVerdict,
+};
 
 /// A single `-- @p-span <file>:<line>:<col>` marker extracted from `Protocol.lean`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +90,10 @@ impl SpanIndex {
                         index.by_key.insert(format!("{mach}.{st}.entry"), m.clone());
                     }
                     pending = None;
+                }
+            } else if let Some(ev) = parse_decl_ident(trimmed, "observe ") {
+                if let Some(m) = pending.take() {
+                    index.by_key.insert(format!("observe:{ev}"), m);
                 }
             } else if let Some(ev) = parse_handler_event(trimmed) {
                 if let Some(ref m) = pending {
@@ -209,7 +215,18 @@ impl SpanIndex {
             return self.by_key.get(target);
         }
 
-        // 3. Handler obligations: `<Machine>.<State>.<handler_suffix>`.
+        // 3. The release of an observed event: `emit_send.<ev>_correct_<T>`, `emit_send.<ev>_safe`.
+        if let Some(rest) =
+            (ob_name.strip_prefix("emit_send.")).or_else(|| ob_name.strip_prefix("emit_announce."))
+        {
+            let (ev, target) = split_obligation_handler(rest);
+            let inv = detail.and_then(extract_counterexample_invariant);
+            return (inv.and_then(|inv| self.by_key.get(&format!("inv:{inv}"))))
+                .or_else(|| target.and_then(|t| self.by_key.get(t)))
+                .or_else(|| self.by_key.get(&format!("observe:{ev}")));
+        }
+
+        // 4. Handler obligations: `<Machine>.<State>.<handler_suffix>`.
         let parts: Vec<&str> = ob_name.split('.').collect();
         if parts.len() >= 3 {
             let mach = parts[0];
@@ -249,7 +266,7 @@ impl SpanIndex {
             }
         }
 
-        // 4. Last resort: invariant mentioned in counterexample detail.
+        // 5. Last resort: invariant mentioned in counterexample detail.
         if let Some(inv) = detail.and_then(extract_counterexample_invariant) {
             return self.by_key.get(&format!("inv:{inv}"));
         }
@@ -267,7 +284,6 @@ pub fn parse_span_markers(protocol_lean: &str) -> Vec<LeanSpanMarker> {
 #[derive(Debug, Clone)]
 pub struct ParsedPVerifyOutput {
     pub found_report: bool,
-    pub reported_module: Option<String>,
     pub obligations: Vec<VerifyObligation>,
     pub proved_count: usize,
     pub manual_count: usize,
@@ -276,7 +292,6 @@ pub struct ParsedPVerifyOutput {
     pub has_assembly_error: bool,
     pub vacuous: bool,
     pub assumes_sorry: bool,
-    pub has_undeclared_axiom: bool,
     pub diagnostics: Vec<JsonDiagnostic>,
 }
 
@@ -306,12 +321,10 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
     let mut obligations: Vec<VerifyObligation> = Vec::new();
     let mut diagnostics: Vec<JsonDiagnostic> = Vec::new();
     let mut found_report = false;
-    let mut reported_module: Option<String> = None;
     let mut header_trusted: usize = 0;
     let mut trusted_obligations: usize = 0;
     let mut assumes_crush_sorry = false;
     let mut assumes_sorry = false;
-    let mut has_undeclared_axiom = false;
     let mut has_assembly_error = false;
     let mut vacuous = false;
 
@@ -347,15 +360,9 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
 
         let trimmed = unprefixed.trim();
 
-        if let Some(after_pverify) = trimmed.strip_prefix("#pverify ") {
+        if trimmed.starts_with("#pverify ") {
             found_report = true;
             active_cex_ob = None;
-            if let Some((mod_part, _)) = after_pverify.split_once(':') {
-                let m = mod_part.trim();
-                if !m.is_empty() {
-                    reported_module = Some(m.to_string());
-                }
-            }
             if let Some(trusted) = parse_header_trusted_count(trimmed) {
                 header_trusted = header_trusted.max(trusted);
             }
@@ -441,36 +448,13 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
             continue;
         }
 
-        if let Some((mod_prefix, assumes_part)) = trimmed.split_once(".safe assumes:") {
-            for raw_item in assumes_part.split(", ") {
-                let item = raw_item.trim();
-                if item.is_empty() {
-                    continue;
-                }
-                if item == "`sorry`" || item.contains("sorryAx") {
-                    assumes_sorry = true;
-                } else if item.contains("Crush.crushSorry") {
-                    assumes_crush_sorry = true;
-                } else if item.starts_with("paxiom `") || item.starts_with("pinstance `") {
-                    // Explicitly declared module axiom / typeclass instance.
-                } else {
-                    has_undeclared_axiom = true;
-                    diagnostics.push(JsonDiagnostic {
-                        severity: Severity::Error,
-                        code: Some(codes::V_VERIFY_FAILED.to_string()),
-                        message: format!(
-                            "proof of '{}.safe' relies on undeclared Lean axiom {}",
-                            mod_prefix.trim(),
-                            item
-                        ),
-                        span: None,
-                        labels: Vec::new(),
-                        help: Some(
-                            "remove ad-hoc Lean `axiom` declarations or declare assumptions as P `axiom`/`paxiom`"
-                                .to_string(),
-                        ),
-                    });
-                }
+        // Every other axiom is checked on the finished theorem (`runner::decide_verdict`).
+        if let Some((_, assumes_part)) = trimmed.split_once(".safe assumes:") {
+            if assumes_part.contains("Crush.crushSorry") {
+                assumes_crush_sorry = true;
+            }
+            if assumes_part.contains("`sorry`") {
+                assumes_sorry = true;
             }
         }
     }
@@ -504,7 +488,6 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
 
     ParsedPVerifyOutput {
         found_report,
-        reported_module,
         obligations,
         proved_count,
         manual_count,
@@ -513,7 +496,6 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
         has_assembly_error,
         vacuous,
         assumes_sorry,
-        has_undeclared_axiom,
         diagnostics,
     }
 }
@@ -559,52 +541,23 @@ pub fn build_verify_report(
     report.obligations = parsed.obligations;
     report.diagnostics = parsed.diagnostics;
 
-    let module_matches = match parsed.reported_module.as_deref() {
-        Some(found_mod) if found_mod == module => true,
-        Some(found_mod) => {
-            report.diagnostics.push(JsonDiagnostic {
-                severity: Severity::Error,
-                code: Some(codes::V_VERIFY_FAILED.to_string()),
-                message: format!(
-                    "expected `#pverify {module}` report, but found `#pverify {found_mod}`"
-                ),
-                span: None,
-                labels: Vec::new(),
-                help: None,
-            });
-            false
-        }
-        None => true,
-    };
-
-    // Detect Lean `declaration uses 'sorry'` warnings in stdout/stderr even when not reported
-    // on `.safe assumes:` (e.g., helper theorems in companion `Verify.lean`).
-    let lean_uses_sorry = lean_output.contains("declaration uses 'sorry'");
-    if lean_uses_sorry && !parsed.assumes_sorry {
-        report.diagnostics.push(JsonDiagnostic {
-            severity: Severity::Error,
-            code: Some(codes::V_VERIFY_FAILED.to_string()),
-            message: "Lean reported `declaration uses 'sorry'` during verification".to_string(),
-            span: None,
-            labels: Vec::new(),
-            help: None,
-        });
-    }
-
     // Extract Lean compiler / elaborator errors (mapping `Protocol.lean:<line>` back to `.p`).
     let lean_diags = parse_lean_error_diagnostics(lean_output, &spans);
     report.diagnostics.extend(lean_diags);
 
-    report.ok = build_ok
+    // The most this report can say: `run_prepared_workspace` turns it into a PASS only after it
+    // has inspected the finished proof.
+    let nothing_failed = build_ok
         && leanchecker_ok
-        && parsed.found_report
-        && module_matches
         && report.failed_count == 0
         && !parsed.has_assembly_error
         && !parsed.vacuous
-        && !parsed.assumes_sorry
-        && !parsed.has_undeclared_axiom
-        && !lean_uses_sorry;
+        && !parsed.assumes_sorry;
+    report.set_verdict(if nothing_failed {
+        VerifyVerdict::Incomplete
+    } else {
+        VerifyVerdict::Failed
+    });
 
     report
 }

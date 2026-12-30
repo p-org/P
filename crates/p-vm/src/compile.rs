@@ -167,13 +167,52 @@ impl<'a> CodeBuilder<'a> {
         self.build_verif_only_pures();
         self.compile_all_funs();
         self.compile_all_pures();
-        self.compute_comm_before_suspend();
+        self.mark_null_pollers();
         self.build_plans();
 
         if self.errors.is_empty() {
             Ok(())
         } else {
             Err(std::mem::take(&mut self.errors))
+        }
+    }
+
+    /// Sets [`CodeMachine::polls_null`] from state handlers and from every `receive` that code of
+    /// the machine, including the global functions it calls, may execute.
+    fn mark_null_pollers(&mut self) {
+        let mut callers: Vec<Vec<FuncId>> = vec![Vec::new(); self.funs.len()];
+        let mut work: Vec<FuncId> = Vec::new();
+        for fun in &self.funs {
+            for instr in &fun.instructions {
+                match instr {
+                    Instr::Call(_, callee, _, _) => callers[*callee as usize].push(fun.id),
+                    Instr::Receive(cases)
+                        if cases.iter().any(|c| c.events.contains(&CODE_EVENT_NULL)) =>
+                    {
+                        work.push(fun.id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seen: BTreeSet<FuncId> = work.iter().copied().collect();
+        while let Some(fid) = work.pop() {
+            if let Some(owner) = self.funs[fid as usize].owner {
+                self.machines[owner as usize].polls_null = true;
+            }
+            for &caller in &callers[fid as usize] {
+                if seen.insert(caller) {
+                    work.push(caller);
+                }
+            }
+        }
+        for m in &mut self.machines {
+            m.polls_null |= m.states.iter().any(|s| {
+                matches!(
+                    s.handlers.get(&CODE_EVENT_NULL),
+                    Some(StateActionCode::Do { .. } | StateActionCode::Goto { .. })
+                )
+            });
         }
     }
 
@@ -403,6 +442,12 @@ impl<'a> CodeBuilder<'a> {
                 start_state: m.start_state.map(|s| s.0).unwrap_or(0),
                 observes,
                 receives,
+                sends: m
+                    .sends
+                    .iter()
+                    .filter_map(|&eid| self.map_event_id(eid))
+                    .collect(),
+                polls_null: false,
                 span: m.span,
             });
             self.unhashed.push(mask);
@@ -458,106 +503,6 @@ impl<'a> CodeBuilder<'a> {
         }
     }
 
-    fn compute_comm_before_suspend(&mut self) {
-        for f in &mut self.funs {
-            f.can_comm_before_suspend = vec![false; f.instructions.len()];
-        }
-
-        // Fixed-point backward reachability across all functions and machine states.
-        loop {
-            let mut global_changed = false;
-
-            // Snapshot entry-point comm flags for functions & states.
-            let fun_comm: Vec<bool> = self
-                .funs
-                .iter()
-                .map(|f| {
-                    f.is_foreign || f.can_comm_before_suspend.first().copied().unwrap_or(false)
-                })
-                .collect();
-
-            let machine_any_exit_comm: Vec<bool> = self
-                .machines
-                .iter()
-                .map(|m| {
-                    m.states.iter().any(|st| {
-                        st.exit
-                            .is_some_and(|fid| fun_comm.get(fid as usize).copied().unwrap_or(false))
-                    })
-                })
-                .collect();
-
-            let state_entry_comm = |mid: u32, target: u32| -> bool {
-                self.machines
-                    .get(mid as usize)
-                    .and_then(|m| m.states.get(target as usize))
-                    .and_then(|st| st.entry)
-                    .is_some_and(|fid| fun_comm.get(fid as usize).copied().unwrap_or(false))
-            };
-
-            for f in &mut self.funs {
-                if f.is_foreign || f.instructions.is_empty() {
-                    continue;
-                }
-                let len = f.instructions.len();
-                let mut local_changed = true;
-                while local_changed {
-                    local_changed = false;
-                    for pc in (0..len).rev() {
-                        let next = f
-                            .can_comm_before_suspend
-                            .get(pc + 1)
-                            .copied()
-                            .unwrap_or(false);
-                        let val = match &f.instructions[pc] {
-                            // `Create` allocates an inert `PendingEntry` actor; it yields after
-                            // executing iff a subsequent `Send`/`Announce`/`Raise`/comm-`Goto` is
-                            // reachable (so consecutive `new A(); new B();` blocks remain atomic
-                            // while `b = new B(); send b, e;` and `b = new B(); announce e;` yield).
-                            Instr::Send(..) | Instr::Announce(..) | Instr::Raise(..) => true,
-                            Instr::Goto(target, _) => match f.owner {
-                                Some(mid) => {
-                                    machine_any_exit_comm
-                                        .get(mid as usize)
-                                        .copied()
-                                        .unwrap_or(true)
-                                        || state_entry_comm(mid, *target)
-                                }
-                                None => true,
-                            },
-                            Instr::Call(_, callee_id, _, _) => {
-                                fun_comm.get(*callee_id as usize).copied().unwrap_or(true) || next
-                            }
-                            Instr::Receive(_) | Instr::Nondet(_, _) | Instr::Return(_) => false,
-                            Instr::Jump(t) => f
-                                .can_comm_before_suspend
-                                .get(*t as usize)
-                                .copied()
-                                .unwrap_or(false),
-                            Instr::JumpIfFalse(_, t) | Instr::JumpIfTrue(_, t) => {
-                                f.can_comm_before_suspend
-                                    .get(*t as usize)
-                                    .copied()
-                                    .unwrap_or(false)
-                                    || next
-                            }
-                            _ => next,
-                        };
-                        if val && !f.can_comm_before_suspend[pc] {
-                            f.can_comm_before_suspend[pc] = true;
-                            local_changed = true;
-                            global_changed = true;
-                        }
-                    }
-                }
-            }
-
-            if !global_changed {
-                break;
-            }
-        }
-    }
-
     fn compile_fun(&mut self, fun: &IrFun) -> CodeFun {
         let ret_ty = self.intern_type(&fun.ret);
 
@@ -575,7 +520,6 @@ impl<'a> CodeBuilder<'a> {
                 ret_ty,
                 instructions: Vec::new(),
                 spans: Vec::new(),
-                can_comm_before_suspend: Vec::new(),
                 span: fun.span,
             };
         }
@@ -592,7 +536,6 @@ impl<'a> CodeBuilder<'a> {
                 ret_ty,
                 instructions: vec![Instr::Return(None)],
                 spans: vec![fun.span],
-                can_comm_before_suspend: Vec::new(),
                 span: fun.span,
             };
         }
@@ -682,7 +625,6 @@ impl<'a> CodeBuilder<'a> {
             ret_ty,
             instructions,
             spans,
-            can_comm_before_suspend: Vec::new(),
             span: fun.span,
         }
     }
@@ -701,7 +643,6 @@ impl<'a> CodeBuilder<'a> {
                 ret_ty,
                 instructions: Vec::new(),
                 spans: Vec::new(),
-                can_comm_before_suspend: Vec::new(),
                 span: pure.span,
             };
         };
@@ -721,7 +662,6 @@ impl<'a> CodeBuilder<'a> {
                 ret_ty,
                 instructions: Vec::new(),
                 spans: Vec::new(),
-                can_comm_before_suspend: Vec::new(),
                 span: pure.span,
             };
         }
@@ -748,7 +688,6 @@ impl<'a> CodeBuilder<'a> {
                     ret_ty,
                     instructions,
                     spans,
-                    can_comm_before_suspend: Vec::new(),
                     span: pure.span,
                 }
             }
@@ -765,7 +704,6 @@ impl<'a> CodeBuilder<'a> {
                     ret_ty,
                     instructions: Vec::new(),
                     spans: Vec::new(),
-                    can_comm_before_suspend: Vec::new(),
                     span: pure.span,
                 }
             }
@@ -1457,6 +1395,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             HirStmt::Raise { event, args, span } => {
                 let ev_reg = self.compile_expr(event)?;
                 let payload = self.compile_payload(args, *span)?;
+                self.emit_payload_check(event, ev_reg, payload, *span);
                 self.emit(Instr::Raise(ev_reg, payload), *span);
                 Ok(())
             }
@@ -1474,6 +1413,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let t_reg = self.compile_expr(target)?;
                 let ev_reg = self.compile_expr(event)?;
                 let payload = self.compile_payload(args, *span)?;
+                self.emit_payload_check(event, ev_reg, payload, *span);
                 self.emit(Instr::Send(t_reg, ev_reg, payload), *span);
                 Ok(())
             }
@@ -1489,6 +1429,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 }
                 let ev_reg = self.compile_expr(event)?;
                 let payload = self.compile_payload(args, *span)?;
+                self.emit_payload_check(event, ev_reg, payload, *span);
                 self.emit(Instr::Announce(ev_reg, payload), *span);
                 Ok(())
             }
@@ -1703,6 +1644,20 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             self.emit(Instr::Move(base + i as u16, src), span);
         }
         Ok((base, regs.len() as u16))
+    }
+
+    /// Checks the payload at run time unless the event is a constant, for which semantic
+    /// analysis has done so.
+    fn emit_payload_check(
+        &mut self,
+        event: &HirExpr,
+        ev_reg: Reg,
+        payload: Option<Reg>,
+        span: Span,
+    ) {
+        if !matches!(event.kind, HirExprKind::EventRef(_)) {
+            self.emit(Instr::CheckPayload(ev_reg, payload), span);
+        }
     }
 
     /// Compiles event/ctor/goto payload arguments:
@@ -2043,6 +1998,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
             | HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_)
             | HirExprKind::StateOf(_)
@@ -2076,6 +2032,7 @@ fn contains_verif_only_expr(expr: &HirExpr, verif_only_pures: &FxHashSet<PureId>
         | HirExprKind::Is { .. }
         | HirExprKind::Targets { .. }
         | HirExprKind::Inflight(_)
+        | HirExprKind::Unsent(_)
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::StateOf(_)

@@ -771,7 +771,11 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                 host.write_stdout(&format!(
                     "Foreign check ({}): {} ({} schedule(s), {} bug(s), cache={})\n",
                     res.test_case,
-                    if res.ok { "PASS" } else { "BUG FOUND" },
+                    match res.exit_code {
+                        0 => "PASS",
+                        p_foreign_abi::EXIT_INCONCLUSIVE => "INCOMPLETE",
+                        _ => "BUG FOUND",
+                    },
                     res.schedules_explored,
                     res.bugs_found,
                     if res.reused_cached_binary {
@@ -781,7 +785,7 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                     }
                 ));
             }
-            if res.ok { 0 } else { 1 }
+            res.exit_code
         }
         Err(err) => {
             host.write_stderr(&format!("error: {err}\n"));

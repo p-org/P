@@ -12,7 +12,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use p_checker::{BugCategory, TransportMode};
+use p_checker::{BugCategory, TransportMode, Verdict};
 use p_observe_core::EventRecord;
 use p_vm::compile::compile_program;
 
@@ -130,9 +130,10 @@ pub struct RustLockstepDiffResult {
 }
 
 /// All 7 explicit `PEx` engine configurations verified in lockstep on every generated protocol.
-pub const ALL_EXPLICIT_ENGINES: [EngineKind; 7] = [
+pub const ALL_EXPLICIT_ENGINES: [EngineKind; 8] = [
     EngineKind::Pex,
     EngineKind::PexDpor,
+    EngineKind::PexAmple,
     EngineKind::PexSymmetry,
     EngineKind::PexScalarset,
     EngineKind::PexBfs,
@@ -801,7 +802,7 @@ pub fn generate_deterministic_monitor(seed: u64) -> GeneratedDeterministicMonito
 /// Executes full cross-engine differential verification on one generated multi-actor protocol:
 /// - `p fmt` idempotency + comment + AST equivalence
 /// - `p-vm` `hash_incremental == hash_full` + canonical codec round-trip
-/// - All 7 explicit `PEx` configurations (`pex`, `pex+dpor`, `pex+symmetry`, `pex+scalarset`,
+/// - All 8 explicit `PEx` configurations (`pex`, `pex+dpor`, `pex+ample`, `pex+symmetry`, `pex+scalarset`,
 ///   `pex+bfs`, `pex+iddfs`, `pex+exact`) assert 100% identical `(ok, Option<BugCategory>)`!
 /// - Selected bounded protocols additionally verify 5-way `TransportMode::UnorderedBag` agreement.
 pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResult, String> {
@@ -828,10 +829,13 @@ pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResu
             200,
             false,
         );
-        if eng == EngineKind::Pex && out.check.report.ok && !out.stats.exhaustive_completed {
+        if out.check.report.verdict == Verdict::Incomplete {
             return Err(format!(
-                "generated protocol seed={seed} ({}) did not complete exhaustively under baseline PEx (states={})",
-                proto.family, out.stats.states_visited
+                "generated protocol seed={seed} ({}) did not complete exhaustively under {} (states={}): {:?}",
+                proto.family,
+                eng.as_str(),
+                out.stats.states_visited,
+                out.check.report.limits
             ));
         }
         let cat = out.check.report.bug.as_ref().map(|b| b.category);

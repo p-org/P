@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use p_checker::explicit::auto::{run_auto, run_mutation_check};
 use p_checker::explicit::engine::ExplicitEngine;
-use p_checker::{BugCategory, ExplicitConfig, ExplicitMode, StateKeyMode};
+use p_checker::{BugCategory, ExplicitConfig, ExplicitMode, LimitKind, StateKeyMode, Verdict};
 use p_ir::{CoreProgram, LowerOptions};
 use p_span::SourceMap;
 use p_vm::code::Code;
@@ -346,7 +346,11 @@ fn exact_bytes_respects_max_memory_bytes_gracefully() {
             ..ExplicitConfig::default()
         },
     );
-    assert!(out.check.report.ok);
+    assert!(!out.check.report.ok, "a search cut short is not a pass");
+    assert_eq!(out.check.report.verdict, Verdict::Incomplete);
+    assert_eq!(out.check.report.limits.len(), 1);
+    assert_eq!(out.check.report.limits[0].limit, LimitKind::Memory);
+    assert_eq!(out.check.report.limits[0].bound, Some(4096));
     assert!(
         !out.stats.exhaustive_completed,
         "truncated exploration must NOT claim exhaustive_completed"
@@ -663,7 +667,8 @@ fn auto_hybrid_exhaustive_completion_and_bugfinding_handoff() {
     );
     assert!(!out_handoff.stats.exhaustive_completed);
     assert!(!out_handoff.check.report.ok);
-    assert!(out_handoff.check.report.schedules_explored > 1);
+    assert_eq!(out_handoff.check.report.schedules_explored, 1);
+    assert_eq!(out_handoff.check.report.exploration.states, Some(10));
     let bug = out_handoff
         .check
         .report
@@ -717,7 +722,7 @@ fn expect_bug_flips_verdict_when_bug_present_or_absent() {
     );
     assert_eq!(out_expected_found.check.report.bugs_found, 1);
 
-    // Bug absent + `expect_bug: true` => `report.ok == false` with AssertionFailure!
+    // Bug absent + `expect_bug: true` => `report.ok == false`, without inventing a bug.
     let out_expected_missing = ExplicitEngine::run(
         &core_c,
         code_c,
@@ -733,14 +738,10 @@ fn expect_bug_flips_verdict_when_bug_present_or_absent() {
         !out_expected_missing.check.report.ok,
         "expect_bug=true should FAIL when no bug is found"
     );
-    let bug = out_expected_missing
-        .check
-        .report
-        .bug
-        .as_ref()
-        .expect("expected AssertionFailure explaining missing bug");
-    assert_eq!(bug.category, BugCategory::AssertionFailure);
-    assert!(bug.message.contains("expect_bug"));
+    let report = &out_expected_missing.check.report;
+    assert_eq!(report.verdict, Verdict::ExpectedBugNotFound);
+    assert!(report.bug.is_none());
+    assert_eq!(report.bugs_found, 0);
 }
 
 #[test]
@@ -1669,10 +1670,10 @@ fn h3_depth_bounded_dfs_transposition_does_not_miss_shallower_path() {
 }
 
 #[test]
-fn h4_check_liveness_false_suppresses_terminal_hot_monitor_everywhere() {
+fn h4_check_liveness_false_still_reports_specs_that_end_hot() {
     // Spec monitor starts Hot and never turns Cold; Main terminates cleanly (or explores enough
-    // states to force Auto handoff to BugFinding). With `check_liveness: false`, EVERY mode MUST
-    // report PASS!
+    // states to force Auto handoff to BugFinding). `check_liveness: false` only turns off the search
+    // for cycles: a spec that is hot when a run ends is a bug in every mode.
     let src = r#"
         event eStep;
 
@@ -1730,9 +1731,8 @@ fn h4_check_liveness_false_suppresses_terminal_hot_monitor_everywhere() {
             },
         );
         assert!(
-            out.check.report.ok,
-            "H-4: mode={mode:?} workers={workers} dpor={enable_dpor} with check_liveness=false must PASS, got: {:?}",
-            out.check.report.bug
+            !out.check.report.ok,
+            "H-4: mode={mode:?} workers={workers} dpor={enable_dpor} with check_liveness=false must report the hot spec"
         );
     }
 
@@ -1752,9 +1752,8 @@ fn h4_check_liveness_false_suppresses_terminal_hot_monitor_everywhere() {
         },
     );
     assert!(
-        auto_out.check.report.ok,
-        "H-4: Auto BugFinding handoff with check_liveness=false must PASS, got: {:?}",
-        auto_out.check.report.bug
+        !auto_out.check.report.ok,
+        "H-4: Auto BugFinding handoff with check_liveness=false must report the hot spec"
     );
 }
 

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use p_checker::{BugCategory, BugFindingEngine, CheckConfig, Strategy};
+use p_checker::{BugCategory, BugFindingEngine, CheckConfig, LimitKind, Strategy, Verdict};
 use p_ir::{CoreProgram, LowerOptions};
 use p_span::SourceMap;
 use p_vm::ForeignRegistry;
@@ -246,11 +246,11 @@ fn bug_category_liveness_violation_at_termination_and_threshold() {
         .as_ref()
         .expect("expected threshold liveness bug");
     assert_eq!(bug2.category, BugCategory::LivenessViolation);
-    assert!(bug2.message.contains("threshold 25"));
+    assert!(bug2.message.contains("threshold is 25"));
 }
 
 #[test]
-fn bug_category_queue_overflow() {
+fn exceeding_the_queue_bound_is_a_limit_not_a_bug() {
     let src = r#"
         event eMsg;
         machine Sink {
@@ -278,9 +278,11 @@ fn bug_category_queue_overflow() {
     };
     let out = BugFindingEngine::check_plan(code, 0, Arc::new(ForeignRegistry::new()), &cfg);
     assert!(!out.report.ok);
-    let bug = out.report.bug.as_ref().expect("expected queue overflow");
-    assert_eq!(bug.category, BugCategory::QueueOverflow);
-    assert_eq!(bug.failing_machine.as_deref(), Some("Sink(1)"));
+    assert!(out.report.bug.is_none());
+    assert_eq!(out.report.verdict, Verdict::Incomplete);
+    let hit = &out.report.limits[0];
+    assert_eq!((hit.limit, hit.bound), (LimitKind::Queue, Some(2)));
+    assert!(hit.detail.as_deref().unwrap_or("").contains("Sink(1)"));
 }
 
 #[test]
@@ -401,6 +403,7 @@ fn all_strategies_and_multicore_reproducibility() {
             seed: 0,
             strategy: Strategy::Replay {
                 seed: winning_seed,
+                depth: None,
                 strategy: Box::new(Strategy::Pos),
             },
             workers: 1,
@@ -646,6 +649,7 @@ fn h6_replay_reproduces_unfair_bias_and_parallel_pct_is_deterministic() {
                 strategy: Strategy::Replay {
                     seed: winning_seed,
                     strategy: Box::new(orig_strategy),
+                    depth: None,
                 },
                 liveness_temperature_threshold: Some(15),
                 shrink_bug_trace: false,
@@ -818,8 +822,8 @@ fn h7_unified_liveness_tracker_threshold_one_and_warm_state_semantics() {
     // 2. `Hot -> Warm (loop 4 steps) -> Hot`:
     //    - Must NOT trigger while in `Warm` (even if hot steps before Warm > 0).
     //    - Must NOT reset its `hot_steps_since_cold` counter on `Warm`!
-    //    - With `threshold = 2`, 1 step in Hot (count=1), 4 steps in Warm (still count=1, no trigger),
-    //      then 1 step back to Hot (count=2 >= threshold=2) MUST trigger on step 5 (6 actions)!
+    //    - With `threshold = 1`, 1 step in Hot (count=1), some steps in Warm (still count=1, no
+    //      trigger), then the step back to Hot (count=2 > threshold=1) MUST trigger!
     let warm_src = r#"
         event eToWarm;
         event eToHot;
@@ -872,7 +876,7 @@ fn h7_unified_liveness_tracker_threshold_one_and_warm_state_semantics() {
         &CheckConfig {
             schedules: 3,
             max_steps: 20,
-            liveness_temperature_threshold: Some(2),
+            liveness_temperature_threshold: Some(1),
             shrink_bug_trace: false,
             ..CheckConfig::default()
         },
@@ -880,16 +884,16 @@ fn h7_unified_liveness_tracker_threshold_one_and_warm_state_semantics() {
     );
     assert!(
         !out_bf.report.ok,
-        "H-7: Hot->Warm->Hot must trigger when count reaches threshold=2"
+        "H-7: Hot->Warm->Hot must trigger when count exceeds threshold=1"
     );
     let bug_w = out_bf.report.bug.as_ref().expect("bug summary");
     assert_eq!(bug_w.category, BugCategory::LivenessViolation);
-    // Under default `yield_on_comm = true`:
+    // A handler pauses before every visible operation but its first, so:
     // - Step 1: entry (stays Hot -> count=1),
     // - Step 2: step=1 announce eToWarm [yields] (now Warm -> count stays 1, no trigger),
     // - Step 3: resume step=1 send this, eTick (Warm -> count stays 1),
     // - Steps 4..6: step=2..4 (Warm -> count stays 1, no trigger),
-    // - Step 7: step=5 announce eToHot [yields] (back in Hot -> count=2 >= 2 -> triggers on step 7!).
+    // - Step 7: step=5 announce eToHot [yields] (back in Hot -> count=2 > 1 -> triggers on step 7!).
     // (If Warm erroneously reset `count` to 0, it would trigger on step 8 instead of 7!)
     assert_eq!(
         bug_w.original_steps, 7,
@@ -898,7 +902,7 @@ fn h7_unified_liveness_tracker_threshold_one_and_warm_state_semantics() {
     );
 
     // Verify `FeedbackPctEngine` agrees identically with `BugFindingEngine` for `max_steps=100`
-    // (effective threshold = 50 -> 1 Hot + 4 Warm + 49 Hot = 54 steps!):
+    // (threshold 50 for both):
     let out_bf50 = BugFindingEngine::check_plan(
         Arc::clone(&code_w),
         0,
@@ -918,6 +922,7 @@ fn h7_unified_liveness_tracker_threshold_one_and_warm_state_semantics() {
         &p_checker::fest::steering::FeedbackPctConfig {
             schedules: 3,
             max_steps: 100,
+            max_fair_steps: Some(100),
             ..p_checker::fest::steering::FeedbackPctConfig::default()
         },
     );

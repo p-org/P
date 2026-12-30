@@ -1,10 +1,10 @@
 //! Pure JSON (`--json`) and streaming NDJSON (`--ndjson`) views over [`CheckReport`] and
-//! [`ProgressEvent`] (Contract 2, `schema_version = 1`).
+//! [`ProgressEvent`] (Contract 2, `schema_version = 2`).
 
 use p_checker::{CHECK_SCHEMA_VERSION, CheckReport, ProgressEvent};
 use serde::Serialize;
 
-/// Renders canonical Contract 2 `CheckReport` v1 as pretty JSON.
+/// Renders canonical Contract 2 `CheckReport` v2 as pretty JSON.
 pub fn render_check_json(report: &CheckReport) -> String {
     serde_json::to_string_pretty(report).expect("CheckReport serialization cannot fail")
 }
@@ -36,7 +36,7 @@ pub fn render_ndjson_progress(event: &ProgressEvent) -> String {
     serde_json::to_string(&line).expect("ProgressEvent NDJSON serialization cannot fail")
 }
 
-/// Renders the final single-line NDJSON result (`"type": "result"` + flattened `CheckReport` v1).
+/// Renders the final single-line NDJSON result (`"type": "result"` + flattened `CheckReport` v2).
 pub fn render_ndjson_final(report: &CheckReport) -> String {
     let line = NdjsonResultLine {
         kind: "result",

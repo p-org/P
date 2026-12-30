@@ -1850,9 +1850,16 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
-        // Contextual PLean `received(e)` or `received e` (disabled inside `test ... assume`
-        // so `assume received tc [main=M]` and `assume received (2 wise)` never misparse).
-        if !self.in_test_assume && self.at_ident_text("received") {
+        // Contextual PLean `received(e)` or `received e`, and `unsent(e)` or `unsent e` (disabled
+        // inside `test ... assume` so `assume received tc [main=M]` and `assume received (2 wise)`
+        // never misparse).
+        if !self.in_test_assume && (self.at_ident_text("received") || self.at_ident_text("unsent"))
+        {
+            let make = if self.at_ident_text("received") {
+                Expr::Received
+            } else {
+                Expr::Unsent
+            };
             let next = self.peek_at(1).kind;
             if next == LParen {
                 if !self.is_twise_clause_at(1)
@@ -1864,19 +1871,19 @@ impl<'a> Parser<'a> {
                         let start = self.bump().span;
                         let e = self.parse_expr_bp(90)?;
                         let span = start.merge(e.span());
-                        return Ok(Expr::Received(Box::new(e), span));
+                        return Ok(make(Box::new(e), span));
                     }
                     let start = self.bump().span;
                     self.expect(LParen)?;
                     let e = self.parse_expr()?;
                     let end = self.expect(RParen)?.span;
-                    return Ok(Expr::Received(Box::new(e), start.merge(end)));
+                    return Ok(make(Box::new(e), start.merge(end)));
                 }
             } else if Self::is_ident_kind(next) || next == This {
                 let start = self.bump().span;
                 let e = self.parse_expr_bp(90)?;
                 let span = start.merge(e.span());
-                return Ok(Expr::Received(Box::new(e), span));
+                return Ok(make(Box::new(e), span));
             }
         }
         // Contextual PLean `stateOf(m)` (only when called with 1 argument and not `(k wise)`).

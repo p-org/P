@@ -568,6 +568,7 @@ pub enum Expr {
     Inflight(Box<Expr>, Span),
     Sent(Box<Expr>, Span),
     Received(Box<Expr>, Span),
+    Unsent(Box<Expr>, Span),
     StateOf(Box<Expr>, Span),
     NewSends {
         binder: Ident,
@@ -618,6 +619,7 @@ impl Expr {
             | Expr::Inflight(_, s)
             | Expr::Sent(_, s)
             | Expr::Received(_, s)
+            | Expr::Unsent(_, s)
             | Expr::StateOf(_, s)
             | Expr::NewSends { span: s, .. }
             | Expr::Quant { span: s, .. }

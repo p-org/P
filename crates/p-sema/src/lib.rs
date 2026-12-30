@@ -789,19 +789,19 @@ machine M receives null; {
     }
 
     #[test]
-    fn sema11_cyclic_proof_detection_and_index_refs() {
+    fn sema11_mutual_induction_and_index_refs() {
         let cycle_src = r#"
 invariant inv_a: true;
 invariant inv_b: true;
-Proof BadCycle {
+Proof Mutual {
     prove inv_a using inv_b;
     prove inv_b using inv_a;
 }
 "#;
         let (_p1, d1) = analyze_src(cycle_src);
         assert!(
-            has_code(&d1, p_diag::codes::E_PROOF_ERROR),
-            "expected E_PROOF_ERROR on cyclic proof: {:?}",
+            !d1.has_errors(),
+            "lemmas may use each other: {:?}",
             d1.diagnostics
         );
 

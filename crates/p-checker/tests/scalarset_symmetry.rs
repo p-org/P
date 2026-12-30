@@ -7,7 +7,9 @@ use std::sync::Arc;
 use p_checker::explicit::dpor::ActorDporReduction;
 use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::explicit::scalarset::{IneligibilityReason, ScalarsetConfig, ScalarsetSymmetry};
-use p_checker::{BugCategory, ExplicitConfig, ExplicitMode, StateKeyMode, TransportMode};
+use p_checker::{
+    BugCategory, ExplicitConfig, ExplicitMode, InfiniteRunCheck, StateKeyMode, TransportMode,
+};
 use p_ir::{CoreProgram, LowerOptions};
 use p_span::SourceMap;
 use p_vm::ForeignRegistry;
@@ -934,7 +936,7 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
         }
     }
 
-    // 4c. Safety-only invariant: hot spec monitor liveness violation is ignored under UnorderedBag
+    // 4c. A spec that is hot when a run ends is a liveness bug under every transport.
     let hot_liveness_src = r#"
         event eDone;
         spec NeverSatisfied observes eDone {
@@ -975,9 +977,18 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
             ..base_cfg()
         },
     );
-    assert!(
-        bag_live.check.report.ok,
-        "UnorderedBag is safety-only and must disable FIFO liveness checks"
+    assert!(!bag_live.check.report.ok);
+    assert_eq!(bug_cat(&bag_live), Some(BugCategory::LivenessViolation));
+    let liveness = bag_live
+        .check
+        .report
+        .liveness
+        .as_ref()
+        .expect("the model has a hot state");
+    assert_eq!(
+        liveness.infinite_runs,
+        InfiniteRunCheck::NotChecked,
+        "the cycle check does not support UnorderedBag, and the report must say so"
     );
 
     // 4d. Composition: UnorderedBag + enable_scalarset on 3-worker pool collapses states cleanly!

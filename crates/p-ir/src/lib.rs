@@ -575,8 +575,9 @@ fn inline_machine_local_helpers(
     core: &mut CoreProgram,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
-    let fun_count = core.funs.len();
-    for f_idx in 0..fun_count {
+    // Inlining adds copies of `receive` cases, whose helper calls need inlining too.
+    let mut f_idx = 0;
+    while f_idx < core.funs.len() {
         let role = core.funs[f_idx].role;
         if matches!(
             role,
@@ -589,10 +590,11 @@ fn inline_machine_local_helpers(
             let mut stack = vec![FunId(f_idx as u32)];
             let orig_body = core.funs[f_idx].body.clone();
             let mut new_locals = Vec::new();
-            let inlined = inline_stmts(&orig_body, core, &mut stack, &mut new_locals, diag)?;
+            let inlined = inline_stmts(&orig_body, core, &mut stack, &mut new_locals, false, diag)?;
             core.funs[f_idx].body = inlined;
             core.funs[f_idx].locals.extend(new_locals);
         }
+        f_idx += 1;
     }
     Ok(())
 }
@@ -659,6 +661,7 @@ fn inline_stmts(
     core: &mut CoreProgram,
     stack: &mut Vec<FunId>,
     new_locals: &mut Vec<VarId>,
+    in_loop: bool,
     diag: &mut DiagnosticBag,
 ) -> Result<Vec<HirStmt>, StrictAbort> {
     let mut out = Vec::with_capacity(stmts.len());
@@ -752,12 +755,35 @@ fn inline_stmts(
                             });
                         }
                     }
+                    // The caller declares the locals once, but each call starts with fresh ones.
+                    if in_loop {
+                        for lvid in &callee.locals {
+                            let ty = core.vars[lvid.0 as usize].ty.clone();
+                            block_stmts.push(HirStmt::Assign {
+                                lhs: HirLValue {
+                                    kind: HirLValueKind::Var(subst[lvid]),
+                                    ty: ty.clone(),
+                                    span: *span,
+                                },
+                                rhs: HirExpr {
+                                    kind: HirExprKind::Default(ty.clone()),
+                                    ty,
+                                    span: *span,
+                                },
+                                span: *span,
+                            });
+                        }
+                    }
                     stack.push(*fun);
-                    let rewritten: Vec<HirStmt> = inlinable_body
+                    let mut rewritten: Vec<HirStmt> = inlinable_body
                         .iter()
                         .map(|st| subst_vars_stmt(st, &subst))
                         .collect();
-                    let expanded = inline_stmts(&rewritten, core, stack, new_locals, diag)?;
+                    for st in &mut rewritten {
+                        rename_in_receive_cases(st, core, &subst);
+                    }
+                    let expanded =
+                        inline_stmts(&rewritten, core, stack, new_locals, in_loop, diag)?;
                     stack.pop();
                     block_stmts.extend(expanded);
                     out.push(HirStmt::Block(block_stmts, *span));
@@ -767,7 +793,7 @@ fn inline_stmts(
             }
             HirStmt::Block(inner, sp) => {
                 out.push(HirStmt::Block(
-                    inline_stmts(inner, core, stack, new_locals, diag)?,
+                    inline_stmts(inner, core, stack, new_locals, in_loop, diag)?,
                     *sp,
                 ));
             }
@@ -782,6 +808,7 @@ fn inline_stmts(
                     core,
                     stack,
                     new_locals,
+                    in_loop,
                     diag,
                 )?
                 .pop()
@@ -793,6 +820,7 @@ fn inline_stmts(
                             core,
                             stack,
                             new_locals,
+                            in_loop,
                             diag,
                         )?
                         .pop()
@@ -820,6 +848,7 @@ fn inline_stmts(
                     core,
                     stack,
                     new_locals,
+                    true,
                     diag,
                 )?
                 .pop()
@@ -845,6 +874,7 @@ fn inline_stmts(
                     core,
                     stack,
                     new_locals,
+                    true,
                     diag,
                 )?
                 .pop()
@@ -861,6 +891,50 @@ fn inline_stmts(
         }
     }
     Ok(out)
+}
+
+/// The body of a `receive` case is a function of its own, which reads and writes the locals of the
+/// function around it. When that function is inlined and its locals renamed, each case needs a
+/// copy that uses the new ones.
+fn rename_in_receive_cases(
+    stmt: &mut HirStmt,
+    core: &mut CoreProgram,
+    map: &FxHashMap<VarId, VarId>,
+) {
+    match stmt {
+        HirStmt::Block(ss, _) => {
+            for s in ss {
+                rename_in_receive_cases(s, core, map);
+            }
+        }
+        HirStmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            rename_in_receive_cases(then_branch, core, map);
+            if let Some(e) = else_branch {
+                rename_in_receive_cases(e, core, map);
+            }
+        }
+        HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => {
+            rename_in_receive_cases(body, core, map);
+        }
+        HirStmt::Receive { cases, .. } => {
+            for case in cases {
+                let mut fun = core.funs[case.handler.0 as usize].clone();
+                fun.body = fun.body.iter().map(|s| subst_vars_stmt(s, map)).collect();
+                for s in &mut fun.body {
+                    rename_in_receive_cases(s, core, map);
+                }
+                // An inner copy may have taken the next id.
+                fun.id = FunId(core.funs.len() as u32);
+                case.handler = fun.id;
+                core.funs.push(fun);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn subst_vars_stmt(stmt: &HirStmt, map: &FxHashMap<VarId, VarId>) -> HirStmt {
@@ -1124,6 +1198,7 @@ fn subst_vars_expr(e: &HirExpr, map: &FxHashMap<VarId, VarId>) -> HirExpr {
             target: Box::new(subst_vars_expr(target, map)),
         },
         HirExprKind::Inflight(x) => HirExprKind::Inflight(Box::new(subst_vars_expr(x, map))),
+        HirExprKind::Unsent(x) => HirExprKind::Unsent(Box::new(subst_vars_expr(x, map))),
         HirExprKind::Sent(x) => HirExprKind::Sent(Box::new(subst_vars_expr(x, map))),
         HirExprKind::Received(x) => HirExprKind::Received(Box::new(subst_vars_expr(x, map))),
         HirExprKind::StateOf(x) => HirExprKind::StateOf(Box::new(subst_vars_expr(x, map))),
@@ -1358,6 +1433,7 @@ fn collect_reads_expr(e: &HirExpr, reads: &mut FxHashSet<VarId>) {
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)

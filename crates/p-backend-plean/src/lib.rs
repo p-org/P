@@ -9,6 +9,7 @@
 //!   `PVERIFY_JOBS=<jobs> lake build` + `lake env leanchecker`, and parses `.lake/pverify/<Mod>.txt`
 //!   verdicts and `-- @p-span` locations into [`VerifyReport`].
 
+pub mod check;
 pub mod parser;
 pub mod runner;
 pub mod workspace;
@@ -107,7 +108,7 @@ pub struct ProjectExportOutput {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Returns the default `PLean` verification assumptions (`unbounded_Z`, `fifo`).
+/// Returns the default `PLean` verification assumptions (`unbounded_Z`, `any_order`).
 pub fn default_assumptions() -> VerifyAssumptions {
     VerifyAssumptions::default()
 }
@@ -263,6 +264,7 @@ pub fn verify_p_project(
     }
 
     let mut report = verify_emitted_lean(&emitted, backend_opts);
+    add_claim_locations(&mut report, &emitted, &compiled.source_map);
     // Preserve any non-error compile/emit warnings in the final report.
     let mut prefix_diags: Vec<_> = all_diags
         .iter()
@@ -271,6 +273,17 @@ pub fn verify_p_project(
     prefix_diags.extend(report.diagnostics);
     report.diagnostics = prefix_diags;
     report
+}
+
+/// Fills in where each invariant is declared.
+fn add_claim_locations(report: &mut VerifyReport, emitted: &EmittedLean, sm: &SourceMap) {
+    for (c, e) in report.claims.iter_mut().zip(&emitted.claims) {
+        let d = Diagnostic::warning(e.span, "").to_json(sm);
+        if let Some(span) = d.span {
+            c.source_file = Some(span.file);
+            c.source_line = Some(span.line);
+        }
+    }
 }
 
 fn resolve_module_name(

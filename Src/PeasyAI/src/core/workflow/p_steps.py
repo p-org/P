@@ -669,6 +669,11 @@ class RunCheckerStep(WorkflowStep):
                 f"Passed: {result.passed_tests}, Failed: {result.failed_tests}"
                 if result.test_results else ""
             )
+            # Without a failed test there is no bug for the fix step to look at.
+            inconclusive = "" if result.failed_tests else "\n".join(
+                f"{test}: {reason}"
+                for test, reason in getattr(result, "inconclusive_tests", {}).items()
+            )
             
             if result.success:
                 return StepResult.success(
@@ -682,10 +687,12 @@ class RunCheckerStep(WorkflowStep):
                 )
             else:
                 # Return success so the workflow continues to the fix step.
-                # checker_success=False signals that bugs were found.
+                # checker_success=False signals that bugs were found, or that some check was
+                # inconclusive (`checker_inconclusive` then says why).
                 return StepResult.success(
                     output={
                         "checker_success": False,
+                        "checker_inconclusive": inconclusive,
                         "checker_output": result.error or summary or "",
                         "checker_reports": result.reports,
                         "checker_coverage": result.coverage,
@@ -704,7 +711,7 @@ class RunCheckerStep(WorkflowStep):
 class FixCheckerErrorsStep(WorkflowStep):
     """Step to fix PChecker errors.
     
-    Prefers P 4.0 ``CheckReport`` v1 JSON reports persisted under
+    Prefers P 4.0 ``CheckReport`` JSON reports persisted under
     ``.peasyai/last_check/`` (or ``PCheckerOutput/BugFinding*/``) and in-memory
     ``checker_trace_logs`` from ``RunCheckerStep``, falling back gracefully to
     legacy ``.txt`` traces or checker stdout only when JSON is absent.
@@ -725,10 +732,13 @@ class FixCheckerErrorsStep(WorkflowStep):
         if context.get("checker_success"):
             return StepResult.skipped("No checker errors to fix")
         
+        if context.get("checker_inconclusive"):
+            return StepResult.failure(context["checker_inconclusive"])
+
         user_guidance = context.get("user_guidance")
         test_name = context.get("test_name")
         
-        # Prefer persisted P 4.0 CheckReport v1 JSON (falling back to legacy .txt),
+        # Prefer persisted P 4.0 CheckReport JSON (falling back to legacy .txt),
         # then in-memory failing CheckReport JSON from RunCheckerStep, then stdout.
         trace_log = self._read_latest_trace(project_path, test_name=test_name)
         if not trace_log:

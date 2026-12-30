@@ -5,7 +5,7 @@ PeasyAI is an AI-powered code generation, compilation, and formal verification a
 ### Features
 
 - **Design Doc to Verified P Code** — Generate types, state machines, safety specs, and test drivers from a plain-text design document
-- **Native P 4.0 JSON Integration** — Zero `.NET` or Java dependency; consumes versioned `CompileReport` v1 and `CheckReport` v1 JSON directly from the Rust `p` binary
+- **Native P 4.0 JSON Integration** — Zero `.NET` or Java dependency; consumes versioned `CompileReport` v1 and `CheckReport` v2 JSON directly from the Rust `p` binary
 - **Multi-Provider LLM Support** — Snowflake Cortex, AWS Bedrock, Direct Anthropic
 - **Ensemble Generation** — Best-of-N candidate selection with live compile scoring
 - **Auto-Fix Pipeline** — Diagnostic-code-driven compilation error fixers and structured `CheckReport` bug diagnosis & repair

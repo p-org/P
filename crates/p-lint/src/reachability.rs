@@ -427,6 +427,7 @@ fn collect_calls_in_expr(
         | HirExprKind::Sizeof(inner)
         | HirExprKind::Cast { expr: inner, .. }
         | HirExprKind::Inflight(inner)
+        | HirExprKind::Unsent(inner)
         | HirExprKind::Sent(inner)
         | HirExprKind::Received(inner)
         | HirExprKind::StateOf(inner)
@@ -758,6 +759,7 @@ fn collect_event_refs_in_expr(
         | HirExprKind::Sizeof(inner)
         | HirExprKind::Cast { expr: inner, .. }
         | HirExprKind::Inflight(inner)
+        | HirExprKind::Unsent(inner)
         | HirExprKind::Sent(inner)
         | HirExprKind::Received(inner)
         | HirExprKind::StateOf(inner)

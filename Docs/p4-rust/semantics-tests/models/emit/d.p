@@ -7,7 +7,7 @@ machine L {
   var ticks: int; var k1: machine; var k2: machine; var b: bool; var c: int;
   start state S {
     on eGo do { k1 = new K((n = 3, l = default(seq[int]))); k2 = new K((n = 4, l = default(seq[int]))); send k2, eY, 9; 
-      if ($) { b = true; } c = choose(5); 
+      if ($) { b = true; } c = choose(4); 
       goto W; }
     on null do { ticks = ticks + 1; if (ticks > 2) { raise halt; } }
   }

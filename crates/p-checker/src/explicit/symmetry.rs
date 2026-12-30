@@ -25,7 +25,7 @@ pub struct ChooseSiteInfo {
     pub owner_machine: Option<u32>,
     pub pc: usize,
     pub dst: Reg,
-    /// Statically known domain size (e.g. `Some(2)` for `choose()` / `$`, `Some(n)` for `choose(n)`),
+    /// Statically known domain size (e.g. `Some(2)` for `choose()` / `$`, `Some(n + 1)` for `choose(n)`),
     /// or `None` when the bound is computed dynamically.
     pub const_bound: Option<usize>,
     /// `true` for fair `$$` (`Instr::Nondet(_, true)`), which is never collapsed.
@@ -50,7 +50,8 @@ pub fn analyze_choose_sites(code: &Code) -> Vec<ChooseSiteInfo> {
                             .get(arg_reg as usize)
                             .copied()
                             .and_then(|s| match s {
-                                IntConstState::Const(n) if n > 0 => Some(n as usize),
+                                // `choose(n)` includes `n`.
+                                IntConstState::Const(n) if n > 0 => Some(n as usize + 1),
                                 _ => None,
                             }),
                     };

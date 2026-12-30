@@ -83,9 +83,9 @@ machine Client
 
   // function that returns a random integer between (1 to current balance + 1)
   fun WithdrawAmount() : int {
-    return choose(currentBalance) + 1;
+    return choose(currentBalance - 1) + 1;
 /* Hint 2: Reduce the number of choices by changing the above line to the following:
-    return ((choose(5) * currentBalance) / 4) + 1;
+    return ((choose(4) * currentBalance) / 4) + 1;
 */
   }
 

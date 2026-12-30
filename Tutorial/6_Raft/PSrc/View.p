@@ -153,7 +153,7 @@ machine View {
                     send server, eHeartbeatTimeout;
                 }
                 foreach (server in followers) {
-                    if (choose(100) < timeoutRate && numFailures > 0) {
+                    if (choose(99) < timeoutRate && numFailures > 0) {
                         // print format("Failure Injection: timeout a follower {0}", server);
                         send server, eElectionTimeout;
                         numFailures = numFailures - 1;
@@ -162,7 +162,7 @@ machine View {
                     }
                 }
                 foreach (server in leaders) {
-                    if (choose(100) < crashRate && numFailures > 0) {
+                    if (choose(99) < crashRate && numFailures > 0) {
                         // print format("Failure Injection: crash a leader {0}", server);
                         send server, eReset;
                         numFailures = numFailures - 1;
@@ -171,7 +171,7 @@ machine View {
                     }
                 }
                 foreach (server in candidates) {
-                    if (choose(100) < crashRate && numFailures > 0) {
+                    if (choose(99) < crashRate && numFailures > 0) {
                         // print format("Failure Injection: crash a candidate {0}", server);
                         send server, eReset;
                         numFailures = numFailures - 1;

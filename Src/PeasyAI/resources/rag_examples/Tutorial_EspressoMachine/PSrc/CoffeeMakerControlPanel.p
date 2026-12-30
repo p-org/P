@@ -179,6 +179,9 @@ machine CoffeeMakerControlPanel
 
     // grounds door is open cannot handle these requests just ignore them
     ignore eEspressoButtonPressed, eSteamerButtonOn, eSteamerButtonOff;
+
+    // ignore these errors as they are from the previous state
+    ignore eNoBeansError, eNoWaterError;
   }
 
   state EncounteredError {

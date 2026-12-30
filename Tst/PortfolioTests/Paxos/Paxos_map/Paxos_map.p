@@ -242,7 +242,7 @@ machine Global {
       }
 
       if (sizeof(choices) > 0) {
-        choice = choices[choose(sizeof(choices))];
+        choice = choices[choose(sizeof(choices) - 1)];
         if (choice.0 == 0) {
           raise eReplyP1, (acceptor=choice.1, b=choice.2);
         }
@@ -335,7 +335,7 @@ machine Global {
         i = i + 1;
       }
       assert(sizeof(choices) != 0);
-      choice = choices[choose(sizeof(choices))];
+      choice = choices[choose(sizeof(choices) - 1)];
       hVal[pld.acceptor][choice.0][choice.1][choice.2] = true;
       SentP2B[pld.b][choice.2] = true;
       p2BSenderBallot[pld.acceptor][pld.b] = true;
@@ -421,7 +421,7 @@ machine Global {
       if (sizeof(pVals) == 0) {
         SentP2A[b[leader]][s[leader]][b[leader]][leader] = true;
       } else {
-        i = choose(sizeof(pVals));
+        i = choose(sizeof(pVals) - 1);
         SentP2A[b[leader]][pVals[i].0][pVals[i].1][pVals[i].2] = true;
       }
       pc[leader] = 4;

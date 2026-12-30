@@ -30,8 +30,8 @@ machine Z16 { var n: int; start state S { on null goto T; } state T { entry { n 
 // choose over set and map domain; all values reachable
 machine Z17 { start state S { entry { var s: set[int]; var x: int; s += (7); s += (9); x = choose(s); assert x != 9, "9"; } } }
 machine Z18 { start state S { entry { var s: map[int, int]; var x: int; s[7] = 1; s[9] = 1; x = choose(s); assert x != 7, "7"; } } }
-machine Z19 { start state S { entry { var x: int; x = choose(3); assert x != 2 , "2"; } } }
-machine Z20 { start state S { entry { var x: int; x = choose(3); assert x != 3 , "3"; } } }
+machine Z19 { start state S { entry { var x: int; x = choose(3); assert x != 3 , "3"; } } }
+machine Z20 { start state S { entry { var x: int; x = choose(3); assert x != 4 , "4"; } } }
 // halt in receive case; halted state then queue
 machine Z21 { start state S { entry { send this, e1; receive { case e1: { raise halt; } } assert false, "after"; } } }
 // event values compare

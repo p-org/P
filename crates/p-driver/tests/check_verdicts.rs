@@ -50,7 +50,7 @@ const RACE: &str = r#"
         start state S {
             entry (sink: Sink) {
                 var i: int;
-                while (i < 6) { send sink, eMsg, choose(25); i = i + 1; }
+                while (i < 6) { send sink, eMsg, choose(24); i = i + 1; }
             }
         }
     }

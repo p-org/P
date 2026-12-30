@@ -599,8 +599,8 @@ fn oracle_protocols() -> Vec<OracleProtocol> {
                         entry (c: Checker) {
                             var pick: int;
                             var dead: int;
-                            dead = choose(4);
-                            pick = choose(5);
+                            dead = choose(3);
+                            pick = choose(4);
                             send c, eCheck, pick;
                         }
                     }
@@ -986,8 +986,8 @@ fn choose_symmetry_prunes_dead_choose5_and_preserves_live_choose5_bug() {
             start state S {
                 entry {
                     var dead1: int;
-                    dead1 = choose(5);
-                    writeOnly = choose(5);
+                    dead1 = choose(4);
+                    writeOnly = choose(4);
                 }
             }
         }
@@ -1013,7 +1013,7 @@ fn choose_symmetry_prunes_dead_choose5_and_preserves_live_choose5_bug() {
     assert_eq!(
         sym_red.dead_choose_site_count(),
         2,
-        "both dead local and write-only unhashed choose(5) sites should be detected as dead"
+        "both dead local and write-only unhashed choose(4) sites should be detected as dead"
     );
     let sym = ExplicitEngine::run_with_reduction(
         &d_core,
@@ -1027,7 +1027,7 @@ fn choose_symmetry_prunes_dead_choose5_and_preserves_live_choose5_bug() {
     assert!(sym.stats.exhaustive_completed);
     assert!(
         sym.stats.symmetry_pruned_actions >= 8,
-        "expected >= 8 pruned actions across two dead choose(5) sites, got {}",
+        "expected >= 8 pruned actions across two dead choose(4) sites, got {}",
         sym.stats.symmetry_pruned_actions
     );
     assert!(
@@ -1037,14 +1037,14 @@ fn choose_symmetry_prunes_dead_choose5_and_preserves_live_choose5_bug() {
         sym.stats.transitions_explored
     );
 
-    // Live `choose(5)` bug on branch 4 MUST NOT be pruned!
+    // Live `choose(4)` bug on branch 4 MUST NOT be pruned!
     let live_bug_src = r#"
         machine Main {
             start state S {
                 entry {
                     var pick: int;
-                    pick = choose(5);
-                    assert pick != 4, "live choose(5) bug on choice 4";
+                    pick = choose(4);
+                    assert pick != 4, "live choose(4) bug on choice 4";
                 }
             }
         }
@@ -1067,14 +1067,14 @@ fn choose_symmetry_prunes_dead_choose5_and_preserves_live_choose5_bug() {
 
 #[test]
 fn composite_dpor_plus_symmetry_stacks_both_reductions() {
-    // 4 independent workers, each performing a dead `choose(4)` before finishing.
+    // 4 independent workers, each performing a dead `choose(3)` before finishing.
     let src = r#"
         machine Worker {
             var done: bool;
             start state S {
                 entry {
                     var unused: int;
-                    unused = choose(4);
+                    unused = choose(3);
                     done = true;
                 }
             }
@@ -1151,7 +1151,7 @@ fn unhashed_projection_verifies_tutorials_and_collapses_write_only_counter() {
         assert_eq!(summary, summarize_ir_unhashed(&core));
     }
 
-    // 2. Custom protocol with a write-only counter field assigned N distinct values via `choose(8)`:
+    // 2. Custom protocol with a write-only counter field assigned N distinct values via `choose(7)`:
     //    - `verify_unhashed_projection` confirms `writeOnlyCounter` is unhashed and never read.
     //    - In `ExplicitEngine` (`StateKeyMode::Hash128`), all 8 distinct counter values collapse
     //      into a SINGLE post-choice state (whereas `ExactBytes` keeps all 8 distinct states)!
@@ -1163,7 +1163,7 @@ fn unhashed_projection_verifies_tutorials_and_collapses_write_only_counter() {
             start state S {
                 entry {
                     var n: int;
-                    n = choose(8);
+                    n = choose(7);
                     writeOnlyCounter = n;
                     send this, eFinish;
                 }
@@ -1488,10 +1488,10 @@ fn on_null_vs_send_race_is_preserved_by_all_reductions() {
 #[test]
 fn dpor_and_symmetry_for_plan_catch_bugs_in_plan_1_when_plan_0_is_isolated() {
     // Regression test for P0-1:
-    // - Plan 0 (`tcIsolated`): isolated acyclic non-main workers + dead `choose(4)` (so analyzing
-    //   plan 0 would mark all non-main actors isolated and mark `choose(4)` dead/collapsible!).
+    // - Plan 0 (`tcIsolated`): isolated acyclic non-main workers + dead `choose(3)` (so analyzing
+    //   plan 0 would mark all non-main actors isolated and mark `choose(3)` dead/collapsible!).
     // - Plan 1 (`tcBuggy`): live race between two senders targeting a shared Receiver AND a live
-    //   `choose(4)` where only `choice == 3` triggers an assertion failure!
+    //   `choose(3)` where only `choice == 3` triggers an assertion failure!
     // Using `ActorDporReduction::for_plan(code, 1)` and `ChooseSymmetryReduction::for_plan(code, 1)`
     // MUST analyze plan 1 and catch the live bugs!
     let src = r#"
@@ -1503,7 +1503,7 @@ fn dpor_and_symmetry_for_plan_catch_bugs_in_plan_1_when_plan_0_is_isolated() {
             start state S {
                 entry {
                     var ignored: int;
-                    ignored = choose(4);
+                    ignored = choose(3);
                     send this, eLocal;
                 }
                 on eLocal do {}
@@ -1543,7 +1543,7 @@ fn dpor_and_symmetry_for_plan_catch_bugs_in_plan_1_when_plan_0_is_isolated() {
             start state S {
                 entry (t: Target) {
                     var x: int;
-                    x = choose(4);
+                    x = choose(3);
                     if (x == 3) {
                         send t, eB;
                     }
@@ -1595,7 +1595,7 @@ fn dpor_and_symmetry_for_plan_catch_bugs_in_plan_1_when_plan_0_is_isolated() {
     );
     assert_eq!(bug_cat(&dpor_out), Some(BugCategory::AssertionFailure));
 
-    // 2. ChooseSymmetryReduction::for_plan(_, 1) catches the live choose(4) bug in plan 1!
+    // 2. ChooseSymmetryReduction::for_plan(_, 1) catches the live choose(3) bug in plan 1!
     let mut sym_p1 = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_buggy);
     let sym_out = ExplicitEngine::run_with_reduction(
         &core,
@@ -1851,7 +1851,7 @@ fn c6_multi_interface_binding_discovers_second_bound_machine_in_dpor_and_symmetr
     // Same machine `Wrapper` is bound under TWO distinct interfaces (`IWrapSafe` and `IWrapBuggy`)
     // whose `link_map` binds `ILeaf` to TWO DIFFERENT leaf machines:
     // - `IWrapSafe`  -> `Wrapper` -> `ILeafSafe`  -> `SafeLeaf`  (isolated, dead choose)
-    // - `IWrapBuggy` -> `Wrapper` -> `ILeafBuggy` -> `BuggyLeaf` (live choose(4) bug + shared race!)
+    // - `IWrapBuggy` -> `Wrapper` -> `ILeafBuggy` -> `BuggyLeaf` (live choose(3) bug + shared race!)
     // Reachable machine discovery MUST key visited on `(tmid, bound_iface)` — NOT `tmid` alone —
     // so BOTH `ActorDporReduction::for_plan` and `ChooseSymmetryReduction::for_plan` discover
     // `BuggyLeaf`!
@@ -1877,7 +1877,7 @@ fn c6_multi_interface_binding_discovers_second_bound_machine_in_dpor_and_symmetr
             start state S {
                 entry {
                     var ignored: int;
-                    ignored = choose(4);
+                    ignored = choose(3);
                 }
             }
         }
@@ -1886,7 +1886,7 @@ fn c6_multi_interface_binding_discovers_second_bound_machine_in_dpor_and_symmetr
             start state S {
                 entry {
                     var x: int;
-                    x = choose(4);
+                    x = choose(3);
                     if (x == 3) {
                         assert false, "c6 second binding bug";
                     }

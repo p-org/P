@@ -4,7 +4,7 @@
 event e;
 machine Main {
     start state S {
-        entry { assert choose(0) == 0 && choose(2) < 2; }
+        entry { assert choose(0) == 0 && choose(2) <= 2; }
         ignore e;
     }
 }

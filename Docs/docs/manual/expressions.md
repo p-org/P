@@ -330,11 +330,12 @@ P provides the `choose` primitive to model data nondeterminism in P programs. Th
 
 **Syntax:** `choose()` or `choose(expr)`
 
-`expr` can either be a `int` value or a collection. For `choose(x)`, when `x` is an integer, `choose(x)` returns a random value between `0 to x` (excluding x), when `x` is a collection then `choose(x)` returns a random element from the collection.
+`expr` can either be a `int` value or a collection. For `choose(x)`, when `x` is an integer, `choose(x)` returns a random integer from `0` to `x`, **including `x`**, when `x` is a collection then `choose(x)` returns a random element from the collection.
 
 ``` java
 choose() // returns true or false, is equivalent to $
-choose(10) // returns an integer x, 0 <= x < 10
+choose(10) // returns an integer x, 0 <= x <= 10
+choose(sizeof(s) - 1) // returns a valid index of a non-empty sequence s
 choose(x) // if x is set or seq then returns a value from that collection
 ```
 
@@ -343,7 +344,10 @@ The choose operation can be used to model nondeterministic environment machines 
 !!! note ""
     Performing a `choose` over an empty collection leads to an error. Also, `choose` from a `map` value returns a random key from the map.
 
-Note that the maximum number of choices allowed in a `choose(expr)` is 10,000. Performing a `choose` with an `int` value greater than 10000 or over a collection with more than 10000 elements leads to an error.
+!!! warning "Changed in P 4"
+    In P 3, `choose(x)` on an integer excluded `x`. When you move a model to P 4, write `choose(x - 1)` wherever the result must stay below `x`, for example when it is an index.
+
+`choose(0)` is `0`, and `choose` of a negative integer is an error. The largest integer allowed in `choose(expr)` is 10,000, and so is the largest size of a collection. Performing a `choose` with an `int` value greater than 10000 or over a collection with more than 10000 elements leads to an error.
 
 ``` java
 choose(10001) // throws a compile-time error

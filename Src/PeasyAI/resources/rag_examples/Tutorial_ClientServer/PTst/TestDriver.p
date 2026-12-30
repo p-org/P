@@ -16,7 +16,7 @@ machine TestWithMultipleClients
   start state Init {
     entry {
       // multiple clients between (2, 4)
-      SetupClientServerSystem(choose(3) + 2);
+      SetupClientServerSystem(choose(2) + 2);
     }
   }
 }

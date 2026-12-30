@@ -274,7 +274,7 @@ machine Global {
       if (sizeof(roundNodeChoices) > 0) {
         j = 0;
         k = 0;
-        i = choose(sizeof(roundNodeChoices));
+        i = choose(sizeof(roundNodeChoices) - 1);
         r = roundNodeChoices[i].r;
         n = roundNodeChoices[i].n;
         i = 0;
@@ -382,7 +382,7 @@ machine Global {
       }
 
       if (sizeof(roundQuorumChoices) > 0) {
-        i = choose(sizeof(roundQuorumChoices));
+        i = choose(sizeof(roundQuorumChoices) - 1);
         r = roundQuorumChoices[i].r;
         q = roundQuorumChoices[i].q;
         i = 0;
@@ -471,7 +471,7 @@ machine Global {
         i = i + 1;
       }
       if (sizeof(nvrChoice) > 0) {
-        i = choose(sizeof(nvrChoice));
+        i = choose(sizeof(nvrChoice) - 1);
         n = nvrChoice[i].n;
         v = nvrChoice[i].v;
         r = nvrChoice[i].v;
@@ -513,7 +513,7 @@ machine Global {
         i = i + 1;
       }
       if (sizeof(rvqChoice) > 0) {
-        i = choose(sizeof(rvqChoice));
+        i = choose(sizeof(rvqChoice) - 1);
         r = rvqChoice[i].r;
         v = rvqChoice[i].v;
         q = rvqChoice[i].q;

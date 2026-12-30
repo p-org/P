@@ -92,7 +92,7 @@ machine Global {
       while (i < maxQuorum) {
         j = i + 1;
         while (j < maxQuorum) {
-          n = mids[choose(sizeof(mids))];
+          n = mids[choose(sizeof(mids) - 1)];
           member[n][k] = true;
           member[n][j] = true;
           j = j + 1;
@@ -388,12 +388,12 @@ machine Main {
       var roundChoice : int;
       var maxRoundChoice : int;
       var valChoice : int;
-      choice = choose(5);
+      choice = choose(4);
       nodeChoice = choose(mids);
-      quorumChoice = choose(maxQuorum);
-      roundChoice = choose(maxRounds);
-      maxRoundChoice = choose(maxRounds);
-      valChoice = choose(maxVal);
+      quorumChoice = choose(maxQuorum - 1);
+      roundChoice = choose(maxRounds - 1);
+      maxRoundChoice = choose(maxRounds - 1);
+      valChoice = choose(maxVal - 1);
       if(choice == 0) {
         send global, eSendA, roundChoice;
       } else if (choice == 1){

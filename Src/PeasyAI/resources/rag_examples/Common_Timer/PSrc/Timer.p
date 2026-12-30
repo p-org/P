@@ -33,7 +33,7 @@ machine Timer {
     entry {
       // Bound the number of delays so the timer is guaranteed to
       // eventually fire (required for liveness properties).
-      if (numDelays >= 3 || choose(10) == 0) {
+      if (numDelays >= 3 || choose(9) == 0) {
         send client, eTimeOut;
         goto WaitForTimerRequests;
       } else {

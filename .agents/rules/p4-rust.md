@@ -17,7 +17,7 @@ Read `Docs/p4-rust/PHASE_STATUS.md` and `Docs/p4-rust/IMPLEMENTATION_PLAN.md` be
 4. **Priority order**: **PLean** (Phase 2A) -> **PeasyAI + `p-vm`/BugFinding** (Phase 2B) -> **Unified `PEx` + `p-rust-emit` (Sans-I/O Rust & Compiled Monitors) + Parallel Rust `PObserve`** (Phase 3) -> **LSP (`p-lsp`) & `p fmt`** (Phase 4).
 5. **Verifier & `PLean` contract**:
    - `p-plean-emit` generates read-only `Protocol.lean` (`pmodule M ... end M`) **without `#gen_module M`** so companion proof files (`Spec.lean`, `Steps/*.lean`, `Verify.lean`) are never clobbered.
-   - Respect the `choose(n)` `[0, n-1]` exclusive vs. `PLean` `[0, n]` inclusive divergence.
+   - `choose(n)` on an integer is one of `0 .. n`, including `n`, in P 4 and in PLean. P 3 excluded `n`.
 6. **Required verification before every commit**:
    ```bash
    cargo fmt --all -- --check

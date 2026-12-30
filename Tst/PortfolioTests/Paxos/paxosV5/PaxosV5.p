@@ -97,9 +97,9 @@ machine Global {
         member[0][0] = true;
         member[0][1] = true;
         // size of quorum 0
-        quorumSize = choose(sizeof(mids)) + 1;
+        quorumSize = choose(sizeof(mids) - 1) + 1;
         // overlap size
-        overlapSize = choose(sizeof(mids)) + 1;
+        overlapSize = choose(sizeof(mids) - 1) + 1;
         i = 1;
         while (i < quorumSize) {
           member[i][0] = true;
@@ -404,11 +404,11 @@ machine Main {
       var roundChoice : int;
       var maxRoundChoice : int;
       var valChoice : int;
-      choice = choose(5);
+      choice = choose(4);
       nodeChoice = choose(mids);
-      roundChoice = choose(maxRounds);
-      maxRoundChoice = choose(maxRounds);
-      valChoice = choose(maxVal);
+      roundChoice = choose(maxRounds - 1);
+      maxRoundChoice = choose(maxRounds - 1);
+      valChoice = choose(maxVal - 1);
       if(choice == 0) {
         send global, eSendA, roundChoice;
       } else if (choice == 1){

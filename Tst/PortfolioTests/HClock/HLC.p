@@ -107,7 +107,7 @@ machine HLC {
         i = i + 1;
       }
       assert(sizeof(choices) != 0);
-      i = choose(sizeof(choices));
+      i = choose(sizeof(choices) - 1);
       msg[choices[i]] = ((l = L[j], c = C[j]));
       pcL[j] = 0;
       send driver, eNext;

@@ -2840,7 +2840,7 @@ impl<'a> BodyChecker<'a> {
                                         Diagnostic::error(
                                             *span,
                                             format!(
-                                                "choose({v}) integer bound exceeds maximum 10000"
+                                                "choose({v}) exceeds the largest allowed argument, 10000"
                                             ),
                                         )
                                         .with_code(codes::E_INVALID_CHOOSE),

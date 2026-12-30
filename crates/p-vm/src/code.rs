@@ -200,7 +200,7 @@ pub enum Instr {
     Receive(Vec<RecvCaseCode>),
     /// `regs[dst] = $` (`fair = false`) or `$$` (`fair = true`) nondeterministic boolean.
     Nondet(Reg, bool),
-    /// `regs[dst] = choose()` (`None` -> bool) or `choose(regs[arg])` (`Int` `[0, n-1]`, `Seq`, `Set`, `Map`).
+    /// `regs[dst] = choose()` (`None` -> bool) or `choose(regs[arg])` (`Int` `n`: `[0, n]`, `Seq`, `Set`, `Map`).
     Choose(Reg, Option<Reg>),
     /// Fails with `VmError::AssertionFailed` if `regs[cond] == Bool(false)` with optional message reg.
     Assert(Reg, Option<Reg>),

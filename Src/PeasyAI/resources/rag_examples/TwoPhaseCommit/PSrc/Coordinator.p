@@ -84,7 +84,7 @@ machine Coordinator {
         var selectedParticipant: machine;
         var participantIndex: int;
         
-        participantIndex = choose(numParticipants);
+        participantIndex = choose(numParticipants - 1);
         selectedParticipant = participants[participantIndex];
         send selectedParticipant, eReadTransReq, (client = req.client, key = req.key);
     }

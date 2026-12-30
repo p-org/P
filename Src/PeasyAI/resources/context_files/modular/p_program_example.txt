@@ -512,7 +512,7 @@ machine TestWithMultipleClients
 
   fun Init_Entry() {
     // multiple clients between (2, 4)
-    SetupClientServerSystem(choose(3) + 2);
+    SetupClientServerSystem(choose(2) + 2);
   }
 }
 
@@ -819,6 +819,9 @@ machine CoffeeMakerControlPanel
 
     // grounds door is open cannot handle these requests just ignore them
     ignore eEspressoButtonPressed, eSteamerButtonOn, eSteamerButtonOff;
+
+    // ignore these errors as they are from the previous state
+    ignore eNoBeansError, eNoWaterError;
   }
 
   fun AfterCloseGroundsDoor() {

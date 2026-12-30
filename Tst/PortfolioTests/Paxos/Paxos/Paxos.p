@@ -223,7 +223,7 @@ machine Global {
       }
 
       if (sizeof(choices) > 0) {
-        choice = choices[choose(sizeof(choices))];
+        choice = choices[choose(sizeof(choices) - 1)];
         if (choice.0 == 0) {
           raise eReplyP1, (acceptor=choice.1, b=choice.2);
         }
@@ -296,7 +296,7 @@ machine Global {
         i = i + 1;
       }
       assert(sizeof(choices) != 0);
-      choice = choices[choose(sizeof(choices))];
+      choice = choices[choose(sizeof(choices) - 1)];
       hVal[pld.acceptor] += (choice); //(sizeof(hVal[pld.acceptor]), choice.2);
       SentP2B[pld.b] += (choice.2);
       p2BSenderBallot[pld.acceptor][pld.b] = true;
@@ -333,7 +333,7 @@ machine Global {
         }
         i = i + 1;
       }
-      choice = choices[choose(sizeof(choices))];
+      choice = choices[choose(sizeof(choices) - 1)];
       decided[pld.acceptor][choice.slot] += (choice.dcd);
       assert(sizeof(decided[pld.acceptor][choice.slot]) == 1);
       send driver, eNext;
@@ -378,7 +378,7 @@ machine Global {
       if (sizeof(pVals) == 0) {
         SentP2A[b[leader]] += ((s[leader], b[leader], leader));
       } else {
-        i = choose(sizeof(pVals));
+        i = choose(sizeof(pVals) - 1);
         SentP2A[b[leader]] += ((pVals[i]));
       }
       pc[leader] = 4;
@@ -392,7 +392,7 @@ machine Global {
         elected[leader] = false;
       } else {
         // choose message
-        vv = SentP2B[b[leader]][choose(sizeof(SentP2B[b[leader]]))];
+        vv = SentP2B[b[leader]][choose(sizeof(SentP2B[b[leader]]) - 1)];
         lv[leader] = vv;
       }
       // Phase 3

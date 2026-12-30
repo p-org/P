@@ -59,8 +59,8 @@ fn compile_fixture(rel_path: &str) -> (CoreProgram, Arc<Code>) {
 #[test]
 fn bfs_and_iddfs_find_exact_shortest_counterexample() {
     // Branching protocol with TWO paths to `assert false`:
-    // - Long branch (`choose(2) == 0`): 5 self-sends (`eSlow`) before failing.
-    // - Short branch (`choose(2) == 1`): 1 self-send (`eFast`) before failing.
+    // - Long branch (`choose(1) == 0`): 5 self-sends (`eSlow`) before failing.
+    // - Short branch (`choose(1) == 1`): 1 self-send (`eFast`) before failing.
     // DFS explores branch 0 first (longer path); BFS and IDDFS MUST find the exact shortest path!
     let src = r#"
         event eSlow;
@@ -71,7 +71,7 @@ fn bfs_and_iddfs_find_exact_shortest_counterexample() {
             start state Choose {
                 entry {
                     var branch: int;
-                    branch = choose(2);
+                    branch = choose(1);
                     if (branch == 0) {
                         count = 0;
                         send this, eSlow;
@@ -599,7 +599,7 @@ fn auto_hybrid_exhaustive_completion_and_bugfinding_handoff() {
             var x: int;
             start state S {
                 entry {
-                    x = choose(3);
+                    x = choose(2);
                     send this, ePing;
                 }
                 on ePing do {
@@ -837,7 +837,7 @@ fn assume_false_pruned_cleanly_in_explicit_modes() {
             start state S {
                 entry {
                     var x: int;
-                    x = choose(2);
+                    x = choose(1);
                     if (x == 0) {
                         assume false;
                         assert false, "unreachable after assume false";
@@ -918,7 +918,7 @@ fn reduction_hooks_balanced_and_pruned_count_reported() {
             start state S {
                 entry {
                     var x: int;
-                    x = choose(4);
+                    x = choose(3);
                     assert x >= 0;
                 }
             }
@@ -1039,7 +1039,7 @@ fn exact_state_key_aligns_with_hash128_for_dynamic_strings_and_unhashed_fields()
             start state S {
                 entry {
                     var c: int;
-                    c = choose(4);
+                    c = choose(3);
                     write_only_log = c;
                     live_state = 1;
                     send this, eTick;
@@ -1519,7 +1519,7 @@ fn c10_parallel_explicit_handles_foreign_types_without_skipping_states() {
 #[test]
 fn c11_parallel_split_dfs_phase1_does_not_abort_siblings_on_max_depth() {
     // Exact FA-3 C-11 counterexample:
-    // At depth 0, Main picks choose(2):
+    // At depth 0, Main picks choose(1):
     // - Branch 0 (sA, depth 1): sends eDeep -> depth 2 hits `max_depth` (still has enabled eDeep).
     // - Branch 1 (sB, depth 1): sends eBoom -> depth 2 executes `assert false, "c11 sibling bug";`!
     // Parallel split-DFS (`workers = 2`) MUST NOT abort sibling sB when sA hits `max_depth`!
@@ -1531,7 +1531,7 @@ fn c11_parallel_split_dfs_phase1_does_not_abort_siblings_on_max_depth() {
             start state S {
                 entry {
                     var b: int;
-                    b = choose(2);
+                    b = choose(1);
                     if (b == 0) {
                         send this, eDeep;
                     } else {
@@ -1594,7 +1594,7 @@ fn h3_depth_bounded_dfs_transposition_does_not_miss_shallower_path() {
             start state Choose {
                 entry {
                     var b: int;
-                    b = choose(2);
+                    b = choose(1);
                     if (b == 0) {
                         send this, ePad1;
                     } else {
@@ -1688,7 +1688,7 @@ fn h4_check_liveness_false_still_reports_specs_that_end_hot() {
             start state S {
                 entry {
                     var b: int;
-                    b = choose(4);
+                    b = choose(3);
                     n = b;
                     send this, eStep;
                 }
@@ -1759,7 +1759,7 @@ fn h4_check_liveness_false_still_reports_specs_that_end_hot() {
 
 #[test]
 fn h5_explicit_engine_run_wires_dpor_and_symmetry_and_iddfs_resets_reduction() {
-    // 1. Protocol with 3 independent workers + dead choose(4): `ExplicitEngine::run` with
+    // 1. Protocol with 3 independent workers + dead choose(3): `ExplicitEngine::run` with
     //    `enable_dpor: true` and `enable_symmetry: true` MUST directly prune actions!
     let src = r#"
         event eWork;
@@ -1769,7 +1769,7 @@ fn h5_explicit_engine_run_wires_dpor_and_symmetry_and_iddfs_resets_reduction() {
             start state S {
                 entry {
                     var ignored: int;
-                    ignored = choose(4);
+                    ignored = choose(3);
                     x = 1;
                     send this, eWork;
                 }

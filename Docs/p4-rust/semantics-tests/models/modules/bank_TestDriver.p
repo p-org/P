@@ -16,7 +16,7 @@ machine TestWithMultipleClients
   start state Init {
     entry {
       // multiple clients between (2, 4)
-      SetupClientServerSystem(choose(3) + 2);
+      SetupClientServerSystem(choose(2) + 2);
     }
   }
 }
@@ -37,7 +37,7 @@ fun CreateRandomInitialAccounts(numAccounts: int) : map[int, int]
   var i: int;
   var bankBalance: map[int, int];
   while(i < numAccounts) {
-    bankBalance[i] = choose(3) + 10; // min 10 in the account
+    bankBalance[i] = choose(2) + 10; // min 10 in the account
 /* Hint 1: Reduce the number of choices by changing the above line to the following:
     // bankBalance[i] = choose(10) + 10; // min 10 in the account
 */

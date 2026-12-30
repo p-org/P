@@ -61,7 +61,7 @@ TEST_SYNTAX_HINTS = [
     "The main machine must be included in the module expression (typically via `{ TestMachine }`).",
     "Test driver machines set up the system by creating machines and sending configuration events.",
     "Use `announce` to initialize spec monitors before machines start communicating.",
-    "Use `choose(N)` for nondeterministic choices the P checker will explore.",
+    "Use `choose(N)` for nondeterministic choices the P checker will explore. It picks from 0 to N, including N.",
     "Use `$` for nondeterministic boolean choices.",
     "NEVER declare events in both test driver files and source files — this causes duplicate declaration errors.",
     "Test case and module declarations go in a separate TestScript.p file from the TestDriver.p machine code.",

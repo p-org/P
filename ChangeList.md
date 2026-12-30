@@ -8,6 +8,9 @@ P 4.0 (Clean-Room Rust Rewrite — `p4-rust`)
 - `p-span`, `p-diag`, `p-syntax`, `p-project`, `p-sema`, `p-ir`, `p-lint`: lossless `TriviaMap` lexer, error-recovering recursive-descent/Pratt parser (`MAX_DEPTH = 128`) with full `PLean` surface syntax, central error-code registry (`E0001`–`E0502`, `P0001`–`P0004`, `W0101`, `L0101`–`L0104`), `SemanticIndex`, multi-error `PType::Error` cascade suppression (plus `--strict-errors` / `-se`), and frozen Core P IR.
 - Verified 424/424 static compiler parity against the legacy `.NET` oracle, 9/9 `MultiErrorAcceptanceTest` cases, 14/14 `Tst/P4Tests/` fixtures, and 22/22 `Tutorial/` projects.
 
+=== Language Changes from P 3 ===
+- `choose(n)` on an integer includes `n`: it is one of `0 .. n` (P 3: `0 .. n - 1`). Write `choose(sizeof(s) - 1)` to pick an index.
+
 === Deductive Verification (`PLean`) ===
 - `p-plean-emit` + `p-backend-plean`: pure Core IR -> read-only `Protocol.lean` (without `#gen_module M`) supporting both `p verify --auto` and non-clobbering 3-layer companion proofs (`Spec.lean`, `Steps/*.lean`, `Verify.lean`), verified with `lake env leanchecker` and live `p-vm` <-> `PLean.step` lockstep conformance.
 

@@ -90,7 +90,7 @@ Explore all built-in subcommands with `p --help`:
 |---------|-----------------|
 | Language Server (LSP 3.17) | Built-in `p lsp` (works with VS Code, Neovim, Helix, Zed, Emacs) |
 | Canonical P Formatter | Built-in `p fmt` (`p fmt --check` for CI) |
-| AI-assisted P development | [**PeasyAI**](peasyai.md) (Cursor / Claude Code via 20 MCP tools) |
+| AI-assisted P development | [**PeasyAI**](peasyai.md) (Cursor / Claude Code via 9 MCP tools) |
 
 !!! success ""
     Great :smile:! You are all set to compile, check, format, and verify your first P program :mortar_board:!

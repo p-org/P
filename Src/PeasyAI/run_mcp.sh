@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # PeasyAI MCP Server launcher (P 4.0 Rust — zero .NET dependency).
-# Configuration is loaded from ~/.peasyai/settings.json
-# Run  peasyai-mcp init  to create the config file.
+# Set P_CLI_PATH to use another `p` binary.
 
 set -euo pipefail
 

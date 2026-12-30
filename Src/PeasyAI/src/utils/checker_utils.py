@@ -2,12 +2,12 @@
 
 Invokes the Rust ``p check --json`` CLI, parses versioned ``CheckReport``
 JSON output directly without scraping legacy .NET trace logs, and persists
-reports under ``<project_path>/.peasyai/last_check/<test>.report.json`` so
-downstream fixers (``peasy-ai-fix-bug``, ``FixCheckerErrorsStep``) can always
-locate the latest structured report.
+reports under ``<project_path>/.peasyai/last_check/<test>.report.json`` so the
+latest full report can be read after a check.
 """
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -18,13 +18,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.compilation.checker_error_parser import (
-    CheckReport,
-    PCheckerErrorParser,
     describe_inconclusive,
     is_check_report,
 )
 from core.compilation.environment import EnvironmentDetector
 from utils import file_utils
+
+logger = logging.getLogger(__name__)
 
 LAST_CHECK_REL_DIR = os.path.join(".peasyai", "last_check")
 
@@ -86,110 +86,6 @@ def persist_check_report(
         return None
 
 
-def _report_matches_test_name(path: Path, content: str, test_name: Optional[str]) -> bool:
-    if not test_name:
-        return True
-    parsed = _parse_json_check_output(content)
-    if parsed is not None:
-        tc = str(parsed.get("test_case", "")).strip()
-        if tc:
-            return tc == test_name
-    safe = _safe_test_filename(test_name)
-    name = path.name
-    return (
-        name == f"{safe}.report.json"
-        or name == f"{safe}.check.json"
-        or name.startswith(f"{safe}_")
-        or path.stem == safe
-    )
-
-
-def find_latest_check_reports(
-    project_path: str,
-    test_name: Optional[str] = None,
-    failing_only: bool = False,
-) -> List[Tuple[Path, str]]:
-    """Locate persisted P 4.0 ``CheckReport`` JSON files (preferring JSON over legacy ``.txt``).
-
-    Search order:
-      1. ``<project_path>/.peasyai/last_check/*.report.json`` (newest first)
-      2. ``<project_path>/PCheckerOutput/BugFinding*/*.report.json`` and ``*.check.json``
-      3. Legacy fallback: ``<project_path>/PCheckerOutput/BugFinding*/*_0_0.txt`` and ``*.txt``
-
-    When ``failing_only=True``, valid P 4.0 ``CheckReport`` JSON reports with
-    ``ok == True`` are excluded so fixers only inspect failing runs. So are reports of checks that
-    stopped at a limit or checked nothing: they show no bug to fix.
-    """
-    project = Path(project_path)
-    json_candidates: List[Path] = []
-    txt_candidates: List[Path] = []
-
-    # 1. Preferred: P 4.0 persisted reports under .peasyai/last_check/
-    last_check_dir = get_last_check_dir(project_path)
-    if last_check_dir.is_dir():
-        json_candidates.extend(
-            sorted(
-                last_check_dir.glob("*.report.json"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-        )
-
-    # 2. Secondary: PCheckerOutput/BugFinding*/ (JSON first, legacy .txt last)
-    checker_output = project / "PCheckerOutput"
-    if checker_output.is_dir():
-        bug_dirs = sorted(
-            [d for d in checker_output.glob("BugFinding*") if d.is_dir()],
-            key=lambda d: d.stat().st_mtime,
-            reverse=True,
-        )
-        for bug_dir in bug_dirs:
-            for pattern in ("*.report.json", "*.check.json"):
-                json_candidates.extend(
-                    sorted(
-                        bug_dir.glob(pattern),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
-                    )
-                )
-            for pattern in ("*_0_0.txt", "*.txt"):
-                txt_candidates.extend(
-                    sorted(
-                        bug_dir.glob(pattern),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
-                    )
-                )
-
-    results: List[Tuple[Path, str]] = []
-    seen: set = set()
-
-    for candidate in (*json_candidates, *txt_candidates):
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            resolved = candidate
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        try:
-            content = candidate.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-
-        if not _report_matches_test_name(candidate, content, test_name):
-            continue
-
-        if failing_only:
-            parsed = _parse_json_check_output(content)
-            if parsed is not None and (parsed.get("ok") or describe_inconclusive(parsed)):
-                continue
-
-        results.append((candidate, content))
-
-    return results
-
-
 def _normalize_seed(seed: Any) -> int:
     """Convert a seed string/int into a deterministic non-negative integer."""
     if seed is None:
@@ -230,7 +126,8 @@ def run_pchecker_test_case(
             str(_normalize_seed(seed)),
         ]
     )
-    print(" ".join(cmd))
+    # Not `print`: the MCP server talks to its client over stdout.
+    logger.info(" ".join(cmd))
     env = EnvironmentDetector.get_environment_vars()
     try:
         result = subprocess.run(
@@ -249,36 +146,6 @@ def run_pchecker_test_case(
         return False, None
     except Exception:
         return False, None
-
-
-def run_pchecker_json(
-    test_name: str,
-    project_path: str,
-    schedules: int = 100,
-    timeout_seconds: Optional[int] = 300,
-    seed: str = "default-seed",
-    max_steps: int = 10000,
-    persist_report: bool = True,
-) -> Optional[CheckReport]:
-    """Run a single PChecker test case and return a parsed ``CheckReport``."""
-    _, result = run_pchecker_test_case(
-        test_name=test_name,
-        project_path=project_path,
-        schedules=schedules,
-        timeout_seconds=timeout_seconds,
-        seed=seed,
-        max_steps=max_steps,
-        json_output=True,
-    )
-    if result is None:
-        return None
-    stdout_text = _decode_stream(result.stdout)
-    report_dict = _parse_json_check_output(stdout_text)
-    if report_dict is None:
-        return None
-    if persist_report:
-        persist_check_report(project_path, test_name, report_dict)
-    return PCheckerErrorParser().parse_report(report_dict)
 
 
 def starts_with_letter(s: str) -> bool:
@@ -455,10 +322,3 @@ def try_pchecker(
         persist_reports=persist_reports,
     )
     return results, trace_dicts, trace_logs
-
-
-def try_pchecker_on_dict(project_state):
-    timestamp = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
-    out_dir = f"/tmp/checker-utils/{timestamp}"
-    file_utils.write_project_state(project_state, out_dir)
-    return try_pchecker(out_dir)

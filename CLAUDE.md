@@ -43,7 +43,7 @@ cargo run -p p-cli -- fmt --check Tst/ui/contextual_forall_exists.p
 
 Exit codes: `0` pass, `1` bug found or compile error, `2` CLI usage error.
 
-PeasyAI (Python, `Src/PeasyAI/`), needed only when touching that directory or the `--json` report shapes:
+PeasyAI (Python MCP server over `p --json` in `Src/PeasyAI/`; it never calls a language model), needed only when touching that directory or the `--json` report shapes:
 
 ```bash
 cargo build --bin p

@@ -5,37 +5,29 @@ build-backend = "hatchling.build"
 [project]
 name = "peasyai-mcp"
 version = "1.0.0"
-description = "PeasyAI – MCP server for P language code generation, compilation, and verification"
+description = "PeasyAI – MCP server for compiling and checking P programs"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 authors = [
     { name = "P-Org" },
 ]
-keywords = ["mcp", "p-language", "formal-verification", "code-generation", "model-checking"]
+keywords = ["mcp", "p-language", "formal-verification", "model-checking"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Programming Language :: Python :: 3",
-    "Topic :: Software Development :: Code Generators",
     "Topic :: Software Development :: Testing",
 ]
 
 dependencies = [
     "fastmcp>=0.4.0",
     "mcp[cli]>=1.10.1",
-    "openai>=1.0.0",
-    "anthropic>=0.30.0",
     "pydantic>=2.0",
-    "python-dotenv",
-    "whatthepatch",
     "sentence-transformers",
-    "pyyaml",
 ]
 
 [project.optional-dependencies]
-bedrock = ["boto3", "botocore"]
-streamlit = ["streamlit", "st-diff-viewer", "streamlit_scrollable_textbox"]
-dev = ["pytest", "matplotlib"]
+dev = ["pytest"]
 
 [project.scripts]
 peasyai-mcp = "ui.mcp.entry:main"
@@ -57,7 +49,7 @@ packages = ["src/core", "src/ui", "src/utils"]
 "src" = ""
 
 [tool.hatch.build.targets.wheel.force-include]
-# Bundle the resources directory inside the wheel so prompts, examples,
+# Bundle the resources directory inside the wheel so examples
 # and syntax guides are available after pip install.
 "resources" = "peasyai_resources"
 

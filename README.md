@@ -90,14 +90,13 @@ P enables developers to model system designs as communicating state machines—a
 - **Parallel Rust `PObserve` (`p observe`)**: Validate service logs from any backend (Rust, Go, Java, C++, Python) against P specifications with key-partitioned multi-core shards and windowed k-way sequencing.
 - **Editor Tooling (`p lsp` & `p fmt`)**: Native LSP 3.17 server and lossless comment-preserving formatter built directly into the `p` binary.
 
-### PeasyAI — AI-Powered Code Generation
+### PeasyAI — P for Coding Agents
 
-Generate P state machines, specifications, and test drivers directly from design documents, backed by P 4.0's versioned `--json` CLI contracts (`CompileReport` v1 & `CheckReport` v2) with zero `.NET` dependency:
+An MCP server that gives **Cursor** and **Claude Code** the P toolchain:
 
-- Integrates with **Cursor** and **Claude Code** via MCP
-- **20** specialized MCP tools and **14** documentation resources for P development
-- Ensemble generation with structured auto-fix pipeline
-- 1,200+ RAG examples for context-aware generation
+- **9** tools to create, compile and check P projects; a failed check returns the bug and its trace
+- **14** language guides and a search over example programs
+- No API keys: the agent writes the code, and PeasyAI never calls a language model
 
 👉 [Get started with PeasyAI](Src/PeasyAI/README.md) | [PeasyAI Guide](Docs/docs/getstarted/peasyai.md)
 

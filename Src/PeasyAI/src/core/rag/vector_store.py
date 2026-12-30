@@ -12,6 +12,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 import threading
+from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +60,22 @@ class VectorStore:
         self.documents: Dict[str, Document] = {}
         self.persist_path = Path(persist_path) if persist_path else None
         self._lock = threading.RLock()
+        self._batch_depth = 0
         
         if self.persist_path and self.persist_path.exists():
             self._load()
     
+    @contextmanager
+    def batch(self):
+        """Write the file once at the end, not after every change. Batches may be nested."""
+        with self._lock:
+            self._batch_depth += 1
+            try:
+                yield
+            finally:
+                self._batch_depth -= 1
+                self._save()
+
     def add(self, doc: Document) -> None:
         """Add a document to the store."""
         with self._lock:
@@ -180,7 +193,7 @@ class VectorStore:
     
     def _save(self) -> None:
         """Persist to disk."""
-        if self.persist_path is None:
+        if self.persist_path is None or self._batch_depth:
             return
         
         try:

@@ -13,7 +13,6 @@ import sys
 REQUIRED_PYTHON_MODULES = [
     "pydantic",
     "fastmcp",
-    "dotenv",
 ]
 
 OPTIONAL_PYTHON_MODULES = [

@@ -2,16 +2,14 @@
 Base classes for services.
 
 Provides common functionality for all services including
-resource loading and LLM provider access.
+resource loading and event callbacks.
 """
 
 import os
 import logging
 from pathlib import Path
 from typing import Optional, Dict, Any, Callable
-from dataclasses import dataclass, field
-
-from ..llm import LLMProvider, get_default_provider
+from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
@@ -21,14 +19,12 @@ class ServiceResult:
     """Base class for service operation results"""
     success: bool
     error: Optional[str] = None
-    token_usage: Dict[str, int] = field(default_factory=dict)
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary"""
         return {
             "success": self.success,
             "error": self.error,
-            "token_usage": self.token_usage,
         }
 
 
@@ -36,8 +32,7 @@ class EventCallback:
     """
     Callback interface for service events.
     
-    This replaces direct Streamlit calls (backend_status.write)
-    with a callback-based approach that any UI can implement.
+    Any user interface can implement it.
     """
     
     def __init__(
@@ -75,8 +70,6 @@ class ResourceLoader:
     
     Provides access to:
     - Context files (P language guides)
-    - Instruction templates
-    - Few-shot examples
     """
     
     def __init__(self, resources_path: Optional[Path] = None):
@@ -136,10 +129,6 @@ class ResourceLoader:
         """Load a modular context file from context_files/modular/"""
         return self.load(f"context_files/modular/{filename}")
     
-    def load_instruction(self, filename: str) -> str:
-        """Load an instruction template from instructions/"""
-        return self.load(f"instructions/{filename}")
-    
     def clear_cache(self):
         """Clear the resource cache"""
         self._cache.clear()
@@ -150,27 +139,17 @@ class BaseService:
     Base class for all services.
     
     Provides:
-    - LLM provider access
     - Resource loading
     - Event callbacks
     """
     
     def __init__(
         self,
-        llm_provider: Optional[LLMProvider] = None,
         resource_loader: Optional[ResourceLoader] = None,
         callbacks: Optional[EventCallback] = None,
     ):
-        self._llm_provider = llm_provider
         self._resource_loader = resource_loader or ResourceLoader()
         self._callbacks = callbacks or EventCallback()
-    
-    @property
-    def llm(self) -> LLMProvider:
-        """Get the LLM provider (lazy initialization)"""
-        if self._llm_provider is None:
-            self._llm_provider = get_default_provider()
-        return self._llm_provider
     
     @property
     def resources(self) -> ResourceLoader:

@@ -1,0 +1,4 @@
+name = "PSem"
+defaultTargets = ["PSem"]
+[[lean_lib]]
+name = "PSem"

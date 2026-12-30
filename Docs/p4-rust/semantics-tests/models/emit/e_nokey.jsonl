@@ -1,0 +1,2 @@
+{"event":"eLeader","payload":{"term":1,"node":"a"}}
+{"event":"eLeader","payload":{"term":1,"node":"b"}}

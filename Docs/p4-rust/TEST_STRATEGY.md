@@ -11,6 +11,7 @@
 | **UI & Frontend Directive Suite** | `Tst/ui/` (**10** `.p` files) | `crates/p-test-harness` (`directive_suites`) | Inline `//@` / `//~` line-anchored `ERROR` / `WARN` / `HELP` checks (strict: unannotated errors fail!), multi-error vs `--strict-errors`, contextual `forall`/`exists`, `p-lint`, automatic `p fmt` round-trip, and in-memory `p-lsp` diagnostic parity. |
 | **Runtime & Checker Directive Suite** | `Tst/runtime/` (**8** `.p` files) | `crates/p-test-harness` (`directive_suites`) | Pins exact `BugCategory`, failing machine/state, deterministic `ReplayDriver::replay`, `shrink_bug_trace` soundness, `UnorderedBag` vs `ReceiverFifo`, and `Scalarset` symmetry. |
 | **Cross-Engine Conformance Suite** | `Tst/conformance/` (**4** `.p` files) | `crates/p-test-harness` (`directive_suites`, `cross_engine_differential`) | "One Protocol, Many Engines": live `rustc --edition 2024 -D warnings` lockstep `p-vm` ↔ `p-rust-emit` (Oracle A), `PObserve(p-vm)` ↔ `PObserve(compiled Rust)` ↔ 1w/4w sharding (Oracle B), and 7-way `PEx` reduction equivalence (Oracle C). |
+| **Verifier Suite** | `Tst/verify/` | `crates/p-backend-plean/tests/verify_suite.rs` | Runs `p verify` and `p check` on each file and compares both verdicts with its header. A model with a bug must never verify. |
 | **Structured Differential Protocol Generator** | `crates/p-test-harness/src/generator.rs` | `crates/p-test-harness` (`structured_differential`) | Deterministic SplitMix64 generator (`P4_FUZZ_CASES`, default `40` multi-actor + `6` deterministic Rust-emit/Observe; `200` nightly) cross-checking `p fmt`, VM incremental hash + canonical codec, 7-way `PEx` reductions, replay/shrink, and live `p-vm` ↔ `p-rust-emit` lockstep. |
 | **`PLean` Formal & Lockstep Conformance** | `crates/p-backend-plean/tests/` | `p-backend-plean` (`PLEAN_REQUIRED=1` in CI) | Portable `discover_plean_root()` (zero hardcoded paths; panics when `PLEAN_REQUIRED=1` and Lean/`PLean` absent): live `lake env leanchecker` verification + **44 lockstep `p-vm` ↔ `PLean.step` (`NetSem.fifo`) transitions**. |
 | **Real Distributed Protocols & Fest Evals** | `Tutorial/` (22 `.pproj`), `Tst/PortfolioTests/` (16 standalone + 2 subprojects), `eval/fest-scenario-coverage/` (3 suites) | `p-driver` (`regression_parity`, `legacy_dynamic_parity`) | Compile, bytecode, idempotent `p fmt`, BugFinding smoke checks, and `FeedbackPctEngine` scenario coverage on real Paxos, Raft, 2PC, BenOr, ChangRoberts, Streamlet, German, HLC, VoldKV, ShardedKV, LockServer, and DistributedLock models. |
@@ -41,7 +42,12 @@ machine M {
 }
 ```
 
-Supported header directives: `mode` (`compile-pass | compile-fail | lint | check | conformance`), `flags` (`--strict-errors | --collecting | --ignore-foreign-files`), `engines` (`bugfinding, pex, pex+dpor, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact, rust-emit, observe`), `transport` (`fifo=pass|bug(<Cat>), bag=pass|bug(<Cat>)`), `expect` (`pass | bug(<BugCategory>)`), `expect-machine`, `expect-state`, `expect-message`, `schedules`, `max-steps`, `verify-fmt`, `verify-lsp`, `verify-replay`, `verify-shrink`.
+Supported header directives: `mode` (`compile-pass | compile-fail | lint | check | conformance`), `flags` (`--strict-errors | --collecting | --ignore-foreign-files`), `engines` (`bugfinding, pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact, rust-emit, observe`), `transport` (`fifo=<verdict>, bag=<verdict>`), `expect` (`<verdict>`), `expect-machine`, `expect-state`, `expect-message`, `expect-note`, `schedules`, `max-steps`, `max-depth`, `max-states`, `max-queue-size`, `liveness`, `verify-fmt`, `verify-lsp`, `verify-replay`, `verify-shrink`.
+
+- A `<verdict>` is `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)` (the check stopped at this limit: `depth`, `states`, `memory`, `time`, `queue`, `instructions` or `state_restore`) or `discarded` (a false `assume` ended every run). An explicit engine that stops at a limit is never a `pass`: give the test a larger limit, or expect `incomplete`.
+- `max-depth` (default: `max-steps`, at most 1000), `max-states` (default 100000) and `max-queue-size` bound the explicit engines. `liveness: false` is `--no-liveness`.
+- `expect-note` is a part of one of the sentences that the text report prints below the verdict.
+- `pex+ample` is `--dpor`. `pex+dpor` is `--dpor --no-liveness` (source sets), except for models with hot states, where it needs the cycle check and is `--dpor` too.
 
 ---
 
@@ -49,7 +55,7 @@ Supported header directives: `mode` (`compile-pass | compile-fail | lint | check
 
 1. **Oracle A (`p-vm` ↔ `p-rust-emit`)**: Executes identical event schedules on `p-vm` bytecode and live `rustc --edition 2024 -D warnings` compiled Sans-I/O state machines & monitors; asserts step-by-step equality of states, scalar fields, emitted actions, halted flags, and errors.
 2. **Oracle B (`PObserve` VM ↔ Compiled Rust ↔ Multi-Core Shards)**: Feeds identical multi-partition JSONL streams through `VmMonitorFactory` (`workers=1` vs `workers=4`) and compiled native Rust monitors; asserts identical verdicts, partition/event violations, and end-of-stream liveness/scenario status.
-3. **Oracle C (7-Way `PEx` Reduction Soundness)**: Asserts 100% verdict identity across `pex`, `pex+dpor`, `pex+symmetry`, `pex+scalarset`, `pex+bfs`, `pex+iddfs`, and `pex+exact`, plus `incremental_state_hash == hash_full` and `decode_canonical(encode_canonical(s)) == s`.
+3. **Oracle C (8-Way `PEx` Reduction Soundness)**: Asserts 100% verdict identity across `pex`, `pex+dpor`, `pex+ample`, `pex+symmetry`, `pex+scalarset`, `pex+bfs`, `pex+iddfs`, and `pex+exact`, plus `incremental_state_hash == hash_full` and `decode_canonical(encode_canonical(s)) == s`. No engine may stop at a limit.
 4. **Oracle D (`p-vm` ↔ `PLean.step`)**: Executes shared protocols on both Rust `p-vm` and Lean 4 `PLean.step` (`NetSem.fifo`), kernel-checked by `lake env leanchecker` with zero `sorry`.
 5. **Oracle E (Frontend ↔ Formatter ↔ LSP)**: Enforces `fmt(fmt(x)) == fmt(x)`, lossless 1:1 `TriviaMap` comment preservation, span-agnostic AST equivalence, and exact `(line, severity, code)` parity between `p-lsp` and `p compile` + `p-lint`.
 
@@ -63,3 +69,21 @@ Supported header directives: `mode` (`compile-pass | compile-fail | lint | check
 | **Tier 1b** | `peasyai-contract-gate` | Every push / PR | Builds live Rust `p` binary and runs `Src/PeasyAI` P 4.0 JSON contract, error parser, and MCP contract tests (`test_p4_json_contracts.py`, `test_error_parsers.py`, `test_mcp_contracts.py`) with zero `.NET` installed. |
 | **Tier 2** | `plean-formal-gate` | Push / schedule / manual | Checks out sibling `p-org/PLean`, prebuilds Lean 4, runs `PLEAN_REQUIRED=1 cargo test -p p-backend-plean` (zero silent skips: live `lake env leanchecker` + 44-transition `p-vm` ↔ `PLean.step` conformance). |
 | **Tier 3** | `nightly-stress-and-perf` | Nightly cron / manual | `P4_FUZZ_CASES=200` release-mode structured differential stress test + release throughput benchmarks (`Tutorial/1_ClientServer` `s=500`, `Tutorial/6_Raft` `s=200`). |
+
+## Verifier suite (`Tst/verify/`)
+
+Each file states both verdicts:
+
+```text
+//@ verify: pass | fail | incomplete | unsupported
+//@ check: pass | fail | skip
+```
+
+- `fail` needs a proof obligation that failed. A generated file that Lean rejects does not count.
+- `incomplete`: every obligation holds, but the model states something that has none.
+- `unsupported`: a V0101 error.
+- `skip`: the model has no test, or the checker cannot run it.
+
+A pair `verify: pass` and `check: fail` is rejected. The Lean half needs PLean (`PLEAN_REQUIRED=1`).
+
+`Docs/p4-rust/semantics-tests/scripts/verify_vs_check.py` makes the same comparison on random models. `verify_formulas.py`, next to it, checks random nested formulas whose truth is known. Run both after any change to `p-plean-emit`.

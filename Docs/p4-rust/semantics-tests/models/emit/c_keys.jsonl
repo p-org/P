@@ -1,0 +1,4 @@
+{"key":"h1","event":"eA","payload":{"key":"k","amt":5}}
+{"key":"h1","event":"eB","payload":{"key":"k","amt":5}}
+{"key":"h2","event":"eA","payload":{"key":"k","amt":0}}
+{"key":"h2","event":"eB","payload":{"key":"k","amt":0}}

@@ -141,7 +141,7 @@ p-span (zero deps: FileId, Span, Location, SourceFile, SourceMap)
    - **`p export --lean`**: updates `Protocol.lean` only (non-clobbering 3-layer companion mode).
    - **`p verify --auto`**: generates `Protocol.lean`, `AutoVerify.lean` (`import Protocol`, `#gen_module M`, `#pwf M`, `#pverify M`), `lean-toolchain` (`leanprover/lean4:v4.36.0`), and standalone `lakefile.lean` (referencing `PLean`, enabling `experimental.intrinsic := true`, wiring `tstack`), pins `PLean/.lake/build/bin` (`z3`/`cvc5`) first on `PATH`, and runs bounded `PVERIFY_JOBS=1..2 lake build` + `lake env leanchecker`.
    - **`p verify` (companion mode)**: builds user-owned `Verify.lean` + `lake env leanchecker`.
-   - Maps `.lake/pverify/<Mod>.txt` verdicts, z3 counterexamples, `crushSorry` counts, `.p` `-- @p-span` locations, and explicit $\mathbb{Z}$ / `fifo` assumptions into unified `--json`.
+   - Maps `.lake/pverify/<Mod>.txt` verdicts, z3 counterexamples, `crushSorry` counts, `.p` `-- @p-span` locations, and explicit $\mathbb{Z}$ / `any_order` assumptions into unified `--json`.
 
 **Phase 2A Exit Gate**: Automatic `p verify --auto` passes `#pverify` + `lake env leanchecker` on supported inductive `Tutorial/Advanced/` models (`DistributedLock`, `TwoPhaseCommit`, `ShardedKV`, `LockServer`); 3-layer companion workflow verified on `Paxos` (zero clobbering of user-owned proof files).
 

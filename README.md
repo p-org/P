@@ -92,7 +92,7 @@ P enables developers to model system designs as communicating state machines—a
 
 ### PeasyAI — AI-Powered Code Generation
 
-Generate P state machines, specifications, and test drivers directly from design documents, backed by P 4.0's versioned `--json` CLI contracts (`CompileReport` v1 & `CheckReport` v1) with zero `.NET` dependency:
+Generate P state machines, specifications, and test drivers directly from design documents, backed by P 4.0's versioned `--json` CLI contracts (`CompileReport` v1 & `CheckReport` v2) with zero `.NET` dependency:
 
 - Integrates with **Cursor** and **Claude Code** via MCP
 - **20** specialized MCP tools and **14** documentation resources for P development

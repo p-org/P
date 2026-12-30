@@ -12,7 +12,7 @@ P 4.0 (Clean-Room Rust Rewrite — `p4-rust`)
 - `p-plean-emit` + `p-backend-plean`: pure Core IR -> read-only `Protocol.lean` (without `#gen_module M`) supporting both `p verify --auto` and non-clobbering 3-layer companion proofs (`Spec.lean`, `Steps/*.lean`, `Verify.lean`), verified with `lake env leanchecker` and live `p-vm` <-> `PLean.step` lockstep conformance.
 
 === Unified Register Bytecode VM (`p-vm`), BugFinding, Explicit `PEx` & Fest ===
-- `p-vm` + `p-checker`: threadless receiver-FIFO 3-address register VM with 16-byte `Value`, $O(1)$ incremental 128-bit state hashing, canonical `Box<[u8]>` codec, post-bug trace shrinking, and versioned `CheckReport` v1 JSON/NDJSON/Mermaid renderers.
+- `p-vm` + `p-checker`: threadless receiver-FIFO 3-address register VM with 16-byte `Value`, $O(1)$ incremental 128-bit state hashing, canonical `Box<[u8]>` codec, post-bug trace shrinking, and versioned `CheckReport` v2 JSON/NDJSON/Mermaid renderers.
 - Unified explicit-state `PEx` (DFS/BFS/IDDFS, `--exact-state`, Receiver-FIFO Actor DPOR, `choose(n)` symmetry, opt-in `--scalarset` symmetry, opt-in safety-only `--transport bag`, Emerson-Lei SCC fair-cycle liveness, `Auto` hybrid handoff, bytecode mutation testing) and Fest 4-timeline scenario coverage (`--sch-feedbackpct`, `p merge-scenario-coverage`).
 - Verified 276/276 legacy dynamic checker parity (68×–134× faster than legacy `.NET`), 16+2 `Tst/PortfolioTests/` distributed protocols, and 3/3 Fest eval suites.
 

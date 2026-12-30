@@ -77,20 +77,23 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: p-org/PLean
+          # The PLean commit this branch generates code for. Raise it together with p-plean-emit.
+          ref: d15e654b5a15dde76715dc7a192b9f44aeebe674
           path: PLean
+          # PLean is private: a read-only token for that one repository.
+          token: ${{ secrets.PLEAN_READ_TOKEN }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "P -> target"
-      - name: Cache elan toolchain and PLean Lake build artifacts
+      # Never cache or upload anything under PLean/: this repository is public, and a pull request
+      # from a fork can read its caches.
+      - name: Cache the Lean toolchain
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.elan
-            PLean/.lake
-          key: ${{ runner.os }}-plean-${{ hashFiles('PLean/lean-toolchain', 'PLean/lake-manifest.json', 'PLean/lakefile.lean', 'PLean/lakefile.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-plean-
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-${{ hashFiles('PLean/lean-toolchain') }}
       - name: Install elan & prebuild PLean
         run: |
           if [ ! -x "$HOME/.elan/bin/elan" ]; then
@@ -99,7 +102,11 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.elan/bin:$PATH"
           cd PLean
-          lake build
+          # This log is public, so PLean's own build output stays out of it.
+          lake build PLean > "$RUNNER_TEMP/plean-build.log" 2>&1 || {
+            echo "PLean did not build. Build the commit given in 'ref' locally to see why."
+            exit 1
+          }
       - name: Run p-backend-plean live verification & lockstep vm_conformance (PLEAN_REQUIRED=1)
         working-directory: P
         env:

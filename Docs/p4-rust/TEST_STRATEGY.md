@@ -67,7 +67,7 @@ Supported header directives: `mode` (`compile-pass | compile-fail | lint | check
 |---|---|---|---|
 | **Tier 1a** | `rust-pr-gate` | Every push / PR | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, full 20-crate `cargo test --workspace` (directive suites, 276+424 legacy parity, 16 `PortfolioTests`, 22 Tutorials, 279 `PObserve`, 502 `p fmt`, 40+6 structured differential, LSP, Foreign SDK, DAG + `#![forbid(unsafe_code)]`), unified `p` binary smoke checks. |
 | **Tier 1b** | `peasyai-contract-gate` | Every push / PR | Builds live Rust `p` binary and runs `Src/PeasyAI` P 4.0 JSON contract, error parser, and MCP contract tests (`test_p4_json_contracts.py`, `test_error_parsers.py`, `test_mcp_contracts.py`) with zero `.NET` installed. |
-| **Tier 2** | `plean-formal-gate` | Push / schedule / manual | Checks out sibling `p-org/PLean`, prebuilds Lean 4, runs `PLEAN_REQUIRED=1 cargo test -p p-backend-plean` (zero silent skips: live `lake env leanchecker` + 44-transition `p-vm` ↔ `PLean.step` conformance). |
+| **Tier 2** | `plean-formal-gate` | Push / schedule / manual | Checks out a fixed commit of the private `p-org/PLean` with the read-only secret `PLEAN_READ_TOKEN` (nothing under `PLean/` may be cached, because this repository is public), builds its library, runs `PLEAN_REQUIRED=1 cargo test -p p-backend-plean` (zero silent skips: live `lake env leanchecker` + 44-transition `p-vm` ↔ `PLean.step` conformance). |
 | **Tier 3** | `nightly-stress-and-perf` | Nightly cron / manual | `P4_FUZZ_CASES=200` release-mode structured differential stress test + release throughput benchmarks (`Tutorial/1_ClientServer` `s=500`, `Tutorial/6_Raft` `s=200`). |
 
 ## Verifier suite (`Tst/verify/`)

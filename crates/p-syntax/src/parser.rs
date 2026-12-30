@@ -1726,6 +1726,16 @@ impl<'a> Parser<'a> {
                 return Ok(Expr::Received(Box::new(e), span));
             }
         }
+        // Contextual `unsent e`
+        if self.at_ident_text("unsent") {
+            let next = self.peek_at(1).kind;
+            if next == LParen || Self::is_ident_kind(next) {
+                let start = self.bump().span;
+                let e = self.parse_expr_bp(90)?;
+                let span = start.merge(e.span());
+                return Ok(Expr::Unsent(Box::new(e), span));
+            }
+        }
         // Contextual PLean `stateOf(m)`
         if self.at_ident_text("stateOf") && self.peek_at(1).kind == LParen {
             let start = self.bump().span;

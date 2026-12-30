@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use p_diag::{JsonDiagnostic, JsonSpan, Severity, codes};
-use p_driver::verify::{ObligationStatus, VerifyAssumptions, VerifyObligation, VerifyReport};
+use p_driver::verify::{
+    ObligationStatus, VerifyAssumptions, VerifyObligation, VerifyReport, VerifyVerdict,
+};
 
 /// A single `-- @p-span <file>:<line>:<col>` marker extracted from `Protocol.lean`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +90,10 @@ impl SpanIndex {
                         index.by_key.insert(format!("{mach}.{st}.entry"), m.clone());
                     }
                     pending = None;
+                }
+            } else if let Some(ev) = parse_decl_ident(trimmed, "observe ") {
+                if let Some(m) = pending.take() {
+                    index.by_key.insert(format!("observe:{ev}"), m);
                 }
             } else if let Some(ev) = parse_handler_event(trimmed) {
                 if let Some(ref m) = pending {
@@ -209,7 +215,18 @@ impl SpanIndex {
             return self.by_key.get(target);
         }
 
-        // 3. Handler obligations: `<Machine>.<State>.<handler_suffix>`.
+        // 3. The release of an observed event: `emit_send.<ev>_correct_<T>`, `emit_send.<ev>_safe`.
+        if let Some(rest) =
+            (ob_name.strip_prefix("emit_send.")).or_else(|| ob_name.strip_prefix("emit_announce."))
+        {
+            let (ev, target) = split_obligation_handler(rest);
+            let inv = detail.and_then(extract_counterexample_invariant);
+            return (inv.and_then(|inv| self.by_key.get(&format!("inv:{inv}"))))
+                .or_else(|| target.and_then(|t| self.by_key.get(t)))
+                .or_else(|| self.by_key.get(&format!("observe:{ev}")));
+        }
+
+        // 4. Handler obligations: `<Machine>.<State>.<handler_suffix>`.
         let parts: Vec<&str> = ob_name.split('.').collect();
         if parts.len() >= 3 {
             let mach = parts[0];
@@ -249,7 +266,7 @@ impl SpanIndex {
             }
         }
 
-        // 4. Last resort: invariant mentioned in counterexample detail.
+        // 5. Last resort: invariant mentioned in counterexample detail.
         if let Some(inv) = detail.and_then(extract_counterexample_invariant) {
             return self.by_key.get(&format!("inv:{inv}"));
         }
@@ -510,13 +527,19 @@ pub fn build_verify_report(
     let lean_diags = parse_lean_error_diagnostics(lean_output, &spans);
     report.diagnostics.extend(lean_diags);
 
-    report.ok = build_ok
+    // The most this report can say: `run_prepared_workspace` turns it into a PASS only after it
+    // has inspected the finished proof.
+    let nothing_failed = build_ok
         && leanchecker_ok
-        && parsed.found_report
         && report.failed_count == 0
         && !parsed.has_assembly_error
         && !parsed.vacuous
         && !parsed.assumes_sorry;
+    report.set_verdict(if nothing_failed {
+        VerifyVerdict::Incomplete
+    } else {
+        VerifyVerdict::Failed
+    });
 
     report
 }

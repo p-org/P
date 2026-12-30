@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction, HirStmt};
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{EVENT_HALT, EventId, MachineKind, VarId};
+use p_ir::p_sema::{EVENT_HALT, EventId, MachineKind, StateId, Temperature, VarId};
 use p_ir::{CoreProgram, IrFun, IrMachine, IrState};
 
+use crate::checks::can_fail;
 use crate::expr::{HandlerExprCtx, PureMeta, SpecExprCtx, resolve_interface_machine_name};
 use crate::types::{TypeRegistry, sanitize_ident};
 use crate::writer::LeanWriter;
@@ -21,6 +22,16 @@ pub(crate) fn emit_machine(
     diags: &mut Vec<Diagnostic>,
 ) {
     let m_name = sanitize_ident(&machine.name);
+    // PLean's own specs only serve liveness proofs written by hand.
+    if machine.kind != MachineKind::Machine
+        && machine
+            .states
+            .iter()
+            .all(|s| s.temperature == Temperature::Warm)
+    {
+        return;
+    }
+    w.blank();
     w.span_marker(format!("machine:{m_name}"), machine.span);
 
     match machine.kind {
@@ -141,15 +152,39 @@ fn emit_state(
                     .map(|s| sanitize_ident(&s.name))
                     .unwrap_or_else(|| format!("S_{}", target.0));
                 w.span_marker(format!("handler:{m_name}.{s_name}.{ev_name}"), *span);
+                let mut emitter = StmtEmitter::new(core, types, pures, machine, diags);
+                // The event's payload goes to the entry code of the target state, if that wants one.
+                let payload_ty = (core.events.get(eid.0 as usize))
+                    .map(|e| &e.payload)
+                    .filter(|_| state_entry_takes_payload(core, machine, *target));
                 match transition_fn.and_then(|fid| core.funs.get(fid.0 as usize)) {
-                    None => {
-                        w.writeln(&format!("on {ev_name} goto {tgt_name}"));
-                    }
+                    None => match payload_ty {
+                        None => w.writeln(&format!("on {ev_name} goto {tgt_name}")),
+                        Some(ty) => {
+                            let p = emitter.unused_name("payload");
+                            let ty = types.format_ptype(core, ty, false);
+                            w.writeln(&format!("on {ev_name} ({p} : {ty}) {{"));
+                            w.indent();
+                            w.writeln(&format!("goto {tgt_name}, {p}"));
+                            w.dedent();
+                            w.writeln("}");
+                        }
+                    },
                     Some(tf) => {
-                        emit_on_header(w, core, types, &ev_name, tf);
+                        let mut param = emitter.bind_param(tf);
+                        if param.is_none()
+                            && let Some(ty) = payload_ty
+                        {
+                            let p = emitter.unused_name("payload");
+                            param = Some((p, types.format_ptype(core, ty, false)));
+                        }
+                        write_header(w, &format!("on {ev_name}"), param.as_ref(), "{");
                         w.indent();
-                        let mut emitter = StmtEmitter::new(core, types, pures, machine, diags);
-                        emitter.emit_fun_body(w, tf, Some(&tgt_name));
+                        emitter.on_return = Some(match (&param, payload_ty) {
+                            (Some((p, _)), Some(_)) => format!("goto {tgt_name}, {p}"),
+                            _ => format!("goto {tgt_name}"),
+                        });
+                        emitter.emit_fun_body(w, tf);
                         w.dedent();
                         w.writeln("}");
                     }
@@ -162,10 +197,11 @@ fn emit_state(
                 }
                 if let Some(fun) = core.funs.get(handler.0 as usize) {
                     w.span_marker(format!("handler:{m_name}.{s_name}.{ev_name}"), *span);
-                    emit_on_header(w, core, types, &ev_name, fun);
-                    w.indent();
                     let mut emitter = StmtEmitter::new(core, types, pures, machine, diags);
-                    emitter.emit_fun_body(w, fun, None);
+                    let param = emitter.bind_param(fun);
+                    write_header(w, &format!("on {ev_name}"), param.as_ref(), "{");
+                    w.indent();
+                    emitter.emit_fun_body(w, fun);
                     w.dedent();
                     w.writeln("}");
                     emitted_any_item = true;
@@ -202,39 +238,35 @@ fn emit_entry_handler(
     fun: &IrFun,
     diags: &mut Vec<Diagnostic>,
 ) {
-    if let Some(&pvid) = fun.params.first()
-        && let Some(pvar) = core.vars.get(pvid.0 as usize)
-    {
-        let pname = sanitize_ident(&pvar.name);
-        let pty = types.format_ptype(core, &pvar.ty, false);
-        w.writeln(&format!("entry ({pname} : {pty}) {{"));
-    } else {
-        w.writeln("entry {");
-    }
-    w.indent();
     let mut emitter = StmtEmitter::new(core, types, pures, machine, diags);
-    emitter.emit_fun_body(w, fun, None);
+    let param = emitter.bind_param(fun);
+    write_header(w, "entry", param.as_ref(), "{");
+    w.indent();
+    emitter.emit_fun_body(w, fun);
     w.dedent();
     w.writeln("}");
 }
 
-fn emit_on_header(
-    w: &mut LeanWriter<'_>,
-    core: &CoreProgram,
-    types: &TypeRegistry,
-    ev_name: &str,
-    fun: &IrFun,
-) {
-    if let Some(&pvid) = fun.params.first()
-        && let Some(pvar) = core.vars.get(pvid.0 as usize)
-    {
-        let pname = sanitize_ident(&pvar.name);
-        let pty = types.format_ptype(core, &pvar.ty, false);
-        w.writeln(&format!("on {ev_name} ({pname} : {pty}) {{"));
-    } else {
-        w.writeln(&format!("on {ev_name} {{"));
+/// Writes `<head> (<param> : <type>) <open>`.
+fn write_header(w: &mut LeanWriter<'_>, head: &str, param: Option<&(String, String)>, open: &str) {
+    match param {
+        Some((name, ty)) => w.writeln(&format!("{head} ({name} : {ty}) {open}")),
+        None => w.writeln(&format!("{head} {open}")),
     }
 }
+
+fn state_entry_takes_payload(core: &CoreProgram, machine: &IrMachine, state: StateId) -> bool {
+    (machine.states.get(state.0 as usize))
+        .and_then(|s| s.entry)
+        .and_then(|f| core.funs.get(f.0 as usize))
+        .is_some_and(|f| !f.params.is_empty())
+}
+
+/// Names that Lean or PLean gives a meaning inside a handler.
+const HANDLER_NAMES: &[&str] = &[
+    "this", "hs", "exit", "pref", "suff", "some", "none", "default", "decide", "choose", "not",
+    "PLean", "PSet", "PMap", "Int", "stateOf",
+];
 
 struct StmtEmitter<'a> {
     core: &'a CoreProgram,
@@ -242,8 +274,14 @@ struct StmtEmitter<'a> {
     pures: &'a PureMeta,
     machine: &'a IrMachine,
     diags: &'a mut Vec<Diagnostic>,
+    /// The Lean name of every parameter and local in scope. No two have the same one, and none
+    /// hides a field or a top-level name, whatever the P names are.
     var_renames: BTreeMap<VarId, String>,
+    used_names: BTreeSet<String>,
+    /// How the handler ends, if not by plain `return`.
+    on_return: Option<String>,
     foreach_shadowed: BTreeSet<VarId>,
+    active_foreach: Vec<VarId>,
     tmp_counter: usize,
     loop_inv_counter: usize,
 }
@@ -256,6 +294,13 @@ impl<'a> StmtEmitter<'a> {
         machine: &'a IrMachine,
         diags: &'a mut Vec<Diagnostic>,
     ) -> Self {
+        let mut used_names = pures.global_names.clone();
+        used_names.extend(HANDLER_NAMES.iter().map(|n| n.to_string()));
+        used_names.extend(
+            (machine.fields.iter())
+                .filter_map(|f| core.vars.get(f.0 as usize))
+                .map(|v| sanitize_ident(&v.name)),
+        );
         Self {
             core,
             types,
@@ -263,13 +308,65 @@ impl<'a> StmtEmitter<'a> {
             machine,
             diags,
             var_renames: BTreeMap::new(),
+            used_names,
+            on_return: None,
+            active_foreach: Vec::new(),
             foreach_shadowed: BTreeSet::new(),
             tmp_counter: 0,
             loop_inv_counter: 0,
         }
     }
 
-    fn emit_fun_body(&mut self, w: &mut LeanWriter<'_>, fun: &IrFun, trailing_goto: Option<&str>) {
+    fn unused_name(&mut self, base: &str) -> String {
+        let mut name = base.to_string();
+        let mut n = 1usize;
+        while !self.used_names.insert(name.clone()) {
+            name = format!("{base}_{n}");
+            n += 1;
+        }
+        name
+    }
+
+    /// Gives a parameter or local its Lean name.
+    fn bind(&mut self, vid: VarId) -> String {
+        if let Some(name) = self.var_renames.get(&vid) {
+            return name.clone();
+        }
+        let base = (self.core.vars.get(vid.0 as usize))
+            .map(|v| sanitize_ident(&v.name))
+            .unwrap_or_else(|| format!("v_{}", vid.0));
+        let name = self.unused_name(&base);
+        self.var_renames.insert(vid, name.clone());
+        name
+    }
+
+    /// The Lean name and type of the payload parameter of `fun`.
+    fn bind_param(&mut self, fun: &IrFun) -> Option<(String, String)> {
+        let vid = *fun.params.first()?;
+        let ty = &self.core.vars.get(vid.0 as usize)?.ty;
+        let ty = self.types.format_ptype(self.core, ty, false);
+        Some((self.bind(vid), ty))
+    }
+
+    /// The body of a `receive` case: when it ends, the handler goes on.
+    fn emit_case_body(&mut self, w: &mut LeanWriter<'_>, fun: &IrFun) {
+        if !self.emit_locals_and_body(w, fun) {
+            w.writeln("pure ()");
+        }
+    }
+
+    fn emit_fun_body(&mut self, w: &mut LeanWriter<'_>, fun: &IrFun) {
+        let mut emitted = self.emit_locals_and_body(w, fun);
+        if let Some(last) = &self.on_return {
+            w.writeln(last);
+            emitted = true;
+        }
+        if !emitted {
+            w.writeln("pure ()");
+        }
+    }
+
+    fn emit_locals_and_body(&mut self, w: &mut LeanWriter<'_>, fun: &IrFun) -> bool {
         let mut foreach_items = BTreeSet::new();
         let mut outside_uses = BTreeSet::new();
         for s in &fun.body {
@@ -288,7 +385,7 @@ impl<'a> StmtEmitter<'a> {
                 self.foreach_shadowed.insert(vid);
             }
             if let Some(v) = self.core.vars.get(vid.0 as usize) {
-                let vname = sanitize_ident(&v.name);
+                let vname = self.bind(vid);
                 let vty = self.types.format_ptype(self.core, &v.ty, false);
                 w.writeln(&format!("var {vname} : {vty}"));
                 emitted = true;
@@ -301,14 +398,7 @@ impl<'a> StmtEmitter<'a> {
             }
         }
 
-        if let Some(tgt) = trailing_goto {
-            w.writeln(&format!("goto {tgt}"));
-            emitted = true;
-        }
-
-        if !emitted {
-            w.writeln("pure ()");
-        }
+        emitted
     }
 
     fn flush_hoisted(w: &mut LeanWriter<'_>, hoisted: Vec<String>) -> bool {
@@ -327,12 +417,12 @@ impl<'a> StmtEmitter<'a> {
         for inv in invariants {
             let mut sc = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
                 .with_var_renames(self.var_renames.clone());
-            let body_str = sc.emit_prop(&inv.body);
-            if inv.name.is_none() && crate::expr::expr_uses_global_world_in_loop(&inv.body) {
+            let body_str = sc.emit_prop_open(&inv.body);
+            if crate::expr::expr_uses_global_world_in_loop(&inv.body) {
                 self.diags.push(
                     Diagnostic::warning(
                         inv.span,
-                        "loop invariant references global world state unavailable inside PLean handler loops; emitted as comment",
+                        "PLean cannot check a loop invariant that reads other machines or messages in flight",
                     )
                     .with_code(codes::V_UNSUPPORTED_PLEAN),
                 );
@@ -381,11 +471,11 @@ impl<'a> StmtEmitter<'a> {
             HirStmt::Assume { cond, span, .. } => {
                 let mut sc = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
                     .with_var_renames(self.var_renames.clone());
-                let prop = sc.emit_prop(cond);
+                let prop = sc.emit_prop_open(cond);
                 self.diags.push(
                     Diagnostic::warning(
                         *span,
-                        "handler `assume` statement has no direct PLean equivalent; emitted as comment",
+                        "handler `assume` statement is ignored by PLean: the proof also covers the runs it would discard",
                     )
                     .with_code(codes::V_UNSUPPORTED_PLEAN),
                 );
@@ -400,10 +490,20 @@ impl<'a> StmtEmitter<'a> {
                     &self.var_renames,
                     &mut self.tmp_counter,
                 );
-                let m = ec.emit_val(msg);
-                let hoisted_any = Self::flush_hoisted(w, ec.hoisted);
-                w.writeln(&format!("-- print ({m})"));
-                hoisted_any
+                let args = match &msg.kind {
+                    HirExprKind::Format { args, .. } => args.as_slice(),
+                    _ => std::slice::from_ref(msg),
+                };
+                let fallible: Vec<String> = (args.iter())
+                    .filter(|a| can_fail(a))
+                    .map(|a| ec.emit_val(a))
+                    .collect();
+                let mut any = Self::flush_hoisted(w, ec.hoisted);
+                for value in fallible {
+                    w.writeln(&format!("let _ := ({value})"));
+                    any = true;
+                }
+                any
             }
             HirStmt::Return { value, .. } => {
                 if let Some(v) = value {
@@ -418,7 +518,7 @@ impl<'a> StmtEmitter<'a> {
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("return {val}"));
                 } else {
-                    w.writeln("return");
+                    w.writeln(self.on_return.as_deref().unwrap_or("return"));
                 }
                 true
             }
@@ -477,7 +577,10 @@ impl<'a> StmtEmitter<'a> {
                 let line = match &lhs.ty {
                     PType::Seq(_) => {
                         let target = format_lvalue_target(&mut ec, lhs);
-                        format!("{target} = ({target}).insertIdx ({idx}).toNat {val}")
+                        ec.hoisted.push(format!(
+                            "assert (0 ≤ ({idx} : Int) ∧ ({idx} : Int) ≤ Int.ofNat ({target}).length)"
+                        ));
+                        format!("{target} = ({target}).insertIdx ({idx} : Int).toNat {val}")
                     }
                     _ => {
                         let target = format_lvalue_target(&mut ec, lhs);
@@ -556,6 +659,16 @@ impl<'a> StmtEmitter<'a> {
                     &mut self.tmp_counter,
                 );
                 let cond_prop = ec.emit_prop(cond);
+                if !ec.hoisted.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            cond.span,
+                            "PLean would evaluate this loop condition only once; compute the \
+                             part that chooses, creates or divides inside the loop",
+                        )
+                        .with_code(codes::V_UNSUPPORTED_PLEAN),
+                    );
+                }
                 Self::flush_hoisted(w, ec.hoisted);
                 w.writeln(&format!("while ({cond_prop})"));
                 w.indent();
@@ -564,7 +677,7 @@ impl<'a> StmtEmitter<'a> {
                     let mut sc =
                         SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
                             .with_var_renames(self.var_renames.clone());
-                    let dw_str = sc.emit_prop(dw);
+                    let dw_str = sc.emit_prop_open(dw);
                     w.writeln(&format!("done_with {dw_str} ;"));
                 }
                 if let Some(decr) = decreasing {
@@ -593,7 +706,7 @@ impl<'a> StmtEmitter<'a> {
                 collection,
                 invariants,
                 body,
-                ..
+                span,
             } => {
                 let mut ec = HandlerExprCtx::new(
                     self.core,
@@ -605,37 +718,42 @@ impl<'a> StmtEmitter<'a> {
                 let coll = ec.emit_val(collection);
                 Self::flush_hoisted(w, ec.hoisted);
 
-                let orig_name = self
-                    .core
-                    .vars
-                    .get(item.0 as usize)
-                    .map(|v| sanitize_ident(&v.name))
-                    .unwrap_or_else(|| format!("it_{}", item.0));
-                let saved_rename = self.var_renames.get(item).cloned();
-                let item_name = if self.foreach_shadowed.contains(item) {
-                    let renamed = format!("__iter_{orig_name}");
-                    self.var_renames.insert(*item, renamed.clone());
-                    renamed
-                } else {
-                    orig_name
+                if self.active_foreach.contains(item) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            *span,
+                            "PLean cannot model nested 'foreach' loops over the same variable",
+                        )
+                        .with_code(codes::V_UNSUPPORTED_PLEAN),
+                    );
+                }
+                self.active_foreach.push(*item);
+                // P's loop variable keeps its last value after the loop. Lean's ends with it.
+                let outer = (self.foreach_shadowed.contains(item)).then(|| self.bind(*item));
+                let item_name = match &outer {
+                    Some(name) => self.unused_name(&format!("__iter_{name}")),
+                    None => self.bind(*item),
                 };
 
                 w.writeln(&format!("foreach ({item_name} in {coll})"));
                 w.indent();
                 self.emit_loop_invariants(w, invariants);
                 w.dedent();
+                self.var_renames.insert(*item, item_name.clone());
                 w.writeln("{");
                 w.indent();
-                if !self.emit_stmt(w, body) {
+                if let Some(name) = &outer {
+                    w.writeln(&format!("{name} = {item_name}"));
+                }
+                if !self.emit_stmt(w, body) && outer.is_none() {
                     w.writeln("pure ()");
                 }
                 w.dedent();
                 w.writeln("}");
 
-                if let Some(prev) = saved_rename {
-                    self.var_renames.insert(*item, prev);
-                } else {
-                    self.var_renames.remove(item);
+                self.active_foreach.pop();
+                if let Some(name) = outer {
+                    self.var_renames.insert(*item, name);
                 }
                 true
             }
@@ -664,9 +782,6 @@ impl<'a> StmtEmitter<'a> {
                 let fun_info = self.core.funs.get(fun.0 as usize);
                 let is_emitted_lean_fn =
                     fun_info.is_some_and(|f| f.is_foreign && f.owner.is_none());
-                let fname = fun_info
-                    .map(|f| sanitize_ident(&f.name))
-                    .unwrap_or_else(|| format!("fun_{}", fun.0));
                 if !is_emitted_lean_fn {
                     let raw_name = fun_info.map(|f| f.name.as_str()).unwrap_or("<unknown>");
                     self.diags.push(
@@ -686,13 +801,9 @@ impl<'a> StmtEmitter<'a> {
                     &self.var_renames,
                     &mut self.tmp_counter,
                 );
-                let arg_strs: Vec<String> = args.iter().map(|a| ec.emit_val(a)).collect();
+                let call = ec.emit_foreign_call(*fun, args);
                 Self::flush_hoisted(w, ec.hoisted);
-                if arg_strs.is_empty() {
-                    w.writeln(&format!("let _ := {fname}"));
-                } else {
-                    w.writeln(&format!("let _ := ({fname} {})", arg_strs.join(" ")));
-                }
+                w.writeln(&format!("let _ := {call}"));
                 true
             }
             HirStmt::Send {
@@ -802,26 +913,24 @@ impl<'a> StmtEmitter<'a> {
                     let fun = self.core.funs.get(rc.handler.0 as usize);
                     for &eid in &rc.events {
                         let ev_name = event_name(self.core, eid);
-                        if let Some(f) = fun
-                            && let Some(&pvid) = f.params.first()
-                            && let Some(pvar) = self.core.vars.get(pvid.0 as usize)
-                        {
-                            let pname = sanitize_ident(&pvar.name);
-                            let pty = self.types.format_ptype(self.core, &pvar.ty, false);
-                            w.writeln(&format!("case {ev_name} ({pname} : {pty}) => {{"));
-                        } else {
-                            w.writeln(&format!("case {ev_name} => {{"));
-                        }
+                        // A case sees the locals of the handler around it. `return` in a case ends
+                        // the whole handler.
+                        let mut sub = StmtEmitter::new(
+                            self.core,
+                            self.types,
+                            self.pures,
+                            self.machine,
+                            self.diags,
+                        );
+                        sub.var_renames = self.var_renames.clone();
+                        sub.used_names = self.used_names.clone();
+                        sub.tmp_counter = self.tmp_counter;
+                        let param = fun.and_then(|f| sub.bind_param(f));
+                        write_header(w, &format!("case {ev_name}"), param.as_ref(), "=> {");
                         w.indent();
                         if let Some(f) = fun {
-                            let mut sub = StmtEmitter::new(
-                                self.core,
-                                self.types,
-                                self.pures,
-                                self.machine,
-                                self.diags,
-                            );
-                            sub.emit_fun_body(w, f, None);
+                            sub.on_return = self.on_return.clone();
+                            sub.emit_case_body(w, f);
                         } else {
                             w.writeln("pure ()");
                         }
@@ -861,6 +970,13 @@ fn format_lvalue_target(ec: &mut HandlerExprCtx<'_>, lv: &HirLValue) -> String {
     }
 }
 
+/// `s[i] = v` fails unless `s[i]` exists.
+fn require_index(ec: &mut HandlerExprCtx<'_>, index: &str, seq: &str) {
+    ec.hoisted.push(format!(
+        "assert (0 ≤ ({index} : Int) ∧ ({index} : Int) < Int.ofNat ({seq}).length)"
+    ));
+}
+
 fn format_lvalue_assign(
     ec: &mut HandlerExprCtx<'_>,
     lv: &HirLValue,
@@ -877,7 +993,8 @@ fn format_lvalue_assign(
             match (&base.kind, &base.ty) {
                 (HirLValueKind::Var(_), PType::Seq(_)) => {
                     let b = format_lvalue_target(ec, base);
-                    format!("{b} = ({b}).set ({i}).toNat {rhs}")
+                    require_index(ec, &i, &b);
+                    format!("{b} = ({b}).set ({i} : Int).toNat {rhs}")
                 }
                 (HirLValueKind::Var(_), _) => {
                     let b = format_lvalue_target(ec, base);
@@ -885,7 +1002,8 @@ fn format_lvalue_assign(
                 }
                 (_, PType::Seq(_)) => {
                     let b_expr = format_lvalue_target(ec, base);
-                    let updated = format!("(({b_expr}).set ({i}).toNat {rhs})");
+                    require_index(ec, &i, &b_expr);
+                    let updated = format!("(({b_expr}).set ({i} : Int).toNat {rhs})");
                     format_lvalue_assign(ec, base, &updated, diags)
                 }
                 _ => {
@@ -1075,6 +1193,7 @@ fn report_unsupported_expr_calls_expr(
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)
@@ -1140,8 +1259,9 @@ fn collect_foreach_vars_stmt(
         } => {
             collect_var_uses_expr(collection, active_foreach_var, outside_uses);
             foreach_items.insert(*item);
+            // The invariant holds between iterations, where the item is the previous one.
             for inv in invariants {
-                collect_var_uses_expr(&inv.body, Some(*item), outside_uses);
+                collect_var_uses_expr(&inv.body, None, outside_uses);
             }
             collect_foreach_vars_stmt(body, Some(*item), foreach_items, outside_uses);
         }
@@ -1276,6 +1396,7 @@ fn collect_var_uses_expr(
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)

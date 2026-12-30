@@ -529,6 +529,8 @@ pub enum HirExprKind {
     Inflight(Box<HirExpr>),
     Sent(Box<HirExpr>),
     Received(Box<HirExpr>),
+    /// A handler has sent this message, but the specs have not seen it yet.
+    Unsent(Box<HirExpr>),
     StateOf(Box<HirExpr>),
     NewSends {
         binder: VarId,

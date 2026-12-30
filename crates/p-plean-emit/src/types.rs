@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_ir::CoreProgram;
 use p_ir::p_sema::hir::{HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStmt};
 use p_ir::p_sema::ty::PType;
+use p_ir::{CoreProgram, IrEnum};
 use smol_str::SmolStr;
 
 /// Normalized structural key for PLean types.
@@ -338,6 +338,7 @@ impl TypeRegistry {
             | HirExprKind::Values(expr)
             | HirExprKind::Sizeof(expr)
             | HirExprKind::Inflight(expr)
+            | HirExprKind::Unsent(expr)
             | HirExprKind::Sent(expr)
             | HirExprKind::Received(expr)
             | HirExprKind::StateOf(expr)
@@ -551,7 +552,7 @@ impl TypeRegistry {
             }
             PType::Enum(eid) => {
                 if let Some(en) = core.enums.get(eid.0 as usize) {
-                    if let Some((first, _)) = en.elements.first() {
+                    if let Some((first, _)) = enum_elements(en).first() {
                         return format!("{}.{}", sanitize_ident(&en.name), sanitize_ident(first));
                     }
                     return format!("(default : {})", sanitize_ident(&en.name));
@@ -601,6 +602,17 @@ impl TypeRegistry {
             i += 1;
         }
     }
+}
+
+/// The elements of an enum as Lean declares them. A variable starts with the smallest element in
+/// P and with the first one in Lean, so that one goes first.
+pub(crate) fn enum_elements(en: &IrEnum) -> Vec<&(SmolStr, i64)> {
+    let mut out: Vec<_> = en.elements.iter().collect();
+    if let Some(at) = (0..out.len()).min_by_key(|i| out[*i].1) {
+        let smallest = out.remove(at);
+        out.insert(0, smallest);
+    }
+    out
 }
 
 pub(crate) fn normalize_type(core: &CoreProgram, ty: &PType) -> NormType {

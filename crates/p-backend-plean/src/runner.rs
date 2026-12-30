@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use p_diag::{JsonDiagnostic, Severity, codes};
-use p_driver::verify::VerifyReport;
+use p_driver::verify::{VerifyClaim, VerifyReport, VerifyVerdict};
 use p_plean_emit::EmittedLean;
 
 use crate::PLeanBackendOptions;
+use crate::check::{
+    BASE_MODULE, CHECK_MODULE, CheckFacts, parse_check_output, render_base_lean, render_check_lean,
+};
 use crate::parser::build_verify_report;
-use crate::workspace::{PreparedWorkspace, prepare_workspace};
+use crate::workspace::{PreparedWorkspace, prepare_workspace, write_if_changed};
 
 /// Builds a pinned `PATH` for `PLean` execution:
 /// 1. `<plean_root>/.lake/build/bin` is ALWAYS prepended FIRST so `lean-crush` finds the pinned
@@ -62,7 +65,7 @@ pub fn resolve_lake_binary() -> PathBuf {
 ///    pinned FIRST on `PATH` (never passing `-Dweak.pverify.jobs=...` to `lake build`).
 /// 3. Runs `lake env leanchecker <TargetModule>` on successful builds to verify kernel soundness.
 /// 4. Parses `.lake/pverify/<Mod>.txt` and Lean output into [`VerifyReport`] with `.p` span
-///    back-mapping and explicit `unbounded_Z` / `fifo` assumptions.
+///    back-mapping and explicit `unbounded_Z` / `any_order` assumptions.
 pub fn verify_emitted_lean(emitted: &EmittedLean, opts: &PLeanBackendOptions) -> VerifyReport {
     let module_name = emitted.module_name.clone();
 
@@ -71,13 +74,14 @@ pub fn verify_emitted_lean(emitted: &EmittedLean, opts: &PLeanBackendOptions) ->
         Err(err) => return toolchain_error_report(&module_name, opts.auto_verify, err),
     };
 
-    run_prepared_workspace(&ws, &emitted.protocol_lean, opts)
+    run_prepared_workspace(&ws, emitted, opts)
 }
 
-/// Runs `lake build` and `lake env leanchecker` inside an already-prepared [`PreparedWorkspace`].
+/// Runs `lake build` and `lake env leanchecker` inside an already-prepared [`PreparedWorkspace`],
+/// then inspects the finished proof ([`crate::check`]) and decides the verdict.
 pub fn run_prepared_workspace(
     ws: &PreparedWorkspace,
-    protocol_lean: &str,
+    emitted: &EmittedLean,
     opts: &PLeanBackendOptions,
 ) -> VerifyReport {
     let pinned_path = build_plean_path(&opts.plean_root, env::var_os("PATH").as_deref());
@@ -127,38 +131,12 @@ pub fn run_prepared_workspace(
     let build_ok = build_out.status.success();
     let build_combined = combine_output(&build_out.stdout, &build_out.stderr);
 
-    let (leanchecker_ok, checker_err) = if build_ok {
-        match Command::new(&lake_bin)
-            .current_dir(&ws.out_dir)
-            .env("PATH", &pinned_path)
-            .args(["env", "leanchecker", &ws.target_module])
-            .output()
-        {
-            Ok(out) if out.status.success() => (true, None),
-            Ok(out) => {
-                let msg = combine_output(&out.stdout, &out.stderr);
-                (
-                    false,
-                    Some(format!(
-                        "leanchecker failed for module '{}' (exit {:?}): {}",
-                        ws.target_module,
-                        out.status.code(),
-                        msg.trim()
-                    )),
-                )
-            }
-            Err(err) => (
-                false,
-                Some(format!(
-                    "failed to invoke '{} env leanchecker {}': {err}",
-                    lake_bin.display(),
-                    ws.target_module
-                )),
-            ),
-        }
+    let checker_errors = if build_ok {
+        run_leanchecker(ws, &lake_bin, &pinned_path)
     } else {
-        (false, None)
+        Vec::new()
     };
+    let leanchecker_ok = build_ok && checker_errors.is_empty();
 
     let olean_mtime_after = fs::metadata(&olean_path).and_then(|m| m.modified()).ok();
     let pverify_text = match fs::read_to_string(&report_path) {
@@ -180,20 +158,15 @@ pub fn run_prepared_workspace(
         opts.auto_verify,
         pverify_text.as_deref(),
         &build_combined,
-        protocol_lean,
+        &emitted.protocol_lean,
         build_ok,
         leanchecker_ok,
     );
 
-    if let Some(err_msg) = checker_err {
-        report.diagnostics.push(JsonDiagnostic {
-            severity: Severity::Error,
-            code: Some(codes::V_VERIFY_FAILED.to_string()),
-            message: err_msg,
-            span: None,
-            labels: Vec::new(),
-            help: None,
-        });
+    for err_msg in checker_errors {
+        report
+            .diagnostics
+            .push(backend_error(codes::V_VERIFY_FAILED, err_msg));
     }
 
     // If `lake build` failed without producing any parsed failed obligation or diagnostic, attach
@@ -215,7 +188,231 @@ pub fn run_prepared_workspace(
         });
     }
 
+    let facts = if build_ok {
+        inspect_proof(ws, emitted, &lake_bin, &pinned_path, &mut report)
+    } else {
+        ProofFacts::default()
+    };
+    decide_verdict(&mut report, emitted, &ws.module_name, &facts);
     report
+}
+
+/// Replays every module of the proof through Lean's kernel, returning what went wrong.
+///
+/// `leanchecker` looks only at the modules it is given, and overflows its stack when it is given
+/// several, so each module gets a process of its own.
+fn run_leanchecker(ws: &PreparedWorkspace, lake_bin: &Path, path_env: &OsStr) -> Vec<String> {
+    const AT_ONCE: usize = 4;
+    let lib_dir = ws
+        .out_dir
+        .join(".lake")
+        .join("build")
+        .join("lib")
+        .join("lean");
+    // A companion file that nothing imports has not been built and is not part of the proof.
+    let built: Vec<&String> = (ws.proof_modules.iter())
+        .filter(|m| {
+            **m == ws.target_module
+                || lib_dir
+                    .join(format!("{}.olean", m.replace('.', "/")))
+                    .is_file()
+        })
+        .collect();
+    let check = |module: &str| -> Option<String> {
+        match Command::new(lake_bin)
+            .current_dir(&ws.out_dir)
+            .env("PATH", path_env)
+            .args(["env", "leanchecker", module])
+            .output()
+        {
+            Ok(out) if out.status.success() => None,
+            Ok(out) => Some(format!(
+                "leanchecker failed for module '{module}' (exit {:?}): {}",
+                out.status.code(),
+                combine_output(&out.stdout, &out.stderr).trim()
+            )),
+            Err(err) => Some(format!(
+                "failed to invoke '{} env leanchecker {module}': {err}",
+                lake_bin.display()
+            )),
+        }
+    };
+    let mut errors = Vec::new();
+    for chunk in built.chunks(AT_ONCE) {
+        std::thread::scope(|scope| {
+            let running: Vec<_> = (chunk.iter())
+                .map(|m| scope.spawn(|| check(m.as_str())))
+                .collect();
+            for (module, handle) in chunk.iter().zip(running) {
+                match handle.join() {
+                    Ok(result) => errors.extend(result),
+                    Err(_) => errors.push(format!("leanchecker did not finish for '{module}'")),
+                }
+            }
+        });
+    }
+    errors
+}
+
+/// What the generated check files found.
+#[derive(Debug, Clone, Default)]
+pub struct ProofFacts {
+    pub check: CheckFacts,
+    /// Definitions that differ between the proof and the emitted module.
+    pub changed: Vec<String>,
+}
+
+fn inspect_proof(
+    ws: &PreparedWorkspace,
+    emitted: &EmittedLean,
+    lake_bin: &Path,
+    path_env: &OsStr,
+    report: &mut VerifyReport,
+) -> ProofFacts {
+    let names: Vec<&str> = emitted
+        .claims
+        .iter()
+        .map(|c| c.lean_name.as_str())
+        .collect();
+    let mut run = |module: &str, text: String| -> CheckFacts {
+        let file = ws.out_dir.join(format!("{module}.lean"));
+        let outcome = write_if_changed(&file, &text)
+            .and_then(|()| {
+                Command::new(lake_bin)
+                    .current_dir(&ws.out_dir)
+                    .env("PATH", path_env)
+                    .args(["env", "lean", &format!("{module}.lean")])
+                    .output()
+            })
+            .map(|out| combine_output(&out.stdout, &out.stderr));
+        let (facts, detail) = match outcome {
+            Ok(text) => (parse_check_output(&text), excerpt_output(&text, 600)),
+            Err(e) => (CheckFacts::default(), e.to_string()),
+        };
+        if !facts.complete {
+            report.diagnostics.push(backend_error(
+                codes::V_TOOLCHAIN_ERROR,
+                format!("could not inspect the finished proof ({module}.lean): {detail}"),
+            ));
+        }
+        facts
+    };
+
+    let check = run(
+        CHECK_MODULE,
+        render_check_lean(&ws.module_name, &ws.target_module, &names),
+    );
+    // `--auto` has no companion file that could change the module.
+    let mut changed = Vec::new();
+    if !ws.auto_verify && check.complete {
+        let base = run(BASE_MODULE, render_base_lean(&ws.module_name, &names));
+        changed.extend(
+            (base.digests.iter())
+                .filter(|(name, digest)| check.digests.get(*name) != Some(*digest))
+                .map(|(name, _)| name.clone()),
+        );
+        if !base.complete {
+            changed.push("(could not be compared)".to_string());
+        }
+    }
+    ProofFacts { check, changed }
+}
+
+/// Turns an `Incomplete` report into a PASS if the finished proof covers everything the model
+/// states, and otherwise says what is missing.
+pub fn decide_verdict(
+    report: &mut VerifyReport,
+    emitted: &EmittedLean,
+    module: &str,
+    facts: &ProofFacts,
+) {
+    let check = &facts.check;
+    let mut complete = check.complete && check.safe && facts.changed.is_empty();
+    complete &= check.specs || !emitted.has_specs;
+
+    report.claims = (emitted.claims.iter())
+        .map(|c| {
+            let covered = check.safe && check.covered.contains(&c.lean_name);
+            let reason = match (&c.meaningless, covered) {
+                (Some(why), _) => Some(why.clone()),
+                (None, false) => Some("no proof covers it".to_string()),
+                (None, true) if !facts.changed.is_empty() => {
+                    Some("the proof is about a changed system".to_string())
+                }
+                (None, true) => None,
+            };
+            VerifyClaim {
+                name: c.name.clone(),
+                proved: reason.is_none(),
+                reason,
+                source_file: None,
+                source_line: None,
+            }
+        })
+        .collect();
+    complete &= report.claims.iter().all(|c| c.proved);
+    complete &= !emitted.not_covered.iter().any(|n| n.blocks_pass);
+    report.not_covered = (emitted.not_covered.iter())
+        .map(|n| n.what.clone())
+        .collect();
+
+    report.assumptions.existing_machines = emitted.assumed_machines.clone();
+
+    let mut trusting = report.crush_sorry_count > 0;
+    let mut problems = Vec::new();
+    for ax in &check.axioms {
+        let local = ax.strip_prefix(&format!("{module}."));
+        match ax.as_str() {
+            "propext" | "Classical.choice" | "Quot.sound" => {}
+            "Crush.crushSorry" => trusting = true,
+            _ if local.is_some_and(|l| emitted.axioms.iter().any(|a| a == l)) => {
+                report
+                    .assumptions
+                    .axioms
+                    .push(local.unwrap_or(ax).to_string());
+            }
+            _ => problems.push(format!(
+                "the proof assumes '{ax}', which the P model does not state"
+            )),
+        }
+    }
+    if check.complete && !check.safe {
+        problems.push(format!(
+            "the proof files do not prove '{module}.safe', the safety theorem of the whole model \
+             (is 'pverify.only' set, or another module verified?)"
+        ));
+    }
+    if !facts.changed.is_empty() {
+        problems.push(format!(
+            "the proof files change the system being verified: {} differ from what 'p' emitted",
+            facts.changed.join(", ")
+        ));
+    }
+    complete &= problems.is_empty();
+    for p in problems {
+        report
+            .diagnostics
+            .push(backend_error(codes::V_VERIFY_FAILED, p));
+    }
+
+    if report.verdict == VerifyVerdict::Incomplete && complete {
+        report.set_verdict(if trusting {
+            VerifyVerdict::ProvedTrustingSolver
+        } else {
+            VerifyVerdict::Proved
+        });
+    }
+}
+
+fn backend_error(code: &str, message: String) -> JsonDiagnostic {
+    JsonDiagnostic {
+        severity: Severity::Error,
+        code: Some(code.to_string()),
+        message,
+        span: None,
+        labels: Vec::new(),
+        help: None,
+    }
 }
 
 fn find_elan_bin_dir() -> Option<PathBuf> {

@@ -6,8 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use p_ir::CoreProgram;
 use p_ir::p_sema::hir::{HirExpr, HirExprKind, IsTarget};
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, EventId, InterfaceId, MachineId, PureId, QuantKind, UnaryOp, VarId};
+use p_ir::p_sema::{
+    BinOp, EventId, FunId, InterfaceId, MachineId, PureId, QuantKind, UnaryOp, VarId,
+};
 
+use crate::checks::children;
+use crate::specs::{Specs, compares_containers};
 use crate::types::{TypeRegistry, is_extensional_container, sanitize_ident};
 
 /// Shared analysis metadata about pure functions & spec singleton references.
@@ -21,6 +25,11 @@ pub(crate) struct PureMeta {
     pub(crate) prop_pures: BTreeSet<PureId>,
     /// Spec monitors referenced via `HirExprKind::SpecRef(mid)` in specifications.
     pub(crate) spec_refs_used: BTreeSet<MachineId>,
+    /// Lean names that a binder or local must not hide.
+    pub(crate) global_names: BTreeSet<String>,
+    pub(crate) module_name: String,
+    /// The specs that are part of the proof.
+    pub(crate) specs: Specs,
 }
 
 impl PureMeta {
@@ -31,7 +40,7 @@ impl PureMeta {
 
         for p in &core.pures {
             if let Some(body) = &p.body {
-                let uses_state = expr_uses_world_state(body);
+                let uses_state = expr_uses_world_state(core, body);
                 if uses_state {
                     state_dep_pures.insert(p.id);
                     if matches!(p.ret, PType::Bool) {
@@ -89,6 +98,9 @@ impl PureMeta {
             inlined_pures,
             prop_pures,
             spec_refs_used,
+            global_names: crate::checks::global_names(core).into_keys().collect(),
+            module_name: String::new(),
+            specs: Specs::default(),
         }
     }
 }
@@ -133,6 +145,7 @@ fn collect_pure_callees(e: &HirExpr, out: &mut BTreeSet<PureId>) {
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)
@@ -174,6 +187,7 @@ pub(crate) fn expr_uses_global_world_in_loop(e: &HirExpr) -> bool {
     match &e.kind {
         HirExprKind::MachineFieldAccess { .. }
         | HirExprKind::Inflight(_)
+        | HirExprKind::Unsent(_)
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::StateOf(_)
@@ -224,17 +238,18 @@ pub(crate) fn expr_uses_global_world_in_loop(e: &HirExpr) -> bool {
     }
 }
 
-fn expr_uses_world_state(e: &HirExpr) -> bool {
+pub(crate) fn expr_uses_world_state(core: &CoreProgram, e: &HirExpr) -> bool {
     match &e.kind {
         HirExprKind::MachineFieldAccess { .. }
         | HirExprKind::Inflight(_)
+        | HirExprKind::Unsent(_)
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::StateOf(_)
         | HirExprKind::SpecRef(_) => true,
         HirExprKind::Is { expr, target } => {
             matches!(target, IsTarget::Machine(_) | IsTarget::State(_, _))
-                || expr_uses_world_state(expr)
+                || expr_uses_world_state(core, expr)
         }
         HirExprKind::Unary { expr, .. }
         | HirExprKind::FieldAccess { base: expr, .. }
@@ -243,7 +258,7 @@ fn expr_uses_world_state(e: &HirExpr) -> bool {
         | HirExprKind::Keys(expr)
         | HirExprKind::Values(expr)
         | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. } => expr_uses_world_state(expr),
+        | HirExprKind::Cast { expr, .. } => expr_uses_world_state(core, expr),
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {
             base: lhs,
@@ -252,17 +267,24 @@ fn expr_uses_world_state(e: &HirExpr) -> bool {
         | HirExprKind::Targets {
             expr: lhs,
             target: rhs,
-        } => expr_uses_world_state(lhs) || expr_uses_world_state(rhs),
+        } => expr_uses_world_state(core, lhs) || expr_uses_world_state(core, rhs),
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_uses_world_state),
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_uses_world_state(x)),
-        HirExprKind::Choose(Some(x)) => expr_uses_world_state(x),
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            expr_uses_world_state(body)
+        | HirExprKind::PureCall { args: es, .. } => {
+            es.iter().any(|x| expr_uses_world_state(core, x))
         }
+        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_uses_world_state(core, x)),
+        HirExprKind::Choose(Some(x)) => expr_uses_world_state(core, x),
+        // `forall (x: machine)` is about the machines that exist.
+        HirExprKind::Quant { binders, body, .. } => {
+            (binders.iter())
+                .filter_map(|v| core.vars.get(v.0 as usize))
+                .any(|v| matches!(v.ty, PType::Machine))
+                || expr_uses_world_state(core, body)
+        }
+        HirExprKind::NewSends { body, .. } => expr_uses_world_state(core, body),
         _ => false,
     }
 }
@@ -282,6 +304,7 @@ fn expr_calls_any_pure(e: &HirExpr, pures: &BTreeSet<PureId>) -> bool {
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)
@@ -308,6 +331,26 @@ fn expr_calls_any_pure(e: &HirExpr, pures: &BTreeSet<PureId>) -> bool {
     }
 }
 
+/// The spec monitors whose state `e` reads, directly or through pure functions.
+pub(crate) fn collect_spec_refs_transitive(
+    core: &CoreProgram,
+    e: &HirExpr,
+    out: &mut BTreeSet<MachineId>,
+) {
+    collect_spec_refs_expr(e, out);
+    let mut seen = BTreeSet::new();
+    let mut work = BTreeSet::new();
+    collect_pure_callees(e, &mut work);
+    while let Some(pid) = work.pop_first() {
+        if seen.insert(pid)
+            && let Some(body) = core.pures.get(pid.0 as usize).and_then(|p| p.body.as_ref())
+        {
+            collect_spec_refs_expr(body, out);
+            collect_pure_callees(body, &mut work);
+        }
+    }
+}
+
 fn collect_spec_refs_expr(e: &HirExpr, out: &mut BTreeSet<MachineId>) {
     match &e.kind {
         HirExprKind::SpecRef(mid) => {
@@ -323,6 +366,7 @@ fn collect_spec_refs_expr(e: &HirExpr, out: &mut BTreeSet<MachineId>) {
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)
@@ -401,6 +445,10 @@ pub(crate) struct SpecExprCtx<'a> {
     active_names: BTreeSet<String>,
     /// Active stack of inlined `PureId`s (guards against cycles).
     inline_stack: Vec<PureId>,
+    /// In code that a spec runs, where sets and maps are compared by content.
+    spec_code: bool,
+    /// In an `init-condition`: every spec still has its first state.
+    initial: bool,
 }
 
 impl<'a> SpecExprCtx<'a> {
@@ -415,6 +463,7 @@ impl<'a> SpecExprCtx<'a> {
         if let Some(sb) = state_binder {
             active_names.insert(sb.to_string());
         }
+        active_names.extend(pures.global_names.iter().cloned());
         Self {
             core,
             types,
@@ -426,7 +475,25 @@ impl<'a> SpecExprCtx<'a> {
             var_renames: BTreeMap::new(),
             active_names,
             inline_stack: Vec::new(),
+            spec_code: false,
+            initial: false,
         }
+    }
+
+    /// The code of a spec, over its state `w` and the payload `p`.
+    pub(crate) fn for_spec_code(mut self) -> Self {
+        self.active_names.extend(["w".to_string(), "p".to_string()]);
+        self.spec_code = true;
+        self
+    }
+
+    pub(crate) fn for_initial_state(mut self) -> Self {
+        self.initial = true;
+        self
+    }
+
+    fn ghost(&self) -> Option<String> {
+        (!self.initial).then(|| format!("{}.ghost", self.state_var()))
     }
 
     fn try_inline_pure(&self, pure: PureId, args: &[HirExpr]) -> Option<HirExpr> {
@@ -499,6 +566,7 @@ impl<'a> SpecExprCtx<'a> {
     fn is_inherently_prop(&self, e: &HirExpr) -> bool {
         match &e.kind {
             HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_)
             | HirExprKind::Targets { .. }
@@ -529,8 +597,21 @@ impl<'a> SpecExprCtx<'a> {
         }
     }
 
-    /// Emits `e` as a Lean `Prop` term.
+    /// Emits `e` as a Lean `Prop` term that can stand inside a larger one.
+    ///
+    /// A Lean binder reaches as far to the right as it can: without parentheses, `(exists x :: A)
+    /// ==> B` becomes `∃ x, (A → B)`, which is a much weaker claim.
     pub(crate) fn emit_prop(&mut self, e: &HirExpr) -> String {
+        let prop = self.emit_prop_open(e);
+        if ["∀", "∃", "new_sends"].iter().any(|b| prop.starts_with(b)) {
+            format!("({prop})")
+        } else {
+            prop
+        }
+    }
+
+    /// Emits `e` as a Lean `Prop` term for a place where nothing follows it.
+    pub(crate) fn emit_prop_open(&mut self, e: &HirExpr) -> String {
         match &e.kind {
             HirExprKind::Bool(true) => "True".to_string(),
             HirExprKind::Bool(false) => "False".to_string(),
@@ -541,14 +622,14 @@ impl<'a> SpecExprCtx<'a> {
                 if !self.is_inherently_prop(expr) && matches!(expr.ty, PType::Bool) {
                     format!("({} = false)", self.emit_val(expr))
                 } else {
-                    format!("¬ ({})", self.emit_prop(expr))
+                    format!("¬ ({})", self.emit_prop_open(expr))
                 }
             }
             HirExprKind::Binary { op, lhs, rhs } => match op {
-                BinOp::And => format!("({} ∧ {})", self.emit_prop(lhs), self.emit_prop(rhs)),
-                BinOp::Or => format!("({} ∨ {})", self.emit_prop(lhs), self.emit_prop(rhs)),
-                BinOp::Implies => format!("({} → {})", self.emit_prop(lhs), self.emit_prop(rhs)),
-                BinOp::Iff => format!("({} ↔ {})", self.emit_prop(lhs), self.emit_prop(rhs)),
+                BinOp::And => self.join(lhs, "∧", rhs),
+                BinOp::Or => self.join(lhs, "∨", rhs),
+                BinOp::Implies => self.join(lhs, "→", rhs),
+                BinOp::Iff => self.join(lhs, "↔", rhs),
                 BinOp::Eq => self.emit_spec_eq(lhs, rhs, false),
                 BinOp::Ne => self.emit_spec_eq(lhs, rhs, true),
                 BinOp::Lt => format!("({} < {})", self.emit_val(lhs), self.emit_val(rhs)),
@@ -562,6 +643,11 @@ impl<'a> SpecExprCtx<'a> {
             HirExprKind::Inflight(inner) => {
                 format!("(inflight {} {})", self.emit_val(inner), self.state_var())
             }
+            HirExprKind::Unsent(inner) if self.pures.specs.has_state() => {
+                format!("(unsent {} {})", self.emit_val(inner), self.state_var())
+            }
+            // Without specs nothing is released later than sent.
+            HirExprKind::Unsent(_) => "False".to_string(),
             HirExprKind::Sent(inner) => {
                 format!("(sent {} {})", self.emit_val(inner), self.state_var())
             }
@@ -595,6 +681,9 @@ impl<'a> SpecExprCtx<'a> {
                     format!("(is_{m_name} {} {})", self.emit_ref(expr), self.state_var())
                 }
                 IsTarget::State(mid, sid) => {
+                    if let Some(spec) = self.pures.specs.lowered.get(mid) {
+                        return spec.is_in_state(self.ghost().as_deref(), *sid);
+                    }
                     let m_name = self
                         .core
                         .machines
@@ -622,7 +711,7 @@ impl<'a> SpecExprCtx<'a> {
                 let saved_active = self.active_names.clone();
                 let saved_renames = self.var_renames.clone();
                 let bname = self.alloc_binder_name(*binder);
-                let body_str = self.emit_prop(body);
+                let body_str = self.emit_prop_open(body);
                 self.active_names = saved_active;
                 self.var_renames = saved_renames;
                 format!("new_sends {bname} => {body_str}")
@@ -642,6 +731,7 @@ impl<'a> SpecExprCtx<'a> {
                 let saved_events = self.event_binders.clone();
 
                 let mut binder_strs = Vec::with_capacity(binders.len());
+                let mut exist = Vec::new();
                 for &vid in binders {
                     let bname = self.alloc_binder_name(vid);
                     let ty = self
@@ -662,31 +752,58 @@ impl<'a> SpecExprCtx<'a> {
                             }
                             PType::EventInstance(eid) => {
                                 self.event_binders.insert(vid, eid);
+                                if !self.in_loop_inv && !says_sent(*kind, body, vid) {
+                                    exist.push(self.occurred(&bname, body, vid));
+                                }
                                 self.types.format_quant_binder_type(self.core, &ty)
                             }
-                            _ => self.types.format_quant_binder_type(self.core, &ty),
+                            _ => {
+                                // A quantifier over events ranges over the messages sent so far.
+                                if matches!(ty, PType::Event)
+                                    && !self.in_loop_inv
+                                    && !says_sent(*kind, body, vid)
+                                {
+                                    exist.push(self.occurred(&bname, body, vid));
+                                }
+                                // PLean adds this condition for a machine kind, not for a bare
+                                // reference, which could be to a machine never created.
+                                if matches!(ty, PType::Machine) && !self.in_loop_inv {
+                                    exist.push(format!(
+                                        "stateOf {bname} {} ≠ none",
+                                        self.state_var()
+                                    ));
+                                }
+                                self.types.format_quant_binder_type(self.core, &ty)
+                            }
                         }
                     };
                     binder_strs.push(format!("({bname} : {ty_str})"));
                 }
 
-                let body_str = self.emit_prop(body);
+                let body_str = self.emit_prop_open(body);
 
                 self.active_names = saved_active;
                 self.var_renames = saved_renames;
                 self.wrapper_binders = saved_wrappers;
                 self.event_binders = saved_events;
 
-                let q = match kind {
-                    QuantKind::Forall => "∀",
-                    QuantKind::Exists => "∃",
+                let (q, connective) = match kind {
+                    QuantKind::Forall => ("∀", "→"),
+                    QuantKind::Exists => ("∃", "∧"),
                 };
-                format!("{q} {}, {body_str}", binder_strs.join(" "))
+                let guard: String = (exist.iter())
+                    .map(|g| format!("{g} {connective} "))
+                    .collect();
+                if guard.is_empty() {
+                    format!("{q} {}, {body_str}", binder_strs.join(" "))
+                } else {
+                    format!("{q} {}, {guard}({body_str})", binder_strs.join(" "))
+                }
             }
             HirExprKind::PureCall { pure, args } => {
                 if let Some(inlined) = self.try_inline_pure(*pure, args) {
                     self.inline_stack.push(*pure);
-                    let res = self.emit_prop(&inlined);
+                    let res = self.emit_prop_open(&inlined);
                     self.inline_stack.pop();
                     res
                 } else if self.pures.prop_pures.contains(pure) {
@@ -696,6 +813,26 @@ impl<'a> SpecExprCtx<'a> {
                 }
             }
             _ => format!("({} = true)", self.emit_val(e)),
+        }
+    }
+
+    /// `(lhs op rhs)`. The closing parenthesis ends a binder on the right.
+    fn join(&mut self, lhs: &HirExpr, op: &str, rhs: &HirExpr) -> String {
+        format!(
+            "({} {op} {})",
+            self.emit_prop(lhs),
+            self.emit_prop_open(rhs)
+        )
+    }
+
+    /// What a quantifier over events ranges over: the messages sent so far. If the property asks
+    /// whether `e` is `unsent`, also the announcements that wait, which are never `sent`.
+    fn occurred(&self, name: &str, body: &HirExpr, e: VarId) -> String {
+        let s = self.state_var();
+        if self.pures.specs.has_state() && asks_unsent(self.core, body, e, &mut Vec::new()) {
+            format!("(sent {name} {s} ∨ unsent {name} {s})")
+        } else {
+            format!("sent {name} {s}")
         }
     }
 
@@ -725,7 +862,7 @@ impl<'a> SpecExprCtx<'a> {
             layers.push((bname, ev_guard));
         }
 
-        let mut acc = self.emit_prop(body);
+        let mut acc = self.emit_prop_open(body);
         for (bname, ev_guard) in layers.into_iter().rev() {
             if let Some(ev_name) = ev_guard {
                 acc = format!("new_sends {bname} => ({bname} is {ev_name} → {acc})");
@@ -750,6 +887,29 @@ impl<'a> SpecExprCtx<'a> {
             } else {
                 format!("({l} ↔ {r})")
             };
+        }
+
+        if self.spec_code {
+            // The code only runs if the key is there, and then the two forms mean the same. Which
+            // one the solver can use depends on the invariants.
+            for (lookup, other) in [(rhs, lhs), (lhs, rhs)] {
+                if let HirExprKind::Index { base, index } = &lookup.kind
+                    && matches!(base.ty, PType::Map(..))
+                    && !compares_containers(lhs, rhs)
+                {
+                    let (m, k) = (self.emit_val(base), self.emit_ref(index));
+                    let (value, looked_up) = (self.emit_val(other), self.emit_val(lookup));
+                    return if negated {
+                        format!("({looked_up} ≠ {value} ∨ {m}.get {k} ≠ some ({value}))")
+                    } else {
+                        format!("({looked_up} = {value} ∨ {m}.get {k} = some ({value}))")
+                    };
+                }
+            }
+        }
+        if self.spec_code && compares_containers(lhs, rhs) {
+            let eq = format!("{} == {}", self.emit_val(lhs), self.emit_val(rhs));
+            return format!("(({eq}) = {})", !negated);
         }
 
         // Wrapper `<M>` vs `PLean.MachineRef` normalization:
@@ -851,6 +1011,11 @@ impl<'a> SpecExprCtx<'a> {
                     .get(var.0 as usize)
                     .map(|v| sanitize_ident(&v.name))
                     .unwrap_or_else(|| format!("f_{}", var.0));
+                if let HirExprKind::SpecRef(mid) = base.kind
+                    && let Some(spec) = self.pures.specs.lowered.get(&mid)
+                {
+                    return format!("({})", spec.field(self.ghost().as_deref(), &field_name));
+                }
                 if !self.in_loop_inv
                     && self.state_binder.is_some()
                     && self.is_wrapper_expr(base) == Some(*machine)
@@ -984,8 +1149,9 @@ impl<'a> SpecExprCtx<'a> {
                 BinOp::Add => format!("({} + {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Sub => format!("({} - {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Mul => format!("({} * {})", self.emit_val(lhs), self.emit_val(rhs)),
-                BinOp::Div => format!("({} / {})", self.emit_val(lhs), self.emit_val(rhs)),
-                BinOp::Mod => format!("({} % {})", self.emit_val(lhs), self.emit_val(rhs)),
+                BinOp::Div | BinOp::Mod => {
+                    truncating(*op, lhs, &self.emit_val(lhs), &self.emit_val(rhs))
+                }
                 _ => format!("(decide ({}))", self.emit_prop(e)),
             },
             HirExprKind::Cast { expr, target, .. } => {
@@ -1058,8 +1224,7 @@ impl<'a> HandlerExprCtx<'a> {
                 expr,
             } => format!("!({})", self.emit_bool(expr)),
             HirExprKind::Binary { op, lhs, rhs } => match op {
-                BinOp::And => format!("({} && {})", self.emit_bool(lhs), self.emit_bool(rhs)),
-                BinOp::Or => format!("({} || {})", self.emit_bool(lhs), self.emit_bool(rhs)),
+                BinOp::And | BinOp::Or => self.emit_lazy(*op, lhs, rhs),
                 BinOp::Eq => {
                     let l = self.emit_val(lhs);
                     let r = self.emit_val(rhs);
@@ -1083,6 +1248,7 @@ impl<'a> HandlerExprCtx<'a> {
                 BinOp::Gt => format!("decide ({} > {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Ge => format!("decide ({} ≥ {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::In => format!("decide ({} ∈ {})", self.emit_val(lhs), self.emit_val(rhs)),
+                BinOp::Implies if hoists(rhs) => self.emit_lazy(*op, lhs, rhs),
                 BinOp::Implies => {
                     format!("decide ({} → {})", self.emit_prop(lhs), self.emit_prop(rhs))
                 }
@@ -1098,6 +1264,7 @@ impl<'a> HandlerExprCtx<'a> {
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
             | HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_) => {
                 let mut sc = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
@@ -1106,6 +1273,36 @@ impl<'a> HandlerExprCtx<'a> {
             }
             _ => self.emit_val(e),
         }
+    }
+
+    /// Emits `lhs && rhs`, `lhs || rhs` or `lhs ==> rhs`. If `rhs` needs statements of its own,
+    /// they run only when P would evaluate `rhs`.
+    fn emit_lazy(&mut self, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -> String {
+        let l = self.emit_bool(lhs);
+        let before = std::mem::take(&mut self.hoisted);
+        let r = self.emit_bool(rhs);
+        let needed = std::mem::replace(&mut self.hoisted, before);
+        if needed.is_empty() {
+            return match op {
+                BinOp::And => format!("({l} && {r})"),
+                BinOp::Or => format!("({l} || {r})"),
+                _ => format!("(!({l}) || {r})"),
+            };
+        }
+        let tmp = self.fresh_tmp("lazy");
+        let (cond, skipped) = match op {
+            BinOp::And => (l, "false"),
+            BinOp::Or => (format!("!({l})"), "true"),
+            _ => (l, "true"),
+        };
+        self.hoisted
+            .push(format!("let {tmp} : Bool ← if ({cond}) then do"));
+        for line in needed {
+            self.hoisted.push(format!("    {line}"));
+        }
+        self.hoisted.push(format!("    pure ({r})"));
+        self.hoisted.push(format!("  else pure {skipped}"));
+        tmp
     }
 
     /// Emits `e` as a decidable `Prop` expression for `assert (...)` and `while (...)`.
@@ -1120,6 +1317,9 @@ impl<'a> HandlerExprCtx<'a> {
                 expr,
             } => format!("¬ ({})", self.emit_prop(expr)),
             HirExprKind::Binary { op, lhs, rhs } => match op {
+                BinOp::And | BinOp::Or | BinOp::Implies if hoists(rhs) => {
+                    format!("({} = true)", self.emit_lazy(*op, lhs, rhs))
+                }
                 BinOp::And => format!("({} ∧ {})", self.emit_prop(lhs), self.emit_prop(rhs)),
                 BinOp::Or => format!("({} ∨ {})", self.emit_prop(lhs), self.emit_prop(rhs)),
                 BinOp::Implies => format!("({} → {})", self.emit_prop(lhs), self.emit_prop(rhs)),
@@ -1156,6 +1356,7 @@ impl<'a> HandlerExprCtx<'a> {
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
             | HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_) => {
                 let mut sc = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
@@ -1255,11 +1456,15 @@ impl<'a> HandlerExprCtx<'a> {
                 let m_name = resolve_interface_machine_name(self.core, *interface);
                 let tmp = self.fresh_tmp("new");
                 if args.is_empty() {
-                    self.hoisted.push(format!("let {tmp} ← do pnew {m_name}"));
+                    // `pnew` does not return the reference.
+                    let module = &self.pures.module_name;
+                    self.hoisted.push(format!(
+                        "let {tmp} ← PLean.H.new (PLean.MachineState.fresh {m_name}.start_st {module}.G.none)"
+                    ));
                 } else {
                     let arg_str = self.emit_payload_arg(args);
                     self.hoisted
-                        .push(format!("let {tmp} ← do pnew {m_name}, {arg_str}"));
+                        .push(format!("let {tmp} ← PLean.H.new (PLean.MachineState.fresh {m_name}.start_st ({m_name}.start_garg {arg_str}))"));
                 }
                 tmp
             }
@@ -1316,20 +1521,7 @@ impl<'a> HandlerExprCtx<'a> {
                 PType::Seq(_) => format!("(Int.ofNat ({}).length)", self.emit_val(inner)),
                 _ => format!("(Int.ofNat ({}).card)", self.emit_val(inner)),
             },
-            HirExprKind::Call { fun, args } => {
-                let fname = self
-                    .core
-                    .funs
-                    .get(fun.0 as usize)
-                    .map(|f| sanitize_ident(&f.name))
-                    .unwrap_or_else(|| format!("fun_{}", fun.0));
-                if args.is_empty() {
-                    fname
-                } else {
-                    let arg_strs: Vec<String> = args.iter().map(|a| self.emit_val(a)).collect();
-                    format!("({fname} {})", arg_strs.join(" "))
-                }
-            }
+            HirExprKind::Call { fun, args } => self.emit_foreign_call(*fun, args),
             HirExprKind::PureCall { pure, args } => {
                 let pname = self
                     .core
@@ -1355,8 +1547,14 @@ impl<'a> HandlerExprCtx<'a> {
                 BinOp::Add => format!("({} + {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Sub => format!("({} - {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Mul => format!("({} * {})", self.emit_val(lhs), self.emit_val(rhs)),
-                BinOp::Div => format!("({} / {})", self.emit_val(lhs), self.emit_val(rhs)),
-                BinOp::Mod => format!("({} % {})", self.emit_val(lhs), self.emit_val(rhs)),
+                BinOp::Div | BinOp::Mod => {
+                    let l = self.emit_val(lhs);
+                    let r = self.emit_val(rhs);
+                    if is_integer(lhs) && !matches!(int_literal(rhs), Some(n) if n != 0) {
+                        self.hoisted.push(format!("assert (({r} : Int) ≠ 0)"));
+                    }
+                    truncating(*op, lhs, &l, &r)
+                }
                 _ => self.emit_bool(e),
             },
             HirExprKind::Cast { expr, target, .. } => {
@@ -1371,11 +1569,37 @@ impl<'a> HandlerExprCtx<'a> {
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
             | HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_)
             | HirExprKind::NewSends { .. } => self.emit_bool(e),
             HirExprKind::Error => "default".to_string(),
         }
+    }
+
+    /// A call of a foreign function can return anything its type allows, each time.
+    pub(crate) fn emit_foreign_call(&mut self, fun: FunId, args: &[HirExpr]) -> String {
+        let Some(f) = self.core.funs.get(fun.0 as usize) else {
+            return format!("fun_{}", fun.0);
+        };
+        let params: BTreeMap<VarId, HirExpr> =
+            f.params.iter().copied().zip(args.iter().cloned()).collect();
+        for r in f
+            .requires
+            .iter()
+            .filter(|r| can_check_at_call(self.core, r))
+        {
+            let cond = self.emit_prop(&subst_hir_expr(r, &params));
+            self.hoisted.push(format!("assert ({cond})"));
+        }
+        let arg_strs: Vec<String> = args.iter().map(|a| self.emit_val(a)).collect();
+        let call = self.fresh_tmp("call");
+        self.hoisted.push(format!("let {call} ← PLean.H.anyNumber"));
+        let fname = sanitize_ident(&f.name);
+        format!(
+            "({})",
+            [vec![fname], arg_strs, vec![call]].concat().join(" ")
+        )
     }
 
     /// Formats a payload argument list for `send`, `announce`, `goto`, `raise`, `pnew`.
@@ -1404,6 +1628,53 @@ impl<'a> HandlerExprCtx<'a> {
     }
 }
 
+/// A handler sees only its own machine, so it cannot check a condition on the whole system.
+pub(crate) fn can_check_at_call(core: &CoreProgram, requires: &HirExpr) -> bool {
+    !expr_uses_world_state(core, requires)
+}
+
+/// Whether a handler needs statements before `e` to evaluate it.
+fn hoists(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Nondet
+        | HirExprKind::FairNondet
+        | HirExprKind::Choose(_)
+        | HirExprKind::Call { .. }
+        | HirExprKind::New { .. } => true,
+        HirExprKind::Binary {
+            op: BinOp::Div | BinOp::Mod,
+            lhs,
+            rhs,
+        } if is_integer(lhs) && !matches!(int_literal(rhs), Some(n) if n != 0) => true,
+        _ => crate::checks::children(e).into_iter().any(hoists),
+    }
+}
+
+fn is_integer(e: &HirExpr) -> bool {
+    !matches!(e.ty, PType::Float)
+}
+
+fn int_literal(e: &HirExpr) -> Option<i64> {
+    match &e.kind {
+        HirExprKind::Int(n) => Some(*n),
+        HirExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => int_literal(expr)?.checked_neg(),
+        _ => None,
+    }
+}
+
+/// P's `/` and `%` round towards zero. Lean's leave a remainder that is never negative, which is
+/// the same for a dividend that is not negative.
+fn truncating(op: BinOp, lhs: &HirExpr, l: &str, r: &str) -> String {
+    let sym = if op == BinOp::Div { "/" } else { "%" };
+    if !is_integer(lhs) || int_literal(lhs).is_some_and(|n| n >= 0) {
+        return format!("({l} {sym} {r})");
+    }
+    format!("(if {l} ≥ 0 then {l} {sym} {r} else -((-{l}) {sym} {r}))")
+}
+
 fn format_tuple_projection(base: &str, index: usize, len: usize) -> String {
     if len <= 1 {
         return base.to_string();
@@ -1416,6 +1687,56 @@ fn format_tuple_projection(base: &str, index: usize, len: usize) -> String {
         format!("({base}){twos}")
     } else {
         format!("({base}){twos}.1")
+    }
+}
+
+/// Whether `x` asks if event `e` is `unsent`, itself or through a `pure` function.
+fn asks_unsent(core: &CoreProgram, x: &HirExpr, e: VarId, seen: &mut Vec<PureId>) -> bool {
+    let is_e = |a: &HirExpr| matches!(a.kind, HirExprKind::Var(v) if v == e);
+    let here = match &x.kind {
+        HirExprKind::Unsent(m) => is_e(m),
+        HirExprKind::PureCall { pure, args } if !seen.contains(pure) => {
+            seen.push(*pure);
+            core.pures.get(pure.0 as usize).is_some_and(|p| {
+                p.body.as_ref().is_some_and(|b| {
+                    (args.iter().zip(&p.params))
+                        .any(|(a, param)| is_e(a) && asks_unsent(core, b, *param, seen))
+                })
+            })
+        }
+        _ => false,
+    };
+    here || (children(x).into_iter()).any(|c| asks_unsent(core, c, e, seen))
+}
+
+/// Whether the body of a quantifier over event `e` already says that `e` was sent: `sent e && ..
+/// ==> ..` under `forall`, `sent e && ..` under `exists`.
+fn says_sent(kind: QuantKind, body: &HirExpr, e: VarId) -> bool {
+    fn conjunct(x: &HirExpr, e: VarId) -> bool {
+        match &x.kind {
+            HirExprKind::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } => conjunct(lhs, e) || conjunct(rhs, e),
+            HirExprKind::Sent(m)
+            | HirExprKind::Inflight(m)
+            | HirExprKind::Received(m)
+            | HirExprKind::Unsent(m) => matches!(m.kind, HirExprKind::Var(v) if v == e),
+            _ => false,
+        }
+    }
+    match (kind, &body.kind) {
+        (
+            QuantKind::Forall,
+            HirExprKind::Binary {
+                op: BinOp::Implies,
+                lhs,
+                ..
+            },
+        ) => conjunct(lhs, e),
+        (QuantKind::Forall, _) => false,
+        (QuantKind::Exists, _) => conjunct(body, e),
     }
 }
 
@@ -1514,6 +1835,7 @@ fn subst_hir_expr(expr: &HirExpr, map: &BTreeMap<VarId, HirExpr>) -> HirExpr {
             target: Box::new(subst_hir_expr(target, map)),
         },
         HirExprKind::Inflight(inner) => HirExprKind::Inflight(Box::new(subst_hir_expr(inner, map))),
+        HirExprKind::Unsent(inner) => HirExprKind::Unsent(Box::new(subst_hir_expr(inner, map))),
         HirExprKind::Sent(inner) => HirExprKind::Sent(Box::new(subst_hir_expr(inner, map))),
         HirExprKind::Received(inner) => HirExprKind::Received(Box::new(subst_hir_expr(inner, map))),
         HirExprKind::StateOf(inner) => HirExprKind::StateOf(Box::new(subst_hir_expr(inner, map))),

@@ -2504,6 +2504,11 @@ impl<'a> Formatter<'a> {
                 self.flush_inline_comments(inner.span().start, Some(sp.start + 4), true, false);
                 self.format_expr(inner, 90, allow_open_binder);
             }
+            Expr::Unsent(inner, sp) => {
+                self.out.push_str("unsent ");
+                self.flush_inline_comments(inner.span().start, Some(sp.start + 6), true, false);
+                self.format_expr(inner, 90, allow_open_binder);
+            }
             Expr::Received(inner, sp) => {
                 self.format_unary_builtin("received", inner, *sp);
             }
@@ -3492,7 +3497,7 @@ fn expr_bp(expr: &Expr) -> u8 {
         Expr::Targets { .. } => 45,
         Expr::Cast { .. } => 50,
         Expr::Unary { .. } => 80,
-        Expr::Inflight(_, _) | Expr::Sent(_, _) => 90,
+        Expr::Inflight(_, _) | Expr::Sent(_, _) | Expr::Unsent(_, _) => 90,
         Expr::FieldAccess { .. }
         | Expr::TupleAccess { .. }
         | Expr::Index { .. }

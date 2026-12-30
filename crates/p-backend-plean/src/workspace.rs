@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use p_plean_emit::EmittedLean;
 
 use crate::PLeanBackendOptions;
+use crate::check::{BASE_MODULE, CHECK_MODULE};
 
 /// Exact Lean 4 toolchain pinned by `<PLEAN_ROOT>/lean-toolchain`.
 ///
@@ -36,6 +37,8 @@ pub struct PreparedWorkspace {
     pub target_module: String,
     pub module_name: String,
     pub auto_verify: bool,
+    /// Every module in the workspace that belongs to the proof.
+    pub proof_modules: Vec<String>,
 }
 
 /// Writes **ONLY** `<out_dir>/Protocol.lean`, creating `out_dir` if missing.
@@ -64,7 +67,7 @@ pub fn export_lean(emitted: &EmittedLean, out_dir: &Path) -> Result<PathBuf, Str
 
 /// Writes `content` to `path` only if `path` does not exist or its current bytes differ,
 /// preserving mtimes so Lake's incremental `.olean` cache stays valid on repeated runs.
-fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
     if let Ok(existing) = fs::read_to_string(path)
         && existing == content
     {
@@ -204,6 +207,16 @@ pub fn prepare_workspace(
         ("Verify".to_string(), verify_path)
     };
 
+    let mut proof_modules = Vec::new();
+    for lib in &libs {
+        if opts.out_dir.join(format!("{}.lean", lib.name)).is_file() {
+            proof_modules.push(lib.name.clone());
+        }
+        if lib.submodules_glob {
+            list_submodules(&opts.out_dir.join(&lib.name), &lib.name, &mut proof_modules);
+        }
+    }
+
     let lakefile_path = opts.out_dir.join("lakefile.lean");
     let lakefile_content = render_lakefile(&opts.plean_root, &libs, opts.tstack_kb);
     write_if_changed(&lakefile_path, &lakefile_content)
@@ -218,6 +231,7 @@ pub fn prepare_workspace(
         target_module,
         module_name,
         auto_verify: opts.auto_verify,
+        proof_modules,
     })
 }
 
@@ -241,7 +255,10 @@ fn discover_companion_libs(out_dir: &Path) -> Result<Vec<LakeLibSpec>, String> {
             let Some(stem) = fname.strip_suffix(".lean") else {
                 continue;
             };
-            if matches!(stem, "lakefile" | "Protocol" | "AutoVerify" | "Verify") {
+            if matches!(
+                stem,
+                "lakefile" | "Protocol" | "AutoVerify" | "Verify" | CHECK_MODULE | BASE_MODULE
+            ) {
                 continue;
             }
             if is_valid_lean_ident(stem) {
@@ -277,6 +294,28 @@ fn discover_companion_libs(out_dir: &Path) -> Result<Vec<LakeLibSpec>, String> {
     }
 
     Ok(out)
+}
+
+fn list_submodules(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+    let mut entries: Vec<PathBuf> = match fs::read_dir(dir) {
+        Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+        Err(_) => return,
+    };
+    entries.sort();
+    for path in entries {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_valid_lean_ident(stem) {
+            continue;
+        }
+        let name = format!("{prefix}.{stem}");
+        if path.is_dir() {
+            list_submodules(&path, &name, out);
+        } else if path.extension().is_some_and(|e| e == "lean") {
+            out.push(name);
+        }
+    }
 }
 
 fn dir_contains_lean_file(dir: &Path) -> bool {

@@ -598,6 +598,7 @@ fn forbid_ghost_reads(
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)

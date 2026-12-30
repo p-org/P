@@ -2952,6 +2952,26 @@ impl<'a> BodyChecker<'a> {
                     span: *sp,
                 })
             }
+            Expr::Unsent(inner, sp) => {
+                let hi = self.check_expr(inner)?;
+                if !hi.ty.is_error() && !matches!(hi.ty, PType::Event | PType::EventInstance(_)) {
+                    self.diag.report(
+                        Diagnostic::error(
+                            hi.span,
+                            format!(
+                                "'unsent' requires an event instance, found '{}'",
+                                format_type(&hi.ty, self.prog)
+                            ),
+                        )
+                        .with_code(codes::E_VERIF_TYPE),
+                    )?;
+                }
+                Ok(HirExpr {
+                    kind: HirExprKind::Unsent(Box::new(hi)),
+                    ty: PType::Bool,
+                    span: *sp,
+                })
+            }
             Expr::StateOf(inner, sp) => {
                 let hi = self.check_expr(inner)?;
                 if !hi.ty.is_error() && !is_assignable_from(&PType::Machine, &hi.ty, self.prog) {

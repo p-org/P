@@ -1068,6 +1068,7 @@ fn subst_vars_expr(e: &HirExpr, map: &FxHashMap<VarId, VarId>) -> HirExpr {
             target: Box::new(subst_vars_expr(target, map)),
         },
         HirExprKind::Inflight(x) => HirExprKind::Inflight(Box::new(subst_vars_expr(x, map))),
+        HirExprKind::Unsent(x) => HirExprKind::Unsent(Box::new(subst_vars_expr(x, map))),
         HirExprKind::Sent(x) => HirExprKind::Sent(Box::new(subst_vars_expr(x, map))),
         HirExprKind::Received(x) => HirExprKind::Received(Box::new(subst_vars_expr(x, map))),
         HirExprKind::StateOf(x) => HirExprKind::StateOf(Box::new(subst_vars_expr(x, map))),
@@ -1302,6 +1303,7 @@ fn collect_reads_expr(e: &HirExpr, reads: &mut FxHashSet<VarId>) {
         | HirExprKind::Sizeof(expr)
         | HirExprKind::Cast { expr, .. }
         | HirExprKind::Inflight(expr)
+        | HirExprKind::Unsent(expr)
         | HirExprKind::Sent(expr)
         | HirExprKind::Received(expr)
         | HirExprKind::StateOf(expr)

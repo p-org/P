@@ -1834,6 +1834,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
             | HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_)
             | HirExprKind::StateOf(_)
@@ -1867,6 +1868,7 @@ fn contains_verif_only_expr(expr: &HirExpr) -> bool {
         | HirExprKind::Is { .. }
         | HirExprKind::Targets { .. }
         | HirExprKind::Inflight(_)
+        | HirExprKind::Unsent(_)
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::StateOf(_)

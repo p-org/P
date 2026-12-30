@@ -322,6 +322,7 @@ machine Node {
 
 Lemma helper {
     invariant causal: forall (p: eGhost, q: eGhost) :: received(q) ==> p ≺ q && p <~ q;
+    invariant waits: forall (p: eGhost) :: unsent p ==> !unsent(p) || sent p;
 }
 
 Theorem safety {
@@ -342,6 +343,7 @@ Proof MainProof {
     assert!(formatted.contains("done_with i >= 5;"));
     assert!(formatted.contains("decreasing 5 - i;"));
     assert!(formatted.contains("p ≺ q && p <~ q"));
+    assert!(formatted.contains("unsent p ==> !unsent p || sent p;"));
 }
 
 #[test]

@@ -86,9 +86,16 @@ impl MonValue {
         Self::Set(Arc::new(Vec::new()))
     }
 
-    fn set_from_iter(iter: impl IntoIterator<Item = MonValue>) -> Self {
+    /// Orders two values as [`Value::cmp_by_content`] does.
+    fn cmp_by_content(&self, other: &Self, strings: &StringInterner) -> Ordering {
+        cmp_values(self, other, &|a: StrId, b: StrId| {
+            strings.get(a).cmp(strings.get(b))
+        })
+    }
+
+    fn set_from_iter(iter: impl IntoIterator<Item = MonValue>, strings: &StringInterner) -> Self {
         let mut v: Vec<MonValue> = iter.into_iter().collect();
-        v.sort();
+        v.sort_by(|a, b| a.cmp_by_content(b, strings));
         v.dedup();
         Self::Set(Arc::new(v))
     }
@@ -98,10 +105,13 @@ impl MonValue {
         Self::Map(Arc::new(Vec::new()))
     }
 
-    fn map_from_iter(iter: impl IntoIterator<Item = (MonValue, MonValue)>) -> Self {
+    fn map_from_iter(
+        iter: impl IntoIterator<Item = (MonValue, MonValue)>,
+        strings: &StringInterner,
+    ) -> Self {
         let mut map = Self::empty_map();
         for (k, v) in iter {
-            let _ = map.map_insert_or_update(k, v);
+            let _ = map.map_insert_or_update(k, v, strings);
         }
         map
     }
@@ -294,25 +304,28 @@ impl MonValue {
         Ok(Arc::make_mut(arc).remove(u))
     }
 
-    fn set_add(&mut self, val: MonValue) -> Result<(), String> {
+    fn set_add(&mut self, val: MonValue, strings: &StringInterner) -> Result<(), String> {
         let MonValue::Set(arc) = self else {
             return Err("expected set".into());
         };
-        if arc.last().is_none_or(|last| *last < val) {
+        if arc
+            .last()
+            .is_none_or(|last| last.cmp_by_content(&val, strings).is_lt())
+        {
             Arc::make_mut(arc).push(val);
             return Ok(());
         }
-        if let Err(pos) = find_in_sorted_set(arc, &val) {
+        if let Err(pos) = find_in_sorted_set(arc, &val, strings) {
             Arc::make_mut(arc).insert(pos, val);
         }
         Ok(())
     }
 
-    fn set_remove(&mut self, val: &MonValue) -> Result<(), String> {
+    fn set_remove(&mut self, val: &MonValue, strings: &StringInterner) -> Result<(), String> {
         let MonValue::Set(arc) = self else {
             return Err("expected set".into());
         };
-        if let Ok(pos) = find_in_sorted_set(arc, val) {
+        if let Ok(pos) = find_in_sorted_set(arc, val, strings) {
             Arc::make_mut(arc).remove(pos);
         }
         Ok(())
@@ -326,40 +339,56 @@ impl MonValue {
         Ok(&arc[u])
     }
 
-    fn map_get(&self, key: &MonValue) -> Result<&MonValue, String> {
+    fn map_get(&self, key: &MonValue, strings: &StringInterner) -> Result<&MonValue, String> {
         let MonValue::Map(arc) = self else {
             return Err("expected map".into());
         };
-        match find_in_sorted_map(arc, key) {
+        match find_in_sorted_map(arc, key, strings) {
             Ok(pos) => Ok(&arc[pos].1),
             Err(_) => Err("key not found in map".into()),
         }
     }
 
-    fn map_insert_or_update(&mut self, key: MonValue, val: MonValue) -> Result<(), String> {
+    fn map_insert_or_update(
+        &mut self,
+        key: MonValue,
+        val: MonValue,
+        strings: &StringInterner,
+    ) -> Result<(), String> {
         let MonValue::Map(arc) = self else {
             return Err("expected map".into());
         };
-        if arc.last().is_none_or(|(last_k, _)| *last_k < key) {
+        if arc
+            .last()
+            .is_none_or(|(last_k, _)| last_k.cmp_by_content(&key, strings).is_lt())
+        {
             Arc::make_mut(arc).push((key, val));
             return Ok(());
         }
-        match find_in_sorted_map(arc, &key) {
+        match find_in_sorted_map(arc, &key, strings) {
             Ok(pos) => Arc::make_mut(arc)[pos].1 = val,
             Err(pos) => Arc::make_mut(arc).insert(pos, (key, val)),
         }
         Ok(())
     }
 
-    fn map_insert_new(&mut self, key: MonValue, val: MonValue) -> Result<(), String> {
+    fn map_insert_new(
+        &mut self,
+        key: MonValue,
+        val: MonValue,
+        strings: &StringInterner,
+    ) -> Result<(), String> {
         let MonValue::Map(arc) = self else {
             return Err("expected map".into());
         };
-        if arc.last().is_none_or(|(last_k, _)| *last_k < key) {
+        if arc
+            .last()
+            .is_none_or(|(last_k, _)| last_k.cmp_by_content(&key, strings).is_lt())
+        {
             Arc::make_mut(arc).push((key, val));
             return Ok(());
         }
-        match find_in_sorted_map(arc, &key) {
+        match find_in_sorted_map(arc, &key, strings) {
             Ok(_) => Err("duplicate key inserted into map".into()),
             Err(pos) => {
                 Arc::make_mut(arc).insert(pos, (key, val));
@@ -368,11 +397,11 @@ impl MonValue {
         }
     }
 
-    fn map_remove(&mut self, key: &MonValue) -> Result<(), String> {
+    fn map_remove(&mut self, key: &MonValue, strings: &StringInterner) -> Result<(), String> {
         let MonValue::Map(arc) = self else {
             return Err("expected map".into());
         };
-        if let Ok(pos) = find_in_sorted_map(arc, key) {
+        if let Ok(pos) = find_in_sorted_map(arc, key, strings) {
             Arc::make_mut(arc).remove(pos);
         }
         Ok(())
@@ -422,40 +451,49 @@ impl MonValue {
         }
     }
 
-    fn container_contains(&self, elem: &MonValue) -> Result<bool, String> {
+    fn container_contains(
+        &self,
+        elem: &MonValue,
+        strings: &StringInterner,
+    ) -> Result<bool, String> {
         match self {
             MonValue::Seq(arc) => Ok(arc.contains(elem)),
-            MonValue::Set(arc) => Ok(find_in_sorted_set(arc, elem).is_ok()),
-            MonValue::Map(arc) => Ok(find_in_sorted_map(arc, elem).is_ok()),
+            MonValue::Set(arc) => Ok(find_in_sorted_set(arc, elem, strings).is_ok()),
+            MonValue::Map(arc) => Ok(find_in_sorted_map(arc, elem, strings).is_ok()),
             _ => Err("'in' requires seq, set, or map".into()),
         }
     }
 
-    fn index_get(&self, idx: &MonValue) -> Result<MonValue, String> {
+    fn index_get(&self, idx: &MonValue, strings: &StringInterner) -> Result<MonValue, String> {
         match self {
             MonValue::Seq(_) => Ok(self.seq_get(idx.as_i64()?)?.clone()),
             MonValue::Set(_) => Ok(self.set_get(idx.as_i64()?)?.clone()),
-            MonValue::Map(_) => Ok(self.map_get(idx)?.clone()),
+            MonValue::Map(_) => Ok(self.map_get(idx, strings)?.clone()),
             _ => Err("indexing requires seq, set, or map".into()),
         }
     }
 
-    fn index_set(&mut self, idx: MonValue, val: MonValue) -> Result<(), String> {
+    fn index_set(
+        &mut self,
+        idx: MonValue,
+        val: MonValue,
+        strings: &StringInterner,
+    ) -> Result<(), String> {
         match self {
             MonValue::Seq(_) => self.seq_set(idx.as_i64()?, val),
-            MonValue::Map(_) => self.map_insert_or_update(idx, val),
+            MonValue::Map(_) => self.map_insert_or_update(idx, val, strings),
             _ => Err("index assignment requires seq or map".into()),
         }
     }
 
-    fn container_remove(&mut self, key: &MonValue) -> Result<(), String> {
+    fn container_remove(&mut self, key: &MonValue, strings: &StringInterner) -> Result<(), String> {
         match self {
             MonValue::Seq(_) => {
                 self.seq_remove(key.as_i64()?)?;
                 Ok(())
             }
-            MonValue::Set(_) => self.set_remove(key),
-            MonValue::Map(_) => self.map_remove(key),
+            MonValue::Set(_) => self.set_remove(key, strings),
+            MonValue::Map(_) => self.map_remove(key, strings),
             _ => Err("remove '-=' requires seq, set, or map".into()),
         }
     }
@@ -559,52 +597,66 @@ impl Hash for MonValue {
     }
 }
 
-impl PartialOrd for MonValue {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for MonValue {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (MonValue::Null, MonValue::Null) => Ordering::Equal,
-            (MonValue::Bool(a), MonValue::Bool(b)) => a.cmp(b),
-            (MonValue::Int(a), MonValue::Int(b)) => a.cmp(b),
-            (MonValue::Float(a), MonValue::Float(b)) => {
-                let fa = f64::from_bits(norm_float_bits(*a));
-                let fb = f64::from_bits(norm_float_bits(*b));
-                fa.total_cmp(&fb)
-            }
-            (MonValue::Str(a), MonValue::Str(b)) => a.cmp(b),
-            (MonValue::Event(a), MonValue::Event(b)) => a.cmp(b),
-            (MonValue::Enum(ea, va), MonValue::Enum(eb, vb)) => ea.cmp(eb).then_with(|| va.cmp(vb)),
-            (MonValue::Machine(a), MonValue::Machine(b)) => a.cmp(b),
-            (MonValue::Seq(a), MonValue::Seq(b))
-            | (MonValue::Set(a), MonValue::Set(b))
-            | (MonValue::Tuple(a), MonValue::Tuple(b)) => {
-                if Arc::ptr_eq(a, b) {
-                    Ordering::Equal
-                } else {
-                    a.cmp(b)
-                }
-            }
-            (MonValue::Map(a), MonValue::Map(b)) => {
-                if Arc::ptr_eq(a, b) {
-                    Ordering::Equal
-                } else {
-                    a.cmp(b)
-                }
-            }
-            (MonValue::Foreign(a), MonValue::Foreign(b)) => {
-                if Arc::ptr_eq(a, b) {
-                    Ordering::Equal
-                } else {
-                    a.cmp(b)
-                }
-            }
-            _ => self.tag().cmp(&other.tag()),
+/// Orders two values by content, comparing strings with `str_cmp`.
+///
+/// `MonValue` deliberately has no `Ord` implementation: a [`StrId`] reflects when a string was
+/// first created, so ordering by it would make the iteration order of sets and maps depend on
+/// the history of the run.
+fn cmp_values<F>(lhs: &MonValue, rhs: &MonValue, str_cmp: &F) -> Ordering
+where
+    F: Fn(StrId, StrId) -> Ordering,
+{
+    match (lhs, rhs) {
+        (MonValue::Null, MonValue::Null) => Ordering::Equal,
+        (MonValue::Bool(a), MonValue::Bool(b)) => a.cmp(b),
+        (MonValue::Int(a), MonValue::Int(b)) => a.cmp(b),
+        (MonValue::Float(a), MonValue::Float(b)) => {
+            let fa = f64::from_bits(norm_float_bits(*a));
+            let fb = f64::from_bits(norm_float_bits(*b));
+            fa.total_cmp(&fb)
         }
+        (MonValue::Str(a), MonValue::Str(b)) => {
+            if a == b {
+                Ordering::Equal
+            } else {
+                str_cmp(*a, *b)
+            }
+        }
+        (MonValue::Event(a), MonValue::Event(b)) => a.cmp(b),
+        (MonValue::Enum(ea, va), MonValue::Enum(eb, vb)) => ea.cmp(eb).then_with(|| va.cmp(vb)),
+        (MonValue::Machine(a), MonValue::Machine(b)) => a.cmp(b),
+        (MonValue::Seq(a), MonValue::Seq(b))
+        | (MonValue::Set(a), MonValue::Set(b))
+        | (MonValue::Tuple(a), MonValue::Tuple(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return Ordering::Equal;
+            }
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| cmp_values(x, y, str_cmp))
+                .find(|ord| ord.is_ne())
+                .unwrap_or_else(|| a.len().cmp(&b.len()))
+        }
+        (MonValue::Map(a), MonValue::Map(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return Ordering::Equal;
+            }
+            a.iter()
+                .zip(b.iter())
+                .map(|((ka, va), (kb, vb))| {
+                    cmp_values(ka, kb, str_cmp).then_with(|| cmp_values(va, vb, str_cmp))
+                })
+                .find(|ord| ord.is_ne())
+                .unwrap_or_else(|| a.len().cmp(&b.len()))
+        }
+        (MonValue::Foreign(a), MonValue::Foreign(b)) => {
+            if Arc::ptr_eq(a, b) {
+                Ordering::Equal
+            } else {
+                a.cmp(b)
+            }
+        }
+        _ => lhs.tag().cmp(&rhs.tag()),
     }
 }
 
@@ -618,26 +670,28 @@ fn checked_index(idx: i64, len: usize, kind: &str) -> Result<usize, String> {
 }
 
 #[inline]
-fn find_in_sorted_set(slice: &[MonValue], key: &MonValue) -> Result<usize, usize> {
-    if slice.len() <= LINEAR_SCAN_THRESHOLD {
-        for (i, item) in slice.iter().enumerate() {
-            match item.cmp(key) {
-                Ordering::Equal => return Ok(i),
-                Ordering::Greater => return Err(i),
-                Ordering::Less => {}
-            }
-        }
-        Err(slice.len())
-    } else {
-        slice.binary_search(key)
-    }
+fn find_in_sorted_set(
+    slice: &[MonValue],
+    key: &MonValue,
+    strings: &StringInterner,
+) -> Result<usize, usize> {
+    find_sorted(slice, |item| item.cmp_by_content(key, strings))
 }
 
 #[inline]
-fn find_in_sorted_map(slice: &[(MonValue, MonValue)], key: &MonValue) -> Result<usize, usize> {
+fn find_in_sorted_map(
+    slice: &[(MonValue, MonValue)],
+    key: &MonValue,
+    strings: &StringInterner,
+) -> Result<usize, usize> {
+    find_sorted(slice, |(k, _)| k.cmp_by_content(key, strings))
+}
+
+#[inline]
+fn find_sorted<E>(slice: &[E], cmp: impl Fn(&E) -> Ordering) -> Result<usize, usize> {
     if slice.len() <= LINEAR_SCAN_THRESHOLD {
-        for (i, (k, _)) in slice.iter().enumerate() {
-            match k.cmp(key) {
+        for (i, item) in slice.iter().enumerate() {
+            match cmp(item) {
                 Ordering::Equal => return Ok(i),
                 Ordering::Greater => return Err(i),
                 Ordering::Less => {}
@@ -645,7 +699,7 @@ fn find_in_sorted_map(slice: &[(MonValue, MonValue)], key: &MonValue) -> Result<
         }
         Err(slice.len())
     } else {
-        slice.binary_search_by(|(k, _)| k.cmp(key))
+        slice.binary_search_by(cmp)
     }
 }
 
@@ -1308,7 +1362,7 @@ impl VmMonitor {
                     }
                     Instr::In(dst, elem, coll) => {
                         let ok = frame.regs[coll as usize]
-                            .container_contains(&frame.regs[elem as usize])?;
+                            .container_contains(&frame.regs[elem as usize], &self.strings)?;
                         frame.regs[dst as usize] = MonValue::Bool(ok);
                     }
                     Instr::CastAs(dst, src, ty_idx) => {
@@ -1340,13 +1394,14 @@ impl VmMonitor {
                         frame.regs[tup as usize].tuple_set(idx as usize, v)?;
                     }
                     Instr::IndexGet(dst, coll, idx) => {
-                        let v = frame.regs[coll as usize].index_get(&frame.regs[idx as usize])?;
+                        let v = frame.regs[coll as usize]
+                            .index_get(&frame.regs[idx as usize], &self.strings)?;
                         frame.regs[dst as usize] = v;
                     }
                     Instr::IndexSet(coll, idx, val) => {
                         let k = frame.regs[idx as usize].clone();
                         let v = frame.regs[val as usize].clone();
-                        frame.regs[coll as usize].index_set(k, v)?;
+                        frame.regs[coll as usize].index_set(k, v, &self.strings)?;
                     }
                     Instr::SeqInsert(seq, idx, val) => {
                         let i = frame.regs[idx as usize].as_i64()?;
@@ -1355,16 +1410,16 @@ impl VmMonitor {
                     }
                     Instr::SetAdd(set, val) => {
                         let v = frame.regs[val as usize].clone();
-                        frame.regs[set as usize].set_add(v)?;
+                        frame.regs[set as usize].set_add(v, &self.strings)?;
                     }
                     Instr::MapInsert(map, key, val) => {
                         let k = frame.regs[key as usize].clone();
                         let v = frame.regs[val as usize].clone();
-                        frame.regs[map as usize].map_insert_new(k, v)?;
+                        frame.regs[map as usize].map_insert_new(k, v, &self.strings)?;
                     }
                     Instr::Remove(coll, key) => {
                         let k = frame.regs[key as usize].clone();
-                        frame.regs[coll as usize].container_remove(&k)?;
+                        frame.regs[coll as usize].container_remove(&k, &self.strings)?;
                     }
                     Instr::Keys(dst, map) => {
                         let ks = frame.regs[map as usize].map_keys()?;
@@ -1450,6 +1505,25 @@ impl VmMonitor {
                             && let Some(dst) = popped.return_dst
                         {
                             caller.regs[dst as usize] = ret_val;
+                        }
+                    }
+                    Instr::CheckPayload(ev_reg, opt_payload) => {
+                        // A `null` or non-event value is reported by the instruction that follows.
+                        if let MonValue::Event(ev_id) = frame.regs[ev_reg as usize]
+                            && ev_id != CODE_EVENT_NULL
+                            && let Some(ev) = self.shared.code.events.get(ev_id as usize)
+                        {
+                            let payload = opt_payload
+                                .map(|r| frame.regs[r as usize].clone())
+                                .unwrap_or(MonValue::Null);
+                            let ty = &self.shared.code.types[ev.payload_ty as usize];
+                            if !self.value_matches_type(&payload, ty) {
+                                return Err(format!(
+                                    "payload {} does not match the payload type of event '{}'",
+                                    payload.format_display(&self.strings, &self.shared.code),
+                                    ev.name
+                                ));
+                            }
                         }
                     }
                     Instr::Raise(ev_reg, opt_payload) => {
@@ -1798,7 +1872,7 @@ impl VmMonitor {
                 for item in arr {
                     elems.push(self.decode_json_value(item, elem_ty)?);
                 }
-                Ok(MonValue::set_from_iter(elems))
+                Ok(MonValue::set_from_iter(elems, &self.strings))
             }
             PType::Map(k_ty, v_ty) => match json {
                 serde_json::Value::Object(obj) => {
@@ -1808,7 +1882,7 @@ impl VmMonitor {
                         let v = self.decode_json_value(v_json, v_ty)?;
                         pairs.push((k, v));
                     }
-                    Ok(MonValue::map_from_iter(pairs))
+                    Ok(MonValue::map_from_iter(pairs, &self.strings))
                 }
                 serde_json::Value::Array(arr) => {
                     let mut pairs = Vec::with_capacity(arr.len());
@@ -1833,7 +1907,7 @@ impl VmMonitor {
                             }
                         }
                     }
-                    Ok(MonValue::map_from_iter(pairs))
+                    Ok(MonValue::map_from_iter(pairs, &self.strings))
                 }
                 _ => Err(format!(
                     "expected JSON object or array of [k, v] pairs for map, found {json}"
@@ -1976,7 +2050,7 @@ impl VmMonitor {
                         )
                     })
                     .collect();
-                MonValue::map_from_iter(pairs)
+                MonValue::map_from_iter(pairs, &self.strings)
             }
         }
     }

@@ -23,21 +23,15 @@ use p_vm::runtime::{Runtime, RuntimeConfig};
 use p_vm::{ActionKind, ForeignRegistry, MachineInstanceId, StepAction, TransitionMeta, VmStepper};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::bugfinding::CheckOutcome;
 use crate::explicit::engine::{
-    StateKey, StateKeyer, apply_expect_bug, check_blocking_lints_early, runtime_config_for,
+    FoundExplicitBug, SearchRunResult, StateKey, StateKeyer, check_blocking_lints_early,
+    check_quiescence_bug, finalize_outcome, init_root_runtime, runtime_config_for, zero_budget,
 };
 use crate::explicit::liveness::action_actor;
-use crate::explicit::{ExplicitConfig, ExplicitOutcome, ExplicitStats, Reduction};
-use crate::quality::coverage::CoverageAggregator;
-use crate::quality::lint::run_lints;
-use crate::quality::shrink::{DEFAULT_MAX_SHRINK_REPLAYS, classify_vm_error, shrink_bug_trace};
-use crate::quality::trace_convert::{
-    find_deadlocked_machine_info, find_hot_monitor_info, format_vm_error, replay_for_bug_report,
-};
-use crate::report::{
-    BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CoverageSummary, ExecutionTrace,
-};
+use crate::explicit::{ExplicitConfig, ExplicitOutcome, Reduction};
+use crate::limits::LimitKind;
+use crate::quality::trace_convert::format_vm_error;
+use crate::report::LivenessSummary;
 
 /// Receiver-FIFO actor independence relation over [`TransitionMeta`].
 ///
@@ -155,6 +149,7 @@ struct PlanDporProfile {
 #[derive(Debug, Clone)]
 struct DporFrame {
     state_hash: u128,
+    pruned: usize,
     explored_metas: Vec<(StepAction, TransitionMeta)>,
 }
 
@@ -225,6 +220,7 @@ impl Reduction for ActorDporReduction {
             }
         }
 
+        let pruned_before = self.pruned_actions;
         let selected = if distinct_actors.len() <= 1 {
             enabled.to_vec()
         } else {
@@ -262,10 +258,20 @@ impl Reduction for ActorDporReduction {
 
         self.stack.push(DporFrame {
             state_hash,
+            pruned: self.pruned_actions - pruned_before,
             explored_metas: Vec::new(),
         });
 
         selected
+    }
+
+    fn select_unreduced(&mut self, state_hash: u128, enabled: &[StepAction]) -> Vec<StepAction> {
+        if let Some(frame) = self.stack.last_mut()
+            && frame.state_hash == state_hash
+        {
+            self.pruned_actions -= std::mem::take(&mut frame.pruned);
+        }
+        enabled.to_vec()
     }
 
     fn on_transition(&mut self, state_hash: u128, action: StepAction, meta: &TransitionMeta) {
@@ -433,6 +439,7 @@ fn analyze_reg_provenance(code: &Code, fun_idx: usize) -> Vec<Vec<RegProv>> {
             | Instr::Send(_, _, _)
             | Instr::Announce(_, _)
             | Instr::Raise(_, _)
+            | Instr::CheckPayload(_, _)
             | Instr::Goto(_, _)
             | Instr::Assert(_, _)
             | Instr::Assume(_, _)
@@ -1109,49 +1116,6 @@ struct SourceSetFrame {
     min_sleeping_cycle_ancestor_depth: Option<usize>,
 }
 
-struct FoundDporBug {
-    category: BugCategory,
-    message: String,
-    actions: Vec<StepAction>,
-}
-
-fn check_quiescence_bug(
-    code: &Code,
-    rt: &Runtime,
-    actions: &[StepAction],
-    check_liveness: bool,
-) -> Option<FoundDporBug> {
-    if check_liveness && rt.has_hot_monitor() {
-        let (m_label, st_name, _) = find_hot_monitor_info(code, rt);
-        let message = match (m_label, st_name) {
-            (Some(m), Some(s)) => {
-                format!("Liveness violation: monitor {m} ended in hot state '{s}' at termination")
-            }
-            _ => "Liveness violation: monitor ended in hot state at termination".to_string(),
-        };
-        return Some(FoundDporBug {
-            category: BugCategory::LivenessViolation,
-            message,
-            actions: actions.to_vec(),
-        });
-    }
-    if rt.is_deadlocked() {
-        let (m_label, st_name, _) = find_deadlocked_machine_info(code, rt);
-        let message = match (m_label, st_name) {
-            (Some(m), Some(s)) => {
-                format!("Deadlock detected: machine {m} is stuck in state '{s}'")
-            }
-            _ => "Deadlock detected: no enabled actions remain".to_string(),
-        };
-        return Some(FoundDporBug {
-            category: BugCategory::Deadlock,
-            message,
-            actions: actions.to_vec(),
-        });
-    }
-    None
-}
-
 fn schedule_all_unsleep_enabled(frame: &mut SourceSetFrame) {
     let enabled_copy = frame.enabled.clone();
     for act in enabled_copy {
@@ -1161,6 +1125,17 @@ fn schedule_all_unsleep_enabled(frame: &mut SourceSetFrame) {
         {
             frame.backtrack.push(act);
         }
+    }
+}
+
+/// Schedules everything that is not asleep in all of `frames`.
+///
+/// Used where the search cannot tell which later steps conflict with the steps on its path: a step
+/// back to a state on the path (what follows that state is not fully explored yet), or a run that
+/// ended inside a step of which nothing is known.
+fn schedule_all_along(frames: &mut [SourceSetFrame]) {
+    for frame in frames {
+        schedule_all_unsleep_enabled(frame);
     }
 }
 
@@ -1234,6 +1209,34 @@ fn update_backtrack_at_race(
     update_backtrack_for_race(frame, &path_metas[i], &cand_actors, dpor_meta.actor);
 }
 
+/// Finds the direct races between the step `dpor_meta`, taken after the `depth` steps on the
+/// current path, and those steps. Adds the actions needed to reverse them to the frames in which
+/// they start, and returns the steps that happen before `dpor_meta`.
+fn update_backtrack_for_step(
+    stack: &mut [SourceSetFrame],
+    path_metas: &[TransitionMeta],
+    path_hb: &[Vec<bool>],
+    dpor_meta: &TransitionMeta,
+    depth: usize,
+) -> Vec<bool> {
+    let mut cur_hb = vec![false; depth];
+    for i in (0..depth).rev() {
+        if !are_independent(&path_metas[i], dpor_meta) {
+            let is_direct = !cur_hb[i];
+            if is_direct && path_metas[i].actor != dpor_meta.actor {
+                update_backtrack_at_race(&mut stack[i], path_metas, i, depth, &cur_hb, dpor_meta);
+            }
+            cur_hb[i] = true;
+            for k in 0..i {
+                if path_hb[i][k] {
+                    cur_hb[k] = true;
+                }
+            }
+        }
+    }
+    cur_hb
+}
+
 /// Sound stateful DPOR race backpropagation on a `visited_sleep` cache hit: checks every
 /// actor effect recorded in `summary` against prefix steps `0..=depth` (`path_metas[0..depth]`
 /// followed by `dpor_meta` at index `depth`) and schedules any required backtrack actions.
@@ -1247,9 +1250,7 @@ fn propagate_summary_races(
     summary: &SubtreeSummary,
 ) {
     if summary.opaque {
-        for frame in stack.iter_mut().take(depth + 1) {
-            schedule_all_unsleep_enabled(frame);
-        }
+        schedule_all_along(&mut stack[..=depth]);
         return;
     }
 
@@ -1300,8 +1301,9 @@ fn propagate_summary_races(
 ///
 /// Explores exact Mazurkiewicz trace equivalence classes with dynamic happens-before race
 /// detection, sleep-set pruning, sound sleep-set-aware visited-state caching (with subtree
-/// race backpropagation), and DFS-stack cycle cutoff. Preserves 100% of safety bugs,
-/// deadlocks, and (when `config.check_liveness`) terminal hot-monitor violations.
+/// race backpropagation), and DFS-stack cycle cutoff. Preserves safety bugs, deadlocks and specs
+/// that end hot. Cycles are not examined, so a spec that stays hot forever is not found; the
+/// report says so.
 pub fn run_source_set_dpor(
     core: &CoreProgram,
     code: Arc<Code>,
@@ -1339,7 +1341,7 @@ pub fn run_source_set_dpor_with_context(
         .map(|ms| start_time + Duration::from_millis(ms));
     let runtime_config = runtime_config_for(config);
 
-    let (found_bug, stats, timed_out) = run_source_set_dpor_inner(
+    let run_res = run_source_set_dpor_inner(
         Arc::clone(&code),
         plan_idx,
         Arc::clone(&registry),
@@ -1348,7 +1350,8 @@ pub fn run_source_set_dpor_with_context(
         deadline,
     );
 
-    finalize_dpor_outcome(
+    // This algorithm never looks for cycles, whatever the configuration asks for.
+    let mut out = finalize_outcome(
         core,
         code,
         plan_idx,
@@ -1356,12 +1359,22 @@ pub fn run_source_set_dpor_with_context(
         sm,
         runtime_config,
         config,
+        "explicit-dpor",
         start_time,
-        found_bug,
-        stats,
-        timed_out,
-    )
+        run_res,
+    );
+    if config.check_liveness
+        && let Some(liveness) = &mut out.check.report.liveness
+    {
+        *liveness = LivenessSummary::not_checked(
+            "source-set DPOR does not keep the state graph that the cycle check needs",
+        );
+    }
+    out
 }
+
+/// Explains the states limit of source-set DPOR.
+const VISITS_COUNT: &str = "states visited again with another sleep set count too";
 
 fn run_source_set_dpor_inner(
     code: Arc<Code>,
@@ -1370,54 +1383,42 @@ fn run_source_set_dpor_inner(
     runtime_config: &RuntimeConfig,
     config: &ExplicitConfig,
     deadline: Option<Instant>,
-) -> (Option<FoundDporBug>, ExplicitStats, bool) {
-    let mut stats = ExplicitStats::default();
+) -> SearchRunResult {
+    let (mut root_rt, mut stats) =
+        match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
+            Ok(root) => root,
+            Err(early) => return *early,
+        };
 
-    let mut root_rt = match Runtime::new_with_config(
-        Arc::clone(&code),
-        plan_idx,
-        Arc::clone(&registry),
-        runtime_config.clone(),
-    ) {
-        Ok(rt) => rt,
-        Err(err) => {
-            return match classify_vm_error(&err) {
-                None => {
-                    stats.exhaustive_completed = true;
-                    (None, stats, false)
-                }
-                Some(category) => (
-                    Some(FoundDporBug {
-                        category,
-                        message: format_vm_error(&code, None, &err),
-                        actions: Vec::new(),
-                    }),
-                    stats,
-                    false,
-                ),
-            };
-        }
-    };
-
-    if config.max_states == 0 || config.max_memory_bytes == 0 {
-        return (None, stats, false);
+    if let Some(limit) = zero_budget(config) {
+        stats.limits.hit(limit);
+        return SearchRunResult::without_bug(stats);
     }
 
     let keyer = StateKeyer::for_config(&code, plan_idx, config);
-    let (_, root_key) = keyer.state_key(config.state_key_mode, &mut root_rt);
+    let (root_hash, root_key) = keyer.state_key(config.state_key_mode, &mut root_rt);
     let root_enabled = root_rt.enabled_actions();
     stats.states_visited = 1;
+    // A state is visited again when it is reached with a smaller sleep set. `--max-states` bounds
+    // the visits, because they are what takes time; the report gives the distinct states.
+    let mut visits = 1usize;
+    let mut distinct: FxHashSet<u128> = FxHashSet::default();
+    distinct.insert(root_hash);
 
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[], config.check_liveness) {
-            return (Some(bug), stats, false);
+        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+            return SearchRunResult {
+                found_bug: Some(bug),
+                stats,
+            };
         }
-        stats.exhaustive_completed = true;
-        return (None, stats, false);
+        stats.final_states = 1;
+        return SearchRunResult::without_bug(stats);
     }
 
     if config.max_depth == 0 {
-        return (None, stats, false);
+        stats.limits.hit(LimitKind::Depth);
+        return SearchRunResult::without_bug(stats);
     }
 
     let root_actor = action_actor(root_enabled[0]);
@@ -1452,17 +1453,14 @@ fn run_source_set_dpor_inner(
     let mut path_metas: Vec<TransitionMeta> = Vec::new();
     let mut path_hb: Vec<Vec<bool>> = Vec::new();
 
-    let mut found_bug: Option<FoundDporBug> = None;
-    let mut truncated = false;
-    let mut timed_out = false;
+    let mut found_bug: Option<FoundExplicitBug> = None;
 
     while let Some(frame) = stack.last_mut() {
         if stats.transitions_explored & 0xFF == 0
             && let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            timed_out = true;
-            truncated = true;
+            stats.limits.hit(LimitKind::Time);
             break;
         }
 
@@ -1549,7 +1547,7 @@ fn run_source_set_dpor_inner(
                         visited_bytes += added;
                         bucket.push(entry);
                     } else {
-                        truncated = true;
+                        stats.limits.hit(LimitKind::Memory);
                         break;
                     }
                 }
@@ -1564,51 +1562,52 @@ fn run_source_set_dpor_inner(
         frame.done.push(action);
         let depth = path_actions.len();
         let mut child_rt = frame.rt.clone();
-        stats.transitions_explored += 1;
 
-        match child_rt.step(action) {
-            Err(err) => match classify_vm_error(&err) {
-                None => {
-                    // `assume false` pruned this action: do NOT add it to sleep sets, and ensure
-                    // remaining non-sleeping enabled actions are explored so no actor is starved.
-                    schedule_all_unsleep_enabled(frame);
-                    continue;
-                }
-                Some(category) => {
-                    let mut bug_actions = path_actions.clone();
-                    bug_actions.push(action);
-                    found_bug = Some(FoundDporBug {
-                        category,
-                        message: format_vm_error(&code, Some(&child_rt), &err),
-                        actions: bug_actions,
-                    });
-                    break;
-                }
-            },
-            Ok(dpor_meta) => {
-                // 1. Dynamic happens-before & direct-race backtrack updates.
-                let mut cur_hb = vec![false; depth];
-                for i in (0..depth).rev() {
-                    if !are_independent(&path_metas[i], &dpor_meta) {
-                        let is_direct = !cur_hb[i];
-                        if is_direct && path_metas[i].actor != dpor_meta.actor {
-                            update_backtrack_at_race(
-                                &mut stack[i],
+        match stats.step(&mut child_rt, action) {
+            Err(err) => {
+                match stats.end_run(&code, Some(&child_rt), Some(action_actor(action)), &err) {
+                    None => {
+                        // The run ended inside this step, so nothing follows it here: all other
+                        // actors start from this state. The action does not go to sleep, because
+                        // after other steps it may succeed.
+                        schedule_all_unsleep_enabled(frame);
+                        // The step still chose its input and ran specs. If an earlier step
+                        // changed what it saw, the other order may not end the run, so it is
+                        // tried as well, here and wherever this subtree is reached again.
+                        if let Some(meta) = child_rt.take_failed_meta() {
+                            frame.subtree_summary.record_step(&meta);
+                            update_backtrack_for_step(
+                                &mut stack,
                                 &path_metas,
-                                i,
+                                &path_hb,
+                                &meta,
                                 depth,
-                                &cur_hb,
-                                &dpor_meta,
                             );
+                        } else {
+                            frame.subtree_summary.opaque = true;
+                            schedule_all_along(&mut stack);
                         }
-                        cur_hb[i] = true;
-                        for k in 0..i {
-                            if path_hb[i][k] {
-                                cur_hb[k] = true;
-                            }
-                        }
+                        continue;
+                    }
+                    Some(category) => {
+                        let mut bug_actions = path_actions.clone();
+                        bug_actions.push(action);
+                        found_bug = Some(FoundExplicitBug {
+                            category,
+                            message: format_vm_error(&code, Some(&child_rt), &err),
+                            actions: bug_actions,
+                            bag_actions: None,
+                            is_liveness_cycle: false,
+                            liveness_ce: None,
+                        });
+                        break;
                     }
                 }
+            }
+            Ok(dpor_meta) => {
+                // 1. Dynamic happens-before & direct-race backtrack updates.
+                let cur_hb =
+                    update_backtrack_for_step(&mut stack, &path_metas, &path_hb, &dpor_meta, depth);
 
                 // 2. Propagate sleep set to child, record step in `done_metas` & `subtree_summary`.
                 let mut child_sleep: Vec<(StepAction, TransitionMeta)> = Vec::new();
@@ -1631,11 +1630,11 @@ fn run_source_set_dpor_inner(
                 }
 
                 // 3. Cycle cutoff on active DFS stack with Peled C3 cycle proviso.
-                let (_, child_key) = keyer.state_key(config.state_key_mode, &mut child_rt);
+                let (child_hash, child_key) = keyer.state_key(config.state_key_mode, &mut child_rt);
                 if let Some(&anc_idx) = on_stack_depth.get(&child_key) {
                     let anc_has_sleep = !stack[anc_idx].sleep.is_empty();
+                    schedule_all_along(&mut stack[anc_idx..]);
                     let cur_frame = stack.last_mut().expect("DPOR stack non-empty");
-                    schedule_all_unsleep_enabled(cur_frame);
                     cur_frame.min_cycle_ancestor_depth = Some(
                         cur_frame
                             .min_cycle_ancestor_depth
@@ -1686,18 +1685,21 @@ fn run_source_set_dpor_inner(
 
                 // 5. Quiescence check (hot monitor when `check_liveness` / deadlock).
                 if child_enabled.is_empty() {
-                    stats.states_visited += 1;
                     let mut candidate_actions = path_actions.clone();
                     candidate_actions.push(action);
-                    if let Some(bug) = check_quiescence_bug(
-                        &code,
-                        &child_rt,
-                        &candidate_actions,
-                        config.check_liveness,
-                    ) {
+                    if let Some(bug) = check_quiescence_bug(&code, &child_rt, &candidate_actions) {
                         found_bug = Some(bug);
                         break;
                     }
+                    if visits >= config.max_states {
+                        stats
+                            .limits
+                            .hit_at(LimitKind::States, || VISITS_COUNT.to_string());
+                        break;
+                    }
+                    visits += 1;
+                    stats.states_visited += usize::from(distinct.insert(child_hash));
+                    stats.final_states += 1;
                     // Cache clean quiescent terminal state with empty sleep set so converging
                     // DAG paths never re-visit or double-count it.
                     let key_bytes = child_key.approx_bytes();
@@ -1709,10 +1711,6 @@ fn run_source_set_dpor_inner(
                     if visited_bytes.saturating_add(added) <= config.max_memory_bytes {
                         visited_bytes += added;
                         visited_sleep.entry(child_key).or_default().push(entry);
-                    }
-                    if stats.states_visited >= config.max_states {
-                        truncated = true;
-                        break;
                     }
                     continue;
                 }
@@ -1728,17 +1726,20 @@ fn run_source_set_dpor_inner(
                     continue;
                 }
 
-                if stats.states_visited >= config.max_states {
-                    truncated = true;
+                if visits >= config.max_states {
+                    stats
+                        .limits
+                        .hit_at(LimitKind::States, || VISITS_COUNT.to_string());
                     break;
                 }
                 if child_depth >= config.max_depth {
-                    truncated = true;
+                    stats.limits.hit(LimitKind::Depth);
                     stack[depth].truncated_subtree = true;
                     continue;
                 }
 
-                stats.states_visited += 1;
+                visits += 1;
+                stats.states_visited += usize::from(distinct.insert(child_hash));
 
                 // 7. Seed child backtrack set with one non-sleeping actor's enabled actions.
                 let chosen_actor = action_actor(non_sleep[0]);
@@ -1770,108 +1771,6 @@ fn run_source_set_dpor_inner(
         }
     }
 
-    stats.exhaustive_completed = !truncated && found_bug.is_none();
-    (found_bug, stats, timed_out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finalize_dpor_outcome(
-    core: &CoreProgram,
-    code: Arc<Code>,
-    plan_idx: usize,
-    registry: Arc<ForeignRegistry>,
-    sm: Option<&SourceMap>,
-    runtime_config: RuntimeConfig,
-    config: &ExplicitConfig,
-    start_time: Instant,
-    found_bug: Option<FoundDporBug>,
-    stats: ExplicitStats,
-    timed_out: bool,
-) -> ExplicitOutcome {
-    let test_case = code
-        .plans
-        .get(plan_idx)
-        .map(|p| p.name.to_string())
-        .unwrap_or_else(|| format!("plan_{plan_idx}"));
-
-    let lint_json = run_lints(core, sm).json_diagnostics;
-    let mut cov_agg = CoverageAggregator::new();
-
-    let (bugs_found, bug_summary, exec_trace): (usize, Option<BugSummary>, Option<ExecutionTrace>) =
-        if let Some(found) = found_bug {
-            let original_steps = found.actions.len();
-            let final_actions = if config.shrink_bug_trace && original_steps > 1 {
-                let shrunk = shrink_bug_trace(
-                    Arc::clone(&code),
-                    plan_idx,
-                    Arc::clone(&registry),
-                    runtime_config.clone(),
-                    usize::MAX,
-                    &found.actions,
-                    found.category,
-                    DEFAULT_MAX_SHRINK_REPLAYS,
-                );
-                shrunk.actions
-            } else {
-                found.actions
-            };
-
-            let (trace, summary, replay_cov) = replay_for_bug_report(
-                Arc::clone(&code),
-                plan_idx,
-                Arc::clone(&registry),
-                runtime_config,
-                usize::MAX,
-                &test_case,
-                0,
-                &final_actions,
-                original_steps,
-                found.category,
-                &found.message,
-                sm,
-            );
-            cov_agg.merge_snapshot(&replay_cov);
-            (1, Some(summary), Some(trace))
-        } else {
-            (0, None, None)
-        };
-
-    let coverage_summary = if bugs_found > 0 {
-        cov_agg.to_summary(&code)
-    } else {
-        CoverageSummary::default()
-    };
-
-    let mut report = CheckReport {
-        schema_version: CHECK_SCHEMA_VERSION,
-        ok: bugs_found == 0,
-        test_case,
-        mode: "explicit-dpor".to_string(),
-        schedules_explored: 1,
-        bugs_found,
-        lints: lint_json,
-        bug: bug_summary,
-        coverage: coverage_summary,
-        scenarios: None,
-    };
-
-    apply_expect_bug(&mut report, config.expect_bug);
-
-    let check = CheckOutcome {
-        report,
-        trace: exec_trace,
-        coverage_snapshot: if bugs_found > 0 {
-            cov_agg.into_snapshot()
-        } else {
-            p_vm::replay::CoverageSnapshot::default()
-        },
-        strategy_name: "explicit-dpor".to_string(),
-        seed: 0,
-        winning_seed: None,
-        pruned_schedules: 0,
-        timed_out,
-        elapsed_ms: start_time.elapsed().as_millis() as u64,
-    };
-
-    ExplicitOutcome { check, stats }
+    stats.exhaustive_completed = stats.limits.is_empty() && found_bug.is_none();
+    SearchRunResult { found_bug, stats }
 }

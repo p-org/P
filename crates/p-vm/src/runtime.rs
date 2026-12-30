@@ -19,6 +19,7 @@ use crate::meta::{
     VmError,
 };
 use crate::replay::{CoverageTracker, TraceEventKind, TraceRecorder};
+use crate::transport_bag::TransportMode;
 use crate::value::{StringInterner, Value};
 
 /// Default single-step bytecode instruction budget guarding against infinite loops inside a handler.
@@ -38,6 +39,10 @@ pub struct RuntimeConfig {
     pub max_queue_size: Option<usize>,
     /// Optional single-step instruction budget guarding against non-terminating loops.
     pub max_instructions_per_step: Option<usize>,
+    /// How machine buffers deliver messages. It decides at which sends a handler must pause:
+    /// the order in which messages enter a FIFO queue is observable, the order in which they
+    /// enter a bag is not. [`crate::transport_bag::BagRuntime::new`] sets it.
+    pub transport: TransportMode,
 }
 
 impl Default for RuntimeConfig {
@@ -45,6 +50,7 @@ impl Default for RuntimeConfig {
         Self {
             max_queue_size: None,
             max_instructions_per_step: Some(DEFAULT_MAX_INSTRUCTIONS_PER_STEP),
+            transport: TransportMode::ReceiverFifo,
         }
     }
 }
@@ -121,6 +127,8 @@ pub enum TransitionCont {
         target: u32,
         payload: Value,
     },
+    /// The machine halts once the exit code of its current state (if any) has finished.
+    HaltAfterExit,
 }
 
 /// Cooperative execution stage of a machine instance.
@@ -144,8 +152,19 @@ pub enum MachineStage {
         choices: ChooseDomain,
         fair: bool,
     },
-    /// Yielded mid-handler (e.g. after sending to a machine with `on null` handlers).
+    /// Paused in the middle of a handler, right before an instruction whose order relative to
+    /// other machines matters (see [`Runtime`], "Where a handler pauses"). Resuming executes
+    /// that instruction.
     Yielded {
+        frames: Vec<CallFrame>,
+        cont: TransitionCont,
+    },
+    /// Paused in the middle of a `send`: the specs have observed the event, and it has not yet
+    /// entered the target's buffer. Resuming enqueues it and continues the handler.
+    SendInFlight {
+        target: MachineInstanceId,
+        event_id: u32,
+        payload: Value,
         frames: Vec<CallFrame>,
         cont: TransitionCont,
     },
@@ -203,9 +222,69 @@ enum StepOutcome {
         frames: Vec<CallFrame>,
         cont: TransitionCont,
     },
+    SuspendSend {
+        target: MachineInstanceId,
+        event_id: u32,
+        payload: Value,
+        frames: Vec<CallFrame>,
+        cont: TransitionCont,
+    },
+}
+
+/// Effects and bookkeeping of the step being executed.
+#[derive(Debug, Default)]
+struct StepCtx {
+    sends: Vec<SendTarget>,
+    created: Vec<MachineInstanceId>,
+    reads_shared_spec: bool,
+    /// Remaining instruction budget of this step.
+    budget: Option<usize>,
+    /// Something another machine could react to (a send, an observed `announce`, a `new`, or the
+    /// decision that no message was available) has happened since the last point where other
+    /// machines could run. Every step begins at such a point, so this never outlives a step and
+    /// is not part of the state.
+    visible: bool,
+}
+
+impl StepCtx {
+    fn new(budget: Option<usize>) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
+    }
+
+    fn into_meta(self, actor: MachineInstanceId, kind: ActionKind) -> TransitionMeta {
+        TransitionMeta {
+            actor,
+            kind,
+            sends: self.sends,
+            created: self.created,
+            reads_shared_spec: self.reads_shared_spec,
+        }
+    }
 }
 
 /// Threadless receiver-FIFO cooperative P bytecode virtual machine.
+///
+/// # Where a handler pauses
+///
+/// Other machines may run before every `send` and `announce` of a handler. A step ends early,
+/// in [`MachineStage::Yielded`], only where that can make a difference
+/// (`Docs/p4-rust/SEMANTICS.md`, section 2):
+///
+/// - before a `send` or `announce` of an event that an attached spec or scenario observes;
+/// - before a `send` whose arrival order matters: the target has a FIFO queue, or its kind has
+///   `on null` or `case null`, or `max_queue_size` is set;
+/// - before an `assume` that fails.
+///
+/// These pauses are skipped while the step has done nothing another machine could react to
+/// (`StepCtx::visible`): pausing there equals not having started the step. If a spec
+/// observes the event of a `send` whose arrival order matters, the step always ends once more
+/// between running the specs and enqueueing, in [`MachineStage::SendInFlight`].
+///
+/// The rule looks only at the event, the kind of the target and the configuration, never at the
+/// state of another machine. Partial-order reduction relies on that. Spec code never pauses.
 #[derive(Clone, Debug)]
 pub struct Runtime {
     pub(crate) code: Arc<Code>,
@@ -223,6 +302,8 @@ pub struct Runtime {
     pub(crate) step_count: u64,
     pub(crate) trace: Option<TraceRecorder>,
     pub(crate) coverage: Option<CoverageTracker>,
+    /// What the last step did if it failed (see [`Runtime::take_failed_meta`]).
+    failed_meta: Option<TransitionMeta>,
 }
 
 impl Runtime {
@@ -278,6 +359,7 @@ impl Runtime {
             step_count: 0,
             trace,
             coverage,
+            failed_meta: None,
         };
 
         // 1. Instantiate all spec/scenario monitors in deterministic BTreeMap key order.
@@ -341,6 +423,7 @@ impl Runtime {
             step_count,
             trace: None,
             coverage: None,
+            failed_meta: None,
         }
     }
 
@@ -478,6 +561,25 @@ impl Runtime {
         self.enabled_actions().is_empty() && self.has_blocked_receives()
     }
 
+    /// Returns what the last step did before it failed, if it failed after it had started.
+    ///
+    /// A step that ends in a false `assume` still reads its input. Partial-order reduction needs
+    /// to know that to try the orders in which the input would have been different.
+    pub fn take_failed_meta(&mut self) -> Option<TransitionMeta> {
+        self.failed_meta.take()
+    }
+
+    /// Returns `true` if `actor` is paused in the middle of a handler and continues without
+    /// taking a message (as opposed to waiting in `receive` or at a `choose`).
+    pub fn is_mid_handler(&self, actor: MachineInstanceId) -> bool {
+        self.actor_index(actor).is_some_and(|idx| {
+            matches!(
+                self.machines[idx].stage,
+                MachineStage::Yielded { .. } | MachineStage::SendInFlight { .. }
+            )
+        })
+    }
+
     pub fn attach_trace(&mut self, recorder: TraceRecorder) {
         self.trace = Some(recorder);
     }
@@ -505,6 +607,12 @@ impl Runtime {
     /// Returns `true` if `err` represents a pruned `assume false` path.
     pub fn is_assumption_failure(err: &VmError) -> bool {
         matches!(err, VmError::InvalidOperation(msg) if msg.starts_with("assumption failed"))
+    }
+
+    /// Returns `true` if `err` means that one step used up its instruction budget. That is a
+    /// limit of the checker, not a property of the model.
+    pub fn is_instruction_budget_failure(err: &VmError) -> bool {
+        matches!(err, VmError::InvalidOperation(msg) if msg.starts_with("instruction budget exceeded"))
     }
 
     // ---- Internal instance & dirty management ----
@@ -663,10 +771,7 @@ impl Runtime {
     fn run_monitor_start_entry(&mut self, mon_idx: usize) -> Result<(), VmError> {
         let machine_id = self.monitors[mon_idx].machine_id;
         let start_state = self.monitors[mon_idx].state;
-        let mut dummy_sends = Vec::new();
-        let mut dummy_created = Vec::new();
-        let mut dummy_spec = false;
-        let mut budget = self.config.max_instructions_per_step;
+        let mut ctx = StepCtx::new(self.config.max_instructions_per_step);
         let mut frames = Vec::new();
         let mut cont = TransitionCont::None;
 
@@ -680,19 +785,12 @@ impl Runtime {
         );
 
         if !frames.is_empty() {
-            match self.run_frames(
-                ExecOwner::Monitor(mon_idx),
-                frames,
-                cont,
-                &mut dummy_sends,
-                &mut dummy_created,
-                &mut dummy_spec,
-                &mut budget,
-            )? {
+            match self.run_frames(ExecOwner::Monitor(mon_idx), frames, cont, &mut ctx)? {
                 StepOutcome::Done => {}
                 StepOutcome::SuspendReceive { .. }
                 | StepOutcome::SuspendChoose { .. }
-                | StepOutcome::SuspendYield { .. } => {
+                | StepOutcome::SuspendYield { .. }
+                | StepOutcome::SuspendSend { .. } => {
                     return Err(VmError::InvalidOperation(
                         "monitor cannot suspend on receive or choose".into(),
                     ));
@@ -704,18 +802,36 @@ impl Runtime {
 
     // ---- Enabled-action queries ----
 
-    fn machine_has_null_handler(&self, machine_id: u32) -> bool {
-        self.code
-            .machines
-            .get(machine_id as usize)
-            .is_some_and(|mdef| {
-                mdef.states.iter().any(|st| {
-                    matches!(
-                        st.handlers.get(&CODE_EVENT_NULL),
-                        Some(StateActionCode::Do { .. } | StateActionCode::Goto { .. })
-                    )
-                })
-            })
+    /// Returns `true` if the order in which messages arrive at machines of kind `machine_id`
+    /// can make a difference. Depends only on the kind and the configuration.
+    fn arrival_order_matters(&self, machine_id: u32) -> bool {
+        self.config.transport == TransportMode::ReceiverFifo
+            || self.config.max_queue_size.is_some()
+            || self
+                .code
+                .machines
+                .get(machine_id as usize)
+                .is_some_and(|mdef| mdef.polls_null)
+    }
+
+    /// Returns `true` if `monitor` observes `event_id` when a machine behind `sender_iface`
+    /// sends or announces it.
+    fn monitor_observes(
+        &self,
+        monitor: &MonitorInstance,
+        sender_iface: Option<u32>,
+        event_id: u32,
+    ) -> bool {
+        self.code.machines[monitor.machine_id as usize]
+            .observes
+            .contains(&event_id)
+            && sender_iface.is_none_or(|iid| monitor.monitored_interfaces.contains(&iid))
+    }
+
+    fn is_observed(&self, sender_iface: Option<u32>, event_id: u32) -> bool {
+        self.monitors
+            .iter()
+            .any(|mon| self.monitor_observes(mon, sender_iface, event_id))
     }
 
     fn find_next_dequeue_index(&self, m: &MachineInstance) -> Option<usize> {
@@ -846,6 +962,21 @@ impl Runtime {
                 Err(err)
             }
         }
+    }
+
+    /// Executes `action` and then keeps running the same machine until its handler ends, waits
+    /// in `receive` or reaches a `choose`, without letting other machines run at the pauses in
+    /// between. This is one of the possible interleavings, for callers that compare handlers
+    /// rather than explore schedules. Returns the combined effects of all steps.
+    pub fn run_handler(&mut self, action: StepAction) -> Result<TransitionMeta, VmError> {
+        let mut meta = self.step(action)?;
+        while self.is_mid_handler(meta.actor) {
+            let next = self.step(StepAction::RunActor(meta.actor))?;
+            meta.sends.extend(next.sends);
+            meta.created.extend(next.created);
+            meta.reads_shared_spec |= next.reads_shared_spec;
+        }
+        Ok(meta)
     }
 
     // ---- Execution core ----
@@ -1023,12 +1154,14 @@ impl Runtime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_event_in_state(
         &mut self,
         owner: ExecOwner,
         event_id: u32,
         payload: Value,
         from_raise: bool,
+        already_exited: bool,
         frames: &mut Vec<CallFrame>,
         cont: &mut TransitionCont,
     ) -> Result<(), VmError> {
@@ -1080,11 +1213,20 @@ impl Runtime {
                 cont,
             ),
             None => {
-                if event_id == CODE_EVENT_HALT
-                    && let ExecOwner::Actor(a_idx) = owner
-                {
-                    self.halt_actor(a_idx);
-                    *cont = TransitionCont::None;
+                if event_id == CODE_EVENT_HALT && matches!(owner, ExecOwner::Actor(_)) {
+                    // The exit code of the current state runs first, then the machine stops.
+                    *cont = TransitionCont::HaltAfterExit;
+                    let exit_fn =
+                        self.code.machines[machine_id as usize].states[cur_state as usize].exit;
+                    if let Some(xfid) = exit_fn
+                        && !already_exited
+                    {
+                        frames.push(self.make_frame_with_optional_payload(
+                            xfid,
+                            Value::Null,
+                            None,
+                        )?);
+                    }
                     return Ok(());
                 }
                 let mdef = &self.code.machines[machine_id as usize];
@@ -1125,57 +1267,41 @@ impl Runtime {
         sender_iface: Option<u32>,
         event_id: u32,
         payload: &Value,
-        reads_shared_spec: &mut bool,
-        budget: &mut Option<usize>,
+        ctx: &mut StepCtx,
     ) -> Result<(), VmError> {
         let mon_count = self.monitors.len();
         for mon_idx in 0..mon_count {
             let mon_mid = self.monitors[mon_idx].machine_id;
-            let observes = self.code.machines[mon_mid as usize]
-                .observes
-                .contains(&event_id);
-            if !observes {
-                continue;
-            }
-            let monitored = match sender_iface {
-                Some(iid) => self.monitors[mon_idx].monitored_interfaces.contains(&iid),
-                None => true,
-            };
-            if !monitored {
+            if !self.monitor_observes(&self.monitors[mon_idx], sender_iface, event_id) {
                 continue;
             }
 
-            *reads_shared_spec = true;
+            ctx.reads_shared_spec = true;
             let prev_state = self.monitors[mon_idx].state;
             let mut frames = Vec::new();
             let mut cont = TransitionCont::None;
-            let mut dummy_sends = Vec::new();
-            let mut dummy_created = Vec::new();
-            let mut dummy_spec = false;
+            let mut mon_ctx = StepCtx::new(ctx.budget);
 
             self.dispatch_event_in_state(
                 ExecOwner::Monitor(mon_idx),
                 event_id,
                 payload.clone(),
                 false,
+                false,
                 &mut frames,
                 &mut cont,
             )?;
 
             if !frames.is_empty() {
-                match self.run_frames(
-                    ExecOwner::Monitor(mon_idx),
-                    frames,
-                    cont,
-                    &mut dummy_sends,
-                    &mut dummy_created,
-                    &mut dummy_spec,
-                    budget,
-                )? {
+                let outcome =
+                    self.run_frames(ExecOwner::Monitor(mon_idx), frames, cont, &mut mon_ctx)?;
+                ctx.budget = mon_ctx.budget;
+                match outcome {
                     StepOutcome::Done => {}
                     StepOutcome::SuspendReceive { .. }
                     | StepOutcome::SuspendChoose { .. }
-                    | StepOutcome::SuspendYield { .. } => {
+                    | StepOutcome::SuspendYield { .. }
+                    | StepOutcome::SuspendSend { .. } => {
                         return Err(VmError::InvalidOperation(
                             "monitor cannot suspend on receive or choose".into(),
                         ));
@@ -1206,20 +1332,50 @@ impl Runtime {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Puts an event into the buffer of `target` (a silent no-op if the target has halted).
+    fn enqueue_event(
+        &mut self,
+        sender: MachineInstanceId,
+        target: MachineInstanceId,
+        event_id: u32,
+        payload: Value,
+        ctx: &mut StepCtx,
+    ) -> Result<(), VmError> {
+        ctx.visible = true;
+        ctx.sends.push(SendTarget {
+            receiver: target,
+            event_id,
+        });
+        let target_idx = self.actor_index(target).ok_or_else(|| {
+            VmError::InvalidOperation(format!("invalid target machine id {}", target.0))
+        })?;
+        if self.machines[target_idx].halted {
+            return Ok(());
+        }
+        if let Some(limit) = self.config.max_queue_size
+            && self.machines[target_idx].queue.len() >= limit
+        {
+            return Err(VmError::QueueOverflow { machine: target });
+        }
+        self.machines[target_idx].queue.push_back(QueuedEvent {
+            event_id,
+            payload,
+            sender: Some(sender),
+        });
+        self.mark_machine_dirty(target_idx);
+        Ok(())
+    }
+
     fn run_frames(
         &mut self,
         owner: ExecOwner,
         mut frames: Vec<CallFrame>,
         mut cont: TransitionCont,
-        step_sends: &mut Vec<SendTarget>,
-        step_created: &mut Vec<MachineInstanceId>,
-        reads_shared_spec: &mut bool,
-        budget: &mut Option<usize>,
+        ctx: &mut StepCtx,
     ) -> Result<StepOutcome, VmError> {
         loop {
             while let Some(frame) = frames.last_mut() {
-                if let Some(rem) = budget.as_mut() {
+                if let Some(rem) = ctx.budget.as_mut() {
                     if *rem == 0 {
                         return Err(VmError::InvalidOperation(
                             "instruction budget exceeded in single step".into(),
@@ -1457,7 +1613,7 @@ impl Runtime {
                     }
                     Instr::In(dst, elem, coll) => {
                         let ok = frame.regs[coll as usize]
-                            .container_contains(&frame.regs[elem as usize])?;
+                            .container_contains(&frame.regs[elem as usize], &self.strings)?;
                         frame.regs[dst as usize] = Value::Bool(ok);
                     }
 
@@ -1495,13 +1651,14 @@ impl Runtime {
                         frame.regs[tup as usize].tuple_set(idx as usize, v)?;
                     }
                     Instr::IndexGet(dst, coll, idx) => {
-                        let v = frame.regs[coll as usize].index_get(&frame.regs[idx as usize])?;
+                        let v = frame.regs[coll as usize]
+                            .index_get(&frame.regs[idx as usize], &self.strings)?;
                         frame.regs[dst as usize] = v;
                     }
                     Instr::IndexSet(coll, idx, val) => {
                         let k = frame.regs[idx as usize].clone();
                         let v = frame.regs[val as usize].clone();
-                        frame.regs[coll as usize].index_set(k, v)?;
+                        frame.regs[coll as usize].index_set(k, v, &self.strings)?;
                     }
                     Instr::SeqInsert(seq, idx, val) => {
                         let i = frame.regs[idx as usize].as_i64()?;
@@ -1510,16 +1667,16 @@ impl Runtime {
                     }
                     Instr::SetAdd(set, val) => {
                         let v = frame.regs[val as usize].clone();
-                        frame.regs[set as usize].set_add(v)?;
+                        frame.regs[set as usize].set_add(v, &self.strings)?;
                     }
                     Instr::MapInsert(map, key, val) => {
                         let k = frame.regs[key as usize].clone();
                         let v = frame.regs[val as usize].clone();
-                        frame.regs[map as usize].map_insert_new(k, v)?;
+                        frame.regs[map as usize].map_insert_new(k, v, &self.strings)?;
                     }
                     Instr::Remove(coll, key) => {
                         let k = frame.regs[key as usize].clone();
-                        frame.regs[coll as usize].container_remove(&k)?;
+                        frame.regs[coll as usize].container_remove(&k, &self.strings)?;
                     }
                     Instr::Keys(dst, map) => {
                         let ks = frame.regs[map as usize].map_keys()?;
@@ -1579,7 +1736,8 @@ impl Runtime {
                             VmError::InvalidOperation(format!("invalid callee func_id {callee_id}"))
                         })?;
                         if callee.is_foreign {
-                            let res = self.registry.call_fn(callee.name.as_str(), &args)?;
+                            let mut res = self.registry.call_fn(callee.name.as_str(), &args)?;
+                            res.normalize(&self.strings);
                             frames.last_mut().unwrap().regs[dst as usize] = res;
                         } else {
                             if frames.len() >= MAX_CALL_DEPTH {
@@ -1656,7 +1814,8 @@ impl Runtime {
                             Some(bound_iface),
                             payload,
                         )?;
-                        step_created.push(child_id);
+                        ctx.created.push(child_id);
+                        ctx.visible = true;
                         frames.last_mut().unwrap().regs[dst as usize] = Value::Machine(child_id);
                     }
                     Instr::Send(target_reg, ev_reg, opt_payload) => {
@@ -1701,6 +1860,25 @@ impl Runtime {
                             }
                         };
 
+                        let target_idx = self.actor_index(target_id).ok_or_else(|| {
+                            VmError::InvalidOperation(format!(
+                                "invalid target machine id {}",
+                                target_id.0
+                            ))
+                        })?;
+                        self.check_send_allowed(actor_idx, target_idx, ev_id)?;
+
+                        // Decided by the event and the kind of the target only: looking at
+                        // whether the target has halted would make the pause itself depend on
+                        // what other machines did.
+                        let observed = self.is_observed(sender_iface, ev_id);
+                        let ordered =
+                            self.arrival_order_matters(self.machines[target_idx].machine_id);
+                        if ctx.visible && (observed || ordered) {
+                            frame.pc = pc;
+                            return Ok(StepOutcome::SuspendYield { frames, cont });
+                        }
+
                         if self.trace.is_some() {
                             let sender_name = self
                                 .code
@@ -1732,50 +1910,17 @@ impl Runtime {
 
                         // Synchronous monitor notification (matching P semantics: `send` notifies
                         // observing monitors attached to sender's interface before enqueuing).
-                        self.notify_monitors(
-                            sender_iface,
-                            ev_id,
-                            &payload,
-                            reads_shared_spec,
-                            budget,
-                        )?;
-
-                        let target_idx = self.actor_index(target_id).ok_or_else(|| {
-                            VmError::InvalidOperation(format!(
-                                "invalid target machine id {}",
-                                target_id.0
-                            ))
-                        })?;
-
-                        step_sends.push(SendTarget {
-                            receiver: target_id,
-                            event_id: ev_id,
-                        });
-
-                        // In P, sending to a halted machine is a silent no-op (NOT an error).
-                        let mut yield_for_null_target = false;
-                        if !self.machines[target_idx].halted {
-                            if let Some(limit) = self.config.max_queue_size
-                                && self.machines[target_idx].queue.len() >= limit
-                            {
-                                return Err(VmError::QueueOverflow { machine: target_id });
-                            }
-                            self.machines[target_idx].queue.push_back(QueuedEvent {
+                        self.notify_monitors(sender_iface, ev_id, &payload, ctx)?;
+                        if observed && ordered {
+                            return Ok(StepOutcome::SuspendSend {
+                                target: target_id,
                                 event_id: ev_id,
                                 payload,
-                                sender: Some(sender_id),
+                                frames,
+                                cont,
                             });
-                            self.mark_machine_dirty(target_idx);
-                            if target_idx != actor_idx
-                                && self
-                                    .machine_has_null_handler(self.machines[target_idx].machine_id)
-                            {
-                                yield_for_null_target = true;
-                            }
                         }
-                        if yield_for_null_target {
-                            return Ok(StepOutcome::SuspendYield { frames, cont });
-                        }
+                        self.enqueue_event(sender_id, target_id, ev_id, payload, ctx)?;
                     }
                     Instr::Announce(ev_reg, opt_payload) => {
                         let ev_val = frame.regs[ev_reg as usize].clone();
@@ -1802,6 +1947,11 @@ impl Runtime {
                             ExecOwner::Monitor(_) => None,
                         };
                         let sender_id = self.owner_id(owner);
+                        let observed = self.is_observed(sender_iface, ev_id);
+                        if matches!(owner, ExecOwner::Actor(_)) && ctx.visible && observed {
+                            frame.pc = pc;
+                            return Ok(StepOutcome::SuspendYield { frames, cont });
+                        }
                         if self.trace.is_some() {
                             let sender_name = self.code.machines
                                 [self.owner_machine_id(owner) as usize]
@@ -1823,14 +1973,28 @@ impl Runtime {
                             }
                         }
 
-                        *reads_shared_spec = true;
-                        self.notify_monitors(
-                            sender_iface,
-                            ev_id,
-                            &payload,
-                            reads_shared_spec,
-                            budget,
-                        )?;
+                        ctx.reads_shared_spec = true;
+                        self.notify_monitors(sender_iface, ev_id, &payload, ctx)?;
+                        ctx.visible |= observed;
+                    }
+                    Instr::CheckPayload(ev_reg, opt_payload) => {
+                        // A `null` or non-event value is reported by the instruction that follows.
+                        if let Value::Event(ev_id) = frame.regs[ev_reg as usize]
+                            && ev_id != CODE_EVENT_NULL
+                            && let Some(ev) = self.code.events.get(ev_id as usize)
+                        {
+                            let payload = opt_payload
+                                .map(|r| frame.regs[r as usize].clone())
+                                .unwrap_or(Value::Null);
+                            let ty = &self.code.types[ev.payload_ty as usize];
+                            if !self.value_matches_type(&payload, ty) {
+                                return Err(VmError::InvalidOperation(format!(
+                                    "payload {} does not match the payload type of event '{}'",
+                                    payload.format_display(&self.strings, &self.code),
+                                    ev.name
+                                )));
+                            }
+                        }
                     }
                     Instr::Raise(ev_reg, opt_payload) => {
                         let ev_val = frame.regs[ev_reg as usize].clone();
@@ -1875,6 +2039,12 @@ impl Runtime {
                         }
 
                         // Unwind active handler frames and dispatch `ev_id` synchronously in current state.
+                        if matches!(cont, TransitionCont::HaltAfterExit) {
+                            return Err(VmError::InvalidOperation(
+                                "cannot 'raise' in the exit code of a machine that halts".into(),
+                            ));
+                        }
+                        let already_exited = !matches!(cont, TransitionCont::None);
                         frames.clear();
                         cont = TransitionCont::None;
                         self.dispatch_event_in_state(
@@ -1882,6 +2052,7 @@ impl Runtime {
                             ev_id,
                             payload,
                             true,
+                            already_exited,
                             &mut frames,
                             &mut cont,
                         )?;
@@ -1891,6 +2062,11 @@ impl Runtime {
                             .map(|r| frame.regs[r as usize].clone())
                             .unwrap_or(Value::Null);
                         let already_exiting = matches!(cont, TransitionCont::AfterExit { .. });
+                        if matches!(cont, TransitionCont::HaltAfterExit) {
+                            return Err(VmError::InvalidOperation(
+                                "cannot 'goto' in the exit code of a machine that halts".into(),
+                            ));
+                        }
 
                         if self.trace.is_some() {
                             let owner_id = self.owner_id(owner);
@@ -2038,6 +2214,9 @@ impl Runtime {
                     Instr::Assert(cond_reg, opt_msg) => {
                         let ok = frame.regs[cond_reg as usize].as_bool()?;
                         if !ok {
+                            if let Some(ref mut trace) = self.trace {
+                                trace.note_fault(instr_span);
+                            }
                             let message = opt_msg
                                 .map(|r| {
                                     frame.regs[r as usize].format_display(&self.strings, &self.code)
@@ -2051,6 +2230,12 @@ impl Runtime {
                     }
                     Instr::Assume(cond_reg, opt_msg) => {
                         let ok = frame.regs[cond_reg as usize].as_bool()?;
+                        if !ok && ctx.visible && matches!(owner, ExecOwner::Actor(_)) {
+                            // Dropping the run here would also drop what other machines do in
+                            // reaction to this handler. Let them run first.
+                            frame.pc = pc;
+                            return Ok(StepOutcome::SuspendYield { frames, cont });
+                        }
                         if !ok {
                             let msg = match opt_msg {
                                 Some(r) => format!(
@@ -2136,7 +2321,87 @@ impl Runtime {
                     let machine_id = self.owner_machine_id(owner);
                     self.enter_state(owner, machine_id, target, payload, &mut frames, &mut cont);
                 }
+                TransitionCont::HaltAfterExit => {
+                    let ExecOwner::Actor(actor_idx) = owner else {
+                        return Err(VmError::InvalidOperation("monitor cannot halt".into()));
+                    };
+                    if ctx.visible && self.config.max_queue_size.is_some() {
+                        // Halting empties the queue, so others get a chance to overflow it.
+                        return Ok(StepOutcome::SuspendYield {
+                            frames,
+                            cont: TransitionCont::HaltAfterExit,
+                        });
+                    }
+                    if self.trace.is_some() {
+                        let cur_s = self.owner_state(owner);
+                        let machine_id = self.owner_machine_id(owner);
+                        let owner_id = self.owner_id(owner);
+                        let mdef = &self.code.machines[machine_id as usize];
+                        let sdef = &mdef.states[cur_s as usize];
+                        let machine_name = mdef.name.to_string();
+                        let state_name = sdef.name.to_string();
+                        let span = sdef.span;
+                        if sdef.exit.is_some()
+                            && let Some(ref mut trace) = self.trace
+                        {
+                            trace.record(
+                                self.step_count,
+                                TraceEventKind::StateExit {
+                                    machine_name,
+                                    machine_id: owner_id,
+                                    state_name,
+                                },
+                                Some(span),
+                            );
+                        }
+                    }
+                    self.halt_actor(actor_idx);
+                    return Ok(StepOutcome::Done);
+                }
             }
+        }
+    }
+
+    /// Checks at run time that the sender may send the event and that the target may receive
+    /// it. The compiler checks only sends whose event is a constant. `halt` can always be sent.
+    fn check_send_allowed(
+        &self,
+        sender_idx: usize,
+        target_idx: usize,
+        event_id: u32,
+    ) -> Result<(), VmError> {
+        if event_id == CODE_EVENT_HALT {
+            return Ok(());
+        }
+        let sender_def = &self.code.machines[self.machines[sender_idx].machine_id as usize];
+        if !sender_def.sends.contains(&event_id) {
+            return Err(VmError::InvalidOperation(format!(
+                "event '{}' is not in the sends set of machine '{}'",
+                self.code.event_name(event_id),
+                sender_def.name
+            )));
+        }
+        // A reference obtained with `new I()` carries the events of `I`, one obtained with `this`
+        // those of the machine. Values do not record which it is, so accept both.
+        let target = &self.machines[target_idx];
+        let target_def = &self.code.machines[target.machine_id as usize];
+        if !self.instance_receives(target).contains(&event_id)
+            && !target_def.receives.contains(&event_id)
+        {
+            return Err(VmError::InvalidOperation(format!(
+                "event '{}' is not in the receives set of target machine '{}'",
+                self.code.event_name(event_id),
+                target_def.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Events that may be sent to `inst`: those of the interface it was created through.
+    fn instance_receives(&self, inst: &MachineInstance) -> &std::collections::BTreeSet<u32> {
+        match inst.interface_id {
+            Some(iid) => &self.code.interfaces[iid as usize].receives,
+            None => &self.code.machines[inst.machine_id as usize].receives,
         }
     }
 
@@ -2211,13 +2476,7 @@ impl Runtime {
         let Some(idx) = self.actor_index(inst_id) else {
             return false;
         };
-        let inst = &self.machines[idx];
-        let actual = if let Some(iid) = inst.interface_id {
-            &self.code.interfaces[iid as usize].receives
-        } else {
-            &self.code.machines[inst.machine_id as usize].receives
-        };
-        required.is_subset(actual)
+        required.is_subset(self.instance_receives(&self.machines[idx]))
     }
 
     fn coerce_value(&self, val: Value, target_ty: &PType) -> Result<Value, VmError> {
@@ -2278,10 +2537,11 @@ impl Runtime {
 
     fn record_error_if_tracing(&mut self, err: &VmError) {
         if let Some(ref mut trace) = self.trace {
+            let span = trace.take_fault();
             trace.record(
                 self.step_count,
                 TraceEventKind::Error { error: err.clone() },
-                None,
+                span,
             );
         }
     }
@@ -2295,11 +2555,31 @@ impl Runtime {
         action: StepAction,
         explicit_inbox_index: Option<usize>,
     ) -> Result<TransitionMeta, VmError> {
-        let mut step_sends = Vec::new();
-        let mut step_created = Vec::new();
-        let mut reads_shared_spec = false;
-        let mut budget = self.config.max_instructions_per_step;
+        self.failed_meta = None;
+        let mut ctx = StepCtx::new(self.config.max_instructions_per_step);
+        let mut started = None;
+        let result = self.run_step(action, explicit_inbox_index, &mut ctx, &mut started);
+        let meta = started.map(|(actor, kind)| ctx.into_meta(actor, kind));
+        match (result, meta) {
+            (Ok(()), Some(meta)) => Ok(meta),
+            (Ok(()), None) => Err(VmError::InvalidOperation(
+                "a step finished without having started".into(),
+            )),
+            (Err(err), meta) => {
+                self.failed_meta = meta;
+                Err(err)
+            }
+        }
+    }
 
+    /// Executes one step. Sets `started` as soon as it is known what kind of step it is.
+    fn run_step(
+        &mut self,
+        action: StepAction,
+        explicit_inbox_index: Option<usize>,
+        ctx: &mut StepCtx,
+        started: &mut Option<(MachineInstanceId, ActionKind)>,
+    ) -> Result<(), VmError> {
         let (actor, actor_idx, kind, frames, cont) = match action {
             StepAction::Choose { actor, choice } => {
                 let Some(actor_idx) = self.actor_index(actor) else {
@@ -2452,10 +2732,19 @@ impl Runtime {
                             }
                             let mut frames = Vec::new();
                             let mut cont = TransitionCont::None;
+                            *started = Some((
+                                actor,
+                                ActionKind::Deliver {
+                                    sender: qe.sender,
+                                    receiver: actor,
+                                    event_id: qe.event_id,
+                                },
+                            ));
                             self.dispatch_event_in_state(
                                 ExecOwner::Actor(actor_idx),
                                 qe.event_id,
                                 qe.payload,
+                                false,
                                 false,
                                 &mut frames,
                                 &mut cont,
@@ -2474,10 +2763,15 @@ impl Runtime {
                         } else if self.has_null_state_handler(&self.machines[actor_idx]) {
                             let mut frames = Vec::new();
                             let mut cont = TransitionCont::None;
+                            // Firing means "no message was available". One may arrive right
+                            // after, so even the first visible operation needs a pause.
+                            ctx.visible = true;
+                            *started = Some((actor, ActionKind::Control));
                             self.dispatch_event_in_state(
                                 ExecOwner::Actor(actor_idx),
                                 CODE_EVENT_NULL,
                                 Value::Null,
+                                false,
                                 false,
                                 &mut frames,
                                 &mut cont,
@@ -2536,20 +2830,28 @@ impl Runtime {
                             let qe = self.machines[actor_idx].queue.remove(q_idx).unwrap();
                             match opt_c_idx {
                                 None => {
-                                    // Incoming `halt` event ahead of any matching `receive` case halts the machine
-                                    // and clears any remaining queued messages (matching Idle halt semantics).
-                                    self.halt_actor(actor_idx);
-                                    (
-                                        actor,
-                                        actor_idx,
-                                        ActionKind::Deliver {
-                                            sender: qe.sender,
-                                            receiver: actor,
-                                            event_id: qe.event_id,
-                                        },
-                                        Vec::new(),
-                                        TransitionCont::None,
-                                    )
+                                    // A machine in `receive` also takes `halt`. The rest of the
+                                    // waiting handler is abandoned, then the current state's rule
+                                    // for `halt` applies, exactly as if the machine were idle.
+                                    let kind = ActionKind::Deliver {
+                                        sender: qe.sender,
+                                        receiver: actor,
+                                        event_id: qe.event_id,
+                                    };
+                                    *started = Some((actor, kind.clone()));
+                                    let already_exited = !matches!(cont, TransitionCont::None);
+                                    let mut frames = Vec::new();
+                                    let mut cont = TransitionCont::None;
+                                    self.dispatch_event_in_state(
+                                        ExecOwner::Actor(actor_idx),
+                                        qe.event_id,
+                                        qe.payload,
+                                        false,
+                                        already_exited,
+                                        &mut frames,
+                                        &mut cont,
+                                    )?;
+                                    (actor, actor_idx, kind, frames, cont)
                                 }
                                 Some(c_idx) => {
                                     let matched = &cases[c_idx];
@@ -2595,6 +2897,8 @@ impl Runtime {
                         } else if explicit_inbox_index.is_none()
                             && let Some(c_idx) = Self::find_null_receive_case(&cases)
                         {
+                            // As for `on null`: a message may arrive right after.
+                            ctx.visible = true;
                             let matched = &cases[c_idx];
                             if let Some(top) = frames.last_mut() {
                                 if let Some(p_reg) = matched.payload_reg {
@@ -2644,20 +2948,37 @@ impl Runtime {
                         }
                         (actor, actor_idx, ActionKind::Control, frames, cont)
                     }
+                    MachineStage::SendInFlight {
+                        target,
+                        event_id,
+                        payload,
+                        frames,
+                        cont,
+                    } => {
+                        if explicit_inbox_index.is_some() {
+                            self.machines[actor_idx].stage = MachineStage::SendInFlight {
+                                target,
+                                event_id,
+                                payload,
+                                frames,
+                                cont,
+                            };
+                            return Err(VmError::InvalidOperation(format!(
+                                "actor {} is in the middle of a send and cannot take a message",
+                                actor.0
+                            )));
+                        }
+                        *started = Some((actor, ActionKind::Control));
+                        self.enqueue_event(actor, target, event_id, payload, ctx)?;
+                        (actor, actor_idx, ActionKind::Control, frames, cont)
+                    }
                 }
             }
         };
+        *started = Some((actor, kind));
 
         if !frames.is_empty() || !matches!(cont, TransitionCont::None) {
-            match self.run_frames(
-                ExecOwner::Actor(actor_idx),
-                frames,
-                cont,
-                &mut step_sends,
-                &mut step_created,
-                &mut reads_shared_spec,
-                &mut budget,
-            )? {
+            match self.run_frames(ExecOwner::Actor(actor_idx), frames, cont, ctx)? {
                 StepOutcome::Done => {
                     self.machines[actor_idx].stage = MachineStage::Idle;
                 }
@@ -2690,17 +3011,26 @@ impl Runtime {
                 StepOutcome::SuspendYield { frames, cont } => {
                     self.machines[actor_idx].stage = MachineStage::Yielded { frames, cont };
                 }
+                StepOutcome::SuspendSend {
+                    target,
+                    event_id,
+                    payload,
+                    frames,
+                    cont,
+                } => {
+                    self.machines[actor_idx].stage = MachineStage::SendInFlight {
+                        target,
+                        event_id,
+                        payload,
+                        frames,
+                        cont,
+                    };
+                }
             }
             self.mark_machine_dirty(actor_idx);
         }
 
-        Ok(TransitionMeta {
-            actor,
-            kind,
-            sends: step_sends,
-            created: step_created,
-            reads_shared_spec,
-        })
+        Ok(())
     }
 }
 
@@ -2712,7 +3042,9 @@ impl VmStepper for Runtime {
                 continue;
             }
             match &m.stage {
-                MachineStage::PendingEntry { .. } | MachineStage::Yielded { .. } => {
+                MachineStage::PendingEntry { .. }
+                | MachineStage::Yielded { .. }
+                | MachineStage::SendInFlight { .. } => {
                     actions.push(StepAction::RunActor(m.id));
                 }
                 MachineStage::Idle => {

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use p_checker::{CheckReport, ExecutionTrace, TraceStep};
+use p_checker::{CheckReport, CoverageSummary, ExecutionTrace, TraceStep};
 use serde_json::{Value, json};
 
 /// Pure in-memory legacy PChecker artifacts written only when `--legacy-output` is requested.
@@ -187,33 +187,35 @@ fn render_legacy_txt(report: &CheckReport, steps: &[TraceStep], strategy_label: 
         if report.bugs_found == 1 { "" } else { "s" }
     );
     let _ = writeln!(out, "<StrategyLog> Scheduling statistics:");
-    let _ = writeln!(
-        out,
-        "<StrategyLog> Explored {} schedule{}",
-        report.schedules_explored,
-        if report.schedules_explored == 1 {
-            ""
-        } else {
-            "s"
-        }
-    );
-    let _ = writeln!(
-        out,
-        "<StrategyLog> Explored {} timeline{}",
-        report.schedules_explored,
-        if report.schedules_explored == 1 {
-            ""
-        } else {
-            "s"
-        }
-    );
+    if let Some(states) = report.exploration.states {
+        let _ = writeln!(
+            out,
+            "<StrategyLog> Explored {states} state{}",
+            plural(states)
+        );
+    }
+    let schedules = report.schedules_explored;
+    if schedules > 0 || report.exploration.states.is_none() {
+        let s = plural(schedules);
+        let _ = writeln!(out, "<StrategyLog> Explored {schedules} schedule{s}");
+        let _ = writeln!(out, "<StrategyLog> Explored {schedules} timeline{s}");
+    }
     if report.schedules_explored > 0 && report.bugs_found > 0 {
         let pct = ((report.bugs_found as f64) * 100.0 / (report.schedules_explored as f64))
             .clamp(0.0, 100.0);
         let _ = writeln!(out, "<StrategyLog> Found {:.2}% buggy schedules.", pct);
     }
+    if report.bug.is_none() {
+        for note in report.notes() {
+            let _ = writeln!(out, "<StrategyLog> {note}");
+        }
+    }
 
     out
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
 fn encode_legacy_payload(payload: Option<&str>) -> Value {
@@ -454,7 +456,8 @@ fn machine_base_name(label: &str) -> &str {
 }
 
 fn render_legacy_coverage_txt(report: &CheckReport, steps: &[TraceStep]) -> String {
-    let cov = &report.coverage;
+    let unmeasured = CoverageSummary::default();
+    let cov = report.coverage.as_ref().unwrap_or(&unmeasured);
     let mut out = String::new();
 
     // Collect per-machine, per-state received/sent events from the trace steps.

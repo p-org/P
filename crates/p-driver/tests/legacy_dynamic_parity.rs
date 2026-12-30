@@ -21,8 +21,8 @@ use std::time::Instant;
 
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
 use p_checker::{
-    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, SCENARIO_COVERAGE_VERSION,
-    ScenarioCoverageReport, Strategy, TimelineRepr,
+    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, LimitKind, SCENARIO_COVERAGE_VERSION,
+    ScenarioCoverageReport, Strategy, TimelineRepr, Verdict,
 };
 use p_driver::{CompileOptions, Host, HostProjectFs, compile};
 use p_project::{LoadOptions, load_project};
@@ -107,6 +107,12 @@ const QUARANTINED_LEGACY_BROKEN_CORRECT: &[&str] = &[
     "Tst/RegressionTests/Feature5ModuleSystem/Correct/OSR",
 ];
 
+/// Fixtures whose failure is an endless loop inside one step. The checker cannot tell an endless
+/// loop from a long one, so it cuts the step at the instruction budget and reports `incomplete`
+/// rather than a bug.
+const ENDLESS_LOOP_IN_ONE_STEP: &[&str] =
+    &["Tst/RegressionTests/Liveness/DynamicError/InfiniteLoopInAtomicBlock"];
+
 fn is_quarantined(test_dir: &str) -> bool {
     QUARANTINED_LEGACY_BROKEN_CORRECT.contains(&test_dir)
 }
@@ -131,15 +137,30 @@ fn format_diags(out: &p_driver::CompileOutput) -> Vec<String> {
         .collect()
 }
 
-fn any_plan_finds_bug(
+/// Whether some plan of the fixture fails the way it is known to fail: with a bug, or, for the
+/// [`ENDLESS_LOOP_IN_ONE_STEP`] fixtures, at the instruction budget.
+fn any_plan_fails_as_expected(
+    test_dir: &str,
     code: &Arc<p_vm::code::Code>,
     registry: &Arc<ForeignRegistry>,
     cfg: &CheckConfig,
 ) -> bool {
+    let endless_loop = ENDLESS_LOOP_IN_ONE_STEP.contains(&test_dir);
     for plan_idx in 0..code.plans.len() {
         let outcome =
             BugFindingEngine::check_plan(Arc::clone(code), plan_idx, Arc::clone(registry), cfg);
-        if outcome.report.bugs_found > 0 {
+        let failed = if endless_loop {
+            outcome.report.bug.is_none()
+                && outcome.report.verdict == Verdict::Incomplete
+                && outcome
+                    .report
+                    .limits
+                    .iter()
+                    .any(|hit| hit.limit == LimitKind::Instructions)
+        } else {
+            outcome.report.bugs_found > 0
+        };
+        if failed {
             return true;
         }
     }
@@ -307,8 +328,8 @@ fn legacy_276_dynamic_regression_parity() {
                     }
 
                     if case.category == "DynamicError" {
-                        let caught = any_plan_finds_bug(&code, &registry, &dyn_err_fast_cfg)
-                            || any_plan_finds_bug(&code, &registry, &dyn_err_retry_cfg);
+                        let caught = any_plan_fails_as_expected(&case.test_dir, &code, &registry, &dyn_err_fast_cfg)
+                            || any_plan_fails_as_expected(&case.test_dir, &code, &registry, &dyn_err_retry_cfg);
                         if caught {
                             dyn_err_caught.fetch_add(1, Ordering::Relaxed);
                         } else {
@@ -319,7 +340,7 @@ fn legacy_276_dynamic_regression_parity() {
                             ));
                         }
                     } else if is_quarantined(&case.test_dir) {
-                        if any_plan_finds_bug(&code, &registry, &quarantine_cfg) {
+                        if any_plan_fails_as_expected(&case.test_dir, &code, &registry, &quarantine_cfg) {
                             quarantined_verified.fetch_add(1, Ordering::Relaxed);
                         } else {
                             failures.lock().unwrap().push(format!(
@@ -683,6 +704,9 @@ fn fest_eval_scenario_suites_compile_and_exercise_feedback_pct() {
     let fb_cfg = FeedbackPctConfig {
         schedules: 10,
         max_steps: 500,
+        // The usual tenfold bound for fair schedules: the tutorials have specs that go from hot to
+        // warm and back, and only a cold state resets the liveness threshold (SEMANTICS 5.4).
+        max_fair_steps: None,
         seed: 42,
         priority_switch_points: 3,
         timeline_repr: TimelineRepr::Hybrid,

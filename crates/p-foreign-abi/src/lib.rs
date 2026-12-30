@@ -4,6 +4,7 @@
 pub mod runner;
 pub mod sdk;
 
+pub use p_checker::EXIT_INCONCLUSIVE;
 pub use p_checker::{
     BugFindingEngine, CheckConfig, CheckOutcome, CheckReport, ExplicitConfig, ExplicitMode,
     ExplicitOutcome, StateKeyMode,

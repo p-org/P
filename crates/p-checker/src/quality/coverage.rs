@@ -39,6 +39,7 @@ impl CoverageAggregator {
             branches_pct: round_pct(self.snapshot.branches_pct(code)),
             uncovered_handlers: self.snapshot.uncovered_handlers(code),
             uncovered_states: self.snapshot.uncovered_states(code),
+            schedules_sampled: None,
         }
     }
 }

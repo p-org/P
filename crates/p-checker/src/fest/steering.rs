@@ -6,26 +6,31 @@
 
 use std::sync::Arc;
 
-use p_ir::p_sema::{MachineKind, Temperature};
 use p_span::SourceMap;
 use p_vm::code::Code;
-use p_vm::runtime::{Runtime, RuntimeConfig};
+use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig};
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
 use rustc_hash::FxHashMap;
 
+use crate::bugfinding::plan_has_hot_spec;
 use crate::bugfinding::prng::{Xoshiro256StarStar, mix64};
 use crate::bugfinding::scheduler::action_actor;
 use crate::fest::minhash::NoveltyCorpus;
 use crate::fest::scenarios::{ScenarioComplianceObserver, ensure_scenarios_attached};
 use crate::fest::timelines::TimelineBuilder;
 use crate::fest::{FeedbackObserver, ScenarioCoverageReport, TimelineRepr};
+use crate::limits::{LimitHit, LimitKind, LimitLog};
 use crate::quality::coverage::CoverageAggregator;
-use crate::quality::shrink::{DEFAULT_MAX_SHRINK_REPLAYS, classify_vm_error, shrink_bug_trace};
+use crate::quality::shrink::{
+    DEFAULT_MAX_SHRINK_REPLAYS, LivenessTracker, RunEnd, classify_vm_error, shrink_bug_trace,
+};
 use crate::quality::trace_convert::{
-    find_deadlocked_machine_info, find_hot_monitor_info, format_vm_error, replay_for_bug_report,
+    deadlock_message, find_hot_monitor_info, format_instance, format_vm_error,
+    instance_state_and_span, limit_detail, replay_for_bug_report, stuck_hot_message,
 };
 use crate::report::{
-    BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CoverageSummary, ExecutionTrace,
+    BugCategory, BugSummary, CheckReport, CoverageSummary, ExecutionTrace, Exploration,
+    LivenessSummary,
 };
 
 /// Exponential moving average smoothing factor for actor/choice rewards.
@@ -39,6 +44,9 @@ const UCB_EXPLORATION_C: f64 = 0.75;
 pub struct FeedbackPctConfig {
     pub schedules: usize,
     pub max_steps: usize,
+    /// Step bound of one schedule; `None` means ten times `max_steps`. The scheduler never
+    /// passes over an enabled machine for long, so its schedules count as fair (as in P 3).
+    pub max_fair_steps: Option<usize>,
     pub seed: u64,
     pub priority_switch_points: usize,
     pub timeline_repr: TimelineRepr,
@@ -51,6 +59,7 @@ impl Default for FeedbackPctConfig {
         Self {
             schedules: 100,
             max_steps: 10_000,
+            max_fair_steps: None,
             seed: 0,
             priority_switch_points: 3,
             timeline_repr: TimelineRepr::default(),
@@ -61,12 +70,13 @@ impl Default for FeedbackPctConfig {
 }
 
 impl FeedbackPctConfig {
+    fn step_bound(&self) -> usize {
+        self.max_fair_steps
+            .unwrap_or_else(|| self.max_steps.saturating_mul(10))
+    }
+
     fn effective_liveness_threshold(&self) -> usize {
-        if self.max_steps >= 100 {
-            (self.max_steps / 2).min(1000)
-        } else {
-            self.max_steps.max(1)
-        }
+        (self.step_bound() / 2).max(1)
     }
 }
 
@@ -82,7 +92,15 @@ pub struct FeedbackRunOutcome {
     pub first_bug: Option<BugSummary>,
     pub first_bug_trace: Option<ExecutionTrace>,
     pub first_bug_seed: Option<u64>,
-    pub first_bug_coverage: CoverageSummary,
+    pub first_bug_coverage: Option<CoverageSummary>,
+    /// Schedules ended by a false `assume`.
+    pub discarded: usize,
+    /// Schedules that were still running at `step_bound`.
+    pub cut_at_step_bound: usize,
+    pub step_bound: usize,
+    /// Limits other than the step bound that cut schedules short.
+    pub limits: Vec<LimitHit>,
+    pub liveness: Option<LivenessSummary>,
 }
 
 impl FeedbackRunOutcome {
@@ -114,17 +132,22 @@ impl FeedbackRunOutcome {
             }
         });
         Ok(CheckReport {
-            schema_version: CHECK_SCHEMA_VERSION,
-            ok: self.bugs_found == 0,
-            test_case: self.scenario_report.test_case.clone(),
-            mode: "feedbackpct".to_string(),
             schedules_explored: self.schedules_explored,
             bugs_found: self.bugs_found,
-            lints: Vec::new(),
+            limits: self.limits.clone(),
+            exploration: Exploration {
+                discarded_by_assume: self.discarded,
+                schedules_cut_at_step_bound: self.cut_at_step_bound,
+                step_bound: Some(self.step_bound),
+                ..Exploration::default()
+            },
+            liveness: self.liveness.clone(),
             bug,
             coverage: self.first_bug_coverage.clone(),
             scenarios: Some(serde_json::to_value(&self.scenario_report)?),
-        })
+            ..CheckReport::new(self.scenario_report.test_case.clone(), "feedbackpct")
+        }
+        .settle(self.schedules_explored > 0 && self.discarded == self.schedules_explored))
     }
 }
 
@@ -423,69 +446,6 @@ impl<'a> SteeredPctScheduler<'a> {
     }
 }
 
-/// Per-`spec`-monitor liveness tracker (strictly excluding `MachineKind::Scenario` monitors).
-///
-/// For monitors declaring at least one `Cold` state, entering `Cold` resets the hot-step counter.
-/// For hot/warm-only monitors (such as `GuaranteedWithDrawProgress` in `Tutorial/1_ClientServer`),
-/// returning to a non-hot (`Warm`) state indicates progress and resets the consecutive-hot streak.
-struct SpecLivenessTracker {
-    has_cold_state: Vec<bool>,
-    hot_streak: Vec<usize>,
-}
-
-impl SpecLivenessTracker {
-    fn new(code: &Code, rt: &Runtime) -> Self {
-        let mut has_cold_state = Vec::new();
-        let mut hot_streak = Vec::new();
-        for mon in rt.monitors() {
-            let mdef = &code.machines[mon.machine_id as usize];
-            if mdef.kind == MachineKind::Scenario {
-                continue;
-            }
-            let any_cold = mdef
-                .states
-                .iter()
-                .any(|s| s.temperature == Temperature::Cold);
-            let cur_temp = mdef.states[mon.state as usize].temperature;
-            has_cold_state.push(any_cold);
-            hot_streak.push(usize::from(cur_temp == Temperature::Hot));
-        }
-        Self {
-            has_cold_state,
-            hot_streak,
-        }
-    }
-
-    fn observe(&mut self, rt: &Runtime) -> Option<(MachineInstanceId, usize)> {
-        let temps = rt.spec_monitor_temperatures();
-        if self.hot_streak.len() < temps.len() {
-            self.hot_streak.resize(temps.len(), 0);
-            self.has_cold_state.resize(temps.len(), false);
-        }
-        let mut worst: Option<(MachineInstanceId, usize)> = None;
-        for (i, (mon_id, temp)) in temps.into_iter().enumerate() {
-            match temp {
-                Temperature::Cold => {
-                    self.hot_streak[i] = 0;
-                }
-                Temperature::Hot => {
-                    self.hot_streak[i] += 1;
-                }
-                Temperature::Warm => {
-                    if !self.has_cold_state[i] {
-                        self.hot_streak[i] = 0;
-                    }
-                }
-            }
-            let s = self.hot_streak[i];
-            if s > 0 && worst.is_none_or(|(_, cur)| s > cur) {
-                worst = Some((mon_id, s));
-            }
-        }
-        worst
-    }
-}
-
 fn sample_switch_points(
     rng: &mut Xoshiro256StarStar,
     count: usize,
@@ -541,6 +501,10 @@ impl FeedbackPctEngine {
         let mut timeline = TimelineBuilder::new(config.timeline_repr);
         let mut steering = ScenarioSteering::new(config.steering_weight);
 
+        let step_bound = config.step_bound();
+        let mut limits = LimitLog::default();
+        let mut discarded = 0usize;
+        let mut cut_at_step_bound = 0usize;
         let mut estimated_depth = config.max_steps.clamp(8, 64);
         let mut schedules_explored = 0usize;
         let mut bugs_found = 0usize;
@@ -572,13 +536,19 @@ impl FeedbackPctEngine {
                 Ok(rt) => rt,
                 Err(err) => {
                     schedules_explored += 1;
-                    if let Some(cat) = classify_vm_error(&err) {
-                        bugs_found += 1;
-                        if first_bug_message.is_none() {
-                            first_bug_message = Some(format_vm_error(&code, None, &err));
-                            first_bug_category = Some(cat);
-                            first_bug_actions = Some(Vec::new());
-                            first_bug_seed = Some(sched_seed);
+                    match classify_vm_error(&err) {
+                        RunEnd::Discarded => discarded += 1,
+                        RunEnd::Limit(kind) => {
+                            limits.hit_at(kind, || limit_detail(&code, None, None, &err));
+                        }
+                        RunEnd::Bug(cat) => {
+                            bugs_found += 1;
+                            if first_bug_message.is_none() {
+                                first_bug_message = Some(format_vm_error(&code, None, &err));
+                                first_bug_category = Some(cat);
+                                first_bug_actions = Some(Vec::new());
+                                first_bug_seed = Some(sched_seed);
+                            }
                         }
                     }
                     let features = timeline.build();
@@ -593,7 +563,7 @@ impl FeedbackPctEngine {
 
             scenarios.observe_runtime_initial(&rt);
 
-            let mut liveness = SpecLivenessTracker::new(&code, &rt);
+            let mut liveness = LivenessTracker::new(&rt);
             let mut scheduler = SteeredPctScheduler::new(
                 sched_seed,
                 config.priority_switch_points,
@@ -605,10 +575,12 @@ impl FeedbackPctEngine {
             let mut step_bonuses: Vec<(MachineInstanceId, Option<usize>, f64)> = Vec::new();
             let mut steps_taken = 0usize;
             let mut schedule_pruned = false;
+            let mut stopped = false;
 
-            for step in 0..config.max_steps {
+            for step in 0..step_bound {
                 let enabled = rt.enabled_actions();
                 if enabled.is_empty() {
+                    stopped = true;
                     if rt.has_hot_monitor() {
                         bugs_found += 1;
                         if first_bug_message.is_none() {
@@ -630,15 +602,7 @@ impl FeedbackPctEngine {
                     } else if rt.is_deadlocked() {
                         bugs_found += 1;
                         if first_bug_message.is_none() {
-                            let (m_label, st_name, _) = find_deadlocked_machine_info(&code, &rt);
-                            let msg = match (m_label, st_name) {
-                                (Some(m), Some(s)) => {
-                                    format!(
-                                        "Deadlock detected: machine {m} is stuck in state '{s}'"
-                                    )
-                                }
-                                _ => "Deadlock detected: no enabled actions remain".to_string(),
-                            };
+                            let msg = deadlock_message(&code, &rt);
                             first_bug_message = Some(msg);
                             first_bug_category = Some(BugCategory::Deadlock);
                             first_bug_actions = Some(schedule_actions.clone());
@@ -678,39 +642,39 @@ impl FeedbackPctEngine {
                         }
 
                         if let Some((mon_id, streak)) = liveness.observe(&rt)
-                            && streak >= liveness_threshold
+                            && streak > liveness_threshold
                         {
                             bugs_found += 1;
                             if first_bug_message.is_none() {
-                                let (m_label, st_name, _) = find_hot_monitor_info(&code, &rt);
-                                let m_fallback = rt
-                                    .machine_name(mon_id)
-                                    .map(|n| format!("{n}({})", mon_id.0));
-                                let msg = match (m_label.or(m_fallback), st_name) {
-                                    (Some(m), Some(s)) => format!(
-                                        "Liveness violation: monitor {m} failed to reach a cold state for {streak} consecutive steps (currently in '{s}', threshold {liveness_threshold})"
-                                    ),
-                                    (Some(m), None) => format!(
-                                        "Liveness violation: monitor {m} failed to reach a cold state for {streak} consecutive steps (threshold {liveness_threshold})"
-                                    ),
-                                    _ => format!(
-                                        "Liveness violation: monitor failed to reach a cold state for {streak} consecutive steps (threshold {liveness_threshold})"
-                                    ),
-                                };
+                                let msg = stuck_hot_message(
+                                    Some(&format_instance(&rt, mon_id)),
+                                    instance_state_and_span(&code, &rt, mon_id).0.as_deref(),
+                                    streak,
+                                    liveness_threshold,
+                                );
                                 first_bug_message = Some(msg);
                                 first_bug_category = Some(BugCategory::LivenessViolation);
                                 first_bug_actions = Some(schedule_actions.clone());
                                 first_bug_seed = Some(sched_seed);
                             }
+                            stopped = true;
                             break;
                         }
                     }
                     Err(err) => {
+                        stopped = true;
                         match classify_vm_error(&err) {
-                            None => {
+                            RunEnd::Discarded => {
+                                discarded += 1;
                                 schedule_pruned = true;
                             }
-                            Some(cat) => {
+                            RunEnd::Limit(kind) => {
+                                limits.hit_at(kind, || {
+                                    limit_detail(&code, Some(&rt), Some(actor), &err)
+                                });
+                                schedule_pruned = true;
+                            }
+                            RunEnd::Bug(cat) => {
                                 bugs_found += 1;
                                 if first_bug_message.is_none() {
                                     first_bug_message =
@@ -727,9 +691,8 @@ impl FeedbackPctEngine {
             }
 
             schedules_explored += 1;
-            if steps_taken > estimated_depth {
-                estimated_depth = steps_taken.min(config.max_steps);
-            }
+            cut_at_step_bound += usize::from(!stopped);
+            estimated_depth = estimated_depth.max(steps_taken);
 
             // Drop the immutable borrow of `steering` held by `scheduler` before updating rewards.
             drop(scheduler);
@@ -793,9 +756,9 @@ impl FeedbackPctEngine {
                 );
                 let mut cov_agg = CoverageAggregator::new();
                 cov_agg.merge_snapshot(&cov_snap);
-                (Some(summary), Some(trace), cov_agg.to_summary(&code))
+                (Some(summary), Some(trace), Some(cov_agg.to_summary(&code)))
             } else {
-                (None, None, CoverageSummary::default())
+                (None, None, None)
             };
 
         FeedbackRunOutcome {
@@ -809,6 +772,16 @@ impl FeedbackPctEngine {
             first_bug_trace,
             first_bug_seed,
             first_bug_coverage,
+            discarded,
+            cut_at_step_bound,
+            step_bound,
+            limits: limits.to_hits(|kind| match kind {
+                LimitKind::Queue => config.max_queue_size.map(|n| n as u64),
+                LimitKind::Instructions => Some(DEFAULT_MAX_INSTRUCTIONS_PER_STEP as u64),
+                _ => None,
+            }),
+            liveness: plan_has_hot_spec(&code, plan_idx)
+                .then(|| LivenessSummary::threshold(liveness_threshold)),
         }
     }
 }

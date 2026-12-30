@@ -342,6 +342,10 @@ impl ScenarioComplianceObserver {
             // Capture any intermediate states entered within a single multi-send VM step:
             // (a) exact via CoverageTracker when attached, or
             // (b) static Goto replay across `meta.sends` as a zero-overhead fallback.
+            //
+            // A send to a machine with a queue runs the specs in one step and puts the message in
+            // the queue in a later one. That later step lists the send but runs no spec, so there
+            // is nothing to replay (`reads_shared_spec` is false).
             if let Some(cov) = rt.coverage() {
                 for &(mid, sid) in &cov.states {
                     if mid == track.machine_id {
@@ -349,6 +353,7 @@ impl ScenarioComplianceObserver {
                     }
                 }
             } else if sent_observed_event
+                && meta.reads_shared_spec
                 && let Some(mdef) = self.code.machines.get(track.machine_id as usize)
             {
                 let mut sim_state = prev_state;

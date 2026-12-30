@@ -148,10 +148,14 @@ impl Value {
         Self::Set(Rc::new(Vec::new()))
     }
 
-    /// Constructs a canonically sorted, deduplicated `Value::Set` from an iterator.
+    /// Constructs a deduplicated `Value::Set` from an iterator.
+    ///
+    /// Without the interner, strings cannot be ordered by content, so the elements are in a
+    /// provisional order if they contain strings. The runtime calls [`Value::normalize`] on
+    /// everything that foreign code returns; other callers must do the same.
     pub fn set_from_iter(iter: impl IntoIterator<Item = Value>) -> Self {
         let mut v: Vec<Value> = iter.into_iter().collect();
-        v.sort();
+        v.sort_by(|a, b| cmp_values(a, b, &|x: StrId, y: StrId| x.cmp(&y)));
         v.dedup();
         Self::Set(Rc::new(v))
     }
@@ -162,13 +166,65 @@ impl Value {
         Self::Map(Rc::new(Vec::new()))
     }
 
-    /// Constructs a canonically sorted `Value::Map` from key-value pairs (last write wins on duplicates).
+    /// Constructs a `Value::Map` from key-value pairs (last write wins on duplicates). See
+    /// [`Value::set_from_iter`] about the order of string keys.
     pub fn map_from_iter(iter: impl IntoIterator<Item = (Value, Value)>) -> Self {
-        let mut map = Self::empty_map();
-        for (k, v) in iter {
-            let _ = map.map_insert_or_update(k, v);
+        let mut pairs: Vec<(Value, Value)> = iter.into_iter().collect();
+        pairs.sort_by(|a, b| cmp_values(&a.0, &b.0, &|x: StrId, y: StrId| x.cmp(&y)));
+        pairs.dedup_by(|later, earlier| {
+            let same = later.0 == earlier.0;
+            if same {
+                std::mem::swap(later, earlier);
+            }
+            same
+        });
+        Self::Map(Rc::new(pairs))
+    }
+
+    /// Orders two values by content: numbers by size, strings by their characters, containers
+    /// element by element. Values of different types are ordered by type.
+    #[inline]
+    pub fn cmp_by_content(&self, other: &Self, strings: &StringInterner) -> Ordering {
+        cmp_values(self, other, &|a: StrId, b: StrId| {
+            strings.get(a).cmp(strings.get(b))
+        })
+    }
+
+    /// Puts every set and map inside `self` into content order.
+    pub fn normalize(&mut self, strings: &StringInterner) {
+        match self {
+            Value::Seq(rc) | Value::Tuple(rc) => {
+                if rc.iter().any(Value::has_container) {
+                    for v in Rc::make_mut(rc) {
+                        v.normalize(strings);
+                    }
+                }
+            }
+            Value::Set(rc) => {
+                let elems = Rc::make_mut(rc);
+                for v in elems.iter_mut() {
+                    v.normalize(strings);
+                }
+                elems.sort_by(|a, b| a.cmp_by_content(b, strings));
+                elems.dedup();
+            }
+            Value::Map(rc) => {
+                let pairs = Rc::make_mut(rc);
+                for (k, v) in pairs.iter_mut() {
+                    k.normalize(strings);
+                    v.normalize(strings);
+                }
+                pairs.sort_by(|a, b| a.0.cmp_by_content(&b.0, strings));
+            }
+            _ => {}
         }
-        map
+    }
+
+    fn has_container(&self) -> bool {
+        matches!(
+            self,
+            Value::Seq(_) | Value::Set(_) | Value::Map(_) | Value::Tuple(_)
+        )
     }
 
     /// Constructs a positional `Value::Tuple`.
@@ -367,25 +423,28 @@ impl Value {
 
     // ---- Set CoW helpers (sorted/deduplicated; linear scan <= 8, binary search > 8) ----
 
-    pub fn set_add(&mut self, val: Value) -> Result<(), VmError> {
+    pub fn set_add(&mut self, val: Value, strings: &StringInterner) -> Result<(), VmError> {
         let Value::Set(rc) = self else {
             return Err(VmError::InvalidOperation("expected set".into()));
         };
-        if rc.last().is_none_or(|last| *last < val) {
+        if rc
+            .last()
+            .is_none_or(|last| last.cmp_by_content(&val, strings).is_lt())
+        {
             Rc::make_mut(rc).push(val);
             return Ok(());
         }
-        if let Err(pos) = find_in_sorted_set(rc, &val) {
+        if let Err(pos) = find_in_sorted_set(rc, &val, strings) {
             Rc::make_mut(rc).insert(pos, val);
         }
         Ok(())
     }
 
-    pub fn set_remove(&mut self, val: &Value) -> Result<bool, VmError> {
+    pub fn set_remove(&mut self, val: &Value, strings: &StringInterner) -> Result<bool, VmError> {
         let Value::Set(rc) = self else {
             return Err(VmError::InvalidOperation("expected set".into()));
         };
-        if let Ok(pos) = find_in_sorted_set(rc, val) {
+        if let Ok(pos) = find_in_sorted_set(rc, val, strings) {
             Rc::make_mut(rc).remove(pos);
             Ok(true)
         } else {
@@ -393,11 +452,11 @@ impl Value {
         }
     }
 
-    pub fn set_contains(&self, val: &Value) -> Result<bool, VmError> {
+    pub fn set_contains(&self, val: &Value, strings: &StringInterner) -> Result<bool, VmError> {
         let Value::Set(rc) = self else {
             return Err(VmError::InvalidOperation("expected set".into()));
         };
-        Ok(find_in_sorted_set(rc, val).is_ok())
+        Ok(find_in_sorted_set(rc, val, strings).is_ok())
     }
 
     pub fn set_len(&self) -> Result<usize, VmError> {
@@ -417,26 +476,34 @@ impl Value {
 
     // ---- Map CoW helpers (sorted by key; linear scan <= 8, binary search > 8) ----
 
-    pub fn map_get(&self, key: &Value) -> Result<&Value, VmError> {
+    pub fn map_get(&self, key: &Value, strings: &StringInterner) -> Result<&Value, VmError> {
         let Value::Map(rc) = self else {
             return Err(VmError::InvalidOperation("expected map".into()));
         };
-        match find_in_sorted_map(rc, key) {
+        match find_in_sorted_map(rc, key, strings) {
             Ok(pos) => Ok(&rc[pos].1),
             Err(_) => Err(VmError::InvalidOperation("key not found in map".into())),
         }
     }
 
     /// Inserts `(key, val)` or updates the existing value if `key` is already present (`m[k] = v`).
-    pub fn map_insert_or_update(&mut self, key: Value, val: Value) -> Result<(), VmError> {
+    pub fn map_insert_or_update(
+        &mut self,
+        key: Value,
+        val: Value,
+        strings: &StringInterner,
+    ) -> Result<(), VmError> {
         let Value::Map(rc) = self else {
             return Err(VmError::InvalidOperation("expected map".into()));
         };
-        if rc.last().is_none_or(|(last_k, _)| *last_k < key) {
+        if rc
+            .last()
+            .is_none_or(|(last_k, _)| last_k.cmp_by_content(&key, strings).is_lt())
+        {
             Rc::make_mut(rc).push((key, val));
             return Ok(());
         }
-        match find_in_sorted_map(rc, &key) {
+        match find_in_sorted_map(rc, &key, strings) {
             Ok(pos) => Rc::make_mut(rc)[pos].1 = val,
             Err(pos) => Rc::make_mut(rc).insert(pos, (key, val)),
         }
@@ -444,15 +511,23 @@ impl Value {
     }
 
     /// Inserts `(key, val)` strictly, returning an error if `key` already exists (`m += (k, v)`).
-    pub fn map_insert_new(&mut self, key: Value, val: Value) -> Result<(), VmError> {
+    pub fn map_insert_new(
+        &mut self,
+        key: Value,
+        val: Value,
+        strings: &StringInterner,
+    ) -> Result<(), VmError> {
         let Value::Map(rc) = self else {
             return Err(VmError::InvalidOperation("expected map".into()));
         };
-        if rc.last().is_none_or(|(last_k, _)| *last_k < key) {
+        if rc
+            .last()
+            .is_none_or(|(last_k, _)| last_k.cmp_by_content(&key, strings).is_lt())
+        {
             Rc::make_mut(rc).push((key, val));
             return Ok(());
         }
-        match find_in_sorted_map(rc, &key) {
+        match find_in_sorted_map(rc, &key, strings) {
             Ok(_) => Err(VmError::InvalidOperation(
                 "duplicate key inserted into map".into(),
             )),
@@ -463,11 +538,11 @@ impl Value {
         }
     }
 
-    pub fn map_remove(&mut self, key: &Value) -> Result<bool, VmError> {
+    pub fn map_remove(&mut self, key: &Value, strings: &StringInterner) -> Result<bool, VmError> {
         let Value::Map(rc) = self else {
             return Err(VmError::InvalidOperation("expected map".into()));
         };
-        if let Ok(pos) = find_in_sorted_map(rc, key) {
+        if let Ok(pos) = find_in_sorted_map(rc, key, strings) {
             Rc::make_mut(rc).remove(pos);
             Ok(true)
         } else {
@@ -475,11 +550,11 @@ impl Value {
         }
     }
 
-    pub fn map_contains_key(&self, key: &Value) -> Result<bool, VmError> {
+    pub fn map_contains_key(&self, key: &Value, strings: &StringInterner) -> Result<bool, VmError> {
         let Value::Map(rc) = self else {
             return Err(VmError::InvalidOperation("expected map".into()));
         };
-        Ok(find_in_sorted_map(rc, key).is_ok())
+        Ok(find_in_sorted_map(rc, key, strings).is_ok())
     }
 
     /// Returns a `Value::Seq` containing all keys of the map in canonical sorted order.
@@ -554,11 +629,15 @@ impl Value {
     }
 
     /// Evaluates P's `elem in coll` operator across `Seq`, `Set`, and `Map`.
-    pub fn container_contains(&self, elem: &Value) -> Result<bool, VmError> {
+    pub fn container_contains(
+        &self,
+        elem: &Value,
+        strings: &StringInterner,
+    ) -> Result<bool, VmError> {
         match self {
             Value::Seq(_) => self.seq_contains(elem),
-            Value::Set(_) => self.set_contains(elem),
-            Value::Map(_) => self.map_contains_key(elem),
+            Value::Set(_) => self.set_contains(elem, strings),
+            Value::Map(_) => self.map_contains_key(elem, strings),
             _ => Err(VmError::InvalidOperation(
                 "'in' requires seq, set, or map".into(),
             )),
@@ -566,11 +645,11 @@ impl Value {
     }
 
     /// Evaluates P's `coll[idx]` index read across `Seq`, `Set`, and `Map`.
-    pub fn index_get(&self, idx: &Value) -> Result<Value, VmError> {
+    pub fn index_get(&self, idx: &Value, strings: &StringInterner) -> Result<Value, VmError> {
         match self {
             Value::Seq(_) => Ok(self.seq_get(idx.as_i64()?)?.clone()),
             Value::Set(_) => Ok(self.set_get(idx.as_i64()?)?.clone()),
-            Value::Map(_) => Ok(self.map_get(idx)?.clone()),
+            Value::Map(_) => Ok(self.map_get(idx, strings)?.clone()),
             _ => Err(VmError::InvalidOperation(
                 "indexing requires seq, set, or map".into(),
             )),
@@ -578,10 +657,15 @@ impl Value {
     }
 
     /// Evaluates P's `coll[idx] = val` index write across `Seq` and `Map`.
-    pub fn index_set(&mut self, idx: Value, val: Value) -> Result<(), VmError> {
+    pub fn index_set(
+        &mut self,
+        idx: Value,
+        val: Value,
+        strings: &StringInterner,
+    ) -> Result<(), VmError> {
         match self {
             Value::Seq(_) => self.seq_set(idx.as_i64()?, val),
-            Value::Map(_) => self.map_insert_or_update(idx, val),
+            Value::Map(_) => self.map_insert_or_update(idx, val, strings),
             _ => Err(VmError::InvalidOperation(
                 "index assignment requires seq or map".into(),
             )),
@@ -589,18 +673,22 @@ impl Value {
     }
 
     /// Evaluates P's `coll -= key_or_idx` across `Seq`, `Set`, and `Map`.
-    pub fn container_remove(&mut self, key: &Value) -> Result<(), VmError> {
+    pub fn container_remove(
+        &mut self,
+        key: &Value,
+        strings: &StringInterner,
+    ) -> Result<(), VmError> {
         match self {
             Value::Seq(_) => {
                 self.seq_remove(key.as_i64()?)?;
                 Ok(())
             }
             Value::Set(_) => {
-                self.set_remove(key)?;
+                self.set_remove(key, strings)?;
                 Ok(())
             }
             Value::Map(_) => {
-                self.map_remove(key)?;
+                self.map_remove(key, strings)?;
                 Ok(())
             }
             _ => Err(VmError::InvalidOperation(
@@ -709,52 +797,66 @@ impl Hash for Value {
     }
 }
 
-impl PartialOrd for Value {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Value {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Value::Null, Value::Null) => Ordering::Equal,
-            (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-            (Value::Int(a), Value::Int(b)) => a.cmp(b),
-            (Value::Float(a), Value::Float(b)) => {
-                let fa = f64::from_bits(norm_float_bits(*a));
-                let fb = f64::from_bits(norm_float_bits(*b));
-                fa.total_cmp(&fb)
-            }
-            (Value::Str(a), Value::Str(b)) => a.cmp(b),
-            (Value::Event(a), Value::Event(b)) => a.cmp(b),
-            (Value::Enum(ea, va), Value::Enum(eb, vb)) => ea.cmp(eb).then_with(|| va.cmp(vb)),
-            (Value::Machine(a), Value::Machine(b)) => a.cmp(b),
-            (Value::Seq(a), Value::Seq(b))
-            | (Value::Set(a), Value::Set(b))
-            | (Value::Tuple(a), Value::Tuple(b)) => {
-                if Rc::ptr_eq(a, b) {
-                    Ordering::Equal
-                } else {
-                    a.cmp(b)
-                }
-            }
-            (Value::Map(a), Value::Map(b)) => {
-                if Rc::ptr_eq(a, b) {
-                    Ordering::Equal
-                } else {
-                    a.cmp(b)
-                }
-            }
-            (Value::Foreign(a), Value::Foreign(b)) => {
-                if Rc::ptr_eq(a, b) {
-                    Ordering::Equal
-                } else {
-                    a.cmp(b)
-                }
-            }
-            _ => self.tag().cmp(&other.tag()),
+/// Orders two values by content, comparing strings with `str_cmp`.
+///
+/// `Value` deliberately has no `Ord` implementation: a [`StrId`] reflects when a string was first
+/// created, so ordering by it would make the iteration order of sets and maps depend on the
+/// history of the run.
+fn cmp_values<F>(lhs: &Value, rhs: &Value, str_cmp: &F) -> Ordering
+where
+    F: Fn(StrId, StrId) -> Ordering,
+{
+    match (lhs, rhs) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Int(a), Value::Int(b)) => a.cmp(b),
+        (Value::Float(a), Value::Float(b)) => {
+            let fa = f64::from_bits(norm_float_bits(*a));
+            let fb = f64::from_bits(norm_float_bits(*b));
+            fa.total_cmp(&fb)
         }
+        (Value::Str(a), Value::Str(b)) => {
+            if a == b {
+                Ordering::Equal
+            } else {
+                str_cmp(*a, *b)
+            }
+        }
+        (Value::Event(a), Value::Event(b)) => a.cmp(b),
+        (Value::Enum(ea, va), Value::Enum(eb, vb)) => ea.cmp(eb).then_with(|| va.cmp(vb)),
+        (Value::Machine(a), Value::Machine(b)) => a.cmp(b),
+        (Value::Seq(a), Value::Seq(b))
+        | (Value::Set(a), Value::Set(b))
+        | (Value::Tuple(a), Value::Tuple(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return Ordering::Equal;
+            }
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| cmp_values(x, y, str_cmp))
+                .find(|ord| ord.is_ne())
+                .unwrap_or_else(|| a.len().cmp(&b.len()))
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return Ordering::Equal;
+            }
+            a.iter()
+                .zip(b.iter())
+                .map(|((ka, va), (kb, vb))| {
+                    cmp_values(ka, kb, str_cmp).then_with(|| cmp_values(va, vb, str_cmp))
+                })
+                .find(|ord| ord.is_ne())
+                .unwrap_or_else(|| a.len().cmp(&b.len()))
+        }
+        (Value::Foreign(a), Value::Foreign(b)) => {
+            if Rc::ptr_eq(a, b) {
+                Ordering::Equal
+            } else {
+                a.cmp(b)
+            }
+        }
+        _ => lhs.tag().cmp(&rhs.tag()),
     }
 }
 
@@ -770,26 +872,28 @@ fn checked_index(idx: i64, len: usize, kind: &str) -> Result<usize, VmError> {
 }
 
 #[inline]
-fn find_in_sorted_set(slice: &[Value], key: &Value) -> Result<usize, usize> {
-    if slice.len() <= LINEAR_SCAN_THRESHOLD {
-        for (i, item) in slice.iter().enumerate() {
-            match item.cmp(key) {
-                Ordering::Equal => return Ok(i),
-                Ordering::Greater => return Err(i),
-                Ordering::Less => {}
-            }
-        }
-        Err(slice.len())
-    } else {
-        slice.binary_search(key)
-    }
+fn find_in_sorted_set(
+    slice: &[Value],
+    key: &Value,
+    strings: &StringInterner,
+) -> Result<usize, usize> {
+    find_sorted(slice, |item| item.cmp_by_content(key, strings))
 }
 
 #[inline]
-fn find_in_sorted_map(slice: &[(Value, Value)], key: &Value) -> Result<usize, usize> {
+fn find_in_sorted_map(
+    slice: &[(Value, Value)],
+    key: &Value,
+    strings: &StringInterner,
+) -> Result<usize, usize> {
+    find_sorted(slice, |(k, _)| k.cmp_by_content(key, strings))
+}
+
+#[inline]
+fn find_sorted<E>(slice: &[E], cmp: impl Fn(&E) -> Ordering) -> Result<usize, usize> {
     if slice.len() <= LINEAR_SCAN_THRESHOLD {
-        for (i, (k, _)) in slice.iter().enumerate() {
-            match k.cmp(key) {
+        for (i, item) in slice.iter().enumerate() {
+            match cmp(item) {
                 Ordering::Equal => return Ok(i),
                 Ordering::Greater => return Err(i),
                 Ordering::Less => {}
@@ -797,7 +901,7 @@ fn find_in_sorted_map(slice: &[(Value, Value)], key: &Value) -> Result<usize, us
         }
         Err(slice.len())
     } else {
-        slice.binary_search_by(|(k, _)| k.cmp(key))
+        slice.binary_search_by(cmp)
     }
 }
 
@@ -915,6 +1019,7 @@ mod tests {
 
     #[test]
     fn float_canonical_equality_hashing_and_ordering() {
+        let strings = StringInterner::new();
         let pos_zero = Value::float(0.0);
         let neg_zero = Value::float(-0.0);
         let raw_neg_zero = Value::Float((-0.0_f64).to_bits());
@@ -922,17 +1027,28 @@ mod tests {
         assert_eq!(pos_zero, raw_neg_zero);
         assert_eq!(hash_of(&pos_zero), hash_of(&neg_zero));
         assert_eq!(hash_of(&pos_zero), hash_of(&raw_neg_zero));
-        assert_eq!(pos_zero.cmp(&raw_neg_zero), Ordering::Equal);
+        assert_eq!(
+            pos_zero.cmp_by_content(&raw_neg_zero, &strings),
+            Ordering::Equal
+        );
 
         let nan1 = Value::float(f64::NAN);
         let nan2 = Value::Float(0x7ff8_0000_0000_0042);
         assert_eq!(nan1, nan2);
         assert_eq!(hash_of(&nan1), hash_of(&nan2));
-        assert_eq!(nan1.cmp(&nan2), Ordering::Equal);
+        assert_eq!(nan1.cmp_by_content(&nan2, &strings), Ordering::Equal);
 
-        assert!(Value::float(-1.5) < pos_zero);
-        assert!(pos_zero < Value::float(2.5));
-        assert!(Value::float(2.5) < nan1);
+        assert!(
+            Value::float(-1.5)
+                .cmp_by_content(&pos_zero, &strings)
+                .is_lt()
+        );
+        assert!(
+            pos_zero
+                .cmp_by_content(&Value::float(2.5), &strings)
+                .is_lt()
+        );
+        assert!(Value::float(2.5).cmp_by_content(&nan1, &strings).is_lt());
     }
 
     #[test]
@@ -961,58 +1077,76 @@ mod tests {
 
     #[test]
     fn cow_set_operations_linear_and_binary_search() {
+        let strings = StringInterner::new();
         // Test <= 8 (linear scan) and > 8 (binary search)
         let mut set = Value::empty_set();
         for i in [5, 1, 9, 3, 7, 2, 8, 4, 6, 12, 10, 11, 5, 1] {
-            set.set_add(Value::Int(i)).unwrap();
+            set.set_add(Value::Int(i), &strings).unwrap();
         }
         assert_eq!(set.set_len().unwrap(), 12);
         for i in 1..=12 {
-            assert!(set.set_contains(&Value::Int(i)).unwrap());
+            assert!(set.set_contains(&Value::Int(i), &strings).unwrap());
             assert_eq!(set.set_get(i - 1).unwrap(), &Value::Int(i));
         }
-        assert!(!set.set_contains(&Value::Int(0)).unwrap());
-        assert!(!set.set_contains(&Value::Int(13)).unwrap());
+        assert!(!set.set_contains(&Value::Int(0), &strings).unwrap());
+        assert!(!set.set_contains(&Value::Int(13), &strings).unwrap());
 
         let snap = set.clone();
-        assert!(set.set_remove(&Value::Int(6)).unwrap());
-        assert!(!set.set_remove(&Value::Int(6)).unwrap());
+        assert!(set.set_remove(&Value::Int(6), &strings).unwrap());
+        assert!(!set.set_remove(&Value::Int(6), &strings).unwrap());
         assert_eq!(set.set_len().unwrap(), 11);
         assert_eq!(snap.set_len().unwrap(), 12);
 
         // Remove down into linear-scan regime (<= 8)
         for i in 7..=12 {
-            assert!(set.set_remove(&Value::Int(i)).unwrap());
+            assert!(set.set_remove(&Value::Int(i), &strings).unwrap());
         }
         assert_eq!(set.set_len().unwrap(), 5);
-        assert!(set.set_contains(&Value::Int(3)).unwrap());
-        assert!(!set.set_contains(&Value::Int(8)).unwrap());
+        assert!(set.set_contains(&Value::Int(3), &strings).unwrap());
+        assert!(!set.set_contains(&Value::Int(8), &strings).unwrap());
     }
 
     #[test]
     fn cow_map_operations_linear_and_binary_search() {
+        let strings = StringInterner::new();
         let mut map = Value::empty_map();
         for i in (0..15).rev() {
-            map.map_insert_or_update(Value::Int(i), Value::Int(i * 10))
+            map.map_insert_or_update(Value::Int(i), Value::Int(i * 10), &strings)
                 .unwrap();
         }
         assert_eq!(map.map_len().unwrap(), 15);
         for i in 0..15 {
-            assert!(map.map_contains_key(&Value::Int(i)).unwrap());
-            assert_eq!(map.map_get(&Value::Int(i)).unwrap(), &Value::Int(i * 10));
+            assert!(map.map_contains_key(&Value::Int(i), &strings).unwrap());
+            assert_eq!(
+                map.map_get(&Value::Int(i), &strings).unwrap(),
+                &Value::Int(i * 10)
+            );
         }
 
         // Strict insert rejects duplicates
-        assert!(map.map_insert_new(Value::Int(3), Value::Int(999)).is_err());
-        map.map_insert_new(Value::Int(20), Value::Int(200)).unwrap();
-        assert_eq!(map.map_get(&Value::Int(20)).unwrap(), &Value::Int(200));
+        assert!(
+            map.map_insert_new(Value::Int(3), Value::Int(999), &strings)
+                .is_err()
+        );
+        map.map_insert_new(Value::Int(20), Value::Int(200), &strings)
+            .unwrap();
+        assert_eq!(
+            map.map_get(&Value::Int(20), &strings).unwrap(),
+            &Value::Int(200)
+        );
 
         // CoW snapshot isolation
         let snap = map.clone();
-        map.map_insert_or_update(Value::Int(3), Value::Int(333))
+        map.map_insert_or_update(Value::Int(3), Value::Int(333), &strings)
             .unwrap();
-        assert_eq!(map.map_get(&Value::Int(3)).unwrap(), &Value::Int(333));
-        assert_eq!(snap.map_get(&Value::Int(3)).unwrap(), &Value::Int(30));
+        assert_eq!(
+            map.map_get(&Value::Int(3), &strings).unwrap(),
+            &Value::Int(333)
+        );
+        assert_eq!(
+            snap.map_get(&Value::Int(3), &strings).unwrap(),
+            &Value::Int(30)
+        );
 
         // Keys & values are canonically ordered
         let keys = map.map_keys().unwrap();
@@ -1023,11 +1157,14 @@ mod tests {
 
         // Shrink back below threshold (<= 8)
         for i in 5..15 {
-            assert!(map.map_remove(&Value::Int(i)).unwrap());
+            assert!(map.map_remove(&Value::Int(i), &strings).unwrap());
         }
-        assert!(!map.map_remove(&Value::Int(999)).unwrap());
+        assert!(!map.map_remove(&Value::Int(999), &strings).unwrap());
         assert_eq!(map.map_len().unwrap(), 6);
-        assert_eq!(map.map_get(&Value::Int(20)).unwrap(), &Value::Int(200));
+        assert_eq!(
+            map.map_get(&Value::Int(20), &strings).unwrap(),
+            &Value::Int(200)
+        );
     }
 
     #[test]
@@ -1057,5 +1194,49 @@ mod tests {
         let c = rt.intern("dynamic");
         assert_eq!(rt.get(c), "dynamic");
         assert_eq!(rt.intern("hello"), a);
+    }
+
+    #[test]
+    fn strings_are_ordered_by_content_not_by_creation() {
+        let mut strings = StringInterner::new();
+        let b = Value::Str(strings.intern("b"));
+        let a = Value::Str(strings.intern("a"));
+        let pair = |x: &Value, n| Value::tuple(vec![x.clone(), Value::Int(n)]);
+
+        let mut set = Value::empty_set();
+        let mut map = Value::empty_map();
+        for v in [&b, &a] {
+            set.set_add(pair(v, 0), &strings).unwrap();
+            map.map_insert_new(v.clone(), Value::Int(0), &strings)
+                .unwrap();
+        }
+        assert_eq!(set.set_get(0).unwrap(), &pair(&a, 0));
+        assert_eq!(
+            map.map_keys().unwrap(),
+            Value::seq(vec![a.clone(), b.clone()])
+        );
+        assert!(set.set_contains(&pair(&b, 0), &strings).unwrap());
+
+        // Containers built without the interner are put in order by `normalize`.
+        let mut nested = Value::seq(vec![
+            Value::set_from_iter([b.clone(), a.clone(), b.clone()]),
+            Value::map_from_iter([
+                (b.clone(), Value::Int(1)),
+                (a.clone(), Value::Int(2)),
+                (b.clone(), Value::Int(3)),
+            ]),
+        ]);
+        nested.normalize(&strings);
+        let mut sorted_set = Value::empty_set();
+        sorted_set.set_add(a.clone(), &strings).unwrap();
+        sorted_set.set_add(b.clone(), &strings).unwrap();
+        let mut sorted_map = Value::empty_map();
+        sorted_map
+            .map_insert_new(a, Value::Int(2), &strings)
+            .unwrap();
+        sorted_map
+            .map_insert_new(b, Value::Int(3), &strings)
+            .unwrap();
+        assert_eq!(nested, Value::seq(vec![sorted_set, sorted_map]));
     }
 }

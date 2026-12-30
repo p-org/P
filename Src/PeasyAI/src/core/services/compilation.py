@@ -36,6 +36,9 @@ class CheckerResult(ServiceResult):
     test_results: Dict[str, bool] = field(default_factory=dict)
     passed_tests: List[str] = field(default_factory=list)
     failed_tests: List[str] = field(default_factory=list)
+    # Tests that neither passed nor failed, with the reason: the check stopped at a limit, or every
+    # run was discarded by a false `assume`.
+    inconclusive_tests: Dict[str, str] = field(default_factory=dict)
     trace_logs: Dict[str, str] = field(default_factory=dict)
     reports: Dict[str, Any] = field(default_factory=dict)
     coverage: Dict[str, Any] = field(default_factory=dict)
@@ -236,6 +239,7 @@ class CompilationService(BaseService):
         
         try:
             # Import checker utils
+            from core.compilation.checker_error_parser import describe_inconclusive, is_check_report
             from utils import checker_utils
             
             results, all_reports, trace_dicts, trace_logs = checker_utils.try_pchecker_with_reports(
@@ -250,11 +254,16 @@ class CompilationService(BaseService):
             test_results = {}
             passed_tests = []
             failed_tests = []
+            inconclusive_tests = {}
             
             for test, passed in results.items():
                 test_results[test] = passed
                 if passed:
                     passed_tests.append(test)
+                    continue
+                reason = describe_inconclusive(all_reports.get(test))
+                if reason:
+                    inconclusive_tests[test] = reason
                 else:
                     failed_tests.append(test)
             
@@ -279,10 +288,10 @@ class CompilationService(BaseService):
             reports = {
                 t: d
                 for t, d in all_reports.items()
-                if isinstance(d, dict) and d.get("schema_version") == 1
+                if is_check_report(d)
             }
             for t, d in trace_dicts.items():
-                if t not in reports and isinstance(d, dict) and d.get("schema_version") == 1:
+                if t not in reports and is_check_report(d):
                     reports[t] = d
             coverage = {
                 t: r["coverage"]
@@ -293,10 +302,15 @@ class CompilationService(BaseService):
             if all_passed:
                 self._status(f"All {len(passed_tests)} tests passed")
             else:
-                self._warning(f"{len(failed_tests)} test(s) failed")
+                if failed_tests:
+                    self._warning(f"{len(failed_tests)} test(s) failed")
+                for test, reason in inconclusive_tests.items():
+                    self._warning(f"{test}: {reason}")
             
             return CheckerResult(
                 success=all_passed,
+                error="\n".join(f"{t}: {why}" for t, why in inconclusive_tests.items()) or None,
+                inconclusive_tests=inconclusive_tests,
                 test_results=test_results,
                 passed_tests=passed_tests,
                 failed_tests=failed_tests,

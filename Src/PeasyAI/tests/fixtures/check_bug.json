@@ -1,8 +1,14 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "ok": false,
+  "verdict": "bug",
   "test_case": "tcMultipleClients",
   "mode": "bugfinding",
+  "exploration": {
+    "exhaustive": false,
+    "step_bound": 100000
+  },
+  "replay": "replay:42:random",
   "schedules_explored": 42,
   "bugs_found": 1,
   "lints": [],
@@ -55,7 +61,8 @@
     ],
     "uncovered_states": [
       "Server::Recovery"
-    ]
+    ],
+    "schedules_sampled": 16
   },
   "scenarios": null
 }

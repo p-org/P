@@ -578,7 +578,7 @@ fn run_machine_in_vm(
 
     // Step 0a: run __LockstepDriver's start entry to instantiate sink & target.
     let driver_id = find_instance_by_name(&rt, "__LockstepDriver")?;
-    rt.step(StepAction::RunActor(driver_id))
+    rt.run_handler(StepAction::RunActor(driver_id))
         .map_err(|e| format!("lockstep driver init failed: {e:?}"))?;
     let sink_id = find_instance_by_name(&rt, "__LockstepSink")?;
     let target_id = find_instance_by_name(&rt, machine_name)?;
@@ -597,7 +597,7 @@ fn run_machine_in_vm(
 
     // Steps 1..=N: send each event via driver, then drain target actor.
     for k in 0..events.len() {
-        rt.step(StepAction::RunActor(driver_id))
+        rt.run_handler(StepAction::RunActor(driver_id))
             .map_err(|e| format!("lockstep driver step {k} failed: {e:?}"))?;
         let trace_mark = rt.trace().map_or(0, |t| t.events().len());
         let step_err = drain_actor(&mut rt, target_id);
@@ -673,7 +673,7 @@ fn run_monitor_in_vm(
             .map_err(|e| format!("failed to init monitor lockstep VM runtime: {e:?}"))?;
 
     let driver_id = find_instance_by_name(&rt, "__LockstepMonDriver")?;
-    rt.step(StepAction::RunActor(driver_id))
+    rt.run_handler(StepAction::RunActor(driver_id))
         .map_err(|e| format!("monitor driver init failed: {e:?}"))?;
     let sink_id = find_instance_by_name(&rt, "__LockstepSink")?;
 
@@ -681,7 +681,7 @@ fn run_monitor_in_vm(
     snapshots.push(snapshot_monitor(&rt, &code, monitor_name, 0, None)?);
 
     for k in 0..events.len() {
-        let step_err = rt.step(StepAction::RunActor(driver_id)).err();
+        let step_err = rt.run_handler(StepAction::RunActor(driver_id)).err();
         let snap = snapshot_monitor(&rt, &code, monitor_name, k + 1, step_err)?;
         let failed = snap.error.is_some();
         snapshots.push(snap);

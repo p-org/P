@@ -118,12 +118,52 @@ impl<'a> CodeBuilder<'a> {
         self.build_pure_map();
         self.compile_all_funs();
         self.compile_all_pures();
+        self.mark_null_pollers();
         self.build_plans();
 
         if self.errors.is_empty() {
             Ok(())
         } else {
             Err(std::mem::take(&mut self.errors))
+        }
+    }
+
+    /// Sets [`CodeMachine::polls_null`] from state handlers and from every `receive` that code of
+    /// the machine, including the global functions it calls, may execute.
+    fn mark_null_pollers(&mut self) {
+        let mut callers: Vec<Vec<FuncId>> = vec![Vec::new(); self.funs.len()];
+        let mut work: Vec<FuncId> = Vec::new();
+        for fun in &self.funs {
+            for instr in &fun.instructions {
+                match instr {
+                    Instr::Call(_, callee, _, _) => callers[*callee as usize].push(fun.id),
+                    Instr::Receive(cases)
+                        if cases.iter().any(|c| c.events.contains(&CODE_EVENT_NULL)) =>
+                    {
+                        work.push(fun.id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seen: BTreeSet<FuncId> = work.iter().copied().collect();
+        while let Some(fid) = work.pop() {
+            if let Some(owner) = self.funs[fid as usize].owner {
+                self.machines[owner as usize].polls_null = true;
+            }
+            for &caller in &callers[fid as usize] {
+                if seen.insert(caller) {
+                    work.push(caller);
+                }
+            }
+        }
+        for m in &mut self.machines {
+            m.polls_null |= m.states.iter().any(|s| {
+                matches!(
+                    s.handlers.get(&CODE_EVENT_NULL),
+                    Some(StateActionCode::Do { .. } | StateActionCode::Goto { .. })
+                )
+            });
         }
     }
 
@@ -320,6 +360,12 @@ impl<'a> CodeBuilder<'a> {
                 start_state: m.start_state.map(|s| s.0).unwrap_or(0),
                 observes,
                 receives,
+                sends: m
+                    .sends
+                    .iter()
+                    .filter_map(|&eid| self.map_event_id(eid))
+                    .collect(),
+                polls_null: false,
                 span: m.span,
             });
             self.unhashed.push(mask);
@@ -1224,6 +1270,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             HirStmt::Raise { event, args, span } => {
                 let ev_reg = self.compile_expr(event)?;
                 let payload = self.compile_payload(args, *span)?;
+                self.emit_payload_check(event, ev_reg, payload, *span);
                 self.emit(Instr::Raise(ev_reg, payload), *span);
                 Ok(())
             }
@@ -1241,6 +1288,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let t_reg = self.compile_expr(target)?;
                 let ev_reg = self.compile_expr(event)?;
                 let payload = self.compile_payload(args, *span)?;
+                self.emit_payload_check(event, ev_reg, payload, *span);
                 self.emit(Instr::Send(t_reg, ev_reg, payload), *span);
                 Ok(())
             }
@@ -1256,6 +1304,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 }
                 let ev_reg = self.compile_expr(event)?;
                 let payload = self.compile_payload(args, *span)?;
+                self.emit_payload_check(event, ev_reg, payload, *span);
                 self.emit(Instr::Announce(ev_reg, payload), *span);
                 Ok(())
             }
@@ -1450,6 +1499,20 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             self.emit(Instr::Move(base + i as u16, src), span);
         }
         Ok((base, regs.len() as u16))
+    }
+
+    /// Checks the payload at run time unless the event is a constant, for which semantic
+    /// analysis has done so.
+    fn emit_payload_check(
+        &mut self,
+        event: &HirExpr,
+        ev_reg: Reg,
+        payload: Option<Reg>,
+        span: Span,
+    ) {
+        if !matches!(event.kind, HirExprKind::EventRef(_)) {
+            self.emit(Instr::CheckPayload(ev_reg, payload), span);
+        }
     }
 
     /// Compiles event/ctor/goto payload arguments:

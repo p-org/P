@@ -127,6 +127,8 @@ pub struct RecordedTrace {
 pub struct TraceRecorder {
     plan_name: String,
     events: Vec<TraceEvent>,
+    /// Source position of the failure about to be recorded, if the VM knows it.
+    fault: Option<Span>,
 }
 
 impl TraceRecorder {
@@ -134,7 +136,16 @@ impl TraceRecorder {
         Self {
             plan_name: plan_name.into(),
             events: Vec::new(),
+            fault: None,
         }
+    }
+
+    pub(crate) fn note_fault(&mut self, span: Span) {
+        self.fault = Some(span);
+    }
+
+    pub(crate) fn take_fault(&mut self) -> Option<Span> {
+        self.fault.take()
     }
 
     #[inline]

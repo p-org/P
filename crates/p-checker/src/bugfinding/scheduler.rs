@@ -10,6 +10,8 @@ use crate::bugfinding::prng::Xoshiro256StarStar;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Strategy {
     /// Uniform random selection over enabled actors (and uniform choice among `choose` values).
+    ///
+    /// Half of the schedules mostly let a machine finish its handler, see [`FINISH_HANDLER`].
     #[default]
     Random,
     /// Priority-Based Scheduling (PCT) with `max_priority_switch_points` priority drops.
@@ -23,7 +25,14 @@ pub enum Strategy {
     /// `1 - delay_prob`, and switches randomly with probability `delay_prob`.
     Probabilistic { delay_prob: f64 },
     /// Replays a single deterministic strategy run using an explicit seed.
-    Replay { seed: u64, strategy: Box<Strategy> },
+    ///
+    /// `depth` is the run length that PCT had estimated for that schedule. It grows while a check
+    /// runs, so it cannot be recomputed from the seed.
+    Replay {
+        seed: u64,
+        depth: Option<usize>,
+        strategy: Box<Strategy>,
+    },
 }
 
 impl Strategy {
@@ -37,6 +46,58 @@ impl Strategy {
             Strategy::Probabilistic { .. } => "probabilistic",
             Strategy::Replay { .. } => "replay",
         }
+    }
+
+    /// The strategy that picks the actions: the inner one for a replay, otherwise `self`.
+    pub fn effective(&self) -> &Self {
+        match self {
+            Strategy::Replay { strategy, .. } => strategy.effective(),
+            other => other,
+        }
+    }
+
+    /// Whether no enabled machine is passed over forever. Only then does a spec that stays hot
+    /// show a liveness bug (SEMANTICS 8.5). As in P 3, `pct` and `pos` do not promise this.
+    pub fn is_fair(&self) -> bool {
+        match self.effective() {
+            Strategy::Random | Strategy::FairPct { .. } => true,
+            Strategy::Probabilistic { delay_prob } => *delay_prob > 0.0,
+            Strategy::Pct { .. } | Strategy::Pos | Strategy::Replay { .. } => false,
+        }
+    }
+
+    /// The `--strategy` value that selects this strategy.
+    pub fn spec(&self) -> String {
+        match self {
+            Strategy::Random | Strategy::Pos => self.name().to_string(),
+            Strategy::Pct {
+                max_priority_switch_points: d,
+            }
+            | Strategy::FairPct {
+                max_priority_switch_points: d,
+            } => format!("{}:{d}", self.name()),
+            Strategy::Probabilistic { delay_prob } => format!("{}:{delay_prob}", self.name()),
+            Strategy::Replay {
+                seed,
+                depth,
+                strategy,
+            } => match depth {
+                Some(d) => format!("replay:{seed}@{d}:{}", strategy.spec()),
+                None => format!("replay:{seed}:{}", strategy.spec()),
+            },
+        }
+    }
+
+    /// The `--strategy` value that repeats the schedule this strategy ran with `seed`.
+    pub fn replay_spec(&self, seed: u64, depth: usize) -> String {
+        let inner = self.effective();
+        let needs_depth = matches!(inner, Strategy::Pct { .. } | Strategy::FairPct { .. });
+        Strategy::Replay {
+            seed,
+            depth: needs_depth.then_some(depth),
+            strategy: Box::new(inner.clone()),
+        }
+        .spec()
     }
 
     /// Parses a CLI `--strategy` specification (`random`, `pct`, `pct:3`, `fairpct`, `fairpct:5`,
@@ -87,16 +148,26 @@ impl Strategy {
                 Ok(Strategy::Probabilistic { delay_prob: p })
             }
             "replay" => {
-                // Supports `replay`, `replay:<seed>`, or `replay:<seed>:<inner_strategy>`.
+                // `replay[:<seed>[@<depth>][:<inner strategy>]]`
                 match param {
                     None => Ok(Strategy::Replay {
                         seed: 0,
+                        depth: None,
                         strategy: Box::new(Strategy::Random),
                     }),
                     Some(rest) => {
                         let (seed_str, inner_opt) = match rest.split_once(':') {
                             Some((s, inner)) => (s, Some(inner)),
                             None => (rest, None),
+                        };
+                        let (seed_str, depth) = match seed_str.split_once('@') {
+                            Some((s, d)) => {
+                                let d = d
+                                    .parse::<usize>()
+                                    .map_err(|_| format!("invalid replay depth '{d}'"))?;
+                                (s, Some(d))
+                            }
+                            None => (seed_str, None),
                         };
                         let seed = seed_str
                             .parse::<u64>()
@@ -107,6 +178,7 @@ impl Strategy {
                         };
                         Ok(Strategy::Replay {
                             seed,
+                            depth,
                             strategy: Box::new(inner),
                         })
                     }
@@ -171,6 +243,17 @@ fn pick_action_for_actor(
     first.unwrap_or(enabled[0])
 }
 
+/// How often a machine that paused in the middle of a handler simply goes on, in the half of the
+/// `random` schedules that favour this.
+///
+/// Every pause is a chance to run other machines, and some bugs need that. Most do not: they need
+/// whole handlers in the right order, which becomes unlikely if every pause switches at random.
+/// One rule for all schedules is bad for one of the two kinds, so the schedules are split. On 27
+/// bugs in this repository that takes 0.82 times the schedules of always switching at random, and
+/// at worst 2.8 times; using 0.9 in every schedule is up to 43 times worse. It stays below 1, so
+/// that every schedule is still fair and can still reach every order.
+const FINISH_HANDLER: f64 = 0.9;
+
 /// Per-schedule mutable scheduler state.
 pub struct Scheduler {
     rng: Xoshiro256StarStar,
@@ -179,7 +262,12 @@ pub struct Scheduler {
 }
 
 enum SchedulerKind {
-    Random,
+    Random {
+        /// Chance that a machine in the middle of a handler goes on.
+        finish_handler: f64,
+        /// The machine that ran last, if it is in the middle of a handler.
+        paused: Option<MachineInstanceId>,
+    },
     Pct {
         priorities: FxHashMap<MachineInstanceId, i64>,
         switch_points: Vec<usize>,
@@ -210,7 +298,11 @@ impl Scheduler {
         };
 
         let kind = match effective {
-            Strategy::Random | Strategy::Replay { .. } => SchedulerKind::Random,
+            // Taken from the seed, so that a replay makes the same choice.
+            Strategy::Random | Strategy::Replay { .. } => SchedulerKind::Random {
+                finish_handler: if seed & 4 == 0 { 0.0 } else { FINISH_HANDLER },
+                paused: None,
+            },
             Strategy::Pct {
                 max_priority_switch_points,
             } => {
@@ -267,10 +359,22 @@ impl Scheduler {
         distinct_actors(enabled, &mut self.actor_scratch);
 
         let chosen_actor = match &mut self.kind {
-            SchedulerKind::Random => {
-                let idx = self.rng.gen_range(self.actor_scratch.len());
-                self.actor_scratch[idx]
-            }
+            SchedulerKind::Random {
+                finish_handler,
+                paused,
+            } => match *paused {
+                Some(a)
+                    if *finish_handler > 0.0
+                        && self.actor_scratch.contains(&a)
+                        && self.rng.next_f64() < *finish_handler =>
+                {
+                    a
+                }
+                _ => {
+                    let idx = self.rng.gen_range(self.actor_scratch.len());
+                    self.actor_scratch[idx]
+                }
+            },
             SchedulerKind::Pct {
                 priorities,
                 switch_points,
@@ -395,7 +499,17 @@ impl Scheduler {
 
     /// Updates strategy state after `step` executed with `meta` (used by POS to re-roll only
     /// the executed actor and conflicting enabled actors).
-    pub fn on_step(&mut self, enabled_before: &[StepAction], meta: &TransitionMeta) {
+    ///
+    /// `mid_handler` says whether the executed actor paused in the middle of a handler.
+    pub fn on_step(
+        &mut self,
+        enabled_before: &[StepAction],
+        meta: &TransitionMeta,
+        mid_handler: bool,
+    ) {
+        if let SchedulerKind::Random { paused, .. } = &mut self.kind {
+            *paused = mid_handler.then_some(meta.actor);
+        }
         if let SchedulerKind::Pos { priorities } = &mut self.kind {
             // Always re-roll the executed actor's priority.
             priorities.insert(meta.actor, self.rng.next_u64());
@@ -481,5 +595,29 @@ mod tests {
         );
         assert!(Strategy::parse("probabilistic:1.5").is_err());
         assert!(Strategy::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn half_of_the_random_schedules_mostly_finish_a_handler() {
+        let (a, b) = (MachineInstanceId(1), MachineInstanceId(2));
+        let enabled = [StepAction::RunActor(a), StepAction::RunActor(b)];
+        let times_a_goes_on = |seed: u64| {
+            let mut s = Scheduler::new(&Strategy::Random, seed, 100);
+            (0..1000)
+                .filter(|&step| {
+                    if let SchedulerKind::Random { paused, .. } = &mut s.kind {
+                        *paused = Some(a);
+                    }
+                    s.pick_action(step, &enabled) == StepAction::RunActor(a)
+                })
+                .count()
+        };
+        for seed in [0, 1, 2, 3, 8] {
+            assert!((400..600).contains(&times_a_goes_on(seed)));
+        }
+        // Not 1000: another machine must still be able to run at every pause.
+        for seed in [4, 5, 6, 7, 12] {
+            assert!((900..990).contains(&times_a_goes_on(seed)));
+        }
     }
 }

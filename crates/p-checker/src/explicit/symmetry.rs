@@ -257,6 +257,7 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::Send(_, _, _)
         | Instr::Announce(_, _)
         | Instr::Raise(_, _)
+        | Instr::CheckPayload(_, _)
         | Instr::Goto(_, _)
         | Instr::Receive(_)
         | Instr::Assert(_, _)
@@ -337,7 +338,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
                 out.push(r);
             }
         }
-        Instr::Announce(ev, opt) | Instr::Raise(ev, opt) => {
+        Instr::Announce(ev, opt) | Instr::Raise(ev, opt) | Instr::CheckPayload(ev, opt) => {
             out.push(ev);
             if let Some(r) = opt {
                 out.push(r);
@@ -768,6 +769,14 @@ impl Reduction for ChooseSymmetryReduction {
         out
     }
 
+    fn select_unreduced(&mut self, state_hash: u128, enabled: &[StepAction]) -> Vec<StepAction> {
+        // Merging equal choice values loses no behaviour, so it is not what a cycle endangers.
+        let already_counted = self.pruned_actions;
+        let selected = self.select_actions(state_hash, enabled);
+        self.pruned_actions = already_counted;
+        selected
+    }
+
     fn on_transition(&mut self, _state_hash: u128, _action: StepAction, _meta: &TransitionMeta) {}
 
     fn pruned_count(&self) -> usize {
@@ -796,6 +805,11 @@ impl<A: Reduction, B: Reduction> Reduction for CompositeReduction<A, B> {
     fn select_actions(&mut self, state_hash: u128, enabled: &[StepAction]) -> Vec<StepAction> {
         let filtered = self.first.select_actions(state_hash, enabled);
         self.second.select_actions(state_hash, &filtered)
+    }
+
+    fn select_unreduced(&mut self, state_hash: u128, enabled: &[StepAction]) -> Vec<StepAction> {
+        let filtered = self.first.select_unreduced(state_hash, enabled);
+        self.second.select_unreduced(state_hash, &filtered)
     }
 
     fn on_transition(&mut self, state_hash: u128, action: StepAction, meta: &TransitionMeta) {

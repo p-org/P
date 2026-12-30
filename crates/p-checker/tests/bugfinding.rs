@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use p_checker::{BugCategory, BugFindingEngine, CheckConfig, Strategy};
+use p_checker::{BugCategory, BugFindingEngine, CheckConfig, LimitKind, Strategy, Verdict};
 use p_ir::{CoreProgram, LowerOptions};
 use p_span::SourceMap;
 use p_vm::ForeignRegistry;
@@ -246,11 +246,11 @@ fn bug_category_liveness_violation_at_termination_and_threshold() {
         .as_ref()
         .expect("expected threshold liveness bug");
     assert_eq!(bug2.category, BugCategory::LivenessViolation);
-    assert!(bug2.message.contains("threshold 25"));
+    assert!(bug2.message.contains("threshold is 25"));
 }
 
 #[test]
-fn bug_category_queue_overflow() {
+fn exceeding_the_queue_bound_is_a_limit_not_a_bug() {
     let src = r#"
         event eMsg;
         machine Sink {
@@ -278,9 +278,11 @@ fn bug_category_queue_overflow() {
     };
     let out = BugFindingEngine::check_plan(code, 0, Arc::new(ForeignRegistry::new()), &cfg);
     assert!(!out.report.ok);
-    let bug = out.report.bug.as_ref().expect("expected queue overflow");
-    assert_eq!(bug.category, BugCategory::QueueOverflow);
-    assert_eq!(bug.failing_machine.as_deref(), Some("Sink(1)"));
+    assert!(out.report.bug.is_none());
+    assert_eq!(out.report.verdict, Verdict::Incomplete);
+    let hit = &out.report.limits[0];
+    assert_eq!((hit.limit, hit.bound), (LimitKind::Queue, Some(2)));
+    assert!(hit.detail.as_deref().unwrap_or("").contains("Sink(1)"));
 }
 
 #[test]
@@ -401,6 +403,7 @@ fn all_strategies_and_multicore_reproducibility() {
             seed: 0,
             strategy: Strategy::Replay {
                 seed: winning_seed,
+                depth: None,
                 strategy: Box::new(Strategy::Pos),
             },
             workers: 1,

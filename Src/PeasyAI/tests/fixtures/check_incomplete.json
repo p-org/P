@@ -1,0 +1,32 @@
+{
+  "schema_version": 2,
+  "ok": false,
+  "verdict": "incomplete",
+  "test_case": "tcSingleClient",
+  "mode": "explicit-dfs",
+  "limits": [
+    {
+      "limit": "depth",
+      "bound": 500
+    }
+  ],
+  "exploration": {
+    "exhaustive": false,
+    "states": 501,
+    "transitions": 500,
+    "max_depth": 500
+  },
+  "liveness": {
+    "infinite_runs": "cycles"
+  },
+  "bugs_found": 0,
+  "lints": [],
+  "bug": null,
+  "coverage": {
+    "statements_pct": 100.0,
+    "branches_pct": 100.0,
+    "uncovered_handlers": [],
+    "uncovered_states": []
+  },
+  "scenarios": null
+}

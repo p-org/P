@@ -6,13 +6,12 @@ use p_checker::explicit::auto::{
     MutationReport, run_auto_with_reduction_and_context, run_mutation_check,
 };
 use p_checker::explicit::dpor::{ActorDporReduction, run_source_set_dpor_with_context};
-use p_checker::explicit::engine::{ExplicitEngine, apply_expect_bug};
+use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::explicit::symmetry::{ChooseSymmetryReduction, CompositeReduction};
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
 use p_checker::{
-    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport,
-    CoverageSummary, ExplicitConfig, ExplicitMode, ProgressEvent, StateKeyMode, Strategy,
-    TimelineRepr,
+    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport, ExplicitConfig,
+    ExplicitMode, ProgressEvent, StateKeyMode, Strategy, TimelineRepr, Verdict, exit_code_for,
 };
 use p_diag::Severity;
 use p_span::SourceMap;
@@ -122,15 +121,13 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| "--max-steps requires a positive integer".to_string())?;
-                let n: usize = val
-                    .parse()
-                    .map_err(|_| format!("invalid --max-steps value '{val}'"))?;
-                if n == 0 {
-                    return Err("--max-steps must be at least 1".to_string());
-                }
-                opts.config.max_steps = n;
-                opts.feedback_pct.max_steps = n;
-                opts.explicit.auto_handoff_max_steps = Some(n);
+                let (steps, fair_steps) = parse_max_steps(val)?;
+                opts.config.max_steps = steps;
+                opts.config.max_fair_steps = fair_steps;
+                opts.feedback_pct.max_steps = steps;
+                opts.feedback_pct.max_fair_steps = fair_steps;
+                opts.explicit.auto_handoff_max_steps = Some(steps);
+                opts.explicit.auto_handoff_max_fair_steps = fair_steps;
                 i += 2;
             }
             "--seed" => {
@@ -391,6 +388,27 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
     Ok(Some(opts))
 }
 
+/// Parses `N` or `N,M`: the step bounds of unfair and of fair schedules.
+fn parse_max_steps(val: &str) -> Result<(usize, Option<usize>), String> {
+    let number = |text: &str| -> Result<usize, String> {
+        match text.trim().parse::<usize>() {
+            Ok(0) => Err("--max-steps must be at least 1".to_string()),
+            Ok(n) => Ok(n),
+            Err(_) => Err(format!("invalid --max-steps value '{val}'")),
+        }
+    };
+    let Some((unfair, fair)) = val.split_once(',') else {
+        return Ok((number(val)?, None));
+    };
+    let (unfair, fair) = (number(unfair)?, number(fair)?);
+    if fair < unfair {
+        return Err(format!(
+            "invalid --max-steps value '{val}': fair schedules need at least as many steps as unfair ones"
+        ));
+    }
+    Ok((unfair, Some(fair)))
+}
+
 fn parse_timeline_repr(raw: &str) -> Result<TimelineRepr, String> {
     let lower = raw.to_ascii_lowercase();
     if lower == "pairwise" {
@@ -425,27 +443,31 @@ Options:
   --list-tests                   List all compiled test cases and exit
   -tc, --testcase <name>         Test case name to check
   -s, --schedules, -i <N>        Number of schedules to explore (default: 100)
-  --max-steps, -ms <N>           Maximum steps per schedule (default: 10000)
+  --max-steps, -ms <N[,M]>       Maximum steps per schedule: N for unfair strategies, M for fair ones
+                                 (default: 10000,100000; M defaults to 10*N)
   --seed <u64>                   Deterministic base seed (default: 0)
   -j, --jobs, --parallel <N>     Number of parallel worker threads (default: 1)
-  --strategy <name>              random | pct[:d] | fairpct[:d] | pos | probabilistic[:p] | replay[:seed[:inner]]
+  --strategy <name>              random | pct[:d] | fairpct[:d] | pos | probabilistic[:p] | replay[:seed[@depth][:inner]]
+                                 pct and pos are unfair: they judge liveness only where a run ends
   --mode <name>                  bugfinding | pex | bfs | iddfs | auto | feedbackpct
   --bfs / --iddfs                Shortcut for explicit BFS or IDDFS mode
   --exact-state                  Use exact canonical Box<[u8]> state keys in PEx mode
-  --no-liveness                  Disable Emerson-Lei / hot-monitor liveness checking in PEx (enables safety-only Source-Set DPOR & parallel DFS)
+  --no-liveness                  In PEx, do not look for cycles in which a spec stays hot (enables Source-Set DPOR & parallel DFS);
+                                 a spec that is hot when a run ends is still reported
   --dpor / --symmetry            Enable Receiver-FIFO Actor DPOR / choose(n) symmetry in PEx
   --scalarset                    Enable opt-in scalarset machine-ID symmetry reduction in PEx
-  --transport <fifo|bag>         Transport model: receiver FIFO (default) or safety-only UnorderedBag
+  --transport <fifo|bag>         Transport model: receiver FIFO (default) or UnorderedBag (no cycle check for liveness)
   --max-states <N>               State cap for PEx/Auto modes (default: 250000)
   --max-depth <N>                Depth cap for PEx/Auto modes (default: 500)
-  --expect-bug                   Invert pass/fail verdict when reproducing a known bug
+  --expect-bug                   Succeed only if a bug is found
   --sch-feedbackpct [d]          Run Fest feedback-guided PCT scenario coverage
   --timeline <repr>              pairwise | kgram[:k] | causal | hybrid (default: hybrid)
   --mutation                     Run bytecode mutation testing on the selected plan
   --timeout <secs>               Maximum checking duration in seconds
-  --max-queue-size <N>           Bound per-machine inbox queue length
-  --liveness-threshold <N>       Consecutive hot-state steps before liveness violation
-  --json                         Emit Contract 2 CheckReport v1 JSON
+  --max-queue-size <N>           Bound per-machine inbox queue length; runs that need more are cut (incomplete)
+  --liveness-threshold <N>       In fair schedules, report a spec hot for more than N steps since it was last cold
+                                 (default: half the fair step bound)
+  --json                         Emit Contract 2 CheckReport v2 JSON
   --ndjson                       Stream NDJSON progress lines followed by final result
   --mermaid                      Emit Mermaid sequenceDiagram for counterexample trace
   --legacy-output                Write legacy <tc>_0_0.txt, .trace.json, and .coverage.txt
@@ -455,6 +477,13 @@ Options:
   --ignore-foreign-files         Ignore non-P foreign files listed in .pproj
   -h, --help                     Show this help text
 
+Exit codes:
+  0  pass (with --expect-bug: a bug was found)
+  1  bug found, expected bug not found, or compile error
+  2  command-line usage error
+  3  no bug, but no pass either: the check stopped at a limit (INCOMPLETE), or every run
+     was discarded by a false `assume` (NOTHING CHECKED)
+
 Foreign Rust options:
   --allow-foreign                Opt-in to compiling and executing external Rust .rs foreign modules
   --foreign-rs <FILE.rs...>      Rust foreign implementation files (requires --allow-foreign)
@@ -462,7 +491,7 @@ Foreign Rust options:
 ";
 
 /// Runs `p check` purely over `host`, returning exit code `0` (pass), `1` (bug/compile error),
-/// or `2` (CLI usage error).
+/// `2` (CLI usage error) or `3` (no bug, but the check did not finish or checked nothing).
 pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     let opts = match parse_check_args(args) {
         Ok(Some(o)) => o,
@@ -517,21 +546,11 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         Ok(indices) => indices,
         Err(msg) => {
             if opts.json || opts.ndjson {
-                let mut report = CheckReport {
-                    schema_version: CHECK_SCHEMA_VERSION,
-                    ok: false,
-                    test_case: opts.test_case.clone().unwrap_or_default(),
-                    mode: opts.mode.clone(),
-                    schedules_explored: 0,
-                    bugs_found: 0,
-                    lints: vec![
-                        p_diag::Diagnostic::bare_error(msg.clone()).to_json(&compiled.source_map),
-                    ],
-                    bug: None,
-                    coverage: CoverageSummary::default(),
-                    scenarios: None,
-                };
-                report.ok = false;
+                let report = CheckReport::not_run(
+                    opts.test_case.clone().unwrap_or_default(),
+                    opts.mode.clone(),
+                    vec![p_diag::Diagnostic::bare_error(msg.clone()).to_json(&compiled.source_map)],
+                );
                 if opts.ndjson {
                     host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
                 } else {
@@ -546,7 +565,8 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
 
     // 5. Run selected verification engine on each selected plan.
     let registry = Arc::new(ForeignRegistry::new());
-    let mut all_ok = true;
+    let mut mutants_survived = false;
+    let mut reports: Vec<CheckReport> = Vec::new();
 
     for plan_idx in selected_indices {
         if opts.mutation {
@@ -576,9 +596,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                     report.survived,
                 ));
             }
-            if report.survived > 0 {
-                all_ok = false;
-            }
+            mutants_survived |= report.survived > 0;
             continue;
         }
 
@@ -590,18 +608,8 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                     .get(plan_idx)
                     .map(|p| p.name.to_string())
                     .unwrap_or_else(|| format!("plan_{plan_idx}"));
-                let report = CheckReport {
-                    schema_version: CHECK_SCHEMA_VERSION,
-                    ok: false,
-                    test_case: tc_name,
-                    mode: "feedbackpct".to_string(),
-                    schedules_explored: 0,
-                    bugs_found: 0,
-                    lints: lint_out.json_diagnostics,
-                    bug: None,
-                    coverage: CoverageSummary::default(),
-                    scenarios: None,
-                };
+                let report =
+                    CheckReport::not_run(tc_name, "feedbackpct", lint_out.json_diagnostics);
                 if opts.ndjson {
                     host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
                 } else if opts.json {
@@ -609,7 +617,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 } else {
                     host.write_stdout(&render_check_text(&report, None));
                 }
-                all_ok = false;
+                reports.push(report);
                 continue;
             }
 
@@ -638,7 +646,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 }
             };
             report.lints = lint_out.json_diagnostics;
-            apply_expect_bug(&mut report, opts.explicit.expect_bug);
+            report.apply_expect_bug(opts.explicit.expect_bug);
             if opts.ndjson {
                 host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
             } else if opts.json {
@@ -651,9 +659,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                     fb.distinct_timelines
                 ));
             }
-            if !report.ok {
-                all_ok = false;
-            }
+            reports.push(report);
             continue;
         }
 
@@ -691,7 +697,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                         None,
                     )
                 };
-                apply_expect_bug(&mut bf_out.report, opts.explicit.expect_bug);
+                bf_out.report.apply_expect_bug(opts.explicit.expect_bug);
                 bf_out
             }
         };
@@ -742,20 +748,22 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 host.write_stdout(&render_mermaid_sequence(trace));
             } else {
                 host.write_stdout(&format!(
-                    "sequenceDiagram\n    Note over System: {} passed ({} schedules, 0 bugs)\n",
-                    outcome.report.test_case, outcome.report.schedules_explored
+                    "sequenceDiagram\n    Note over System: {}\n",
+                    mermaid_note(&outcome.report)
                 ));
             }
         } else {
             host.write_stdout(&render_check_text(&outcome.report, outcome.trace.as_ref()));
         }
 
-        if !outcome.report.ok {
-            all_ok = false;
-        }
+        reports.push(outcome.report);
     }
 
-    if all_ok { 0 } else { 1 }
+    if mutants_survived {
+        1
+    } else {
+        exit_code_for(&reports)
+    }
 }
 
 fn run_explicit_plan(
@@ -876,18 +884,11 @@ fn emit_compile_failure(
 ) {
     if opts.json || opts.ndjson {
         let json_diags = diagnostics.iter().map(|d| d.to_json(sm)).collect();
-        let report = CheckReport {
-            schema_version: CHECK_SCHEMA_VERSION,
-            ok: false,
-            test_case: opts.test_case.clone().unwrap_or_default(),
-            mode: opts.mode.clone(),
-            schedules_explored: 0,
-            bugs_found: 0,
-            lints: json_diags,
-            bug: None,
-            coverage: CoverageSummary::default(),
-            scenarios: None,
-        };
+        let report = CheckReport::not_run(
+            opts.test_case.clone().unwrap_or_default(),
+            opts.mode.clone(),
+            json_diags,
+        );
         if opts.ndjson {
             host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
         } else {
@@ -900,6 +901,24 @@ fn emit_compile_failure(
             }
         }
     }
+}
+
+/// What `--mermaid` shows when there is no trace to draw.
+fn mermaid_note(report: &CheckReport) -> String {
+    let result = match report.verdict {
+        Verdict::Pass => "passed",
+        Verdict::Incomplete => "did not finish",
+        Verdict::AllRunsDiscarded => "checked nothing",
+        Verdict::Bug | Verdict::ExpectedBugNotFound | Verdict::NotRun => "failed",
+    };
+    let covered = match report.exploration.states {
+        Some(n) => format!("{n} states"),
+        None => format!("{} schedules", report.schedules_explored),
+    };
+    format!(
+        "{} {result} ({covered}, {} bugs)",
+        report.test_case, report.bugs_found
+    )
 }
 
 fn sanitize_filename(name: &str) -> String {

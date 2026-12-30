@@ -90,7 +90,8 @@ pub struct BagRuntime {
 
 impl BagRuntime {
     /// Wraps `rt` with the requested [`TransportMode`].
-    pub fn new(rt: Runtime, mode: TransportMode) -> Self {
+    pub fn new(mut rt: Runtime, mode: TransportMode) -> Self {
+        rt.config.transport = mode;
         Self { rt, mode }
     }
 
@@ -140,7 +141,9 @@ impl BagRuntime {
                         continue;
                     }
                     match &m.stage {
-                        MachineStage::PendingEntry { .. } | MachineStage::Yielded { .. } => {
+                        MachineStage::PendingEntry { .. }
+                        | MachineStage::Yielded { .. }
+                        | MachineStage::SendInFlight { .. } => {
                             actions.push(BagAction::Step(StepAction::RunActor(m.id)));
                         }
                         MachineStage::WaitingChoose { choices, .. } => {
@@ -459,6 +462,7 @@ fn feed_cont(h: &mut Hasher128, cont: &TransitionCont, strings: &StringInterner)
             h.write_u32_val(*target);
             feed_value(h, payload, strings);
         }
+        TransitionCont::HaltAfterExit => h.write_u8_val(3),
     }
 }
 
@@ -587,6 +591,20 @@ fn hash_machine_instance_bag(
         }
         MachineStage::Yielded { frames, cont } => {
             h.write_u8_val(4);
+            feed_frames(&mut h, frames, strings);
+            feed_cont(&mut h, cont, strings);
+        }
+        MachineStage::SendInFlight {
+            target,
+            event_id,
+            payload,
+            frames,
+            cont,
+        } => {
+            h.write_u8_val(5);
+            h.write_u32_val(target.0);
+            h.write_u32_val(*event_id);
+            feed_value(&mut h, payload, strings);
             feed_frames(&mut h, frames, strings);
             feed_cont(&mut h, cont, strings);
         }
@@ -756,6 +774,7 @@ fn encode_cont_canonical(buf: &mut Vec<u8>, cont: &TransitionCont, strings: &Str
             write_var_u64(buf, *target as u64);
             encode_value_canonical(buf, payload, strings);
         }
+        TransitionCont::HaltAfterExit => buf.push(3),
     }
 }
 
@@ -913,6 +932,20 @@ pub fn bag_canonical_bytes_with_unhashed(rt: &Runtime, respect_unhashed: bool) -
             }
             MachineStage::Yielded { frames, cont } => {
                 buf.push(4);
+                encode_frames_canonical(&mut buf, frames, strings);
+                encode_cont_canonical(&mut buf, cont, strings);
+            }
+            MachineStage::SendInFlight {
+                target,
+                event_id,
+                payload,
+                frames,
+                cont,
+            } => {
+                buf.push(5);
+                write_var_u64(&mut buf, target.0 as u64);
+                write_var_u64(&mut buf, *event_id as u64);
+                encode_value_canonical(&mut buf, payload, strings);
                 encode_frames_canonical(&mut buf, frames, strings);
                 encode_cont_canonical(&mut buf, cont, strings);
             }

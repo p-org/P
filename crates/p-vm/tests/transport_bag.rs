@@ -218,13 +218,10 @@ fn order_independent_protocol_passes_under_both_fifo_and_unordered_bag() {
     );
     assert!(bag.bug.is_none(), "UnorderedBag failed: {:?}", bag.bug);
     assert!(bag.exhaustive_completed);
-    // UnorderedBag explores both eA-first and eB-first intermediate states.
-    assert!(
-        bag.states_visited > fifo.states_visited,
-        "bag ({}) should explore more intermediate states than single-sender FIFO ({})",
-        bag.states_visited,
-        fifo.states_visited
-    );
+    // UnorderedBag explores both eA-first and eB-first intermediate states: start, both messages
+    // sent, Collector ready, eA taken, eB taken, both taken. (Main does not pause between its two
+    // sends, because the order in which messages enter a bag cannot be observed.)
+    assert_eq!(bag.states_visited, 6);
 }
 
 // ---------------------------------------------------------------------------

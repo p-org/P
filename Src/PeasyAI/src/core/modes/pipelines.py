@@ -513,7 +513,7 @@ def identify_error_category(trace_str):
     if not trace_str:
         return ErrorCategories.UNKNOWN
 
-    # 1. Preferred: P 4.0 CheckReport v1 JSON (or structured bug dict)
+    # 1. Preferred: P 4.0 CheckReport JSON (or structured bug dict)
     stripped = str(trace_str).strip()
     if stripped.startswith("{"):
         try:

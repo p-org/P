@@ -597,14 +597,14 @@ machine Main {
     let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
     // Run Main entry (creates Worker, sends ePing to self)
     let main_id = rt.machines()[0].id;
-    rt.step(StepAction::RunActor(main_id)).unwrap();
+    rt.run_handler(StepAction::RunActor(main_id)).unwrap();
     // Run Worker entry first so Worker halts!
     let worker_id = rt.machines()[1].id;
     rt.step(StepAction::RunActor(worker_id)).unwrap();
     assert!(rt.machines()[1].halted);
     assert_eq!(rt.live_machine_count(), 1);
     // Now Main handles ePing and sends to halted Worker -> no error!
-    rt.step(StepAction::RunActor(main_id)).unwrap();
+    rt.run_handler(StepAction::RunActor(main_id)).unwrap();
     assert!(rt.enabled_actions().is_empty());
     assert!(rt.machines()[1].queue.is_empty());
 }
@@ -654,7 +654,7 @@ test tc [main=Main]:
     //   - `send this, eFinish` ALSO notifies monitor synchronously -> moves monitor to `warm` state Done!
     // Let's also check intermediate hot state with a two-step program below.
     let main_id = rt.machines()[0].id;
-    let meta = rt.step(StepAction::RunActor(main_id)).unwrap();
+    let meta = rt.run_handler(StepAction::RunActor(main_id)).unwrap();
     assert!(meta.reads_shared_spec);
     assert_eq!(
         rt.is_accepting_or_hot(),
@@ -703,7 +703,7 @@ test tc3 [main=Main]:
         }
     );
     let m3 = rt3.machines()[0].id;
-    rt3.step(StepAction::RunActor(m3)).unwrap();
+    rt3.run_handler(StepAction::RunActor(m3)).unwrap();
     assert_eq!(
         rt3.is_accepting_or_hot(),
         TemperatureSummary {
@@ -900,7 +900,10 @@ machine Main {
     let mut rt_q =
         Runtime::new_with_config(code_q, 0, Arc::new(ForeignRegistry::new()), cfg).unwrap();
     let act = rt_q.enabled_actions()[0];
-    assert!(matches!(rt_q.step(act), Err(VmError::QueueOverflow { .. })));
+    assert!(matches!(
+        rt_q.run_handler(act),
+        Err(VmError::QueueOverflow { .. })
+    ));
 
     // 2. Infinite loop instruction budget guard
     let src_loop = r#"
@@ -916,6 +919,7 @@ machine Main {
     let cfg_l = RuntimeConfig {
         max_queue_size: None,
         max_instructions_per_step: Some(500),
+        ..Default::default()
     };
     let mut rt_l =
         Runtime::new_with_config(code_l, 0, Arc::new(ForeignRegistry::new()), cfg_l).unwrap();
@@ -1343,4 +1347,77 @@ machine Main {
             .iter()
             .any(|e| matches!(e.kind, TraceEventKind::Error { .. }))
     );
+}
+
+#[test]
+fn handler_pauses_between_sends_and_between_specs_and_enqueue() {
+    let src = r#"
+event eSeen;
+event eHidden;
+
+spec Count observes eSeen {
+    var n: int;
+    start state S {
+        on eSeen do { n = n + 1; }
+    }
+}
+
+machine Box {
+    start state S {
+        ignore eSeen, eHidden;
+    }
+}
+
+machine Main {
+    start state S {
+        entry {
+            var b: machine;
+            b = new Box();
+            send b, eSeen;
+            send b, eHidden;
+            send b, eSeen;
+        }
+    }
+}
+
+test tc [main=Main]: assert Count in { Main, Box };
+"#;
+    let code = compile_p_sources(&[("pauses.p", src)]);
+    let reg = Arc::new(ForeignRegistry::new());
+    let mut rt = Runtime::new(code.clone(), 0, reg.clone()).unwrap();
+    let main_id = rt.machines()[0].id;
+
+    // (messages in Box, times the spec ran, sends listed by the step, specs ran in the step)
+    let expected = [
+        (0, 0, 0, false), // new Box, then a pause before the first observed send
+        (0, 1, 0, true),  // the spec runs, the message is not in the queue yet
+        (1, 1, 1, false), // it is now; pause before the next send
+        (2, 1, 1, false), // nothing observes eHidden, so it is one step
+        (2, 2, 0, true),
+        (3, 2, 1, false),
+    ];
+    for (i, (queued, seen, sends, specs_ran)) in expected.into_iter().enumerate() {
+        assert!(i == 0 || rt.is_mid_handler(main_id), "step {i}");
+        let before = rt.state_hash_u128();
+        let meta = rt.step(StepAction::RunActor(main_id)).unwrap();
+        assert_eq!(rt.machines()[1].queue.len(), queued, "step {i}");
+        assert_eq!(rt.monitors()[0].fields[0], Value::Int(seen), "step {i}");
+        assert_eq!(meta.sends.len(), sends, "step {i}");
+        assert_eq!(meta.reads_shared_spec, specs_ran, "step {i}");
+        assert_eq!(
+            matches!(rt.machines()[0].stage, MachineStage::SendInFlight { .. }),
+            specs_ran,
+            "step {i}"
+        );
+
+        // Every pause is part of the state: hash, full hash and canonical encoding agree.
+        assert_ne!(rt.state_hash_u128(), before, "step {i}");
+        assert_eq!(incremental_state_hash(&mut rt), hash_full(&rt), "step {i}");
+        let bytes = encode_canonical(&rt);
+        let mut back = decode_canonical(code.clone(), reg.clone(), &bytes).unwrap();
+        assert_eq!(encode_canonical(&back), bytes, "step {i}");
+        assert_eq!(back.state_hash_u128(), rt.state_hash_u128(), "step {i}");
+        assert_eq!(back.enabled_actions(), rt.enabled_actions(), "step {i}");
+    }
+    assert!(!rt.is_mid_handler(main_id));
 }

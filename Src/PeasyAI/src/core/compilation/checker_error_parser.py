@@ -1,7 +1,7 @@
 """
 P 4.0 Checker Error Parser and Analyzer
 
-Parses P 4.0 ``p check --json`` (``CheckReport`` v1) output into structured
+Parses P 4.0 ``p check --json`` (``CheckReport``) output into structured
 checker error, trace analysis, and coverage objects (zero regex scraping).
 """
 
@@ -13,6 +13,45 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
+# Version 2 added the verdict, the limits that were reached and what was explored. Version 1 is
+# still read, because old reports stay on disk under `.peasyai/last_check/`.
+CHECK_REPORT_SCHEMA_VERSIONS = (1, 2)
+
+# Verdicts of a check that found no bug and is no pass either.
+INCONCLUSIVE_VERDICTS = ("incomplete", "all_runs_discarded")
+
+
+def is_check_report(data: Any) -> bool:
+    """Whether ``data`` is a ``p check --json`` report that this module can read."""
+    return (
+        isinstance(data, dict)
+        and data.get("schema_version") in CHECK_REPORT_SCHEMA_VERSIONS
+        and "ok" in data
+    )
+
+
+def describe_inconclusive(data: Any) -> Optional[str]:
+    """Say why a report is neither a pass nor a bug, or return ``None`` if it is one of these."""
+    if not is_check_report(data) or data.get("verdict") not in INCONCLUSIVE_VERDICTS:
+        return None
+    if data["verdict"] == "all_runs_discarded":
+        return (
+            "The check is inconclusive: every run was discarded by a false `assume`, "
+            "so nothing was checked. Weaken the assumptions of the model."
+        )
+    reached = []
+    for hit in data.get("limits") or []:
+        text = str(hit.get("limit"))
+        if hit.get("bound") is not None:
+            text += f" ({hit['bound']})"
+        if hit.get("detail"):
+            text += f": {hit['detail']}"
+        reached.append(text)
+    return (
+        "The check is inconclusive: no bug was found, but the check stopped at a limit before it "
+        f"was finished [{'; '.join(reached) or 'unknown limit'}]. Raise the limit or make the model smaller."
+    )
+
 
 class CheckerErrorCategory(Enum):
     """Categories of PChecker errors."""
@@ -22,7 +61,7 @@ class CheckerErrorCategory(Enum):
     ASSERTION_FAILURE = "assertion_failure"
     DEADLOCK = "deadlock"
     LIVENESS_VIOLATION = "liveness_violation"
-    QUEUE_OVERFLOW = "queue_overflow"
+    QUEUE_OVERFLOW = "queue_overflow"  # Only in v1 reports; in v2 it is the limit "queue".
     UNKNOWN = "unknown"
 
 
@@ -205,7 +244,7 @@ class TraceAnalysis:
 
 @dataclass
 class CheckReport:
-    """Structured representation of a P 4.0 ``CheckReport`` v1 JSON payload."""
+    """Structured representation of a P 4.0 ``CheckReport`` JSON payload (v2, or an old v1)."""
 
     schema_version: int
     ok: bool
@@ -218,13 +257,28 @@ class CheckReport:
     analysis: Optional[TraceAnalysis] = None
     coverage: Optional[CoverageSummary] = None
     scenarios: Optional[Any] = None
+    # "pass", "bug", "incomplete", "all_runs_discarded", "expected_bug_not_found" or "not_run".
+    verdict: str = ""
+    limits: List[Dict[str, Any]] = field(default_factory=list)
+    exploration: Dict[str, Any] = field(default_factory=dict)
+    liveness: Optional[Dict[str, Any]] = None
+    replay: Optional[str] = None
+
+    @property
+    def inconclusive(self) -> bool:
+        """No bug was found, but the check is no pass either."""
+        return self.verdict in INCONCLUSIVE_VERDICTS
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "ok": self.ok,
+            "verdict": self.verdict,
             "test_case": self.test_case,
             "mode": self.mode,
+            "limits": self.limits,
+            "exploration": self.exploration,
+            "liveness": self.liveness,
             "schedules_explored": self.schedules_explored,
             "bugs_found": self.bugs_found,
             "lints": self.lints,
@@ -242,7 +296,7 @@ def _format_step_action(step: Dict[str, Any]) -> str:
 
 
 class PCheckerErrorParser:
-    """Parses P 4.0 ``CheckReport`` v1 JSON reports into structured error & trace objects."""
+    """Parses P 4.0 ``CheckReport`` JSON reports into structured error & trace objects."""
 
     @staticmethod
     def _decode_json(payload: Union[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -336,10 +390,10 @@ class PCheckerErrorParser:
             error.root_cause, error.suggested_fixes = guidance[error.category]
 
     def parse_report(self, report: Union[str, Dict[str, Any]], project_files: Optional[Dict[str, str]] = None) -> CheckReport:
-        """Parse a P 4.0 ``CheckReport`` v1 JSON string or dict."""
+        """Parse a P 4.0 ``CheckReport`` JSON string or dict."""
         data = self._decode_json(report)
-        if data is None or data.get("schema_version") != 1 or "ok" not in data:
-            raise ValueError("Input is not a valid P 4.0 CheckReport v1 JSON document")
+        if data is None or not is_check_report(data):
+            raise ValueError("Input is not a valid P 4.0 CheckReport JSON document (v1 or v2)")
 
         coverage = CoverageSummary.from_dict(data.get("coverage"))
         bug_dict = data.get("bug")
@@ -391,15 +445,27 @@ class PCheckerErrorParser:
             analysis=analysis,
             coverage=coverage,
             scenarios=data.get("scenarios"),
+            verdict=str(data.get("verdict") or ("pass" if data["ok"] else "bug" if bug_error else "not_run")),
+            limits=[hit for hit in (data.get("limits") or []) if isinstance(hit, dict)],
+            exploration=dict(data.get("exploration") or {}),
+            liveness=data.get("liveness"),
+            replay=data.get("replay"),
+        )
+
+    @staticmethod
+    def _no_bug(data: Dict[str, Any]) -> CheckerError:
+        return CheckerError(
+            CheckerErrorCategory.UNKNOWN,
+            describe_inconclusive(data) or "No bug reported in CheckReport",
         )
 
     def parse(self, trace_or_report: Union[str, Dict[str, Any]]) -> CheckerError:
-        """Parse a P 4.0 ``CheckReport`` v1 JSON payload (or bug dict) into a ``CheckerError``."""
+        """Parse a P 4.0 ``CheckReport`` JSON payload (or bug dict) into a ``CheckerError``."""
         data = self._decode_json(trace_or_report)
         if data is not None:
-            if data.get("schema_version") == 1 and "ok" in data:
+            if is_check_report(data):
                 parsed = self.parse_report(data)
-                return parsed.bug or CheckerError(CheckerErrorCategory.UNKNOWN, "No bug reported in CheckReport")
+                return parsed.bug or self._no_bug(data)
             if "category" in data and "message" in data:
                 return self._build_error_from_bug(data)
         raw = str(trace_or_report).strip() if trace_or_report else ""
@@ -410,19 +476,19 @@ class PCheckerErrorParser:
         )
 
     def analyze(self, trace_or_report: Union[str, Dict[str, Any]], project_files: Optional[Dict[str, str]] = None) -> TraceAnalysis:
-        """Perform full analysis of a P 4.0 ``CheckReport`` v1 payload."""
+        """Perform full analysis of a P 4.0 ``CheckReport`` payload."""
         data = self._decode_json(trace_or_report)
-        if data is not None and data.get("schema_version") == 1 and "ok" in data:
+        if data is not None and is_check_report(data):
             parsed = self.parse_report(data, project_files=project_files)
             if parsed.analysis is not None:
                 return parsed.analysis
             return TraceAnalysis(
-                CheckerError(CheckerErrorCategory.UNKNOWN, "No bug reported in CheckReport"),
+                self._no_bug(data),
                 0, {}, [], [], coverage=parsed.coverage,
             )
         return TraceAnalysis(self.parse(trace_or_report), 0, {}, [], [])
 
 
 def parse_check_report(report: Union[str, Dict[str, Any]], project_files: Optional[Dict[str, str]] = None) -> CheckReport:
-    """Parse a P 4.0 ``CheckReport`` v1 JSON string or dict into ``CheckReport``."""
+    """Parse a P 4.0 ``CheckReport`` JSON string or dict into ``CheckReport``."""
     return PCheckerErrorParser().parse_report(report, project_files=project_files)

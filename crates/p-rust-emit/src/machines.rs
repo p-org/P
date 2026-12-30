@@ -486,6 +486,10 @@ fn emit_machine(
                                     }
                                     if !has_explicit_halt {
                                         w.block("Event::Halt =>", |w| {
+                                            // A machine that halts leaves its state.
+                                            if st.exit.is_some() {
+                                                w.writeln("self.run_exit(effects)?;");
+                                            }
                                             w.writeln("self.halted = true;");
                                             w.writeln("effects.push(Effect::Halt);");
                                             w.writeln(&format!("Ok({flow_enum}::Done(()))"));

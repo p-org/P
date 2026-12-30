@@ -360,6 +360,7 @@ fn scenario_coverage_basic_exact_counts_liveness_exemption_and_v1_json_schema() 
     let cfg = FeedbackPctConfig {
         schedules: 10,
         max_steps: 200,
+        max_fair_steps: None,
         seed: 7,
         priority_switch_points: 2,
         timeline_repr: TimelineRepr::Hybrid,
@@ -476,6 +477,7 @@ fn start_cold_state_without_observed_events_is_not_trivially_satisfied() {
     let cfg = FeedbackPctConfig {
         schedules: 5,
         max_steps: 100,
+        max_fair_steps: None,
         seed: 1,
         priority_switch_points: 1,
         timeline_repr: TimelineRepr::Pairwise,
@@ -533,6 +535,7 @@ fn feedback_pct_engine_on_client_server_discovers_timelines_and_scenarios() {
     let cfg = FeedbackPctConfig {
         schedules: 120,
         max_steps: 2_000,
+        max_fair_steps: None,
         seed: 42,
         priority_switch_points: 4,
         timeline_repr: TimelineRepr::Hybrid,

@@ -703,6 +703,9 @@ fn peek_next_step_kind(rt: &Runtime, actor: MachineInstanceId) -> StepKind {
 
 /// Executes one lockstep macro-step on `actor` in `rt`, resolving any inline `WaitingChoose`
 /// decisions using `choose_picks` and translating them into `PLean` `coins`.
+///
+/// `PLean` runs a handler in one step. `p-vm` can switch machines before a visible operation, so
+/// this continues `actor` through those pauses to follow the same schedule.
 fn execute_macro_step(
     rt: &mut Runtime,
     actor: MachineInstanceId,
@@ -748,6 +751,9 @@ fn execute_macro_step(
                     actor,
                     choice: pick,
                 });
+            }
+            _ if rt.is_mid_handler(actor) => {
+                step_result = rt.step(StepAction::RunActor(actor));
             }
             _ => break,
         }
@@ -1199,7 +1205,7 @@ fn p_vm_and_live_plean_fifo_lockstep_differential_conformance() {
         )
         .expect("Runtime::new");
         let main_id = probe_rt.machines()[0].id;
-        probe_rt.step(StepAction::RunActor(main_id)).unwrap(); // Boot.entry
+        probe_rt.run_handler(StepAction::RunActor(main_id)).unwrap(); // Boot.entry
         probe_rt.step(StepAction::RunActor(main_id)).unwrap(); // enters eGoPick, suspends at choose(3)
         let choices = probe_rt.enabled_actions();
         assert_eq!(

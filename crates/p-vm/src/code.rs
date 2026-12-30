@@ -182,6 +182,9 @@ pub enum Instr {
     Send(Reg, Reg, Option<Reg>),
     /// `announce regs[event], payload?`
     Announce(Reg, Option<Reg>),
+    /// Fails unless the payload has the type that event `regs[event]` declares. Emitted before a
+    /// `send`, `raise` or `announce` whose event is not a constant: the compiler cannot check it.
+    CheckPayload(Reg, Option<Reg>),
     /// `raise regs[event], payload?` (unwinds frame stack in current machine and dispatches locally)
     Raise(Reg, Option<Reg>),
     /// `goto state_id, payload?` (unwinds frame stack, runs current exit, enters `state_id`)
@@ -306,6 +309,11 @@ pub struct CodeMachine {
     pub observes: BTreeSet<u32>,
     /// Dense non-ghost event IDs receivable by this machine.
     pub receives: BTreeSet<u32>,
+    /// Dense non-ghost event IDs this machine may send (all events without a `sends` list).
+    pub sends: BTreeSet<u32>,
+    /// `true` if a state has an `on null` handler or code of this machine has a `case null` in a
+    /// `receive`: such a machine can observe that no message has arrived yet.
+    pub polls_null: bool,
     pub span: Span,
 }
 

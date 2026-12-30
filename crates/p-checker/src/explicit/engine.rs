@@ -20,7 +20,7 @@ use p_vm::code::Code;
 use p_vm::codec::{decode_canonical, encode_canonical, encode_state_key};
 use p_vm::hash::hash_full_with_unhashed;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker, TraceRecorder};
-use p_vm::runtime::{Runtime, RuntimeConfig};
+use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig};
 use p_vm::transport_bag::{
     BagAction, BagRuntime, TransportMode, bag_canonical_bytes_with_unhashed,
     bag_state_hash_with_unhashed,
@@ -28,23 +28,26 @@ use p_vm::transport_bag::{
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmError, VmStepper};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::bugfinding::CheckOutcome;
-use crate::explicit::liveness::{GraphEdge, LivenessCounterexample, StateGraph, check_liveness};
+use crate::bugfinding::{CheckOutcome, plan_has_hot_spec};
+use crate::explicit::liveness::{
+    GraphEdge, LivenessCounterexample, StateGraph, action_actor, check_liveness,
+};
 use crate::explicit::scalarset::{ScalarsetConfig, ScalarsetSymmetry};
 use crate::explicit::symmetry::ChooseSymmetryReduction;
 use crate::explicit::{
     ExplicitConfig, ExplicitMode, ExplicitOutcome, ExplicitStats, NoReduction, Reduction,
     StateKeyMode,
 };
+use crate::limits::{LimitKind, LimitLog};
 use crate::quality::coverage::CoverageAggregator;
 use crate::quality::lint::run_lints;
 use crate::quality::shrink::{DEFAULT_MAX_SHRINK_REPLAYS, classify_vm_error, shrink_bug_trace};
 use crate::quality::trace_convert::{
-    find_deadlocked_machine_info, find_hot_monitor_info, format_vm_error, replay_for_bug_report,
+    deadlock_message, failing_machine, find_deadlocked_machine_info, find_hot_monitor_info,
+    format_instance, format_vm_error, instance_state_and_span, replay_for_bug_report,
 };
 use crate::report::{
-    BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CoverageSummary, ExecutionTrace,
-    TraceStep,
+    BugCategory, BugSummary, CheckReport, ExecutionTrace, Exploration, LivenessSummary, TraceStep,
 };
 
 /// Number of lock-striped visited-set shards used during multi-core frontier exploration.
@@ -58,20 +61,50 @@ pub(crate) const EXACT_ENTRY_OVERHEAD_BYTES: usize = 48;
 
 /// Internal representation of a discovered safety or liveness violation prior to replay.
 #[derive(Debug, Clone)]
-struct FoundExplicitBug {
-    category: BugCategory,
-    message: String,
-    actions: Vec<StepAction>,
-    bag_actions: Option<Vec<BagAction>>,
-    is_liveness_cycle: bool,
-    liveness_ce: Option<LivenessCounterexample>,
+pub(crate) struct FoundExplicitBug {
+    pub(crate) category: BugCategory,
+    pub(crate) message: String,
+    pub(crate) actions: Vec<StepAction>,
+    pub(crate) bag_actions: Option<Vec<BagAction>>,
+    pub(crate) is_liveness_cycle: bool,
+    pub(crate) liveness_ce: Option<LivenessCounterexample>,
 }
 
 /// Internal result of running one search algorithm.
-struct SearchRunResult {
-    found_bug: Option<FoundExplicitBug>,
-    stats: ExplicitStats,
-    timed_out: bool,
+pub(crate) struct SearchRunResult {
+    pub(crate) found_bug: Option<FoundExplicitBug>,
+    pub(crate) stats: ExplicitStats,
+}
+
+impl SearchRunResult {
+    /// A search that ended without a bug, either finished or cut by the limits in `stats`.
+    pub(crate) fn without_bug(mut stats: ExplicitStats) -> Self {
+        stats.exhaustive_completed = stats.limits.is_empty();
+        Self {
+            found_bug: None,
+            stats,
+        }
+    }
+}
+
+/// The limit that rules out even the initial state, if any.
+pub(crate) fn zero_budget(config: &ExplicitConfig) -> Option<LimitKind> {
+    if config.max_states == 0 {
+        Some(LimitKind::States)
+    } else if config.max_memory_bytes == 0 {
+        Some(LimitKind::Memory)
+    } else {
+        None
+    }
+}
+
+/// Names the limit that left no room for another state.
+pub(crate) fn storage_limit(states: usize, config: &ExplicitConfig) -> LimitKind {
+    if states >= config.max_states {
+        LimitKind::States
+    } else {
+        LimitKind::Memory
+    }
 }
 
 /// State-key canonicalizer supporting zero-overhead standard hashing as well as opt-in
@@ -196,18 +229,7 @@ pub(crate) fn check_blocking_lints_early(
         .get(plan_idx)
         .map(|p| p.name.to_string())
         .unwrap_or_else(|| format!("plan_{plan_idx}"));
-    let report = CheckReport {
-        schema_version: CHECK_SCHEMA_VERSION,
-        ok: false,
-        test_case,
-        mode: mode_name.to_string(),
-        schedules_explored: 0,
-        bugs_found: 0,
-        lints: lint_out.json_diagnostics,
-        bug: None,
-        coverage: CoverageSummary::default(),
-        scenarios: None,
-    };
+    let report = CheckReport::not_run(test_case, mode_name, lint_out.json_diagnostics);
     Some(ExplicitOutcome {
         check: CheckOutcome {
             report,
@@ -516,36 +538,10 @@ impl ExplicitEngine {
     }
 }
 
-/// Applies `expect_bug` semantics onto a finished [`CheckReport`] in place.
-pub fn apply_expect_bug(report: &mut CheckReport, expect_bug: bool) {
-    if !expect_bug {
-        return;
-    }
-    if report.bugs_found > 0 {
-        report.ok = true;
-    } else {
-        report.ok = false;
-        report.bugs_found = 1;
-        report.bug = Some(BugSummary {
-            category: BugCategory::AssertionFailure,
-            message: "Expected bug was not found during verification (`expect_bug = true`)"
-                .to_string(),
-            failing_machine: None,
-            state: None,
-            event: None,
-            sender: None,
-            span: None,
-            shrunk_steps: 0,
-            original_steps: 0,
-            shrunk_trace_summary: Vec::new(),
-            full_trace_path: None,
-        });
-    }
-}
-
 pub(crate) fn runtime_config_for(config: &ExplicitConfig) -> RuntimeConfig {
     RuntimeConfig {
         max_queue_size: config.max_queue_size,
+        transport: config.transport_mode,
         ..RuntimeConfig::default()
     }
 }
@@ -772,7 +768,7 @@ fn classify_action(rt: &Runtime, action: StepAction) -> (MachineInstanceId, bool
 }
 
 /// Checks quiescence bugs (hot `spec` monitor or blocked `receive` deadlock) on a terminal state.
-fn check_quiescence_bug(
+pub(crate) fn check_quiescence_bug(
     code: &Code,
     rt: &Runtime,
     actions: &[StepAction],
@@ -795,16 +791,9 @@ fn check_quiescence_bug(
         });
     }
     if rt.is_deadlocked() {
-        let (m_label, st_name, _) = find_deadlocked_machine_info(code, rt);
-        let message = match (m_label, st_name) {
-            (Some(m), Some(s)) => {
-                format!("Deadlock detected: machine {m} is stuck in state '{s}'")
-            }
-            _ => "Deadlock detected: no enabled actions remain".to_string(),
-        };
         return Some(FoundExplicitBug {
             category: BugCategory::Deadlock,
-            message,
+            message: deadlock_message(code, rt),
             actions: actions.to_vec(),
             bag_actions: None,
             is_liveness_cycle: false,
@@ -814,30 +803,29 @@ fn check_quiescence_bug(
     None
 }
 
-/// Initializes the root `Runtime`, returning either the live runtime or an immediate init result.
-fn init_root_runtime(
+/// Creates the initial configuration, or the final result if initialization already ended the run.
+pub(crate) fn init_root_runtime(
     code: &Arc<Code>,
     plan_idx: usize,
     registry: &Arc<ForeignRegistry>,
     runtime_config: &RuntimeConfig,
-) -> Result<Runtime, Box<SearchRunResult>> {
-    match Runtime::new_with_config(
+) -> Result<(Runtime, ExplicitStats), Box<SearchRunResult>> {
+    let mut stats = ExplicitStats::default();
+    match Runtime::new_with_observers(
         Arc::clone(code),
         plan_idx,
         Arc::clone(registry),
         runtime_config.clone(),
+        None,
+        Some(CoverageTracker::new()),
     ) {
-        Ok(rt) => Ok(rt),
-        Err(err) => match classify_vm_error(&err) {
-            None => Err(Box::new(SearchRunResult {
-                found_bug: None,
-                stats: ExplicitStats {
-                    exhaustive_completed: true,
-                    ..ExplicitStats::default()
-                },
-                timed_out: false,
-            })),
-            Some(category) => Err(Box::new(SearchRunResult {
+        Ok(mut rt) => {
+            stats.coverage = rt.take_coverage().unwrap_or_default();
+            Ok((rt, stats))
+        }
+        Err(err) => Err(Box::new(match stats.end_run(code, None, None, &err) {
+            None => SearchRunResult::without_bug(stats),
+            Some(category) => SearchRunResult {
                 found_bug: Some(FoundExplicitBug {
                     category,
                     message: format_vm_error(code, None, &err),
@@ -846,11 +834,79 @@ fn init_root_runtime(
                     is_liveness_cycle: false,
                     liveness_ce: None,
                 }),
-                stats: ExplicitStats::default(),
-                timed_out: false,
-            })),
-        },
+                stats,
+            },
+        })),
     }
+}
+
+/// Searches for a run that goes on forever, ignoring reductions. Used only when an exhaustive
+/// search met false assumptions and no final configuration: then an infinite run is all that can
+/// be left to check. `None` if a limit left the question open (recorded in `stats`).
+#[allow(clippy::too_many_arguments)]
+fn has_infinite_run(
+    code: &Arc<Code>,
+    plan_idx: usize,
+    registry: &Arc<ForeignRegistry>,
+    runtime_config: &RuntimeConfig,
+    config: &ExplicitConfig,
+    keyer: &StateKeyer,
+    deadline: Option<Instant>,
+    limits: &mut LimitLog,
+) -> Option<bool> {
+    let Ok(root) = Runtime::new_with_config(
+        Arc::clone(code),
+        plan_idx,
+        Arc::clone(registry),
+        runtime_config.clone(),
+    ) else {
+        return Some(false);
+    };
+    let key_of = |rt: &mut BagRuntime| match config.transport_mode {
+        TransportMode::UnorderedBag => keyer.bag_state_key(config.state_key_mode, rt.runtime()).1,
+        TransportMode::ReceiverFifo => keyer.state_key(config.state_key_mode, rt.runtime_mut()).1,
+    };
+
+    let mut root = BagRuntime::new(root, config.transport_mode);
+    let root_key = key_of(&mut root);
+    let root_actions = root.enabled_actions();
+    // `true` while the state is on the search path.
+    let mut on_path: FxHashMap<StateKey, bool> = FxHashMap::default();
+    on_path.insert(root_key.clone(), true);
+    let mut stack = vec![(root, root_key, root_actions)];
+
+    while let Some((rt, key, actions)) = stack.last_mut() {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            limits.hit(LimitKind::Time);
+            return None;
+        }
+        let Some(action) = actions.pop() else {
+            on_path.insert(key.clone(), false);
+            stack.pop();
+            continue;
+        };
+        let mut child = rt.clone();
+        if child.step(action).is_err() {
+            continue;
+        }
+        let child_key = key_of(&mut child);
+        match on_path.get(&child_key) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => {
+                if on_path.len() >= config.max_states {
+                    limits.hit(LimitKind::States);
+                    return None;
+                }
+                on_path.insert(child_key.clone(), true);
+                let child_actions = child.enabled_actions();
+                stack.push((child, child_key, child_actions));
+            }
+        }
+    }
+    Some(false)
 }
 
 struct DfsFrame {
@@ -858,8 +914,50 @@ struct DfsFrame {
     state_hash: u128,
     rt: Runtime,
     actions: Vec<StepAction>,
+    /// All enabled actions, kept only while the reduction leaves some of them out.
+    reduced_from: Vec<StepAction>,
     next_idx: usize,
     depth: usize,
+}
+
+impl DfsFrame {
+    fn new<R: Reduction>(
+        reduction: &mut R,
+        state_id: usize,
+        state_hash: u128,
+        rt: Runtime,
+        enabled: Vec<StepAction>,
+        depth: usize,
+    ) -> Self {
+        let actions = reduction.select_actions(state_hash, &enabled);
+        let reduced_from = if actions.len() < enabled.len() {
+            enabled
+        } else {
+            Vec::new()
+        };
+        Self {
+            state_id,
+            state_hash,
+            rt,
+            actions,
+            reduced_from,
+            next_idx: 0,
+            depth,
+        }
+    }
+
+    /// Schedules the actions that the reduction left out (see [`Reduction::select_unreduced`]).
+    fn expand_fully<R: Reduction>(&mut self, reduction: &mut R) {
+        if self.reduced_from.is_empty() {
+            return;
+        }
+        let enabled = std::mem::take(&mut self.reduced_from);
+        for action in reduction.select_unreduced(self.state_hash, &enabled) {
+            if !self.actions.contains(&action) {
+                self.actions.push(action);
+            }
+        }
+    }
 }
 
 /// Iterative explicit DFS with [`Reduction`] hooks and optional Emerson-Lei [`StateGraph`].
@@ -874,29 +972,24 @@ fn run_dfs<R: Reduction>(
     reduction: &mut R,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
-    let mut root_rt = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
-        Ok(rt) => rt,
-        Err(early) => return *early,
-    };
+    let (mut root_rt, mut stats) =
+        match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
+            Ok(root) => root,
+            Err(early) => return *early,
+        };
 
-    let mut stats = ExplicitStats::default();
     let mut visited = VisitedMap::new(config.state_key_mode);
     // Cyclic Emerson-Lei SCC weak-fairness liveness is disabled under scalarset quotienting
     // because quotient cycles may permute concrete actor identities; terminal hot monitors and
     // all safety/deadlock properties remain active.
-    let mut graph = if config.check_liveness && !keyer.is_scalarset() {
-        let g = StateGraph::from_runtime(&root_rt);
-        g.has_spec_monitors().then_some(g)
-    } else {
-        None
-    };
+    let mut graph =
+        (config.check_liveness && !keyer.is_scalarset() && plan_has_hot_spec(&code, plan_idx))
+            .then(|| StateGraph::from_runtime(&root_rt));
+    stats.cycles_checked = graph.is_some();
 
-    if config.max_states == 0 || config.max_memory_bytes == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+    if let Some(limit) = zero_budget(config) {
+        stats.limits.hit(limit);
+        return SearchRunResult::without_bug(stats);
     }
 
     let (root_hash, root_key) = keyer.state_key(config.state_key_mode, &mut root_rt);
@@ -913,49 +1006,40 @@ fn run_dfs<R: Reduction>(
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
-                timed_out: false,
             };
         }
         if let Some(ref mut g) = graph {
             g.mark_fully_expanded(root_id);
         }
-        stats.exhaustive_completed = true;
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.final_states = 1;
+        return SearchRunResult::without_bug(stats);
     }
 
     if config.max_depth == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.limits.hit(LimitKind::Depth);
+        return SearchRunResult::without_bug(stats);
     }
 
-    let root_selected = reduction.select_actions(root_hash, &root_enabled);
-    let mut stack: Vec<DfsFrame> = vec![DfsFrame {
-        state_id: root_id,
-        state_hash: root_hash,
-        rt: root_rt,
-        actions: root_selected,
-        next_idx: 0,
-        depth: 0,
-    }];
+    let mut stack: Vec<DfsFrame> = vec![DfsFrame::new(
+        reduction,
+        root_id,
+        root_hash,
+        root_rt,
+        root_enabled,
+        0,
+    )];
+    // Hashes of the states on `stack`. A hash collision would only expand a state needlessly.
+    let mut on_stack: FxHashSet<u128> = FxHashSet::default();
+    on_stack.insert(root_hash);
     let mut action_path: Vec<StepAction> = Vec::new();
     let mut found_bug: Option<FoundExplicitBug> = None;
-    let mut truncated = false;
-    let mut timed_out = false;
 
     while let Some(frame) = stack.last_mut() {
         if stats.transitions_explored & 0xFF == 0
             && let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            timed_out = true;
-            truncated = true;
+            stats.limits.hit(LimitKind::Time);
             break;
         }
 
@@ -965,6 +1049,7 @@ fn run_dfs<R: Reduction>(
             if let Some(ref mut g) = graph {
                 g.mark_fully_expanded(finished.state_id);
             }
+            on_stack.remove(&finished.state_hash);
             reduction.on_backtrack(finished.state_hash);
             continue;
         }
@@ -977,11 +1062,14 @@ fn run_dfs<R: Reduction>(
 
         let (actor, is_fair_choose, chosen_branch) = classify_action(&frame.rt, action);
         let mut child_rt = frame.rt.clone();
-        stats.transitions_explored += 1;
 
-        match child_rt.step(action) {
-            Err(err) => match classify_vm_error(&err) {
-                None => continue,
+        match stats.step(&mut child_rt, action) {
+            Err(err) => match stats.end_run(&code, Some(&child_rt), Some(actor), &err) {
+                None => {
+                    // Nothing follows this step, so whatever was postponed must start here.
+                    frame.expand_fully(reduction);
+                    continue;
+                }
                 Some(category) => {
                     let mut bug_actions = action_path.clone();
                     bug_actions.push(action);
@@ -1001,6 +1089,11 @@ fn run_dfs<R: Reduction>(
 
                 let (child_hash, child_key) = keyer.state_key(config.state_key_mode, &mut child_rt);
                 if let Some(existing_id) = visited.get(&child_key) {
+                    // Cycle proviso: a cycle in which no state is fully expanded could postpone
+                    // the left-out actions forever. Every cycle has a step back into the stack.
+                    if on_stack.contains(&child_hash) {
+                        frame.expand_fully(reduction);
+                    }
                     if keyer.is_scalarset() {
                         stats.symmetry_pruned_actions += 1;
                     }
@@ -1033,7 +1126,7 @@ fn run_dfs<R: Reduction>(
                 if visited.len() >= config.max_states
                     || visited.memory_bytes().saturating_add(graph_mem) >= config.max_memory_bytes
                 {
-                    truncated = true;
+                    stats.limits.hit(storage_limit(visited.len(), config));
                     break;
                 }
 
@@ -1058,6 +1151,7 @@ fn run_dfs<R: Reduction>(
                 }
 
                 if child_enabled.is_empty() {
+                    stats.final_states += 1;
                     if let Some(ref mut g) = graph {
                         g.mark_fully_expanded(child_id);
                     }
@@ -1065,20 +1159,20 @@ fn run_dfs<R: Reduction>(
                 }
 
                 if child_depth >= config.max_depth {
-                    truncated = true;
+                    stats.limits.hit(LimitKind::Depth);
                     continue;
                 }
 
-                let selected = reduction.select_actions(child_hash, &child_enabled);
                 action_path.push(action);
-                stack.push(DfsFrame {
-                    state_id: child_id,
-                    state_hash: child_hash,
-                    rt: child_rt,
-                    actions: selected,
-                    next_idx: 0,
-                    depth: child_depth,
-                });
+                on_stack.insert(child_hash);
+                stack.push(DfsFrame::new(
+                    reduction,
+                    child_id,
+                    child_hash,
+                    child_rt,
+                    child_enabled,
+                    child_depth,
+                ));
             }
         }
     }
@@ -1112,13 +1206,9 @@ fn run_dfs<R: Reduction>(
         }
     }
 
-    stats.exhaustive_completed = !truncated && !safety_stopped_early;
+    stats.exhaustive_completed = stats.limits.is_empty() && !safety_stopped_early;
 
-    SearchRunResult {
-        found_bug,
-        stats,
-        timed_out,
-    }
+    SearchRunResult { found_bug, stats }
 }
 
 struct BfsNode {
@@ -1155,18 +1245,15 @@ fn run_bfs<R: Reduction>(
     reduction: &mut R,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
-    let mut root_rt = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
-        Ok(rt) => rt,
-        Err(early) => return *early,
-    };
-
-    let mut stats = ExplicitStats::default();
-    if config.max_states == 0 || config.max_memory_bytes == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
+    let (mut root_rt, mut stats) =
+        match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
+            Ok(root) => root,
+            Err(early) => return *early,
         };
+
+    if let Some(limit) = zero_budget(config) {
+        stats.limits.hit(limit);
+        return SearchRunResult::without_bug(stats);
     }
 
     let mut visited = VisitedMap::new(config.state_key_mode);
@@ -1180,23 +1267,15 @@ fn run_bfs<R: Reduction>(
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
-                timed_out: false,
             };
         }
-        stats.exhaustive_completed = true;
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.final_states = 1;
+        return SearchRunResult::without_bug(stats);
     }
 
     if config.max_depth == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.limits.hit(LimitKind::Depth);
+        return SearchRunResult::without_bug(stats);
     }
 
     let mut parents: Vec<Option<(usize, StepAction)>> = vec![None];
@@ -1209,16 +1288,13 @@ fn run_bfs<R: Reduction>(
     });
 
     let mut found_bug: Option<FoundExplicitBug> = None;
-    let mut truncated = false;
-    let mut timed_out = false;
 
     'bfs: while let Some(node) = queue.pop_front() {
         if stats.transitions_explored & 0xFF == 0
             && let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            timed_out = true;
-            truncated = true;
+            stats.limits.hit(LimitKind::Time);
             break;
         }
 
@@ -1227,39 +1303,51 @@ fn run_bfs<R: Reduction>(
             continue;
         }
         if node.depth >= config.max_depth {
-            truncated = true;
+            stats.limits.hit(LimitKind::Depth);
             continue;
         }
 
-        let selected = reduction.select_actions(node.state_hash, &enabled);
+        let state_id = node.state_id;
+        let state_hash = node.state_hash;
         let child_depth = node.depth + 1;
+        let mut node = DfsFrame::new(
+            reduction, state_id, state_hash, node.rt, enabled, node.depth,
+        );
 
-        for action in selected {
+        while let Some(&action) = node.actions.get(node.next_idx) {
+            node.next_idx += 1;
             let mut child_rt = node.rt.clone();
-            stats.transitions_explored += 1;
 
-            match child_rt.step(action) {
-                Err(err) => match classify_vm_error(&err) {
-                    None => continue,
-                    Some(category) => {
-                        let path = reconstruct_bfs_path(&parents, node.state_id, action);
-                        found_bug = Some(FoundExplicitBug {
-                            category,
-                            message: format_vm_error(&code, Some(&child_rt), &err),
-                            actions: path,
-                            bag_actions: None,
-                            is_liveness_cycle: false,
-                            liveness_ce: None,
-                        });
-                        break 'bfs;
+            match stats.step(&mut child_rt, action) {
+                Err(err) => {
+                    match stats.end_run(&code, Some(&child_rt), Some(action_actor(action)), &err) {
+                        None => {
+                            node.expand_fully(reduction);
+                            continue;
+                        }
+                        Some(category) => {
+                            let path = reconstruct_bfs_path(&parents, node.state_id, action);
+                            found_bug = Some(FoundExplicitBug {
+                                category,
+                                message: format_vm_error(&code, Some(&child_rt), &err),
+                                actions: path,
+                                bag_actions: None,
+                                is_liveness_cycle: false,
+                                liveness_ce: None,
+                            });
+                            break 'bfs;
+                        }
                     }
-                },
+                }
                 Ok(meta) => {
                     reduction.on_transition(node.state_hash, action, &meta);
 
                     let (child_hash, child_key) =
                         keyer.state_key(config.state_key_mode, &mut child_rt);
                     if visited.get(&child_key).is_some() {
+                        // Cycle proviso. Breadth-first search has no stack to recognize a cycle
+                        // by, but the last step of every cycle leads to a state seen before.
+                        node.expand_fully(reduction);
                         if keyer.is_scalarset() {
                             stats.symmetry_pruned_actions += 1;
                         }
@@ -1281,7 +1369,7 @@ fn run_bfs<R: Reduction>(
                         || visited.memory_bytes().saturating_add(parent_mem)
                             >= config.max_memory_bytes
                     {
-                        truncated = true;
+                        stats.limits.hit(storage_limit(visited.len(), config));
                         break 'bfs;
                     }
 
@@ -1292,9 +1380,11 @@ fn run_bfs<R: Reduction>(
                         stats.max_depth_reached = child_depth;
                     }
 
-                    if !child_enabled.is_empty() {
+                    if child_enabled.is_empty() {
+                        stats.final_states += 1;
+                    } else {
                         if child_depth >= config.max_depth {
-                            truncated = true;
+                            stats.limits.hit(LimitKind::Depth);
                         } else {
                             queue.push_back(BfsNode {
                                 state_id: child_id,
@@ -1307,15 +1397,12 @@ fn run_bfs<R: Reduction>(
                 }
             }
         }
+        reduction.on_backtrack(state_hash);
     }
 
-    stats.exhaustive_completed = !truncated && found_bug.is_none();
+    stats.exhaustive_completed = stats.limits.is_empty() && found_bug.is_none();
 
-    SearchRunResult {
-        found_bug,
-        stats,
-        timed_out,
-    }
+    SearchRunResult { found_bug, stats }
 }
 
 /// Multi-core parallel frontier BFS using `std::thread::scope` and a 16-shard
@@ -1329,18 +1416,15 @@ fn run_parallel_bfs(
     keyer: &StateKeyer,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
-    let mut root_rt = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
-        Ok(rt) => rt,
-        Err(early) => return *early,
-    };
-
-    let mut stats = ExplicitStats::default();
-    if config.max_states == 0 || config.max_memory_bytes == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
+    let (mut root_rt, mut stats) =
+        match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
+            Ok(root) => root,
+            Err(early) => return *early,
         };
+
+    if let Some(limit) = zero_budget(config) {
+        stats.limits.hit(limit);
+        return SearchRunResult::without_bug(stats);
     }
 
     let root_hash = keyer.state_hash(&mut root_rt);
@@ -1354,30 +1438,20 @@ fn run_parallel_bfs(
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
-                timed_out: false,
             };
         }
-        stats.exhaustive_completed = true;
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.final_states = 1;
+        return SearchRunResult::without_bug(stats);
     }
 
     if config.max_depth == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.limits.hit(LimitKind::Depth);
+        return SearchRunResult::without_bug(stats);
     }
 
     let mut parents: Vec<Option<(usize, StepAction)>> = vec![None];
     let mut frontier: Vec<(usize, Box<[u8]>)> = vec![(0, encode_canonical(&root_rt))];
     let mut depth = 0usize;
-    let mut truncated = false;
-    let mut timed_out = false;
     let mut found_bug: Option<FoundExplicitBug> = None;
 
     let workers = config.workers.max(1);
@@ -1386,35 +1460,29 @@ fn run_parallel_bfs(
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            timed_out = true;
-            truncated = true;
+            stats.limits.hit(LimitKind::Time);
             break;
         }
 
         let next_depth = depth + 1;
         let stop_flag = AtomicBool::new(false);
-        let truncated_flag = AtomicBool::new(false);
-        let timed_out_flag = AtomicBool::new(false);
-        let transitions_atomic = AtomicUsize::new(0);
         let first_bug: Mutex<Option<(usize, StepAction, BugCategory, String)>> = Mutex::new(None);
 
         type ParallelBfsChild = (usize, usize, StepAction, Box<[u8]>);
 
         let chunk_size = frontier.len().div_ceil(workers);
-        let level_children: Vec<Vec<ParallelBfsChild>> = std::thread::scope(|s| {
+        let level_results: Vec<(Vec<ParallelBfsChild>, ExplicitStats)> = std::thread::scope(|s| {
             let mut handles = Vec::new();
             for chunk in frontier.chunks(chunk_size) {
                 let code_c = Arc::clone(&code);
                 let reg_c = Arc::clone(&registry);
                 let visited_ref = &visited;
                 let stop_ref = &stop_flag;
-                let trunc_ref = &truncated_flag;
-                let to_ref = &timed_out_flag;
-                let trans_ref = &transitions_atomic;
                 let bug_ref = &first_bug;
 
                 handles.push(s.spawn(move || {
                     let mut local_next: Vec<ParallelBfsChild> = Vec::new();
+                    let mut local = ExplicitStats::default();
 
                     for &(parent_id, ref state_bytes) in chunk {
                         if stop_ref.load(Ordering::Relaxed) {
@@ -1423,8 +1491,7 @@ fn run_parallel_bfs(
                         if let Some(dl) = deadline
                             && Instant::now() >= dl
                         {
-                            to_ref.store(true, Ordering::Relaxed);
-                            trunc_ref.store(true, Ordering::Relaxed);
+                            local.limits.hit(LimitKind::Time);
                             stop_ref.store(true, Ordering::Relaxed);
                             break;
                         }
@@ -1432,6 +1499,7 @@ fn run_parallel_bfs(
                         let Ok(rt) =
                             decode_canonical(Arc::clone(&code_c), Arc::clone(&reg_c), state_bytes)
                         else {
+                            local.limits.hit(LimitKind::StateRestore);
                             continue;
                         };
                         let enabled = rt.enabled_actions();
@@ -1440,10 +1508,14 @@ fn run_parallel_bfs(
                                 break;
                             }
                             let mut child_rt = rt.clone();
-                            trans_ref.fetch_add(1, Ordering::Relaxed);
 
-                            match child_rt.step(action) {
-                                Err(err) => match classify_vm_error(&err) {
+                            match local.step(&mut child_rt, action) {
+                                Err(err) => match local.end_run(
+                                    &code_c,
+                                    Some(&child_rt),
+                                    Some(action_actor(action)),
+                                    &err,
+                                ) {
                                     None => continue,
                                     Some(cat) => {
                                         let msg = format_vm_error(&code_c, Some(&child_rt), &err);
@@ -1482,14 +1554,18 @@ fn run_parallel_bfs(
                                     ) {
                                         ShardedInsertStatus::AlreadyPresent => continue,
                                         ShardedInsertStatus::BudgetExceeded => {
-                                            trunc_ref.store(true, Ordering::Relaxed);
+                                            local
+                                                .limits
+                                                .hit(storage_limit(visited_ref.len(), config));
                                             stop_ref.store(true, Ordering::Relaxed);
                                             break;
                                         }
                                         ShardedInsertStatus::Inserted => {
-                                            if !child_enabled.is_empty() {
+                                            if child_enabled.is_empty() {
+                                                local.final_states += 1;
+                                            } else {
                                                 if next_depth >= config.max_depth {
-                                                    trunc_ref.store(true, Ordering::Relaxed);
+                                                    local.limits.hit(LimitKind::Depth);
                                                 } else {
                                                     local_next.push((
                                                         parent_id,
@@ -1506,7 +1582,7 @@ fn run_parallel_bfs(
                         }
                     }
 
-                    local_next
+                    (local_next, local)
                 }));
             }
 
@@ -1516,7 +1592,11 @@ fn run_parallel_bfs(
                 .collect()
         });
 
-        stats.transitions_explored += transitions_atomic.load(Ordering::Relaxed);
+        let mut merged: Vec<ParallelBfsChild> = Vec::new();
+        for (children, local) in level_results {
+            merged.extend(children);
+            stats.absorb(local);
+        }
         stats.states_visited = visited.len();
 
         if let Some((parent_id, action, category, message)) =
@@ -1534,16 +1614,6 @@ fn run_parallel_bfs(
             break;
         }
 
-        if timed_out_flag.load(Ordering::Relaxed) {
-            timed_out = true;
-            truncated = true;
-            break;
-        }
-        if truncated_flag.load(Ordering::Relaxed) {
-            truncated = true;
-        }
-
-        let mut merged: Vec<ParallelBfsChild> = level_children.into_iter().flatten().collect();
         merged.sort_by_key(|(parent_id, act_idx, _, _)| (*parent_id, *act_idx));
 
         let mut next_frontier = Vec::with_capacity(merged.len());
@@ -1560,18 +1630,14 @@ fn run_parallel_bfs(
         frontier = next_frontier;
         depth = next_depth;
 
-        if truncated && visited.len() >= config.max_states {
+        if stop_flag.load(Ordering::Relaxed) {
             break;
         }
     }
 
-    stats.exhaustive_completed = !truncated && found_bug.is_none();
+    stats.exhaustive_completed = stats.limits.is_empty() && found_bug.is_none();
 
-    SearchRunResult {
-        found_bug,
-        stats,
-        timed_out,
-    }
+    SearchRunResult { found_bug, stats }
 }
 
 /// Multi-core parallel split-cache DFS: seeds an initial BFS frontier to split across
@@ -1586,18 +1652,15 @@ fn run_parallel_split_dfs(
     keyer: &StateKeyer,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
-    let mut root_rt = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
-        Ok(rt) => rt,
-        Err(early) => return *early,
-    };
-
-    let mut stats = ExplicitStats::default();
-    if config.max_states == 0 || config.max_memory_bytes == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
+    let (mut root_rt, mut stats) =
+        match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
+            Ok(root) => root,
+            Err(early) => return *early,
         };
+
+    if let Some(limit) = zero_budget(config) {
+        stats.limits.hit(limit);
+        return SearchRunResult::without_bug(stats);
     }
 
     let root_hash = keyer.state_hash(&mut root_rt);
@@ -1611,23 +1674,15 @@ fn run_parallel_split_dfs(
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
-                timed_out: false,
             };
         }
-        stats.exhaustive_completed = true;
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.final_states = 1;
+        return SearchRunResult::without_bug(stats);
     }
 
     if config.max_depth == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.limits.hit(LimitKind::Depth);
+        return SearchRunResult::without_bug(stats);
     }
 
     let workers = config.workers.max(1);
@@ -1636,10 +1691,8 @@ fn run_parallel_split_dfs(
     // Phase 1: Shallow BFS expansion until we have enough independent roots to distribute.
     let mut frontier: Vec<(Runtime, Vec<StepAction>)> = vec![(root_rt, Vec::new())];
     let mut cur_depth = 0usize;
-    let mut truncated = false;
-    let mut timed_out = false;
 
-    while !frontier.is_empty()
+    'seed: while !frontier.is_empty()
         && frontier.len() < target_roots
         && cur_depth < config.max_depth
         && cur_depth < 4
@@ -1647,18 +1700,21 @@ fn run_parallel_split_dfs(
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            timed_out = true;
-            truncated = true;
+            stats.limits.hit(LimitKind::Time);
             break;
         }
         let mut next = Vec::new();
-        for (rt, path) in frontier {
+        for (rt, path) in std::mem::take(&mut frontier) {
             let enabled = rt.enabled_actions();
             for action in enabled {
                 let mut child_rt = rt.clone();
-                stats.transitions_explored += 1;
-                match child_rt.step(action) {
-                    Err(err) => match classify_vm_error(&err) {
+                match stats.step(&mut child_rt, action) {
+                    Err(err) => match stats.end_run(
+                        &code,
+                        Some(&child_rt),
+                        Some(action_actor(action)),
+                        &err,
+                    ) {
                         None => continue,
                         Some(category) => {
                             let mut bug_path = path.clone();
@@ -1673,7 +1729,6 @@ fn run_parallel_split_dfs(
                                     liveness_ce: None,
                                 }),
                                 stats,
-                                timed_out: false,
                             };
                         }
                     },
@@ -1687,7 +1742,6 @@ fn run_parallel_split_dfs(
                                 return SearchRunResult {
                                     found_bug: Some(bug),
                                     stats,
-                                    timed_out: false,
                                 };
                             }
                         }
@@ -1698,17 +1752,19 @@ fn run_parallel_split_dfs(
                         ) {
                             ShardedInsertStatus::AlreadyPresent => continue,
                             ShardedInsertStatus::BudgetExceeded => {
-                                truncated = true;
-                                break;
+                                stats.limits.hit(storage_limit(visited.len(), config));
+                                break 'seed;
                             }
                             ShardedInsertStatus::Inserted => {
                                 stats.states_visited = visited.len();
                                 if cur_depth + 1 > stats.max_depth_reached {
                                     stats.max_depth_reached = cur_depth + 1;
                                 }
-                                if !child_enabled.is_empty() {
+                                if child_enabled.is_empty() {
+                                    stats.final_states += 1;
+                                } else {
                                     if cur_depth + 1 >= config.max_depth {
-                                        truncated = true;
+                                        stats.limits.hit(LimitKind::Depth);
                                     } else {
                                         let mut child_path = path.clone();
                                         child_path.push(action);
@@ -1720,24 +1776,13 @@ fn run_parallel_split_dfs(
                     }
                 }
             }
-            if truncated {
-                break;
-            }
         }
         frontier = next;
         cur_depth += 1;
-        if truncated {
-            break;
-        }
     }
 
-    if frontier.is_empty() || truncated {
-        stats.exhaustive_completed = !truncated;
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out,
-        };
+    if frontier.is_empty() || !stats.limits.is_empty() {
+        return SearchRunResult::without_bug(stats);
     }
 
     // Encode frontier roots into `Send`-safe canonical byte snapshots.
@@ -1748,14 +1793,10 @@ fn run_parallel_split_dfs(
 
     let next_root = AtomicUsize::new(0);
     let stop_flag = AtomicBool::new(false);
-    let trunc_flag = AtomicBool::new(false);
-    let to_flag = AtomicBool::new(false);
-    let transitions_atomic = AtomicUsize::new(0);
-    let max_depth_atomic = AtomicUsize::new(stats.max_depth_reached);
     let found_bug_mutex: Mutex<Option<FoundExplicitBug>> = Mutex::new(None);
 
     // Phase 2: Parallel DFS workers sharing the 16-shard visited cache.
-    std::thread::scope(|s| {
+    let worker_stats: Vec<ExplicitStats> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let code_c = Arc::clone(&code);
@@ -1764,13 +1805,10 @@ fn run_parallel_split_dfs(
             let next_ref = &next_root;
             let visited_ref = &visited;
             let stop_ref = &stop_flag;
-            let trunc_ref = &trunc_flag;
-            let to_ref = &to_flag;
-            let trans_ref = &transitions_atomic;
-            let depth_ref = &max_depth_atomic;
             let bug_ref = &found_bug_mutex;
 
             handles.push(s.spawn(move || {
+                let mut local = ExplicitStats::default();
                 loop {
                     if stop_ref.load(Ordering::Relaxed) {
                         break;
@@ -1783,6 +1821,7 @@ fn run_parallel_split_dfs(
                     let Ok(start_rt) =
                         decode_canonical(Arc::clone(&code_c), Arc::clone(&reg_c), bytes)
                     else {
+                        local.limits.hit(LimitKind::StateRestore);
                         continue;
                     };
                     let start_enabled = start_rt.enabled_actions();
@@ -1804,18 +1843,16 @@ fn run_parallel_split_dfs(
                         depth: prefix.len(),
                     }];
                     let mut path = prefix.clone();
-                    let mut local_steps = 0usize;
 
                     while let Some(frame) = stack.last_mut() {
                         if stop_ref.load(Ordering::Relaxed) {
                             break;
                         }
-                        if local_steps & 0xFF == 0
+                        if local.transitions_explored & 0xFF == 0
                             && let Some(dl) = deadline
                             && Instant::now() >= dl
                         {
-                            to_ref.store(true, Ordering::Relaxed);
-                            trunc_ref.store(true, Ordering::Relaxed);
+                            local.limits.hit(LimitKind::Time);
                             stop_ref.store(true, Ordering::Relaxed);
                             break;
                         }
@@ -1832,11 +1869,14 @@ fn run_parallel_split_dfs(
                         frame.next_idx += 1;
                         let child_depth = frame.depth + 1;
                         let mut child_rt = frame.rt.clone();
-                        local_steps += 1;
-                        trans_ref.fetch_add(1, Ordering::Relaxed);
 
-                        match child_rt.step(action) {
-                            Err(err) => match classify_vm_error(&err) {
+                        match local.step(&mut child_rt, action) {
+                            Err(err) => match local.end_run(
+                                &code_c,
+                                Some(&child_rt),
+                                Some(action_actor(action)),
+                                &err,
+                            ) {
                                 None => continue,
                                 Some(category) => {
                                     let mut bug_path = path.clone();
@@ -1885,17 +1925,19 @@ fn run_parallel_split_dfs(
                                 ) {
                                     ShardedInsertStatus::AlreadyPresent => continue,
                                     ShardedInsertStatus::BudgetExceeded => {
-                                        trunc_ref.store(true, Ordering::Relaxed);
+                                        local.limits.hit(storage_limit(visited_ref.len(), config));
                                         stop_ref.store(true, Ordering::Relaxed);
                                         break;
                                     }
                                     ShardedInsertStatus::Inserted => {
-                                        depth_ref.fetch_max(child_depth, Ordering::Relaxed);
+                                        local.max_depth_reached =
+                                            local.max_depth_reached.max(child_depth);
                                         if child_enabled.is_empty() {
+                                            local.final_states += 1;
                                             continue;
                                         }
                                         if child_depth >= config.max_depth {
-                                            trunc_ref.store(true, Ordering::Relaxed);
+                                            local.limits.hit(LimitKind::Depth);
                                             continue;
                                         }
                                         path.push(action);
@@ -1911,27 +1953,24 @@ fn run_parallel_split_dfs(
                         }
                     }
                 }
+                local
             }));
         }
 
-        for h in handles {
-            h.join().expect("parallel split-DFS worker panicked");
-        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("parallel split-DFS worker panicked"))
+            .collect()
     });
 
     let found_bug = found_bug_mutex.into_inner().expect("bug mutex poisoned");
-    stats.transitions_explored += transitions_atomic.load(Ordering::Relaxed);
-    stats.states_visited = visited.len();
-    stats.max_depth_reached = max_depth_atomic.load(Ordering::Relaxed);
-    let any_trunc = truncated || trunc_flag.load(Ordering::Relaxed);
-    let any_timeout = timed_out || to_flag.load(Ordering::Relaxed);
-    stats.exhaustive_completed = !any_trunc && found_bug.is_none();
-
-    SearchRunResult {
-        found_bug,
-        stats,
-        timed_out: any_timeout,
+    for local in worker_stats {
+        stats.absorb(local);
     }
+    stats.states_visited = visited.len();
+    stats.exhaustive_completed = stats.limits.is_empty() && found_bug.is_none();
+
+    SearchRunResult { found_bug, stats }
 }
 
 /// Iterative-deepening DFS (`limit = 1..=config.max_depth`) finding guaranteed shortest
@@ -1947,18 +1986,15 @@ fn run_iddfs<R: Reduction>(
     reduction: &mut R,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
-    let mut root_rt = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
-        Ok(rt) => rt,
-        Err(early) => return *early,
-    };
-
-    let mut stats = ExplicitStats::default();
-    if config.max_states == 0 || config.max_memory_bytes == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
+    let (mut root_rt, mut stats) =
+        match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
+            Ok(root) => root,
+            Err(early) => return *early,
         };
+
+    if let Some(limit) = zero_budget(config) {
+        stats.limits.hit(limit);
+        return SearchRunResult::without_bug(stats);
     }
 
     let root_hash = keyer.state_hash(&mut root_rt);
@@ -1970,35 +2006,24 @@ fn run_iddfs<R: Reduction>(
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
-                timed_out: false,
             };
         }
-        stats.exhaustive_completed = true;
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.final_states = 1;
+        return SearchRunResult::without_bug(stats);
     }
 
     if config.max_depth == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.limits.hit(LimitKind::Depth);
+        return SearchRunResult::without_bug(stats);
     }
 
     let mut found_bug: Option<FoundExplicitBug> = None;
-    let mut truncated = false;
-    let mut timed_out = false;
 
     for limit in 1..=config.max_depth {
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            timed_out = true;
-            truncated = true;
+            stats.limits.hit(LimitKind::Time);
             break;
         }
 
@@ -2006,15 +2031,19 @@ fn run_iddfs<R: Reduction>(
         let (_, root_key) = keyer.state_key(config.state_key_mode, &mut root_rt);
         best_depth.record_depth(root_key, 0);
 
-        let root_selected = reduction.select_actions(root_hash, &root_enabled);
-        let mut stack: Vec<DfsFrame> = vec![DfsFrame {
-            state_id: 0,
-            state_hash: root_hash,
-            rt: root_rt.clone(),
-            actions: root_selected,
-            next_idx: 0,
-            depth: 0,
-        }];
+        // Every iteration starts over, so only the last one counts.
+        stats.discarded_by_assume = 0;
+        stats.final_states = 0;
+        let mut stack: Vec<DfsFrame> = vec![DfsFrame::new(
+            reduction,
+            0,
+            root_hash,
+            root_rt.clone(),
+            root_enabled.clone(),
+            0,
+        )];
+        let mut on_stack: FxHashSet<u128> = FxHashSet::default();
+        on_stack.insert(root_hash);
         let mut action_path: Vec<StepAction> = Vec::new();
         let mut hit_depth_cutoff = false;
         let mut budget_hit = false;
@@ -2024,7 +2053,7 @@ fn run_iddfs<R: Reduction>(
                 && let Some(dl) = deadline
                 && Instant::now() >= dl
             {
-                timed_out = true;
+                stats.limits.hit(LimitKind::Time);
                 budget_hit = true;
                 break;
             }
@@ -2032,6 +2061,7 @@ fn run_iddfs<R: Reduction>(
             if frame.next_idx >= frame.actions.len() {
                 let finished = stack.pop().expect("IDDFS stack non-empty");
                 action_path.pop();
+                on_stack.remove(&finished.state_hash);
                 reduction.on_backtrack(finished.state_hash);
                 continue;
             }
@@ -2042,25 +2072,29 @@ fn run_iddfs<R: Reduction>(
             let child_depth = frame.depth + 1;
 
             let mut child_rt = frame.rt.clone();
-            stats.transitions_explored += 1;
 
-            match child_rt.step(action) {
-                Err(err) => match classify_vm_error(&err) {
-                    None => continue,
-                    Some(category) => {
-                        let mut bug_actions = action_path.clone();
-                        bug_actions.push(action);
-                        found_bug = Some(FoundExplicitBug {
-                            category,
-                            message: format_vm_error(&code, Some(&child_rt), &err),
-                            actions: bug_actions,
-                            bag_actions: None,
-                            is_liveness_cycle: false,
-                            liveness_ce: None,
-                        });
-                        break;
+            match stats.step(&mut child_rt, action) {
+                Err(err) => {
+                    match stats.end_run(&code, Some(&child_rt), Some(action_actor(action)), &err) {
+                        None => {
+                            frame.expand_fully(reduction);
+                            continue;
+                        }
+                        Some(category) => {
+                            let mut bug_actions = action_path.clone();
+                            bug_actions.push(action);
+                            found_bug = Some(FoundExplicitBug {
+                                category,
+                                message: format_vm_error(&code, Some(&child_rt), &err),
+                                actions: bug_actions,
+                                bag_actions: None,
+                                is_liveness_cycle: false,
+                                liveness_ce: None,
+                            });
+                            break;
+                        }
                     }
-                },
+                }
                 Ok(meta) => {
                     reduction.on_transition(from_hash, action, &meta);
 
@@ -2069,6 +2103,10 @@ fn run_iddfs<R: Reduction>(
                     if let Some(prev_d) = best_depth.best_depth(&child_key)
                         && prev_d <= child_depth
                     {
+                        // Cycle proviso, as in `run_dfs`.
+                        if on_stack.contains(&child_hash) {
+                            frame.expand_fully(reduction);
+                        }
                         if keyer.is_scalarset() {
                             stats.symmetry_pruned_actions += 1;
                         }
@@ -2090,6 +2128,7 @@ fn run_iddfs<R: Reduction>(
                         && (best_depth.len() >= config.max_states
                             || best_depth.memory_bytes() >= config.max_memory_bytes)
                     {
+                        stats.limits.hit(storage_limit(best_depth.len(), config));
                         budget_hit = true;
                         break;
                     }
@@ -2103,6 +2142,7 @@ fn run_iddfs<R: Reduction>(
                     }
 
                     if child_enabled.is_empty() {
+                        stats.final_states += 1;
                         continue;
                     }
 
@@ -2111,16 +2151,16 @@ fn run_iddfs<R: Reduction>(
                         continue;
                     }
 
-                    let selected = reduction.select_actions(child_hash, &child_enabled);
                     action_path.push(action);
-                    stack.push(DfsFrame {
-                        state_id: 0,
-                        state_hash: child_hash,
-                        rt: child_rt,
-                        actions: selected,
-                        next_idx: 0,
-                        depth: child_depth,
-                    });
+                    on_stack.insert(child_hash);
+                    stack.push(DfsFrame::new(
+                        reduction,
+                        0,
+                        child_hash,
+                        child_rt,
+                        child_enabled,
+                        child_depth,
+                    ));
                 }
             }
         }
@@ -2133,59 +2173,34 @@ fn run_iddfs<R: Reduction>(
         if found_bug.is_some() {
             break;
         }
-        if budget_hit {
-            truncated = true;
-            break;
-        }
-        if !hit_depth_cutoff {
-            // Entire reachable state space fits within `limit`!
-            stats.exhaustive_completed = true;
+        if budget_hit || !hit_depth_cutoff {
+            // Out of budget, or the entire reachable state space fits within `limit`.
             break;
         }
         if limit == config.max_depth {
-            truncated = true;
+            stats.limits.hit(LimitKind::Depth);
         }
     }
 
-    if truncated || found_bug.is_some() {
-        stats.exhaustive_completed = false;
-    }
+    stats.exhaustive_completed = stats.limits.is_empty() && found_bug.is_none();
 
-    SearchRunResult {
-        found_bug,
-        stats,
-        timed_out,
-    }
+    SearchRunResult { found_bug, stats }
 }
 
-/// Checks safety-only quiescence deadlock under [`TransportMode::UnorderedBag`].
-///
-/// Liveness hot-monitor checks are intentionally skipped because `UnorderedBag` is strictly
-/// safety-only (matching `PLean .bag` without weak-fairness FIFO liveness assumptions).
-fn check_bag_quiescence_deadlock(
+/// [`check_quiescence_bug`] for [`TransportMode::UnorderedBag`]. How a run ends does not depend
+/// on fairness, so a spec that ends hot is a bug here too (SEMANTICS 9.2).
+fn check_bag_quiescence_bug(
     code: &Code,
     bag_rt: &BagRuntime,
     bag_actions: &[BagAction],
 ) -> Option<FoundExplicitBug> {
-    if bag_rt.is_deadlocked() {
-        let rt = bag_rt.runtime();
-        let (m_label, st_name, _) = find_deadlocked_machine_info(code, rt);
-        let message = match (m_label, st_name) {
-            (Some(m), Some(s)) => {
-                format!("Deadlock detected: machine {m} is stuck in state '{s}'")
-            }
-            _ => "Deadlock detected: no enabled actions remain".to_string(),
-        };
-        return Some(FoundExplicitBug {
-            category: BugCategory::Deadlock,
-            message,
-            actions: Vec::new(),
-            bag_actions: Some(bag_actions.to_vec()),
-            is_liveness_cycle: false,
-            liveness_ce: None,
-        });
+    if !bag_rt.enabled_actions().is_empty() {
+        return None;
     }
-    None
+    check_quiescence_bug(code, bag_rt.runtime(), &[]).map(|bug| FoundExplicitBug {
+        bag_actions: Some(bag_actions.to_vec()),
+        ..bug
+    })
 }
 
 /// Safety-only explicit explorer for [`TransportMode::UnorderedBag`].
@@ -2204,18 +2219,14 @@ fn run_bag_explicit(
     keyer: &StateKeyer,
     deadline: Option<Instant>,
 ) -> SearchRunResult {
-    let root_rt = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
-        Ok(rt) => rt,
+    let (root_rt, mut stats) = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
+        Ok(root) => root,
         Err(early) => return *early,
     };
 
-    let mut stats = ExplicitStats::default();
-    if config.max_states == 0 || config.max_memory_bytes == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+    if let Some(limit) = zero_budget(config) {
+        stats.limits.hit(limit);
+        return SearchRunResult::without_bug(stats);
     }
 
     let root = BagRuntime::new(root_rt, TransportMode::UnorderedBag);
@@ -2230,32 +2241,22 @@ fn run_bag_explicit(
 
     let root_enabled = root.enabled_actions();
     if root_enabled.is_empty() {
-        if let Some(bug) = check_bag_quiescence_deadlock(&code, &root, &[]) {
+        if let Some(bug) = check_bag_quiescence_bug(&code, &root, &[]) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
-                timed_out: false,
             };
         }
-        stats.exhaustive_completed = true;
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.final_states = 1;
+        return SearchRunResult::without_bug(stats);
     }
 
     if config.max_depth == 0 {
-        return SearchRunResult {
-            found_bug: None,
-            stats,
-            timed_out: false,
-        };
+        stats.limits.hit(LimitKind::Depth);
+        return SearchRunResult::without_bug(stats);
     }
 
     let mut found_bug: Option<FoundExplicitBug> = None;
-    let mut truncated = false;
-    let mut timed_out = false;
 
     if config.mode == ExplicitMode::Bfs {
         let mut parents: Vec<Option<(usize, BagAction)>> = vec![None];
@@ -2267,12 +2268,11 @@ fn run_bag_explicit(
                 && let Some(dl) = deadline
                 && Instant::now() >= dl
             {
-                timed_out = true;
-                truncated = true;
+                stats.limits.hit(LimitKind::Time);
                 break;
             }
             if depth >= config.max_depth {
-                truncated = true;
+                stats.limits.hit(LimitKind::Depth);
                 continue;
             }
 
@@ -2285,9 +2285,13 @@ fn run_bag_explicit(
             let child_depth = depth + 1;
             for action in actions {
                 let mut child = node_rt.clone();
-                stats.transitions_explored += 1;
-                match child.step(action) {
-                    Err(err) => match classify_vm_error(&err) {
+                match stats.step_bag(&mut child, action) {
+                    Err(err) => match stats.end_run(
+                        &code,
+                        Some(child.runtime()),
+                        Some(action.actor()),
+                        &err,
+                    ) {
                         None => continue,
                         Some(category) => {
                             let path = reconstruct_bag_bfs_path(&parents, node_id, action);
@@ -2315,7 +2319,7 @@ fn run_bag_explicit(
                         let child_enabled = child.enabled_actions();
                         if child_enabled.is_empty() {
                             let path = reconstruct_bag_bfs_path(&parents, node_id, action);
-                            if let Some(bug) = check_bag_quiescence_deadlock(&code, &child, &path) {
+                            if let Some(bug) = check_bag_quiescence_bug(&code, &child, &path) {
                                 found_bug = Some(bug);
                                 break 'bag_bfs;
                             }
@@ -2327,7 +2331,7 @@ fn run_bag_explicit(
                             || visited.memory_bytes().saturating_add(parent_mem)
                                 >= config.max_memory_bytes
                         {
-                            truncated = true;
+                            stats.limits.hit(storage_limit(visited.len(), config));
                             break 'bag_bfs;
                         }
 
@@ -2337,9 +2341,11 @@ fn run_bag_explicit(
                         if child_depth > stats.max_depth_reached {
                             stats.max_depth_reached = child_depth;
                         }
-                        if !child_enabled.is_empty() {
+                        if child_enabled.is_empty() {
+                            stats.final_states += 1;
+                        } else {
                             if child_depth >= config.max_depth {
-                                truncated = true;
+                                stats.limits.hit(LimitKind::Depth);
                             } else {
                                 queue.push_back((child_id, child, child_depth));
                             }
@@ -2374,8 +2380,7 @@ fn run_bag_explicit(
                 && let Some(dl) = deadline
                 && Instant::now() >= dl
             {
-                timed_out = true;
-                truncated = true;
+                stats.limits.hit(LimitKind::Time);
                 break;
             }
 
@@ -2389,25 +2394,26 @@ fn run_bag_explicit(
             frame.next_idx += 1;
             let child_depth = frame.depth + 1;
             let mut child = frame.rt.clone();
-            stats.transitions_explored += 1;
 
-            match child.step(action) {
-                Err(err) => match classify_vm_error(&err) {
-                    None => continue,
-                    Some(category) => {
-                        let mut bug_path = path.clone();
-                        bug_path.push(action);
-                        found_bug = Some(FoundExplicitBug {
-                            category,
-                            message: format_vm_error(&code, Some(child.runtime()), &err),
-                            actions: Vec::new(),
-                            bag_actions: Some(bug_path),
-                            is_liveness_cycle: false,
-                            liveness_ce: None,
-                        });
-                        break;
+            match stats.step_bag(&mut child, action) {
+                Err(err) => {
+                    match stats.end_run(&code, Some(child.runtime()), Some(action.actor()), &err) {
+                        None => continue,
+                        Some(category) => {
+                            let mut bug_path = path.clone();
+                            bug_path.push(action);
+                            found_bug = Some(FoundExplicitBug {
+                                category,
+                                message: format_vm_error(&code, Some(child.runtime()), &err),
+                                actions: Vec::new(),
+                                bag_actions: Some(bug_path),
+                                is_liveness_cycle: false,
+                                liveness_ce: None,
+                            });
+                            break;
+                        }
                     }
-                },
+                }
                 Ok(_) => {
                     let (_, child_key) =
                         keyer.bag_state_key(config.state_key_mode, child.runtime());
@@ -2422,7 +2428,7 @@ fn run_bag_explicit(
                     if child_enabled.is_empty() {
                         let mut bug_path = path.clone();
                         bug_path.push(action);
-                        if let Some(bug) = check_bag_quiescence_deadlock(&code, &child, &bug_path) {
+                        if let Some(bug) = check_bag_quiescence_bug(&code, &child, &bug_path) {
                             found_bug = Some(bug);
                             break;
                         }
@@ -2431,7 +2437,7 @@ fn run_bag_explicit(
                     if visited.len() >= config.max_states
                         || visited.memory_bytes() >= config.max_memory_bytes
                     {
-                        truncated = true;
+                        stats.limits.hit(storage_limit(visited.len(), config));
                         break;
                     }
 
@@ -2442,10 +2448,11 @@ fn run_bag_explicit(
                     }
 
                     if child_enabled.is_empty() {
+                        stats.final_states += 1;
                         continue;
                     }
                     if child_depth >= config.max_depth {
-                        truncated = true;
+                        stats.limits.hit(LimitKind::Depth);
                         continue;
                     }
 
@@ -2471,13 +2478,9 @@ fn run_bag_explicit(
             .symmetry_pruned_actions
             .saturating_add(sym.pruned_count());
     }
-    stats.exhaustive_completed = !truncated && found_bug.is_none();
+    stats.exhaustive_completed = stats.limits.is_empty() && found_bug.is_none();
 
-    SearchRunResult {
-        found_bug,
-        stats,
-        timed_out,
-    }
+    SearchRunResult { found_bug, stats }
 }
 
 fn reconstruct_bag_bfs_path(
@@ -2516,7 +2519,7 @@ fn replay_bag_for_bug_report(
     ) {
         Ok(rt) => rt,
         Err(err) => {
-            let category = classify_vm_error(&err).unwrap_or(expected_category);
+            let category = classify_vm_error(&err).bug().unwrap_or(expected_category);
             let message = format_vm_error(&code, None, &err);
             let step = TraceStep {
                 step: 0,
@@ -2596,21 +2599,25 @@ fn replay_bag_for_bug_report(
         .map(|c| c.snapshot())
         .unwrap_or_default();
 
-    let (category, message, failing_machine) = if let Some(ref err) = triggered_err {
-        let cat = classify_vm_error(err).unwrap_or(expected_category);
-        let msg = format_vm_error(&code, Some(&inner_rt), err);
-        let fm = match err {
-            VmError::AssertionFailed { machine, .. }
-            | VmError::UnhandledEvent { machine, .. }
-            | VmError::NullTarget { machine }
-            | VmError::QueueOverflow { machine } => inner_rt
-                .machine_name(*machine)
-                .map(|n| format!("{n}({})", machine.0)),
-            _ => None,
-        };
-        (cat, msg, fm)
+    let (category, message, failing_machine, state) = if let Some(ref err) = triggered_err {
+        let id = failing_machine(err);
+        (
+            classify_vm_error(err).bug().unwrap_or(expected_category),
+            format_vm_error(&code, Some(&inner_rt), err),
+            id.map(|id| format_instance(&inner_rt, id)),
+            id.and_then(|id| instance_state_and_span(&code, &inner_rt, id).0),
+        )
     } else {
-        (expected_category, fallback_message.to_string(), None)
+        let (machine, state, _) = match expected_category {
+            BugCategory::LivenessViolation => find_hot_monitor_info(&code, &inner_rt),
+            _ => find_deadlocked_machine_info(&code, &inner_rt),
+        };
+        (
+            expected_category,
+            fallback_message.to_string(),
+            machine,
+            state,
+        )
     };
 
     steps.push(TraceStep {
@@ -2643,7 +2650,7 @@ fn replay_bag_for_bug_report(
         category,
         message,
         failing_machine,
-        state: None,
+        state,
         event: None,
         sender: None,
         span: None,
@@ -2657,7 +2664,7 @@ fn replay_bag_for_bug_report(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_outcome(
+pub(crate) fn finalize_outcome(
     core: &CoreProgram,
     code: Arc<Code>,
     plan_idx: usize,
@@ -2676,7 +2683,40 @@ fn finalize_outcome(
         .unwrap_or_else(|| format!("plan_{plan_idx}"));
 
     let lint_json = run_lints(core, sm).json_diagnostics;
+    let mut stats = run_res.stats;
     let mut cov_agg = CoverageAggregator::new();
+    cov_agg.merge_tracker(&stats.coverage);
+
+    // If false assumptions ended runs and no run came to an end, only an infinite run could have
+    // been checked. Without one, every run was discarded.
+    let mut all_discarded = false;
+    if run_res.found_bug.is_none()
+        && stats.limits.is_empty()
+        && stats.discarded_by_assume > 0
+        && stats.final_states == 0
+    {
+        let survivor = has_infinite_run(
+            &code,
+            plan_idx,
+            &registry,
+            &runtime_config,
+            config,
+            &StateKeyer::for_config(&code, plan_idx, config),
+            config
+                .timeout_ms
+                .map(|ms| start_time + Duration::from_millis(ms)),
+            &mut stats.limits,
+        );
+        all_discarded = survivor == Some(false);
+        stats.exhaustive_completed = stats.limits.is_empty();
+    }
+    let liveness = plan_has_hot_spec(&code, plan_idx).then(|| {
+        if stats.cycles_checked {
+            LivenessSummary::cycles()
+        } else {
+            LivenessSummary::not_checked(why_cycles_were_skipped(config))
+        }
+    });
 
     let (bugs_found, bug_summary, exec_trace): (usize, Option<BugSummary>, Option<ExecutionTrace>) =
         if let Some(found) = run_res.found_bug {
@@ -2739,45 +2779,66 @@ fn finalize_outcome(
             (0, None, None)
         };
 
-    let coverage_summary = if bugs_found > 0 {
-        cov_agg.to_summary(&code)
-    } else {
-        CoverageSummary::default()
-    };
-
     let mut report = CheckReport {
-        schema_version: CHECK_SCHEMA_VERSION,
-        ok: bugs_found == 0,
-        test_case,
-        mode: mode_name.to_string(),
-        schedules_explored: 1,
         bugs_found,
+        limits: stats.limits.to_hits(|kind| configured_bound(kind, config)),
+        exploration: Exploration {
+            exhaustive: stats.exhaustive_completed,
+            states: Some(stats.states_visited),
+            transitions: Some(stats.transitions_explored),
+            max_depth: Some(stats.max_depth_reached),
+            discarded_by_assume: stats.discarded_by_assume,
+            ..Exploration::default()
+        },
+        liveness,
         lints: lint_json,
         bug: bug_summary,
-        coverage: coverage_summary,
-        scenarios: None,
-    };
+        coverage: Some(cov_agg.to_summary(&code)),
+        ..CheckReport::new(test_case, mode_name)
+    }
+    .settle(all_discarded);
 
-    apply_expect_bug(&mut report, config.expect_bug);
+    report.apply_expect_bug(config.expect_bug);
 
     let check = CheckOutcome {
         report,
         trace: exec_trace,
-        coverage_snapshot: if bugs_found > 0 {
-            cov_agg.into_snapshot()
-        } else {
-            CoverageSnapshot::default()
-        },
+        coverage_snapshot: cov_agg.into_snapshot(),
         strategy_name: mode_name.to_string(),
         seed: 0,
         winning_seed: None,
-        pruned_schedules: 0,
-        timed_out: run_res.timed_out,
+        pruned_schedules: stats.discarded_by_assume,
+        timed_out: stats.limits.contains(LimitKind::Time),
         elapsed_ms: start_time.elapsed().as_millis() as u64,
     };
 
-    ExplicitOutcome {
-        check,
-        stats: run_res.stats,
+    ExplicitOutcome { check, stats }
+}
+
+/// Why the engine selected by `config` does not look for cycles in which a spec stays hot.
+fn why_cycles_were_skipped(config: &ExplicitConfig) -> &'static str {
+    if !config.check_liveness {
+        "the cycle check is turned off (--no-liveness)"
+    } else if config.transport_mode == TransportMode::UnorderedBag {
+        "the cycle check does not support the bag transport"
+    } else if config.mode == ExplicitMode::Bfs || config.mode == ExplicitMode::Iddfs {
+        "only depth-first search records the state graph that the cycle check needs"
+    } else if config.enable_scalarset {
+        "with --scalarset, states that differ only in machine identity are merged"
+    } else {
+        "the search did not get far enough to record the state graph"
+    }
+}
+
+/// The configured value behind a limit.
+pub(crate) fn configured_bound(kind: LimitKind, config: &ExplicitConfig) -> Option<u64> {
+    match kind {
+        LimitKind::Depth => Some(config.max_depth as u64),
+        LimitKind::States => Some(config.max_states as u64),
+        LimitKind::Memory => Some(config.max_memory_bytes as u64),
+        LimitKind::Time => config.timeout_ms,
+        LimitKind::Queue => config.max_queue_size.map(|n| n as u64),
+        LimitKind::Instructions => Some(DEFAULT_MAX_INSTRUCTIONS_PER_STEP as u64),
+        LimitKind::StateRestore => None,
     }
 }

@@ -1237,6 +1237,7 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::Send(_, _, _)
         | Instr::Announce(_, _)
         | Instr::Raise(_, _)
+        | Instr::CheckPayload(_, _)
         | Instr::Goto(_, _)
         | Instr::Receive(_)
         | Instr::Assert(_, _)
@@ -1316,7 +1317,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
                 out.push(r);
             }
         }
-        Instr::Announce(ev, opt) | Instr::Raise(ev, opt) => {
+        Instr::Announce(ev, opt) | Instr::Raise(ev, opt) | Instr::CheckPayload(ev, opt) => {
             out.push(ev);
             if let Some(r) = opt {
                 out.push(r);
@@ -1514,6 +1515,7 @@ fn encode_cont_skeleton(
             write_var_u64(buf, *target as u64);
             encode_value_skeleton(buf, payload, strings, self_id, pool_of, color);
         }
+        TransitionCont::HaltAfterExit => buf.push(3),
     }
 }
 
@@ -1662,6 +1664,21 @@ fn encode_actor_skeleton(
             encode_frames_skeleton(buf, frames, strings, Some(self_id), pool_of, color);
             encode_cont_skeleton(buf, cont, strings, Some(self_id), pool_of, color);
         }
+        MachineStage::SendInFlight {
+            target,
+            event_id,
+            payload,
+            frames,
+            cont,
+        } => {
+            buf.push(5);
+            let target = Value::Machine(*target);
+            encode_value_skeleton(buf, &target, strings, Some(self_id), pool_of, color);
+            write_var_u64(buf, *event_id as u64);
+            encode_value_skeleton(buf, payload, strings, Some(self_id), pool_of, color);
+            encode_frames_skeleton(buf, frames, strings, Some(self_id), pool_of, color);
+            encode_cont_skeleton(buf, cont, strings, Some(self_id), pool_of, color);
+        }
     }
 }
 
@@ -1760,6 +1777,31 @@ fn collect_incoming_profiles(
                     &mut profiles,
                 );
             }
+            MachineStage::SendInFlight {
+                target,
+                event_id,
+                payload,
+                frames,
+                cont,
+            } => {
+                let mut path = prefix.clone();
+                path.push(6); // In-flight send
+                write_var_u64(&mut path, *event_id as u64);
+                let mut tpath = path.clone();
+                tpath.push(0); // Target
+                record_target_ref(*target, &tpath, pool_of, &mut profiles);
+                path.push(1); // Payload
+                record_value_refs(payload, &path, strings, pool_of, color, &mut profiles);
+                record_frames_cont_refs(
+                    frames,
+                    cont,
+                    &prefix,
+                    strings,
+                    pool_of,
+                    color,
+                    &mut profiles,
+                );
+            }
             MachineStage::WaitingChoose {
                 frames,
                 cont,
@@ -1811,7 +1853,7 @@ fn record_frames_cont_refs(
         }
     }
     match cont {
-        TransitionCont::None => {}
+        TransitionCont::None | TransitionCont::HaltAfterExit => {}
         TransitionCont::AfterExit { payload, .. }
         | TransitionCont::AfterTransitionFn { payload, .. } => {
             let mut path = prefix.to_vec();
@@ -1941,6 +1983,33 @@ fn find_coupled_tied_ids(
                     &mut coupled,
                 );
             }
+            MachineStage::SendInFlight {
+                target,
+                payload,
+                frames,
+                cont,
+                ..
+            } => {
+                // Sender, target and payload belong together, as in a queued message.
+                let mut msg_tied = Vec::new();
+                for id in [self_id, target.0 as usize] {
+                    if tied_ids.contains(&id) && !msg_tied.contains(&id) {
+                        msg_tied.push(id);
+                    }
+                }
+                collect_tied_in_value(payload, tied_ids, &mut msg_tied);
+                if msg_tied.len() >= 2 {
+                    coupled.extend(msg_tied);
+                }
+                check_frames_cont_coupling(
+                    frames,
+                    cont,
+                    self_id,
+                    self_is_tied,
+                    tied_ids,
+                    &mut coupled,
+                );
+            }
             MachineStage::WaitingChoose {
                 frames,
                 cont,
@@ -1990,7 +2059,7 @@ fn check_frames_cont_coupling(
         }
     }
     match cont {
-        TransitionCont::None => {}
+        TransitionCont::None | TransitionCont::HaltAfterExit => {}
         TransitionCont::AfterExit { payload, .. }
         | TransitionCont::AfterTransitionFn { payload, .. } => {
             check_value_coupling(payload, self_id, self_is_tied, tied_ids, coupled);
@@ -2163,6 +2232,7 @@ fn encode_permuted_cont(
             write_var_u64(buf, *target as u64);
             encode_permuted_value(buf, payload, strings, perm);
         }
+        TransitionCont::HaltAfterExit => buf.push(3),
     }
 }
 
@@ -2326,6 +2396,20 @@ fn encode_permuted_state(
             }
             MachineStage::Yielded { frames, cont } => {
                 buf.push(4);
+                encode_permuted_frames(&mut buf, frames, strings, perm);
+                encode_permuted_cont(&mut buf, cont, strings, perm);
+            }
+            MachineStage::SendInFlight {
+                target,
+                event_id,
+                payload,
+                frames,
+                cont,
+            } => {
+                buf.push(5);
+                write_var_u64(&mut buf, remap_id(*target, perm) as u64);
+                write_var_u64(&mut buf, *event_id as u64);
+                encode_permuted_value(&mut buf, payload, strings, perm);
                 encode_permuted_frames(&mut buf, frames, strings, perm);
                 encode_permuted_cont(&mut buf, cont, strings, perm);
             }

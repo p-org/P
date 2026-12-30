@@ -9,23 +9,28 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use p_ir::CoreProgram;
+use p_ir::p_sema::{MachineKind, Temperature};
 use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
-use p_vm::runtime::{Runtime, RuntimeConfig};
+use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig};
 use p_vm::{ForeignRegistry, StepAction, VmStepper};
 use serde::{Deserialize, Serialize};
 
 use crate::bugfinding::prng::mix64;
-use crate::bugfinding::scheduler::Scheduler;
 pub use crate::bugfinding::scheduler::Strategy;
+use crate::bugfinding::scheduler::{Scheduler, action_actor};
+use crate::limits::{LimitKind, LimitLog};
 use crate::quality::coverage::CoverageAggregator;
 use crate::quality::lint::run_lints;
-use crate::quality::shrink::{DEFAULT_MAX_SHRINK_REPLAYS, classify_vm_error, shrink_bug_trace};
-use crate::quality::trace_convert::{
-    find_deadlocked_machine_info, find_hot_monitor_info, format_vm_error, replay_for_bug_report,
+use crate::quality::shrink::{
+    DEFAULT_MAX_SHRINK_REPLAYS, RunEnd, classify_vm_error, shrink_bug_trace,
 };
-use crate::report::{BugCategory, CHECK_SCHEMA_VERSION, CheckReport, ExecutionTrace};
+use crate::quality::trace_convert::{
+    deadlock_message, find_hot_monitor_info, format_instance, format_vm_error,
+    instance_state_and_span, limit_detail, replay_for_bug_report, stuck_hot_message,
+};
+use crate::report::{BugCategory, CheckReport, ExecutionTrace, Exploration, LivenessSummary};
 
 /// Maximum number of exploration schedules on which structural coverage is sampled so large
 /// schedule counts (`-s 10000`) run at peak native Rust speed with zero hot-path overhead.
@@ -35,7 +40,11 @@ const COVERAGE_SAMPLE_LIMIT: usize = 16;
 #[derive(Debug, Clone)]
 pub struct CheckConfig {
     pub schedules: usize,
+    /// Step bound of one schedule under an unfair strategy.
     pub max_steps: usize,
+    /// Step bound of one schedule under a fair strategy; `None` means ten times `max_steps`.
+    /// Fair schedules get more room because only they can show that a spec stays hot forever.
+    pub max_fair_steps: Option<usize>,
     pub seed: u64,
     pub strategy: Strategy,
     pub workers: usize,
@@ -54,6 +63,7 @@ impl Default for CheckConfig {
         Self {
             schedules: 100,
             max_steps: 10_000,
+            max_fair_steps: None,
             seed: 0,
             strategy: Strategy::Random,
             workers: 1,
@@ -70,18 +80,58 @@ impl Default for CheckConfig {
 }
 
 impl CheckConfig {
-    /// Returns the effective consecutive-hot-steps bound used to flag liveness violations.
-    pub fn effective_liveness_threshold(&self) -> usize {
-        match self.liveness_temperature_threshold {
-            Some(t) => t.max(1),
-            None => {
-                if self.max_steps >= 100 {
-                    (self.max_steps / 2).min(1000)
-                } else {
-                    self.max_steps.max(1)
-                }
-            }
+    fn fair_step_bound(&self) -> usize {
+        self.max_fair_steps
+            .unwrap_or_else(|| self.max_steps.saturating_mul(10))
+    }
+
+    /// Step bound of one schedule under the configured strategy.
+    pub fn step_bound(&self) -> usize {
+        if self.strategy.is_fair() {
+            self.fair_step_bound()
+        } else {
+            self.max_steps
         }
+    }
+
+    /// Hot steps after which a fair schedule counts as stuck: a spec hot for *more* than this
+    /// many steps is a liveness violation. The default is half the fair step bound, as in P 3
+    /// (50,000 steps by default).
+    pub fn effective_liveness_threshold(&self) -> usize {
+        self.liveness_temperature_threshold
+            .unwrap_or_else(|| self.fair_step_bound() / 2)
+            .max(1)
+    }
+
+    /// The threshold to enforce while running schedules. An unfair strategy may starve the very
+    /// machine that would cool the spec down, so it can only judge how a run ends.
+    fn enforced_liveness_threshold(&self) -> usize {
+        if self.strategy.is_fair() {
+            self.effective_liveness_threshold()
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// What this configuration checks about hot specs, or `None` if the plan has none.
+    fn liveness_summary(&self, code: &Code, plan_idx: usize) -> Option<LivenessSummary> {
+        if !plan_has_hot_spec(code, plan_idx) {
+            return None;
+        }
+        let threshold = self.enforced_liveness_threshold();
+        Some(if !self.strategy.is_fair() {
+            LivenessSummary::not_checked(format!(
+                "strategy '{}' is not fair, so a spec that stays hot may only have been starved",
+                self.strategy.effective().name()
+            ))
+        } else if threshold >= self.step_bound() {
+            LivenessSummary::not_checked(format!(
+                "the liveness threshold ({threshold}) is not below the step bound ({})",
+                self.step_bound()
+            ))
+        } else {
+            LivenessSummary::threshold(threshold)
+        })
     }
 
     /// Builds the corresponding [`RuntimeConfig`] for `p-vm`.
@@ -91,6 +141,18 @@ impl CheckConfig {
             ..RuntimeConfig::default()
         }
     }
+}
+
+/// Returns `true` if the plan attaches a `spec` that has a `hot` state.
+pub fn plan_has_hot_spec(code: &Code, plan_idx: usize) -> bool {
+    code.plans.get(plan_idx).is_some_and(|plan| {
+        plan.monitor_map.keys().any(|&mid| {
+            code.machines.get(mid as usize).is_some_and(|m| {
+                m.kind == MachineKind::Spec
+                    && m.states.iter().any(|s| s.temperature == Temperature::Hot)
+            })
+        })
+    })
 }
 
 /// Live progress update emitted during BugFinding (used by `--ndjson`).
@@ -111,6 +173,8 @@ pub struct FoundBug {
     pub category: BugCategory,
     pub message: String,
     pub actions: Vec<StepAction>,
+    /// Run length that PCT spread its priority changes over; part of what replay needs.
+    pub estimated_depth: usize,
 }
 
 /// Complete output of a BugFinding run (canonical report + optional full trace + metadata).
@@ -131,6 +195,8 @@ pub struct CheckOutcome {
 enum SingleScheduleResult {
     Passed {
         steps: usize,
+        /// `false` if the run was still going when it reached the step bound.
+        ended: bool,
         coverage: Option<CoverageSnapshot>,
     },
     Pruned {
@@ -140,9 +206,36 @@ enum SingleScheduleResult {
         bug: FoundBug,
         coverage: Option<CoverageSnapshot>,
     },
-    TimedOut {
+    /// The run was cut by a limit other than the step bound.
+    Limit {
+        kind: LimitKind,
+        detail: Option<String>,
         coverage: Option<CoverageSnapshot>,
     },
+}
+
+/// Totals of all schedules of one check.
+#[derive(Default)]
+struct RunTotals {
+    winning_bug: Option<FoundBug>,
+    explored: usize,
+    bugs_found: usize,
+    pruned: usize,
+    cut_at_step_bound: usize,
+    limits: LimitLog,
+    coverage: CoverageAggregator,
+}
+
+impl RunTotals {
+    fn keep_earliest(&mut self, bug: FoundBug) {
+        if self
+            .winning_bug
+            .as_ref()
+            .is_none_or(|cur| bug.schedule_index < cur.schedule_index)
+        {
+            self.winning_bug = Some(bug);
+        }
+    }
 }
 
 /// Multi-strategy, multi-core BugFinding engine.
@@ -191,9 +284,7 @@ impl BugFindingEngine {
         }
 
         if blocked_by_lints {
-            let mut report = CheckReport::passed(&test_case, 0);
-            report.ok = false;
-            report.lints = lint_json;
+            let report = CheckReport::not_run(&test_case, "bugfinding", lint_json);
             return CheckOutcome {
                 report,
                 trace: None,
@@ -215,11 +306,11 @@ impl BugFindingEngine {
         let deadline = config
             .timeout_ms
             .map(|ms| start_time + Duration::from_millis(ms));
-        let liveness_threshold = config.effective_liveness_threshold();
+        let liveness_threshold = config.enforced_liveness_threshold();
         let runtime_config = config.runtime_config();
 
         // 2. Run exploration (single-threaded fast path vs `std::thread::scope` multi-core).
-        let (winning_bug, explored, bugs_found, pruned, timed_out, mut cov_agg) = if workers == 1 {
+        let mut totals = if workers == 1 {
             run_single_threaded(
                 Arc::clone(&code),
                 plan_idx,
@@ -251,7 +342,13 @@ impl BugFindingEngine {
         };
 
         // 3. Post-bug shrinking + single traced replay to build canonical `ExecutionTrace` & `BugSummary`.
-        let (bug_summary, exec_trace, winning_seed) = if let Some(found) = winning_bug {
+        let mut replay = None;
+        let (bug_summary, exec_trace, winning_seed) = if let Some(found) = totals.winning_bug {
+            replay = Some(
+                config
+                    .strategy
+                    .replay_spec(found.schedule_seed, found.estimated_depth),
+            );
             let original_steps = found.actions.len();
             let final_actions = if config.shrink_bug_trace && original_steps > 1 {
                 let shrunk = shrink_bug_trace(
@@ -284,36 +381,51 @@ impl BugFindingEngine {
                 sm,
             );
             if config.collect_coverage {
-                cov_agg.merge_snapshot(&replay_cov);
+                totals.coverage.merge_snapshot(&replay_cov);
             }
             (Some(summary), Some(trace), Some(found.schedule_seed))
         } else {
             (None, None, None)
         };
 
-        let coverage_summary = cov_agg.to_summary(&code);
-        let ok = bugs_found == 0;
+        let coverage = config.collect_coverage.then(|| {
+            let mut summary = totals.coverage.to_summary(&code);
+            summary.schedules_sampled = Some(totals.explored.min(COVERAGE_SAMPLE_LIMIT));
+            summary
+        });
+        let timed_out = totals.limits.contains(LimitKind::Time);
         let report = CheckReport {
-            schema_version: CHECK_SCHEMA_VERSION,
-            ok,
-            test_case,
-            mode: "bugfinding".to_string(),
-            schedules_explored: explored,
-            bugs_found,
+            schedules_explored: totals.explored,
+            bugs_found: totals.bugs_found,
+            limits: totals.limits.to_hits(|kind| match kind {
+                LimitKind::Time => config.timeout_ms,
+                LimitKind::Queue => config.max_queue_size.map(|n| n as u64),
+                LimitKind::Instructions => Some(DEFAULT_MAX_INSTRUCTIONS_PER_STEP as u64),
+                _ => None,
+            }),
+            exploration: Exploration {
+                discarded_by_assume: totals.pruned,
+                schedules_cut_at_step_bound: totals.cut_at_step_bound,
+                step_bound: Some(config.step_bound()),
+                ..Exploration::default()
+            },
+            liveness: config.liveness_summary(&code, plan_idx),
             lints: lint_json,
             bug: bug_summary,
-            coverage: coverage_summary,
-            scenarios: None,
-        };
+            replay,
+            coverage,
+            ..CheckReport::new(test_case, "bugfinding")
+        }
+        .settle(totals.explored > 0 && totals.pruned == totals.explored);
 
         CheckOutcome {
             report,
             trace: exec_trace,
-            coverage_snapshot: cov_agg.into_snapshot(),
+            coverage_snapshot: totals.coverage.into_snapshot(),
             strategy_name: config.strategy.name().to_string(),
             seed: config.seed,
             winning_seed,
-            pruned_schedules: pruned,
+            pruned_schedules: totals.pruned,
             timed_out,
             elapsed_ms: start_time.elapsed().as_millis() as u64,
         }
@@ -333,28 +445,16 @@ fn run_single_threaded(
     start_time: Instant,
     deadline: Option<Instant>,
     on_progress: &mut Option<&mut dyn FnMut(ProgressEvent)>,
-) -> (
-    Option<FoundBug>,
-    usize,
-    usize,
-    usize,
-    bool,
-    CoverageAggregator,
-) {
-    let mut estimated_depth = config.max_steps.clamp(8, 64);
-    let mut cov_agg = CoverageAggregator::new();
-    let mut winning_bug: Option<FoundBug> = None;
-    let mut explored = 0usize;
-    let mut bugs_found = 0usize;
-    let mut pruned = 0usize;
-    let mut timed_out = false;
+) -> RunTotals {
+    let mut estimated_depth = initial_estimated_depth(config);
+    let mut totals = RunTotals::default();
     let progress_stride = progress_stride_for(total_schedules);
 
     for sched_idx in 0..total_schedules {
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            timed_out = true;
+            totals.limits.hit(LimitKind::Time);
             break;
         }
 
@@ -370,76 +470,73 @@ fn run_single_threaded(
             deadline,
         );
 
-        match res {
-            SingleScheduleResult::Passed { steps, coverage } => {
-                explored += 1;
-                if steps > estimated_depth {
-                    estimated_depth = steps.min(config.max_steps);
-                }
-                if let Some(c) = coverage {
-                    cov_agg.merge_snapshot(&c);
-                }
+        let coverage = match res {
+            SingleScheduleResult::Passed {
+                steps,
+                ended,
+                coverage,
+            } => {
+                totals.explored += 1;
+                totals.cut_at_step_bound += usize::from(!ended);
+                estimated_depth = estimated_depth.max(steps);
+                coverage
             }
             SingleScheduleResult::Pruned { coverage } => {
-                explored += 1;
-                pruned += 1;
-                if let Some(c) = coverage {
-                    cov_agg.merge_snapshot(&c);
-                }
+                totals.explored += 1;
+                totals.pruned += 1;
+                coverage
             }
-            SingleScheduleResult::Bug { bug, coverage } => {
-                explored += 1;
-                bugs_found += 1;
+            SingleScheduleResult::Limit {
+                kind: LimitKind::Time,
+                coverage,
+                ..
+            } => {
+                totals.limits.hit(LimitKind::Time);
                 if let Some(c) = coverage {
-                    cov_agg.merge_snapshot(&c);
-                }
-                if winning_bug
-                    .as_ref()
-                    .is_none_or(|cur| bug.schedule_index < cur.schedule_index)
-                {
-                    winning_bug = Some(bug);
-                }
-                if config.stop_on_first_bug {
-                    emit_progress(
-                        on_progress,
-                        test_case,
-                        explored,
-                        total_schedules,
-                        bugs_found,
-                        start_time,
-                    );
-                    break;
-                }
-            }
-            SingleScheduleResult::TimedOut { coverage } => {
-                timed_out = true;
-                if let Some(c) = coverage {
-                    cov_agg.merge_snapshot(&c);
+                    totals.coverage.merge_snapshot(&c);
                 }
                 break;
             }
+            SingleScheduleResult::Limit {
+                kind,
+                detail,
+                coverage,
+            } => {
+                totals.explored += 1;
+                totals.limits.hit_at(kind, || detail.unwrap_or_default());
+                coverage
+            }
+            SingleScheduleResult::Bug { bug, coverage } => {
+                totals.explored += 1;
+                totals.bugs_found += 1;
+                totals.keep_earliest(bug);
+                coverage
+            }
+        };
+        if let Some(c) = coverage {
+            totals.coverage.merge_snapshot(&c);
         }
 
-        if explored.is_multiple_of(progress_stride) || explored == total_schedules {
+        let stop = config.stop_on_first_bug && totals.bugs_found > 0;
+        if stop
+            || totals.explored.is_multiple_of(progress_stride)
+            || totals.explored == total_schedules
+        {
             emit_progress(
                 on_progress,
                 test_case,
-                explored,
+                totals.explored,
                 total_schedules,
-                bugs_found,
+                totals.bugs_found,
                 start_time,
             );
         }
+        if stop {
+            break;
+        }
     }
 
-    (
-        winning_bug,
-        explored,
-        bugs_found,
-        pruned,
-        timed_out,
-        cov_agg,
-    )
+    totals
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -456,181 +553,206 @@ fn run_multi_threaded(
     start_time: Instant,
     deadline: Option<Instant>,
     on_progress: &mut Option<&mut dyn FnMut(ProgressEvent)>,
-) -> (
-    Option<FoundBug>,
-    usize,
-    usize,
-    usize,
-    bool,
-    CoverageAggregator,
-) {
+) -> RunTotals {
     let next_sched = AtomicUsize::new(0);
     let completed = AtomicUsize::new(0);
     let bugs_found_atomic = AtomicUsize::new(0);
     let pruned_atomic = AtomicUsize::new(0);
-    let estimated_depth = AtomicUsize::new(config.max_steps.clamp(8, 64));
+    let cut_atomic = AtomicUsize::new(0);
+    let estimated_depth = AtomicUsize::new(initial_estimated_depth(config));
     let stop_flag = AtomicBool::new(false);
-    let timed_out_flag = AtomicBool::new(false);
     let progress_stride = progress_stride_for(total_schedules);
 
     let (tx, rx) = mpsc::channel::<ProgressEvent>();
 
-    let worker_results: Vec<(Option<FoundBug>, CoverageSnapshot)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let code_c = Arc::clone(&code);
-            let reg_c = Arc::clone(&registry);
-            let tx_c = tx.clone();
-            let next_sched_ref = &next_sched;
-            let completed_ref = &completed;
-            let bugs_ref = &bugs_found_atomic;
-            let pruned_ref = &pruned_atomic;
-            let depth_ref = &estimated_depth;
-            let stop_ref = &stop_flag;
-            let timeout_ref = &timed_out_flag;
+    let worker_results: Vec<(Option<FoundBug>, LimitLog, CoverageSnapshot)> =
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let code_c = Arc::clone(&code);
+                let reg_c = Arc::clone(&registry);
+                let tx_c = tx.clone();
+                let next_sched_ref = &next_sched;
+                let completed_ref = &completed;
+                let bugs_ref = &bugs_found_atomic;
+                let pruned_ref = &pruned_atomic;
+                let depth_ref = &estimated_depth;
+                let stop_ref = &stop_flag;
+                let cut_ref = &cut_atomic;
 
-            handles.push(s.spawn(move || {
-                let mut local_bug: Option<FoundBug> = None;
-                let mut local_cov = CoverageSnapshot::default();
+                handles.push(s.spawn(move || {
+                    let mut local_bug: Option<FoundBug> = None;
+                    let mut local_limits = LimitLog::default();
+                    let mut local_cov = CoverageSnapshot::default();
 
-                loop {
-                    if stop_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Some(dl) = deadline
-                        && Instant::now() >= dl
-                    {
-                        timeout_ref.store(true, Ordering::Relaxed);
-                        stop_ref.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    let sched_idx = next_sched_ref.fetch_add(1, Ordering::Relaxed);
-                    if sched_idx >= total_schedules {
-                        break;
-                    }
-
-                    let est = depth_ref.load(Ordering::Relaxed);
-                    let res = execute_one_schedule(
-                        Arc::clone(&code_c),
-                        plan_idx,
-                        Arc::clone(&reg_c),
-                        config,
-                        runtime_config,
-                        liveness_threshold,
-                        sched_idx,
-                        est,
-                        deadline,
-                    );
-
-                    match res {
-                        SingleScheduleResult::Passed { steps, coverage } => {
-                            let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                            if steps > est {
-                                depth_ref.fetch_max(steps.min(config.max_steps), Ordering::Relaxed);
-                            }
-                            if let Some(c) = coverage {
-                                local_cov.merge(&c);
-                            }
-                            if done.is_multiple_of(progress_stride) || done == total_schedules {
-                                let _ = tx_c.send(ProgressEvent {
-                                    test_case: test_case.to_string(),
-                                    schedules_completed: done,
-                                    schedules_total: total_schedules,
-                                    bugs_found: bugs_ref.load(Ordering::Relaxed),
-                                    elapsed_ms: start_time.elapsed().as_millis() as u64,
-                                });
-                            }
+                    loop {
+                        if stop_ref.load(Ordering::Relaxed) {
+                            break;
                         }
-                        SingleScheduleResult::Pruned { coverage } => {
-                            let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                            pruned_ref.fetch_add(1, Ordering::Relaxed);
-                            if let Some(c) = coverage {
-                                local_cov.merge(&c);
-                            }
-                            if done.is_multiple_of(progress_stride) || done == total_schedules {
-                                let _ = tx_c.send(ProgressEvent {
-                                    test_case: test_case.to_string(),
-                                    schedules_completed: done,
-                                    schedules_total: total_schedules,
-                                    bugs_found: bugs_ref.load(Ordering::Relaxed),
-                                    elapsed_ms: start_time.elapsed().as_millis() as u64,
-                                });
-                            }
-                        }
-                        SingleScheduleResult::Bug { bug, coverage } => {
-                            let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                            let total_bugs = bugs_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                            if let Some(c) = coverage {
-                                local_cov.merge(&c);
-                            }
-                            if local_bug
-                                .as_ref()
-                                .is_none_or(|cur| bug.schedule_index < cur.schedule_index)
-                            {
-                                local_bug = Some(bug);
-                            }
-                            let _ = tx_c.send(ProgressEvent {
-                                test_case: test_case.to_string(),
-                                schedules_completed: done,
-                                schedules_total: total_schedules,
-                                bugs_found: total_bugs,
-                                elapsed_ms: start_time.elapsed().as_millis() as u64,
-                            });
-                            if config.stop_on_first_bug {
-                                stop_ref.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                        }
-                        SingleScheduleResult::TimedOut { coverage } => {
-                            if let Some(c) = coverage {
-                                local_cov.merge(&c);
-                            }
-                            timeout_ref.store(true, Ordering::Relaxed);
+                        if let Some(dl) = deadline
+                            && Instant::now() >= dl
+                        {
+                            local_limits.hit(LimitKind::Time);
                             stop_ref.store(true, Ordering::Relaxed);
                             break;
                         }
+                        let sched_idx = next_sched_ref.fetch_add(1, Ordering::Relaxed);
+                        if sched_idx >= total_schedules {
+                            break;
+                        }
+
+                        let est = depth_ref.load(Ordering::Relaxed);
+                        let res = execute_one_schedule(
+                            Arc::clone(&code_c),
+                            plan_idx,
+                            Arc::clone(&reg_c),
+                            config,
+                            runtime_config,
+                            liveness_threshold,
+                            sched_idx,
+                            est,
+                            deadline,
+                        );
+
+                        match res {
+                            SingleScheduleResult::Passed {
+                                steps,
+                                ended,
+                                coverage,
+                            } => {
+                                let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                cut_ref.fetch_add(usize::from(!ended), Ordering::Relaxed);
+                                depth_ref.fetch_max(steps, Ordering::Relaxed);
+                                if let Some(c) = coverage {
+                                    local_cov.merge(&c);
+                                }
+                                if done.is_multiple_of(progress_stride) || done == total_schedules {
+                                    let _ = tx_c.send(ProgressEvent {
+                                        test_case: test_case.to_string(),
+                                        schedules_completed: done,
+                                        schedules_total: total_schedules,
+                                        bugs_found: bugs_ref.load(Ordering::Relaxed),
+                                        elapsed_ms: start_time.elapsed().as_millis() as u64,
+                                    });
+                                }
+                            }
+                            SingleScheduleResult::Pruned { coverage } => {
+                                let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                pruned_ref.fetch_add(1, Ordering::Relaxed);
+                                if let Some(c) = coverage {
+                                    local_cov.merge(&c);
+                                }
+                                if done.is_multiple_of(progress_stride) || done == total_schedules {
+                                    let _ = tx_c.send(ProgressEvent {
+                                        test_case: test_case.to_string(),
+                                        schedules_completed: done,
+                                        schedules_total: total_schedules,
+                                        bugs_found: bugs_ref.load(Ordering::Relaxed),
+                                        elapsed_ms: start_time.elapsed().as_millis() as u64,
+                                    });
+                                }
+                            }
+                            SingleScheduleResult::Bug { bug, coverage } => {
+                                let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                let total_bugs = bugs_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                if let Some(c) = coverage {
+                                    local_cov.merge(&c);
+                                }
+                                if local_bug
+                                    .as_ref()
+                                    .is_none_or(|cur| bug.schedule_index < cur.schedule_index)
+                                {
+                                    local_bug = Some(bug);
+                                }
+                                let _ = tx_c.send(ProgressEvent {
+                                    test_case: test_case.to_string(),
+                                    schedules_completed: done,
+                                    schedules_total: total_schedules,
+                                    bugs_found: total_bugs,
+                                    elapsed_ms: start_time.elapsed().as_millis() as u64,
+                                });
+                                if config.stop_on_first_bug {
+                                    stop_ref.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                            SingleScheduleResult::Limit {
+                                kind,
+                                detail,
+                                coverage,
+                            } => {
+                                if let Some(c) = coverage {
+                                    local_cov.merge(&c);
+                                }
+                                if kind == LimitKind::Time {
+                                    local_limits.hit(kind);
+                                    stop_ref.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                local_limits.hit_at(kind, || detail.unwrap_or_default());
+                                completed_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
-                }
 
-                (local_bug, local_cov)
-            }));
-        }
-
-        // Drop the main sender so `rx` terminates as soon as all workers finish.
-        drop(tx);
-        for ev in rx {
-            if let Some(cb) = on_progress.as_deref_mut() {
-                cb(ev);
+                    (local_bug, local_limits, local_cov)
+                }));
             }
-        }
 
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("checker worker panicked"))
-            .collect()
-    });
+            // Drop the main sender so `rx` terminates as soon as all workers finish.
+            drop(tx);
+            for ev in rx {
+                if let Some(cb) = on_progress.as_deref_mut() {
+                    cb(ev);
+                }
+            }
 
-    let mut cov_agg = CoverageAggregator::new();
-    let mut winning_bug: Option<FoundBug> = None;
-    for (bug_opt, snap) in worker_results {
-        cov_agg.merge_snapshot(&snap);
-        if let Some(bug) = bug_opt
-            && winning_bug
-                .as_ref()
-                .is_none_or(|cur| bug.schedule_index < cur.schedule_index)
-        {
-            winning_bug = Some(bug);
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("checker worker panicked"))
+                .collect()
+        });
+
+    let mut totals = RunTotals {
+        explored: completed.load(Ordering::Relaxed),
+        bugs_found: bugs_found_atomic.load(Ordering::Relaxed),
+        pruned: pruned_atomic.load(Ordering::Relaxed),
+        cut_at_step_bound: cut_atomic.load(Ordering::Relaxed),
+        ..RunTotals::default()
+    };
+    for (bug, limits, snap) in worker_results {
+        totals.coverage.merge_snapshot(&snap);
+        totals.limits.merge(&limits);
+        if let Some(bug) = bug {
+            totals.keep_earliest(bug);
         }
     }
+    totals
+}
 
-    (
-        winning_bug,
-        completed.load(Ordering::Relaxed),
-        bugs_found_atomic.load(Ordering::Relaxed),
-        pruned_atomic.load(Ordering::Relaxed),
-        timed_out_flag.load(Ordering::Relaxed),
-        cov_agg,
-    )
+/// First guess of the run length for PCT, before any schedule has been seen.
+fn initial_estimated_depth(config: &CheckConfig) -> usize {
+    match &config.strategy {
+        Strategy::Replay { depth: Some(d), .. } => *d,
+        _ => config.max_steps.clamp(8, 64),
+    }
+}
+
+/// Seed of schedule `index`. Its two lowest bits are those of `index`, so that the seed alone
+/// decides how `$` is biased (see [`unfair_bias`]) and replaying the seed repeats the run.
+fn seed_of_schedule(base: u64, index: usize) -> u64 {
+    (mix64(base, index as u64) & !3) | (index as u64 & 3)
+}
+
+/// Half of the schedules resolve every `$` the same way, always low or always high. `$` promises
+/// nothing (SEMANTICS 8.4), and loops that need one answer forever are unlikely by chance.
+/// `$$` is never biased.
+fn unfair_bias(schedule_seed: u64) -> Option<bool> {
+    match schedule_seed & 3 {
+        2 => Some(false),
+        3 => Some(true),
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -647,7 +769,7 @@ fn execute_one_schedule(
 ) -> SingleScheduleResult {
     let schedule_seed = match &config.strategy {
         Strategy::Replay { seed, .. } if schedule_index == 0 => *seed,
-        _ => mix64(config.seed, schedule_index as u64),
+        _ => seed_of_schedule(config.seed, schedule_index),
     };
 
     let sample_cov = config.collect_coverage && schedule_index < COVERAGE_SAMPLE_LIMIT;
@@ -664,14 +786,20 @@ fn execute_one_schedule(
         Ok(rt) => rt,
         Err(err) => {
             return match classify_vm_error(&err) {
-                None => SingleScheduleResult::Pruned { coverage: None },
-                Some(category) => SingleScheduleResult::Bug {
+                RunEnd::Discarded => SingleScheduleResult::Pruned { coverage: None },
+                RunEnd::Limit(kind) => SingleScheduleResult::Limit {
+                    kind,
+                    detail: Some(limit_detail(&code, None, None, &err)),
+                    coverage: None,
+                },
+                RunEnd::Bug(category) => SingleScheduleResult::Bug {
                     bug: FoundBug {
                         schedule_index,
                         schedule_seed,
                         category,
                         message: format_vm_error(&code, None, &err),
                         actions: Vec::new(),
+                        estimated_depth,
                     },
                     coverage: None,
                 },
@@ -682,27 +810,19 @@ fn execute_one_schedule(
     let mut scheduler = Scheduler::new(&config.strategy, schedule_seed, estimated_depth);
     let mut actions = Vec::with_capacity(config.max_steps.min(256));
     let mut liveness = crate::quality::shrink::LivenessTracker::new(&rt);
-    // On schedules `% 4 == 2` or `% 4 == 3` (excluding explicit Replay), bias *unfair* `$` /
-    // `choose` actions consistently toward their low or high branch so unfair non-terminating
-    // liveness loops (`Liveness_NONDET` / `Liveness_NONDET2`) are reliably caught while fair `$$`
-    // (`Liveness_FAIRNONDET` / `Liveness_FAIRNONDET2`) remains strictly unbiased.
-    let unfair_bias: Option<bool> = if matches!(config.strategy, Strategy::Replay { .. }) {
-        None
-    } else {
-        match schedule_index % 4 {
-            2 => Some(false),
-            3 => Some(true),
-            _ => None,
-        }
-    };
+    let unfair_bias = unfair_bias(schedule_seed);
 
-    for step in 0..config.max_steps {
+    for step in 0..config.step_bound() {
         if step & 0xFF == 0
             && let Some(dl) = deadline
             && Instant::now() >= dl
         {
             let cov = rt.take_coverage().map(|c| c.snapshot());
-            return SingleScheduleResult::TimedOut { coverage: cov };
+            return SingleScheduleResult::Limit {
+                kind: LimitKind::Time,
+                detail: None,
+                coverage: cov,
+            };
         }
 
         let enabled = rt.enabled_actions();
@@ -727,18 +847,13 @@ fn execute_one_schedule(
                         category: BugCategory::LivenessViolation,
                         message: msg,
                         actions,
+                        estimated_depth,
                     },
                     coverage: cov,
                 };
             }
             if rt.is_deadlocked() {
-                let (m_label, st_name, _) = find_deadlocked_machine_info(&code, &rt);
-                let msg = match (m_label, st_name) {
-                    (Some(m), Some(s)) => {
-                        format!("Deadlock detected: machine {m} is stuck in state '{s}'")
-                    }
-                    _ => "Deadlock detected: no enabled actions remain".to_string(),
-                };
+                let msg = deadlock_message(&code, &rt);
                 return SingleScheduleResult::Bug {
                     bug: FoundBug {
                         schedule_index,
@@ -746,12 +861,14 @@ fn execute_one_schedule(
                         category: BugCategory::Deadlock,
                         message: msg,
                         actions,
+                        estimated_depth,
                     },
                     coverage: cov,
                 };
             }
             return SingleScheduleResult::Passed {
                 steps: actions.len(),
+                ended: true,
                 coverage: cov,
             };
         }
@@ -778,26 +895,17 @@ fn execute_one_schedule(
 
         match rt.step(action) {
             Ok(meta) => {
-                scheduler.on_step(&enabled, &meta);
+                scheduler.on_step(&enabled, &meta, rt.is_mid_handler(meta.actor));
                 if let Some((mon_id, streak)) = liveness.observe(&rt)
-                    && streak >= liveness_threshold
+                    && streak > liveness_threshold
                 {
                     let cov = rt.take_coverage().map(|c| c.snapshot());
-                    let (m_label, st_name, _) = find_hot_monitor_info(&code, &rt);
-                    let m_fallback = rt
-                        .machine_name(mon_id)
-                        .map(|n| format!("{n}({})", mon_id.0));
-                    let msg = match (m_label.or(m_fallback), st_name) {
-                        (Some(m), Some(s)) => format!(
-                            "Liveness violation: monitor {m} failed to reach a cold state for {streak} consecutive steps (currently in '{s}', threshold {liveness_threshold})"
-                        ),
-                        (Some(m), None) => format!(
-                            "Liveness violation: monitor {m} failed to reach a cold state for {streak} consecutive steps (threshold {liveness_threshold})"
-                        ),
-                        _ => format!(
-                            "Liveness violation: monitor failed to reach a cold state for {streak} consecutive steps (threshold {liveness_threshold})"
-                        ),
-                    };
+                    let msg = stuck_hot_message(
+                        Some(&format_instance(&rt, mon_id)),
+                        instance_state_and_span(&code, &rt, mon_id).0.as_deref(),
+                        streak,
+                        liveness_threshold,
+                    );
                     return SingleScheduleResult::Bug {
                         bug: FoundBug {
                             schedule_index,
@@ -805,6 +913,7 @@ fn execute_one_schedule(
                             category: BugCategory::LivenessViolation,
                             message: msg,
                             actions,
+                            estimated_depth,
                         },
                         coverage: cov,
                     };
@@ -813,14 +922,25 @@ fn execute_one_schedule(
             Err(err) => {
                 let cov = rt.take_coverage().map(|c| c.snapshot());
                 return match classify_vm_error(&err) {
-                    None => SingleScheduleResult::Pruned { coverage: cov },
-                    Some(category) => SingleScheduleResult::Bug {
+                    RunEnd::Discarded => SingleScheduleResult::Pruned { coverage: cov },
+                    RunEnd::Limit(kind) => SingleScheduleResult::Limit {
+                        kind,
+                        detail: Some(limit_detail(
+                            &code,
+                            Some(&rt),
+                            Some(action_actor(action)),
+                            &err,
+                        )),
+                        coverage: cov,
+                    },
+                    RunEnd::Bug(category) => SingleScheduleResult::Bug {
                         bug: FoundBug {
                             schedule_index,
                             schedule_seed,
                             category,
                             message: format_vm_error(&code, Some(&rt), &err),
                             actions,
+                            estimated_depth,
                         },
                         coverage: cov,
                     },
@@ -832,6 +952,7 @@ fn execute_one_schedule(
     let cov = rt.take_coverage().map(|c| c.snapshot());
     SingleScheduleResult::Passed {
         steps: actions.len(),
+        ended: false,
         coverage: cov,
     }
 }

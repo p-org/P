@@ -20,10 +20,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::bugfinding::prng::mix64;
 use crate::bugfinding::{BugFindingEngine, CheckConfig, CheckOutcome, Strategy};
-use crate::explicit::engine::{ExplicitEngine, apply_expect_bug, check_blocking_lints_early};
+use crate::explicit::engine::{ExplicitEngine, check_blocking_lints_early, configured_bound};
 use crate::explicit::{ExplicitConfig, ExplicitMode, ExplicitOutcome, NoReduction, Reduction};
+use crate::limits::LimitKind;
 use crate::quality::coverage::CoverageAggregator;
-use crate::report::{CHECK_SCHEMA_VERSION, CheckReport};
+use crate::report::{CheckReport, Exploration, Verdict};
 
 /// Default schedules per portfolio arm when `Auto` hands off to `BugFindingEngine`
 /// and no explicit schedule count was specified.
@@ -113,7 +114,10 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
         explicit_out.check.report.mode = "auto".to_string();
         explicit_out.check.strategy_name = "auto".to_string();
         explicit_out.check.elapsed_ms = start_time.elapsed().as_millis() as u64;
-        apply_expect_bug(&mut explicit_out.check.report, config.expect_bug);
+        explicit_out
+            .check
+            .report
+            .apply_expect_bug(config.expect_bug);
         return explicit_out;
     }
 
@@ -136,12 +140,21 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
     let mut cov_agg = CoverageAggregator::new();
     cov_agg.merge_snapshot(&explicit_out.check.coverage_snapshot);
 
+    let mut cut_at_step_bound = 0usize;
     let mut winning_arm: Option<CheckOutcome> = None;
     let mut timed_out = explicit_out.check.timed_out;
 
     let max_steps = config
         .auto_handoff_max_steps
         .unwrap_or_else(|| config.max_depth.clamp(200, 10_000));
+    // Without `--max-steps`, keep the usual bound of fair schedules: deriving it from the search
+    // depth would lower the liveness threshold and report specs that are merely hot for long.
+    let max_fair_steps = config.auto_handoff_max_fair_steps.or_else(|| {
+        config
+            .auto_handoff_max_steps
+            .is_none()
+            .then(|| CheckConfig::default().step_bound())
+    });
     let total_handoff_budget = config
         .auto_handoff_schedules
         .unwrap_or(AUTO_HANDOFF_ARM_SCHEDULES * portfolio.len());
@@ -160,6 +173,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
                 let now = Instant::now();
                 if now >= dl {
                     timed_out = true;
+                    stats.limits.hit(LimitKind::Time);
                     break;
                 }
                 Some((dl - now).as_millis().max(1) as u64)
@@ -172,6 +186,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
         let bf_cfg = CheckConfig {
             schedules: arm_schedules,
             max_steps,
+            max_fair_steps,
             seed: arm_seed,
             strategy: strategy.clone(),
             workers: config.workers.max(1),
@@ -197,9 +212,11 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
 
         total_schedules += arm_out.report.schedules_explored;
         total_pruned += arm_out.pruned_schedules;
+        cut_at_step_bound += arm_out.report.exploration.schedules_cut_at_step_bound;
         cov_agg.merge_snapshot(&arm_out.coverage_snapshot);
         if arm_out.timed_out {
             timed_out = true;
+            stats.limits.hit(LimitKind::Time);
         }
 
         if arm_out.report.bugs_found > 0 {
@@ -211,47 +228,44 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
         }
     }
 
-    let test_case = explicit_out.check.report.test_case;
-    let lints = explicit_out.check.report.lints;
     let coverage_summary = cov_agg.to_summary(&code);
     let elapsed_ms = start_time.elapsed().as_millis() as u64;
 
-    let (mut report, trace, winning_seed, strategy_name) = if let Some(win) = winning_arm {
-        let rep = CheckReport {
-            schema_version: CHECK_SCHEMA_VERSION,
-            ok: false,
-            test_case,
-            mode: "auto".to_string(),
-            schedules_explored: total_schedules,
-            bugs_found: win.report.bugs_found,
-            lints,
-            bug: win.report.bug,
-            coverage: coverage_summary,
-            scenarios: None,
-        };
-        (
-            rep,
+    let phase1 = explicit_out.check.report;
+    let test_case = phase1.test_case;
+    let lints = phase1.lints;
+    let (bug, replay, bugs_found, trace, winning_seed, strategy_name) = match winning_arm {
+        Some(win) => (
+            win.report.bug,
+            win.report.replay,
+            win.report.bugs_found,
             win.trace,
             win.winning_seed,
             format!("auto({})", win.strategy_name),
-        )
-    } else {
-        let rep = CheckReport {
-            schema_version: CHECK_SCHEMA_VERSION,
-            ok: true,
-            test_case,
-            mode: "auto".to_string(),
-            schedules_explored: total_schedules,
-            bugs_found: 0,
-            lints,
-            bug: None,
-            coverage: coverage_summary,
-            scenarios: None,
-        };
-        (rep, None, None, "auto(portfolio)".to_string())
+        ),
+        None => (None, None, 0, None, None, "auto(portfolio)".to_string()),
     };
-
-    apply_expect_bug(&mut report, config.expect_bug);
+    // The schedules only sample what the search left open, so its limits still decide the result.
+    let mut report = CheckReport {
+        schedules_explored: total_schedules,
+        limits: stats
+            .limits
+            .to_hits(|kind| configured_bound(kind, &explicit_cfg)),
+        exploration: Exploration {
+            discarded_by_assume: total_pruned,
+            schedules_cut_at_step_bound: cut_at_step_bound,
+            ..phase1.exploration
+        },
+        liveness: phase1.liveness,
+        bugs_found,
+        lints,
+        bug,
+        replay,
+        coverage: Some(coverage_summary),
+        ..CheckReport::new(test_case, "auto")
+    }
+    .settle(false);
+    report.apply_expect_bug(config.expect_bug);
 
     ExplicitOutcome {
         check: CheckOutcome {
@@ -471,7 +485,8 @@ pub fn run_mutation_check(
             &mutant_cfg,
         );
 
-        if !outcome.check.report.ok {
+        // A mutant that only makes the search stop at a limit was not caught by a spec.
+        if outcome.check.report.verdict == Verdict::Bug {
             killed += 1;
         } else {
             let fun = &code.funs[cand.func_idx];

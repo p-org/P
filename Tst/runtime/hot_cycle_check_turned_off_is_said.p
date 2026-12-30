@@ -1,0 +1,34 @@
+//@ mode: check
+//@ expect: pass
+//@ engines: pex, pex+dpor, pex+ample, pex+exact
+//@ liveness: false
+//@ expect-note: --no-liveness
+
+// As hot_cycle_not_checked_is_said.p, in the modes that can look for hot cycles but were told not to.
+
+event eReq;
+event eResp;
+event eSpin;
+
+spec Reply observes eReq, eResp {
+    start cold state Idle {
+        on eReq goto Waiting;
+    }
+    hot state Waiting {
+        on eResp goto Idle;
+    }
+}
+
+machine Main {
+    start state Init {
+        entry {
+            announce eReq;
+            send this, eSpin;
+        }
+        on eSpin do {
+            send this, eSpin;
+        }
+    }
+}
+
+test tcHotCycle [main=Main]: assert Reply in { Main };

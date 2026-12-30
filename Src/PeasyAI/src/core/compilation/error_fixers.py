@@ -463,12 +463,14 @@ class PErrorFixer:
 
     def _fix_single_field_tuple(self, error: PCompilerError, code: str) -> Optional[CodeFix]:
         """
-        Fix single-field tuple missing trailing comma on the error line.
+        Fix single-field named tuple VALUE missing trailing comma on the error line.
 
-        Handles all contexts:
+        P requires a trailing comma for single-field tuples in value expressions:
           (field = value)   →  (field = value,)     value construction
-          (field: type)     →  (field: type,)        type annotation
-          ((field = value)) →  ((field = value,))    nested in new Machine((...))
+          ((field = value)) →  ((field = value,))   nested in new Machine((...))
+
+        Note: P type annotations ``(field: type)`` do NOT take a trailing comma
+        (``idenTypeList : idenType (COMMA idenType)*``).
         """
         lines = code.split('\n')
         error_line_idx = error.line - 1
@@ -478,21 +480,18 @@ class PErrorFixer:
 
         problem_line = lines[error_line_idx]
 
-        # Value context: (identifier = expr) without trailing comma
+        # Value context only: (identifier = expr) without trailing comma
         value_pat = r'\((\s*[a-zA-Z_]\w*\s*=\s*[^,()]+[^,\s])\s*\)'
-        # Type annotation context: (identifier: type) without trailing comma
-        type_pat = r'\((\s*[a-zA-Z_]\w*\s*:\s*[^,()]+[^,\s])\s*\)'
 
         fixed_line = problem_line
         changed = False
 
-        for pat in [value_pat, type_pat]:
-            m = re.search(pat, fixed_line)
-            if m:
-                inner = m.group(1)
-                if not inner.rstrip().endswith(',') and inner.count('=') <= 1 and inner.count(':') <= 1:
-                    fixed_line = re.sub(pat, r'(\1,)', fixed_line, count=1)
-                    changed = True
+        m = re.search(value_pat, fixed_line)
+        if m:
+            inner = m.group(1)
+            if not inner.rstrip().endswith(',') and inner.count('=') <= 1:
+                fixed_line = re.sub(value_pat, r'(\1,)', fixed_line, count=1)
+                changed = True
 
         if not changed or fixed_line == problem_line:
             return None
@@ -502,46 +501,40 @@ class PErrorFixer:
             file_path=error.file,
             original_code=code,
             fixed_code='\n'.join(lines),
-            description=f"Added trailing comma to single-field tuple at line {error.line}",
+            description=f"Added trailing comma to single-field tuple value at line {error.line}",
             line_changes=[(error.line, problem_line, fixed_line)],
         )
     
     def _fix_test_declaration(self, error: PCompilerError, code: str) -> Optional[CodeFix]:
-        """Fix test declaration syntax."""
-        # Common issues:
-        # - test Name [main=X]: assert Y in (union ...)  -> test Name [main=X]: assert Y in (union ...)
-        # - Missing module declaration
-        
+        """Fix malformed test declaration syntax (e.g. single-operand `union {A, B}` or `testTest...`)."""
         lines = code.split('\n')
-        
-        # Find test declarations
         fixed_lines = []
+        line_changes = []
         changed = False
-        
+
         for i, line in enumerate(lines):
-            # Fix: test X [main=Y]: assert Z in (union {A, B})
-            # To: module SystemModule = { A, B }; test X [main=Y]: assert Z in (union SystemModule, { Y })
-            if 'test ' in line and '[main=' in line:
-                # Check for malformed union syntax
-                if 'union {' in line and 'union ' not in line.replace('union {', ''):
-                    # Extract machines from union
-                    union_match = re.search(r'union\s*\{([^}]+)\}', line)
-                    if union_match:
-                        machines = union_match.group(1)
-                        # This is already valid syntax, skip
-                        fixed_lines.append(line)
-                        continue
-            
-            fixed_lines.append(line)
-        
+            new_line = line
+            if '[main=' in new_line:
+                # Fix missing space after `test` keyword (e.g., `testTestFoo [main=...]`)
+                new_line = re.sub(r'^(\s*)test(Test\w*\s*\[main=)', r'\1test \2', new_line)
+                # Fix single-operand `union {A, B}` (P requires >= 2 operands separated by `,`)
+                if re.search(r'\btest\s+', new_line):
+                    new_line = re.sub(r'\bunion\s*(\{[^}]+\})(?!\s*,)', r'\1', new_line)
+
+            if new_line != line:
+                changed = True
+                line_changes.append((i + 1, line, new_line))
+            fixed_lines.append(new_line)
+
         if not changed:
             return None
-        
+
         return CodeFix(
             file_path=error.file,
             original_code=code,
             fixed_code='\n'.join(fixed_lines),
-            description="Fixed test declaration syntax"
+            description="Fixed test declaration syntax",
+            line_changes=line_changes,
         )
     
     def _fix_syntax_error_by_code(self, error: PCompilerError, code: str) -> Optional[CodeFix]:
@@ -666,7 +659,8 @@ class PErrorFixer:
         
         type_name = match.group(1)
         
-        # Add placeholder type at the beginning of the file
+        # Add placeholder type at the beginning of the file.
+        # P named tuple *types* (unlike single-field tuple *values*) do NOT take a trailing comma.
         placeholder = f"// TODO: Define type properly\ntype {type_name} = (placeholder: int);\n\n"
         fixed_code = placeholder + code
         

@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use p_backend_plean::check::CheckFacts;
+use p_backend_plean::runner::{ProofFacts, decide_verdict};
 use p_backend_plean::{
     DEFAULT_TSTACK_KB, LEAN_TOOLCHAIN, PLeanBackendOptions, SpanIndex, build_plean_path,
     build_verify_report, discover_plean_root, export_lean, export_project_to_lean,
@@ -967,4 +969,89 @@ invariant low: forall (m: Main) :: m.n < 5;
     }
     let text = reports[6].render_text();
     assert_eq!(reports[6].verdict, VerifyVerdict::Proved, "{text}");
+}
+
+#[test]
+fn counterexamples_and_windows_paths_in_lean_messages_are_parsed() {
+    let protocol_lean = "\
+import PLean
+open PLean Std.WP
+pmodule SoundMod
+  event ePing
+  -- @p-span PSrc/M.p:3:1
+  machine M {
+    -- @p-span PSrc/M.p:4:3
+    start state S {
+      -- @p-span PSrc/M.p:5:5
+      on ePing { assert true }
+    }
+  }
+end SoundMod
+";
+
+    // Lean stdout fallback counterexample lines with `info: AutoVerify.lean:5:0:       ...`
+    //    must preserve counterexample body lines, and Windows-style `C:\\...` paths must parse.
+    let stdout_cex = "\
+info: AutoVerify.lean:5:0: #pverify SoundMod: 1 obligations, 0 proved (0 trusting the solver), 1 failed
+info: AutoVerify.lean:5:0:   ✗ [counterexample] M.S.ePing_safe (12 ms)
+info: AutoVerify.lean:5:0:       assertion can fail in state S
+error: C:\\work\\Protocol.lean:10:4: type mismatch
+";
+    let cex_rep = build_verify_report(
+        "SoundMod",
+        true,
+        None,
+        stdout_cex,
+        protocol_lean,
+        false,
+        false,
+    );
+    assert!(!cex_rep.ok);
+    assert_eq!(cex_rep.obligations.len(), 1);
+    assert!(
+        cex_rep.obligations[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("assertion can fail in state S"),
+        "stdout fallback must preserve counterexample lines: {:?}",
+        cex_rep.obligations[0]
+    );
+    assert!(
+        cex_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.message == "type mismatch"
+                && d.span.as_ref().is_some_and(|s| s.file == "PSrc/M.p")),
+        "Windows colon path error line should back-map to PSrc/M.p: {:?}",
+        cex_rep.diagnostics
+    );
+}
+
+#[test]
+fn only_axioms_of_the_model_are_accepted() {
+    let mut emitted = sample_emitted("SoundMod", "");
+    emitted.axioms = vec!["declared_ok".to_string()];
+    let verdict = |axioms: &[&str], safe: bool| {
+        let mut report = VerifyReport::new("SoundMod");
+        report.set_verdict(VerifyVerdict::Incomplete);
+        let facts = ProofFacts {
+            check: CheckFacts {
+                safe,
+                complete: true,
+                axioms: axioms.iter().map(|a| a.to_string()).collect(),
+                ..CheckFacts::default()
+            },
+            ..ProofFacts::default()
+        };
+        decide_verdict(&mut report, &emitted, "SoundMod", &facts);
+        report.verdict
+    };
+    let declared = ["propext", "SoundMod.declared_ok"];
+    assert_eq!(verdict(&declared, true), VerifyVerdict::Proved);
+    for ax in ["cheat", "SoundMod.cheat", "declared_ok", "sorryAx"] {
+        assert_eq!(verdict(&[ax], true), VerifyVerdict::Incomplete, "{ax}");
+    }
+    // The proof files verified another module.
+    assert_eq!(verdict(&[], false), VerifyVerdict::Incomplete);
 }

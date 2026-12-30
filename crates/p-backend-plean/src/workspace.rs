@@ -167,7 +167,8 @@ pub fn prepare_workspace(
     let module_name = emitted.module_name.clone();
 
     let toolchain_path = opts.out_dir.join("lean-toolchain");
-    write_if_changed(&toolchain_path, &format!("{LEAN_TOOLCHAIN}\n"))
+    let toolchain = resolve_plean_toolchain(&opts.plean_root);
+    write_if_changed(&toolchain_path, &format!("{toolchain}\n"))
         .map_err(|e| format!("failed to write '{}': {e}", toolchain_path.display()))?;
 
     let mut libs = vec![LakeLibSpec {
@@ -318,7 +319,30 @@ fn list_submodules(dir: &Path, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
+fn resolve_plean_toolchain(plean_root: &Path) -> String {
+    let tc_path = plean_root.join("lean-toolchain");
+    if let Ok(raw) = fs::read_to_string(&tc_path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\r') {
+            return trimmed.to_string();
+        }
+    }
+    LEAN_TOOLCHAIN.to_string()
+}
+
 fn dir_contains_lean_file(dir: &Path) -> bool {
+    let mut visited = std::collections::BTreeSet::new();
+    dir_contains_lean_file_inner(dir, &mut visited)
+}
+
+fn dir_contains_lean_file_inner(
+    dir: &Path,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+) -> bool {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canon) {
+        return false;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
@@ -327,7 +351,7 @@ fn dir_contains_lean_file(dir: &Path) -> bool {
         if path.is_file() && path.extension().is_some_and(|e| e == "lean") {
             return true;
         }
-        if path.is_dir() && dir_contains_lean_file(&path) {
+        if path.is_dir() && dir_contains_lean_file_inner(&path, visited) {
             return true;
         }
     }
@@ -344,5 +368,20 @@ fn is_valid_lean_ident(s: &str) -> bool {
 }
 
 fn escape_lean_string(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7F => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }

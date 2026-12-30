@@ -297,6 +297,10 @@ impl Reduction for ActorDporReduction {
         }
     }
 
+    fn reset(&mut self) {
+        self.stack.clear();
+    }
+
     fn pruned_count(&self) -> usize {
         self.pruned_actions
     }
@@ -398,6 +402,7 @@ fn analyze_reg_provenance(code: &Code, fun_idx: usize) -> Vec<Vec<RegProv>> {
             | Instr::Ne(dst, _, _)
             | Instr::In(dst, _, _)
             | Instr::MakeTuple(dst, _, _)
+            | Instr::MakeNamedTuple { dst, .. }
             | Instr::TupleGet(dst, _, _)
             | Instr::IndexGet(dst, _, _)
             | Instr::Keys(dst, _)
@@ -552,7 +557,54 @@ fn has_nondet_in_loop(code: &Code, fun_idx: usize, fun_has_nondet: &[bool]) -> b
     false
 }
 
-fn is_event_graph_acyclic(adj: &[Vec<usize>]) -> bool {
+fn has_nondet_in_call_cycle(
+    code: &Code,
+    reachable: &FxHashSet<FuncId>,
+    fun_has_nondet: &[bool],
+) -> bool {
+    for &start_fid in reachable {
+        if !fun_has_nondet
+            .get(start_fid as usize)
+            .copied()
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        // Check if `start_fid` can reach itself via 1+ `Instr::Call` edges.
+        let mut seen = FxHashSet::default();
+        let mut work = Vec::new();
+        if let Some(fun) = code.funs.get(start_fid as usize) {
+            for instr in &fun.instructions {
+                if let Instr::Call(_, callee, _, _) = *instr {
+                    if callee == start_fid {
+                        return true;
+                    }
+                    if seen.insert(callee) {
+                        work.push(callee);
+                    }
+                }
+            }
+        }
+        while let Some(fid) = work.pop() {
+            let Some(fun) = code.funs.get(fid as usize) else {
+                continue;
+            };
+            for instr in &fun.instructions {
+                if let Instr::Call(_, callee, _, _) = *instr {
+                    if callee == start_fid {
+                        return true;
+                    }
+                    if seen.insert(callee) {
+                        work.push(callee);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_graph_acyclic(adj: &[Vec<usize>]) -> bool {
     // 0 = unvisited, 1 = on current DFS path, 2 = finished
     let mut color = vec![0u8; adj.len()];
     for start in 0..adj.len() {
@@ -606,7 +658,7 @@ fn analyze_machine_static(
     let roots = collect_machine_root_funs(code, machine_id);
     let reachable = collect_reachable_funs(code, &roots);
 
-    let mut has_nondet_loop = false;
+    let mut has_nondet_loop = has_nondet_in_call_cycle(code, &reachable, fun_has_nondet);
     for &fid in &reachable {
         let Some(fun) = code.funs.get(fid as usize) else {
             continue;
@@ -655,13 +707,76 @@ fn analyze_machine_static(
         }
     }
 
-    // Check self-send event graph acyclicity (handles acyclic pipelines like e1 -> e2 -> Done).
-    let mut self_send_acyclic = !has_nondet_loop;
-    if self_send_acyclic && info.sends_to_self {
+    // Peled C3 cycle proviso: ALWAYS check BOTH state-transition graph acyclicity (over
+    // `StateActionCode::Goto`, `Instr::Goto`, `Instr::Raise`, including `st.exit` on every `Goto`)
+    // AND event-dispatch graph acyclicity (`Instr::Raise` + `Instr::Send(this, ...)`) regardless
+    // of whether `info.sends_to_self` is true!
+    let mut locally_acyclic = !has_nondet_loop;
+
+    if locally_acyclic {
+        let num_states = mdef.states.len();
+        let mut state_adj: Vec<Vec<usize>> = vec![Vec::new(); num_states];
+        'state_graph: for (st_idx, st) in mdef.states.iter().enumerate() {
+            let mut st_roots = Vec::new();
+            if let Some(ef) = st.entry {
+                st_roots.push(ef);
+            }
+            if let Some(xf) = st.exit {
+                st_roots.push(xf);
+            }
+            for act in st.handlers.values() {
+                match *act {
+                    StateActionCode::Do { handler } => st_roots.push(handler),
+                    StateActionCode::Goto {
+                        target,
+                        transition_fn,
+                    } => {
+                        if (target as usize) < num_states {
+                            state_adj[st_idx].push(target as usize);
+                        }
+                        if let Some(tf) = transition_fn {
+                            st_roots.push(tf);
+                        }
+                    }
+                    StateActionCode::Defer | StateActionCode::Ignore => {}
+                }
+            }
+            let st_funs = collect_reachable_funs(code, &st_roots);
+            for fid in st_funs {
+                let Some(fun) = code.funs.get(fid as usize) else {
+                    continue;
+                };
+                let prov_by_pc = &reg_provs[fid as usize];
+                for (pc, instr) in fun.instructions.iter().enumerate() {
+                    let prov = &prov_by_pc[pc];
+                    match *instr {
+                        Instr::Goto(target, _) => {
+                            if (target as usize) < num_states {
+                                state_adj[st_idx].push(target as usize);
+                            }
+                        }
+                        Instr::Raise(r_ev, _) => match prov.get(r_ev as usize).copied() {
+                            Some(RegProv::ConstEvent(_)) => {}
+                            _ => {
+                                locally_acyclic = false;
+                                break 'state_graph;
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if locally_acyclic && !is_graph_acyclic(&state_adj) {
+            locally_acyclic = false;
+        }
+    }
+
+    if locally_acyclic {
         let ev_count = code.events.len();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); ev_count];
 
-        'states: for st in &mdef.states {
+        'events: for st in &mdef.states {
             for (&ev_id, act) in &st.handlers {
                 let mut handler_roots = Vec::new();
                 let mut target_states = Vec::new();
@@ -694,10 +809,17 @@ fn analyze_machine_static(
                 while let Some(ts) = target_states.pop() {
                     if seen_states.insert(ts)
                         && let Some(tdef) = mdef.states.get(ts as usize)
-                        && let Some(ef) = tdef.entry
-                        && seen_funs.insert(ef)
                     {
-                        fun_work.push(ef);
+                        if let Some(ef) = tdef.entry
+                            && seen_funs.insert(ef)
+                        {
+                            fun_work.push(ef);
+                        }
+                        if let Some(xf) = tdef.exit
+                            && seen_funs.insert(xf)
+                        {
+                            fun_work.push(xf);
+                        }
                     }
                 }
 
@@ -715,12 +837,25 @@ fn analyze_machine_static(
                                 }
                             }
                             Instr::Goto(target, _) => {
+                                // `Instr::Goto` runs current state's `exit` before entering `target`.
+                                if let Some(xf) = st.exit
+                                    && seen_funs.insert(xf)
+                                {
+                                    fun_work.push(xf);
+                                }
                                 if seen_states.insert(target)
                                     && let Some(tdef) = mdef.states.get(target as usize)
-                                    && let Some(ef) = tdef.entry
-                                    && seen_funs.insert(ef)
                                 {
-                                    fun_work.push(ef);
+                                    if let Some(ef) = tdef.entry
+                                        && seen_funs.insert(ef)
+                                    {
+                                        fun_work.push(ef);
+                                    }
+                                    if let Some(xf) = tdef.exit
+                                        && seen_funs.insert(xf)
+                                    {
+                                        fun_work.push(xf);
+                                    }
                                 }
                             }
                             Instr::Raise(r_ev, _) => {
@@ -731,8 +866,8 @@ fn analyze_machine_static(
                                         adj[ev_id as usize].push(ev2 as usize);
                                     }
                                     _ => {
-                                        self_send_acyclic = false;
-                                        break 'states;
+                                        locally_acyclic = false;
+                                        break 'events;
                                     }
                                 }
                             }
@@ -745,8 +880,8 @@ fn analyze_machine_static(
                                         adj[ev_id as usize].push(ev2 as usize);
                                     }
                                     _ => {
-                                        self_send_acyclic = false;
-                                        break 'states;
+                                        locally_acyclic = false;
+                                        break 'events;
                                     }
                                 }
                             }
@@ -757,12 +892,12 @@ fn analyze_machine_static(
             }
         }
 
-        if self_send_acyclic && !is_event_graph_acyclic(&adj) {
-            self_send_acyclic = false;
+        if locally_acyclic && !is_graph_acyclic(&adj) {
+            locally_acyclic = false;
         }
     }
 
-    info.is_locally_acyclic = self_send_acyclic;
+    info.is_locally_acyclic = locally_acyclic;
     info
 }
 
@@ -789,7 +924,7 @@ fn analyze_plan_profile(code: &Code, plan_idx: usize) -> PlanDporProfile {
         .map(|i| analyze_reg_provenance(code, i))
         .collect();
 
-    // Transitive `fun_has_nondet` for backward-loop checking.
+    // Transitive `fun_has_nondet` for backward-loop and recursive-call checking.
     let mut fun_has_nondet: Vec<bool> = code
         .funs
         .iter()
@@ -842,18 +977,23 @@ fn analyze_plan_profile(code: &Code, plan_idx: usize) -> PlanDporProfile {
     }
 
     // Discover all non-main machines creatable under `plan`.
-    let mut visited_machines: FxHashSet<u32> = FxHashSet::default();
+    // Key `visited_machines` on `(tmid, bound_iface)` so a machine instantiated under multiple
+    // distinct interfaces with different `plan.link_map` bindings is explored under every binding.
+    let mut visited_machines: FxHashSet<(u32, Option<u32>)> = FxHashSet::default();
     let mut worklist: Vec<(u32, Option<u32>)> = Vec::new();
     let main_iface = plan
-        .interface_def
-        .iter()
-        .find_map(|(&iid, &mid)| (mid == main_mid).then_some(iid))
+        .main_interface
+        .or_else(|| {
+            plan.interface_def
+                .iter()
+                .find_map(|(&iid, &mid)| (mid == main_mid).then_some(iid))
+        })
         .or_else(|| {
             code.machines
                 .get(main_mid as usize)
                 .and_then(|m| m.implicit_interface)
         });
-    visited_machines.insert(main_mid);
+    visited_machines.insert((main_mid, main_iface));
     worklist.push((main_mid, main_iface));
 
     let mut creatable_non_main: Vec<u32> = Vec::new();
@@ -881,7 +1021,7 @@ fn analyze_plan_profile(code: &Code, plan_idx: usize) -> PlanDporProfile {
                         if !creatable_non_main.contains(&tmid) {
                             creatable_non_main.push(tmid);
                         }
-                        if visited_machines.insert(tmid) {
+                        if visited_machines.insert((tmid, Some(bound_iface))) {
                             worklist.push((tmid, Some(bound_iface)));
                         }
                     }
@@ -1099,7 +1239,7 @@ fn step_strictly_causes_actor(step: &TransitionMeta, target: MachineInstanceId) 
     {
         return true;
     }
-    step.created.contains(&target) || step.sends.iter().any(|s| s.receiver == target)
+    step.created.contains(&target)
 }
 
 struct SourceSetFrame {
@@ -1240,12 +1380,14 @@ fn update_backtrack_for_step(
 /// Sound stateful DPOR race backpropagation on a `visited_sleep` cache hit: checks every
 /// actor effect recorded in `summary` against prefix steps `0..=depth` (`path_metas[0..depth]`
 /// followed by `dpor_meta` at index `depth`) and schedules any required backtrack actions.
+///
+/// Because `ActorSubtreeEffects` merges transitions across multiple branches of the cached
+/// subtree, direct races MUST NOT be masked via a single transitive `eff_hb` vector across
+/// distinct prefix steps.
 fn propagate_summary_races(
     stack: &mut [SourceSetFrame],
     path_metas: &[TransitionMeta],
-    path_hb: &[Vec<bool>],
     dpor_meta: &TransitionMeta,
-    cur_hb: &[bool],
     depth: usize,
     summary: &SubtreeSummary,
 ) {
@@ -1255,43 +1397,16 @@ fn propagate_summary_races(
     }
 
     let prefix_len = depth + 1;
-    let mut eff_hb = vec![false; prefix_len];
-    let mut cand_actors: Vec<MachineInstanceId> = Vec::with_capacity(8);
-
     for eff in &summary.actors {
-        eff_hb.fill(false);
+        let cand_actors = [eff.actor];
         for i in (0..prefix_len).rev() {
             let step_i = if i == depth {
                 dpor_meta
             } else {
                 &path_metas[i]
             };
-            if step_conflicts_with_summary(step_i, eff) {
-                let is_direct = !eff_hb[i];
-                if is_direct && step_i.actor != eff.actor {
-                    cand_actors.clear();
-                    cand_actors.push(eff.actor);
-                    for j in (i + 1)..prefix_len {
-                        if eff_hb[j] {
-                            let act_j = if j == depth {
-                                dpor_meta.actor
-                            } else {
-                                path_metas[j].actor
-                            };
-                            if !cand_actors.contains(&act_j) {
-                                cand_actors.push(act_j);
-                            }
-                        }
-                    }
-                    update_backtrack_for_race(&mut stack[i], step_i, &cand_actors, eff.actor);
-                }
-                eff_hb[i] = true;
-                let hb_row = if i == depth { cur_hb } else { &path_hb[i] };
-                for (k, &is_hb) in hb_row.iter().enumerate() {
-                    if is_hb {
-                        eff_hb[k] = true;
-                    }
-                }
+            if step_i.actor != eff.actor && step_conflicts_with_summary(step_i, eff) {
+                update_backtrack_for_race(&mut stack[i], step_i, &cand_actors, eff.actor);
             }
         }
     }
@@ -1502,17 +1617,17 @@ fn run_source_set_dpor_inner(
             }
 
             // Cache completed frame in `visited_sleep` iff it was not truncated and did not
-            // cycle back to a proper ancestor carrying a non-empty sleep set.
-            let hit_proper_sleeping_anc = finished
+            // cycle back to itself or any ancestor carrying a non-empty sleep set.
+            let hit_sleeping_anc = finished
                 .min_sleeping_cycle_ancestor_depth
-                .is_some_and(|anc| anc < my_depth);
-            if !finished.truncated_subtree && !hit_proper_sleeping_anc {
+                .is_some_and(|anc| anc <= my_depth);
+            if !finished.truncated_subtree && !hit_sleeping_anc {
                 let sleep_actions: Vec<StepAction> =
                     finished.sleep.iter().map(|(a, _)| *a).collect();
                 let mut cached_summary = finished.subtree_summary;
                 if finished
                     .min_cycle_ancestor_depth
-                    .is_some_and(|anc| anc < my_depth)
+                    .is_some_and(|anc| anc <= my_depth)
                     || keyer.is_scalarset()
                 {
                     cached_summary.opaque = true;
@@ -1667,9 +1782,7 @@ fn run_source_set_dpor_inner(
                     propagate_summary_races(
                         &mut stack,
                         &path_metas,
-                        &path_hb,
                         &dpor_meta,
-                        &cur_hb,
                         depth,
                         &cached.summary,
                     );

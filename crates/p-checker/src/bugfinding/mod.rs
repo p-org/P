@@ -194,7 +194,6 @@ pub struct CheckOutcome {
 /// Outcome of executing one schedule.
 enum SingleScheduleResult {
     Passed {
-        steps: usize,
         /// `false` if the run was still going when it reached the step bound.
         ended: bool,
         coverage: Option<CoverageSnapshot>,
@@ -446,7 +445,6 @@ fn run_single_threaded(
     deadline: Option<Instant>,
     on_progress: &mut Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> RunTotals {
-    let mut estimated_depth = initial_estimated_depth(config);
     let mut totals = RunTotals::default();
     let progress_stride = progress_stride_for(total_schedules);
 
@@ -466,19 +464,13 @@ fn run_single_threaded(
             runtime_config,
             liveness_threshold,
             sched_idx,
-            estimated_depth,
             deadline,
         );
 
         let coverage = match res {
-            SingleScheduleResult::Passed {
-                steps,
-                ended,
-                coverage,
-            } => {
+            SingleScheduleResult::Passed { ended, coverage } => {
                 totals.explored += 1;
                 totals.cut_at_step_bound += usize::from(!ended);
-                estimated_depth = estimated_depth.max(steps);
                 coverage
             }
             SingleScheduleResult::Pruned { coverage } => {
@@ -559,7 +551,6 @@ fn run_multi_threaded(
     let bugs_found_atomic = AtomicUsize::new(0);
     let pruned_atomic = AtomicUsize::new(0);
     let cut_atomic = AtomicUsize::new(0);
-    let estimated_depth = AtomicUsize::new(initial_estimated_depth(config));
     let stop_flag = AtomicBool::new(false);
     let progress_stride = progress_stride_for(total_schedules);
 
@@ -576,7 +567,6 @@ fn run_multi_threaded(
                 let completed_ref = &completed;
                 let bugs_ref = &bugs_found_atomic;
                 let pruned_ref = &pruned_atomic;
-                let depth_ref = &estimated_depth;
                 let stop_ref = &stop_flag;
                 let cut_ref = &cut_atomic;
 
@@ -601,7 +591,6 @@ fn run_multi_threaded(
                             break;
                         }
 
-                        let est = depth_ref.load(Ordering::Relaxed);
                         let res = execute_one_schedule(
                             Arc::clone(&code_c),
                             plan_idx,
@@ -610,19 +599,13 @@ fn run_multi_threaded(
                             runtime_config,
                             liveness_threshold,
                             sched_idx,
-                            est,
                             deadline,
                         );
 
                         match res {
-                            SingleScheduleResult::Passed {
-                                steps,
-                                ended,
-                                coverage,
-                            } => {
+                            SingleScheduleResult::Passed { ended, coverage } => {
                                 let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
                                 cut_ref.fetch_add(usize::from(!ended), Ordering::Relaxed);
-                                depth_ref.fetch_max(steps, Ordering::Relaxed);
                                 if let Some(c) = coverage {
                                     local_cov.merge(&c);
                                 }
@@ -730,11 +713,22 @@ fn run_multi_threaded(
     totals
 }
 
-/// First guess of the run length for PCT, before any schedule has been seen.
-fn initial_estimated_depth(config: &CheckConfig) -> usize {
-    match &config.strategy {
-        Strategy::Replay { depth: Some(d), .. } => *d,
-        _ => config.max_steps.clamp(8, 64),
+/// The run length PCT assumes when it spreads its priority changes. It depends only on the bound
+/// and the seed, so that the number of workers makes no difference and a replay repeats the run.
+/// Half of the schedules assume a short run, the others longer ones.
+fn estimated_depth(config: &CheckConfig, schedule_seed: u64) -> usize {
+    if let Strategy::Replay { depth: Some(d), .. } = &config.strategy {
+        return *d;
+    }
+    let max_steps = config.max_steps;
+    let short = max_steps.clamp(8, 64);
+    if max_steps <= short {
+        return max_steps.max(1);
+    }
+    match (mix64(schedule_seed, 0xD3F7) >> 2) & 3 {
+        0 | 1 => short,
+        2 => (max_steps / 4).clamp(short, 256),
+        _ => max_steps.min(1024),
     }
 }
 
@@ -764,13 +758,14 @@ fn execute_one_schedule(
     runtime_config: &RuntimeConfig,
     liveness_threshold: usize,
     schedule_index: usize,
-    estimated_depth: usize,
     deadline: Option<Instant>,
 ) -> SingleScheduleResult {
     let schedule_seed = match &config.strategy {
         Strategy::Replay { seed, .. } if schedule_index == 0 => *seed,
         _ => seed_of_schedule(config.seed, schedule_index),
     };
+
+    let estimated_depth = estimated_depth(config, schedule_seed);
 
     let sample_cov = config.collect_coverage && schedule_index < COVERAGE_SAMPLE_LIMIT;
     let cov_tracker = sample_cov.then(CoverageTracker::new);
@@ -867,7 +862,6 @@ fn execute_one_schedule(
                 };
             }
             return SingleScheduleResult::Passed {
-                steps: actions.len(),
                 ended: true,
                 coverage: cov,
             };
@@ -896,7 +890,7 @@ fn execute_one_schedule(
         match rt.step(action) {
             Ok(meta) => {
                 scheduler.on_step(&enabled, &meta, rt.is_mid_handler(meta.actor));
-                if let Some((mon_id, streak)) = liveness.observe(&rt)
+                if let Some((mon_id, streak)) = liveness.observe(&rt, &meta)
                     && streak > liveness_threshold
                 {
                     let cov = rt.take_coverage().map(|c| c.snapshot());
@@ -951,7 +945,6 @@ fn execute_one_schedule(
 
     let cov = rt.take_coverage().map(|c| c.snapshot());
     SingleScheduleResult::Passed {
-        steps: actions.len(),
         ended: false,
         coverage: cov,
     }

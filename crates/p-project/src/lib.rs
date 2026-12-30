@@ -57,56 +57,58 @@ pub fn parse_pproj(xml: &str) -> Result<ProjectManifest, Diagnostic> {
     for node in doc.descendants().filter(|n| n.is_element()) {
         match node.tag_name().name() {
             "ProjectName" => {
-                if let Some(t) = node.text() {
-                    let trimmed = t.trim();
-                    if !trimmed.is_empty() {
-                        manifest.name = trimmed.to_string();
-                    }
+                let text = element_text(node);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    manifest.name = trimmed.to_string();
                 }
             }
             "OutputDir" => {
-                if let Some(t) = node.text() {
-                    let trimmed = t.trim();
-                    if !trimmed.is_empty() {
-                        manifest.output_dir = Some(trimmed.to_string());
-                    }
+                let text = element_text(node);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    manifest.output_dir = Some(trimmed.to_string());
                 }
             }
             "Target" => {
-                if let Some(t) = node.text() {
-                    let trimmed = t.trim();
-                    if !trimmed.is_empty() {
-                        manifest.target = Some(trimmed.to_string());
-                    }
+                let text = element_text(node);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    manifest.target = Some(trimmed.to_string());
                 }
             }
             "PFile" | "InputFileName" => {
-                if let Some(t) = node.text() {
-                    let trimmed = t.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if is_legacy_foreign_path(trimmed) {
-                        manifest.foreign_files.push(trimmed.to_string());
-                    } else if has_ext_ignore_case(trimmed, ".rs") {
-                        manifest.rust_foreign_files.push(trimmed.to_string());
-                    } else {
-                        manifest.input_files.push(trimmed.to_string());
-                    }
+                let text = element_text(node);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if is_legacy_foreign_path(trimmed) {
+                    manifest.foreign_files.push(trimmed.to_string());
+                } else if has_ext_ignore_case(trimmed, ".rs") {
+                    manifest.rust_foreign_files.push(trimmed.to_string());
+                } else {
+                    manifest.input_files.push(trimmed.to_string());
                 }
             }
             "IncludeProject" => {
-                if let Some(t) = node.text() {
-                    let trimmed = t.trim();
-                    if !trimmed.is_empty() {
-                        manifest.include_projects.push(trimmed.to_string());
-                    }
+                let text = element_text(node);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    manifest.include_projects.push(trimmed.to_string());
                 }
             }
             _ => {}
         }
     }
     Ok(manifest)
+}
+
+fn element_text(node: roxmltree::Node<'_, '_>) -> String {
+    node.children()
+        .filter(|c| c.is_text())
+        .filter_map(|c| c.text())
+        .collect()
 }
 
 /// Resolves a `.pproj` manifest, its transitive `<IncludeProject>` dependencies, and all `.p`
@@ -180,6 +182,7 @@ struct LoaderState<'a> {
     opts: &'a LoadOptions,
     active_stack: Vec<String>,
     visited_pprojs: BTreeSet<String>,
+    visited_dirs: BTreeSet<String>,
     seen_p_files: BTreeSet<String>,
     seen_rust_files: BTreeSet<String>,
     seen_foreign_files: BTreeSet<String>,
@@ -196,6 +199,7 @@ impl<'a> LoaderState<'a> {
             opts,
             active_stack: Vec::new(),
             visited_pprojs: BTreeSet::new(),
+            visited_dirs: BTreeSet::new(),
             seen_p_files: BTreeSet::new(),
             seen_rust_files: BTreeSet::new(),
             seen_foreign_files: BTreeSet::new(),
@@ -293,6 +297,10 @@ impl<'a> LoaderState<'a> {
 
     fn collect_entry(&mut self, fs: &dyn ProjectFs, path: &str, explicit: bool) {
         if fs.is_dir(path) {
+            let dir_key = fs.canonicalize(path).unwrap_or_else(|_| path.to_string());
+            if !self.visited_dirs.insert(dir_key) {
+                return;
+            }
             let mut children = match fs.read_dir(path) {
                 Ok(c) => c,
                 Err(e) => {
@@ -324,9 +332,19 @@ impl<'a> LoaderState<'a> {
             }
         } else if is_legacy_foreign_path(path) {
             self.record_legacy_foreign(path);
-        } else if has_ext_ignore_case(path, ".rs") && self.seen_rust_files.insert(path.to_string())
-        {
-            self.rust_foreign_files.push(path.to_string());
+        } else if has_ext_ignore_case(path, ".rs") {
+            if self.seen_rust_files.insert(path.to_string()) {
+                self.rust_foreign_files.push(path.to_string());
+            }
+        } else if has_ext_ignore_case(path, ".pproj") {
+            // Recognized project manifest extension; nothing to collect as a source file here.
+        } else if explicit {
+            self.errors.push(
+                Diagnostic::bare_error(format!(
+                    "unrecognized project input file '{path}'; expected a directory or a '.p', '.pproj', or '.rs' file"
+                ))
+                .with_code(codes::P_MISSING_PATH),
+            );
         }
     }
 
@@ -429,9 +447,15 @@ fn join_lexical(base: &str, rel: &str) -> String {
 }
 
 fn normalize_lexical(path: &str) -> String {
-    let abs = path.starts_with('/');
+    let bytes = path.as_bytes();
+    let (drive, rest) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        (Some(&path[..2]), &path[2..])
+    } else {
+        (None, path)
+    };
+    let abs = rest.starts_with('/');
     let mut stack: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
+    for seg in rest.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
@@ -449,12 +473,13 @@ fn normalize_lexical(path: &str) -> String {
         }
     }
     let joined = stack.join("/");
-    if abs {
-        format!("/{joined}")
-    } else if joined.is_empty() {
-        ".".to_string()
-    } else {
-        joined
+    match (drive, abs) {
+        (Some(d), true) => format!("{d}/{joined}"),
+        (Some(d), false) if joined.is_empty() => format!("{d}."),
+        (Some(d), false) => format!("{d}{joined}"),
+        (None, true) => format!("/{joined}"),
+        (None, false) if joined.is_empty() => ".".to_string(),
+        (None, false) => joined,
     }
 }
 
@@ -489,6 +514,7 @@ mod tests {
     struct MemFs {
         files: BTreeMap<String, String>,
         dirs: BTreeSet<String>,
+        symlinks: BTreeMap<String, String>,
     }
 
     impl MemFs {
@@ -496,6 +522,7 @@ mod tests {
             Self {
                 files: BTreeMap::new(),
                 dirs: BTreeSet::new(),
+                symlinks: BTreeMap::new(),
             }
         }
 
@@ -514,11 +541,34 @@ mod tests {
             }
             self.files.insert(norm, content.to_string());
         }
+
+        fn add_dir_symlink(&mut self, link_path: &str, target_dir: &str) {
+            let norm_link = normalize_lexical(link_path);
+            let norm_target = normalize_lexical(target_dir);
+            let mut cur = parent_dir(&norm_link);
+            while let Some(d) = cur {
+                if d.is_empty() {
+                    break;
+                }
+                self.dirs.insert(d.to_string());
+                if d == "/" {
+                    break;
+                }
+                cur = parent_dir(d);
+            }
+            self.dirs.insert(norm_target.clone());
+            self.symlinks.insert(norm_link, norm_target);
+        }
+
+        fn resolve_link(&self, path: &str) -> String {
+            let norm = normalize_lexical(path);
+            self.symlinks.get(&norm).cloned().unwrap_or(norm)
+        }
     }
 
     impl ProjectFs for MemFs {
         fn read_to_string(&self, path: &str) -> Result<String, String> {
-            let norm = normalize_lexical(path);
+            let norm = self.resolve_link(path);
             self.files
                 .get(&norm)
                 .cloned()
@@ -526,17 +576,17 @@ mod tests {
         }
 
         fn exists(&self, path: &str) -> bool {
-            let norm = normalize_lexical(path);
+            let norm = self.resolve_link(path);
             self.files.contains_key(&norm) || self.dirs.contains(&norm)
         }
 
         fn is_dir(&self, path: &str) -> bool {
-            let norm = normalize_lexical(path);
+            let norm = self.resolve_link(path);
             self.dirs.contains(&norm)
         }
 
         fn read_dir(&self, dir: &str) -> Result<Vec<String>, String> {
-            let norm = normalize_lexical(dir);
+            let norm = self.resolve_link(dir);
             if !self.dirs.contains(&norm) {
                 return Err(format!("not a directory: {norm}"));
             }
@@ -546,7 +596,12 @@ mod tests {
                 format!("{norm}/")
             };
             let mut out = BTreeSet::new();
-            for p in self.files.keys().chain(self.dirs.iter()) {
+            for p in self
+                .files
+                .keys()
+                .chain(self.dirs.iter())
+                .chain(self.symlinks.keys())
+            {
                 if let Some(rest) = p.strip_prefix(&prefix)
                     && !rest.is_empty()
                 {
@@ -558,7 +613,7 @@ mod tests {
         }
 
         fn canonicalize(&self, path: &str) -> Result<String, String> {
-            Ok(normalize_lexical(path))
+            Ok(self.resolve_link(path))
         }
     }
 
@@ -637,5 +692,86 @@ mod tests {
         assert!(!has_ext_ignore_case("café", ".cs"));
         assert!(!has_ext_ignore_case("é", ".java"));
         assert!(!has_ext_ignore_case("日本語", ".p"));
+    }
+
+    #[test]
+    fn handles_directory_symlink_cycle_without_stack_overflow() {
+        let mut fs = MemFs::new();
+        fs.add_file(
+            "/app/App.pproj",
+            "<Project><ProjectName>App</ProjectName><InputFiles><PFile>./PSrc/</PFile></InputFiles></Project>",
+        );
+        fs.add_file("/app/PSrc/Main.p", "machine M {}");
+        fs.add_file("/app/PSrc/sub/Sub.p", "machine S {}");
+        // Direct self-loop and mutual parent loop
+        fs.add_dir_symlink("/app/PSrc/self_loop", "/app/PSrc");
+        fs.add_dir_symlink("/app/PSrc/sub/back_to_parent", "/app/PSrc");
+
+        let proj = load_project(&fs, "/app/App.pproj", &LoadOptions::default())
+            .expect("directory cycle must terminate cleanly");
+        assert_eq!(
+            proj.p_files,
+            vec!["/app/PSrc/Main.p", "/app/PSrc/sub/Sub.p"]
+        );
+    }
+
+    #[test]
+    fn parses_xml_comments_inside_pproj_elements() {
+        let xml = r#"
+<Project>
+  <ProjectName><!-- leading -->My<!-- mid -->App<!-- tail --></ProjectName>
+  <InputFiles>
+    <PFile><!-- comment -->./PSrc/</PFile>
+    <InputFileName>./PSrc/<!-- nested -->Main.p</InputFileName>
+  </InputFiles>
+  <OutputDir><!-- out -->./Out/</OutputDir>
+  <Target><!-- tgt -->PChecker</Target>
+  <IncludeProject><!-- inc -->../Shared/Shared.pproj</IncludeProject>
+</Project>"#;
+        let m = parse_pproj(xml).expect("valid pproj with comments");
+        assert_eq!(m.name, "MyApp");
+        assert_eq!(m.input_files, vec!["./PSrc/", "./PSrc/Main.p"]);
+        assert_eq!(m.output_dir.as_deref(), Some("./Out/"));
+        assert_eq!(m.target.as_deref(), Some("PChecker"));
+        assert_eq!(m.include_projects, vec!["../Shared/Shared.pproj"]);
+    }
+
+    #[test]
+    fn normalizes_windows_drive_prefixes_without_popping_drive() {
+        assert_eq!(normalize_lexical("C:/a/../../b"), "C:/b");
+        assert_eq!(normalize_lexical("C:/a/.."), "C:/");
+        assert_eq!(normalize_lexical("C:/"), "C:/");
+        assert_eq!(normalize_lexical("d:/x/./y/../z.p"), "d:/x/z.p");
+        assert_eq!(normalize_lexical("C:a/../../b"), "C:../b");
+        assert_eq!(normalize_lexical("/a/../../b"), "/b");
+        assert_eq!(normalize_lexical("a/../../b"), "../b");
+    }
+
+    #[test]
+    fn diagnoses_explicit_unrecognized_input_extension_but_ignores_dir_junk() {
+        let mut fs = MemFs::new();
+        fs.add_file(
+            "/app/Bad.pproj",
+            "<Project><ProjectName>Bad</ProjectName><InputFiles><PFile>./README.txt</PFile></InputFiles></Project>",
+        );
+        fs.add_file("/app/README.txt", "not a p file");
+        let errs = load_project(&fs, "/app/Bad.pproj", &LoadOptions::default()).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("unrecognized project input file")),
+            "expected diagnostic for explicit unrecognized extension, got: {errs:?}"
+        );
+
+        // Non-explicit junk inside a directory is still silently skipped.
+        let mut fs2 = MemFs::new();
+        fs2.add_file(
+            "/app/Good.pproj",
+            "<Project><ProjectName>Good</ProjectName><InputFiles><PFile>./PSrc/</PFile></InputFiles></Project>",
+        );
+        fs2.add_file("/app/PSrc/Main.p", "machine M {}");
+        fs2.add_file("/app/PSrc/README.txt", "notes");
+        let proj = load_project(&fs2, "/app/Good.pproj", &LoadOptions::default())
+            .expect("directory non-.p files should be ignored");
+        assert_eq!(proj.p_files, vec!["/app/PSrc/Main.p"]);
     }
 }

@@ -206,6 +206,9 @@ class PCheckerErrorFixer:
         2. Modifying the test driver
         3. Adding initialization in the machine
         """
+        if not error.machine_type or not error.event_name:
+            return None
+
         # Find the machine file
         machine_file = None
         machine_content = None
@@ -221,7 +224,7 @@ class PCheckerErrorFixer:
             return None
         
         # Identify the target field being sent to
-        send_pattern = rf"send\s+(\w+)\s*,\s*{error.event_name}"
+        send_pattern = rf"send\s+(\w+)\s*,\s*{re.escape(error.event_name)}"
         send_matches = re.findall(send_pattern, machine_content)
         
         if not send_matches:
@@ -312,8 +315,10 @@ class PCheckerErrorFixer:
         setup event with proper handler in the receiving machine.
         """
         sender = error.sender_info
-        if not sender:
+        if not sender or not sender.machine_type or not error.machine_type:
             return None
+
+        m_name = error.machine_type or "Machine"
 
         # Find the test driver file
         test_file = None
@@ -331,7 +336,7 @@ class PCheckerErrorFixer:
         receiver_file = None
         receiver_content = None
         for filename, content in self.project_files.items():
-            if f"machine {error.machine_type}" in content:
+            if f"machine {m_name}" in content:
                 receiver_file = filename
                 receiver_content = content
                 break
@@ -372,7 +377,7 @@ class PCheckerErrorFixer:
         payload_str = send_match.group(1)
         
         # Create a new setup event name
-        setup_event_name = f"eSetup{error.machine_type}Components"
+        setup_event_name = f"eSetup{m_name}Components"
 
         # --- Determine the appropriate type for the setup event ---
         # Parse the payload fields to figure out what the test was setting
@@ -401,7 +406,7 @@ class PCheckerErrorFixer:
 
         # Patch 1: Add new setup event to types file
         new_types = types_content.rstrip()
-        new_types += f"\n\n// Setup event for {error.machine_type} initialization\n"
+        new_types += f"\n\n// Setup event for {m_name} initialization\n"
         new_types += f"event {setup_event_name}: {setup_event_type};\n"
         patches.append(FilePatch(
             file_path=self._get_full_path(types_file),
@@ -413,7 +418,7 @@ class PCheckerErrorFixer:
         # Patch 2: Add handler in receiver machine
         fixed_receiver = self._add_setup_event_handler(
             receiver_content,
-            error.machine_type,
+            m_name,
             setup_event_name,
             setup_event_type,
             setup_fields,
@@ -424,7 +429,7 @@ class PCheckerErrorFixer:
                 file_path=self._get_full_path(receiver_file),
                 original_code=receiver_content,
                 fixed_code=fixed_receiver,
-                description=f"Added handler for '{setup_event_name}' and 'ignore {clean_event}' in {error.machine_type}"
+                description=f"Added handler for '{setup_event_name}' and 'ignore {clean_event}' in {m_name}"
             ))
 
         # Patch 3: Fix test driver to use new setup event
@@ -432,7 +437,7 @@ class PCheckerErrorFixer:
         old_send = send_match.group(0)
         # Build the new send — extract the target variable from the old send
         target_match = re.search(rf'send\s+(\w+)\s*,\s*{re.escape(clean_event)}', old_send)
-        target_var = target_match.group(1) if target_match else error.machine_type.lower()
+        target_var = target_match.group(1) if target_match else m_name.lower()
         
         # Build new send payload from non-default fields
         new_payload_parts = []
@@ -564,6 +569,9 @@ class PCheckerErrorFixer:
         clean_event: str,
     ) -> Optional[CheckerFix]:
         """Original simple fix: add ignore to the single affected state."""
+        if not error.machine_type:
+            return None
+
         machine_file = None
         machine_content = None
         
@@ -664,23 +672,20 @@ class PCheckerErrorFixer:
         in the given machine content.
         """
         # Find all states in the machine
-        # We need to handle both "start state X {" and "state X {"
-        state_pattern = r'((?:start\s+)?state\s+(\w+)\s*\{)'
+        # Handle "start state X {", "hot/cold state X {", and "state X {"
+        state_pattern = r'\b((?:start\s+)?(?:(?:hot|cold)\s+)?state\s+(\w+)\s*\{)'
         
         result = content
-        offset = 0
         
-        for match in re.finditer(state_pattern, content):
-            state_decl = match.group(1)
+        # Iterate in reverse so edits to later states never shift offsets of earlier states
+        for match in reversed(list(re.finditer(state_pattern, content))):
             state_name = match.group(2)
 
             # Skip if we only want specific states and this isn't one
             if states is not None and state_name not in states:
                 continue
 
-            # Check if this event is already handled in this state
             # Find the state body (everything between the opening { and matching })
-            state_start = match.start()
             brace_start = match.end() - 1  # Position of opening {
             
             # Find matching closing brace
@@ -693,13 +698,17 @@ class PCheckerErrorFixer:
                     depth -= 1
                 pos += 1
             
+            close_brace_pos = pos - 1
+            if depth != 0 or close_brace_pos <= brace_start or result[close_brace_pos] != '}':
+                continue
+            
             state_body = result[brace_start:pos]
             
             # Check if event is already handled
             handlers = [
-                rf'on\s+{re.escape(event_name)}\b',
-                rf'ignore\s+[^;]*\b{re.escape(event_name)}\b',
-                rf'defer\s+[^;]*\b{re.escape(event_name)}\b',
+                rf'\bon\s+{re.escape(event_name)}\b',
+                rf'\bignore\s+[^;]*\b{re.escape(event_name)}\b',
+                rf'\bdefer\s+[^;]*\b{re.escape(event_name)}\b',
             ]
             if any(re.search(h, state_body) for h in handlers):
                 continue
@@ -708,7 +717,7 @@ class PCheckerErrorFixer:
             indent = "        "
             for line in state_body.split('\n'):
                 stripped = line.lstrip()
-                if stripped.startswith('on ') or stripped.startswith('ignore ') or stripped.startswith('entry '):
+                if stripped.startswith('on ') or stripped.startswith('ignore ') or stripped.startswith('entry ') or stripped.startswith('defer '):
                     indent = line[:len(line) - len(stripped)]
                     break
 
@@ -717,19 +726,20 @@ class PCheckerErrorFixer:
             if existing_ignore:
                 old_ignore = existing_ignore.group(0)
                 # Add the event to the existing ignore list
-                new_ignore = old_ignore.replace(';', f', {event_name};')
-                result = result[:brace_start] + state_body.replace(old_ignore, new_ignore) + result[pos:]
+                new_ignore = old_ignore[:-1].rstrip() + f', {event_name};'
+                new_body = state_body.replace(old_ignore, new_ignore, 1)
+                result = result[:brace_start] + new_body + result[pos:]
             else:
-                # Insert a new ignore statement before the closing brace
-                ignore_line = f"{indent}ignore {event_name};\n"
-                # Insert before the last line (closing brace)
-                insert_pos = brace_start + len(state_body) - 1
-                # Find the position just before the closing }
-                while insert_pos > brace_start and result[insert_pos - 1] in (' ', '\t', '\n'):
-                    insert_pos -= 1
-                insert_pos += 1  # After the last newline
-                
-                result = result[:insert_pos] + ignore_line + result[insert_pos:]
+                # Insert a new ignore statement cleanly before the closing brace
+                last_nl = result.rfind('\n', brace_start, close_brace_pos)
+                if last_nl != -1 and result[last_nl + 1:close_brace_pos].strip() == "":
+                    # Closing brace is on its own line: insert immediately before its line
+                    insert_pos = last_nl + 1
+                    ignore_line = f"{indent}ignore {event_name};\n"
+                    result = result[:insert_pos] + ignore_line + result[insert_pos:]
+                else:
+                    # Single-line state (e.g. `state Idle {}` or `state Idle { entry {} }`)
+                    result = result[:close_brace_pos] + f" ignore {event_name}; " + result[close_brace_pos:]
 
         return result
     
@@ -771,12 +781,12 @@ class PCheckerErrorFixer:
     
     def _get_full_path(self, filename: str) -> str:
         """Get full path for a filename or relative path."""
-        # If filename already includes folder prefix, use it directly
+        # Check direct path under project root (supports nested paths and root .p files)
+        direct_path = Path(self.project_path) / filename
+        if direct_path.exists():
+            return str(direct_path)
         if '/' in filename:
-            full_path = Path(self.project_path) / filename
-            if full_path.exists():
-                return str(full_path)
-            # Extract just the filename and search
+            # Extract just the filename and search standard folders
             filename = Path(filename).name
         
         # Check each standard folder

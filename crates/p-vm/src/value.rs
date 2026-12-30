@@ -93,6 +93,7 @@ pub enum Value {
     Map(Rc<Vec<(Value, Value)>>),
     Tuple(Rc<Vec<Value>>),
     Foreign(Rc<ForeignBox>),
+    NamedTuple(Rc<(u32, Vec<Value>)>),
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -160,6 +161,17 @@ impl Value {
         Self::Set(Rc::new(v))
     }
 
+    /// Constructs a canonically UTF-8-ordered, deduplicated `Value::Set` using `strings`.
+    pub fn set_from_iter_with(
+        iter: impl IntoIterator<Item = Value>,
+        strings: &StringInterner,
+    ) -> Self {
+        let mut v: Vec<Value> = iter.into_iter().collect();
+        v.sort_by(|a, b| a.cmp_by_content(b, strings));
+        v.dedup();
+        Self::Set(Rc::new(v))
+    }
+
     /// Constructs an empty `Value::Map`.
     #[inline]
     pub fn empty_map() -> Self {
@@ -200,6 +212,13 @@ impl Value {
                     }
                 }
             }
+            Value::NamedTuple(rc) => {
+                if rc.1.iter().any(Value::has_container) {
+                    for v in &mut Rc::make_mut(rc).1 {
+                        v.normalize(strings);
+                    }
+                }
+            }
             Value::Set(rc) => {
                 let elems = Rc::make_mut(rc);
                 for v in elems.iter_mut() {
@@ -223,14 +242,32 @@ impl Value {
     fn has_container(&self) -> bool {
         matches!(
             self,
-            Value::Seq(_) | Value::Set(_) | Value::Map(_) | Value::Tuple(_)
+            Value::Seq(_) | Value::Set(_) | Value::Map(_) | Value::Tuple(_) | Value::NamedTuple(_)
         )
+    }
+
+    /// Constructs a canonically UTF-8-ordered `Value::Map` from key-value pairs using `strings`.
+    pub fn map_from_iter_with(
+        iter: impl IntoIterator<Item = (Value, Value)>,
+        strings: &StringInterner,
+    ) -> Self {
+        let mut map = Self::empty_map();
+        for (k, v) in iter {
+            let _ = map.map_insert_or_update(k, v, strings);
+        }
+        map
     }
 
     /// Constructs a positional `Value::Tuple`.
     #[inline]
     pub fn tuple(elems: Vec<Value>) -> Self {
         Self::Tuple(Rc::new(elems))
+    }
+
+    /// Constructs a schema-tagged `Value::NamedTuple`.
+    #[inline]
+    pub fn named_tuple(schema: u32, elems: Vec<Value>) -> Self {
+        Self::NamedTuple(Rc::new((schema, elems)))
     }
 
     /// Stable discriminant tag used for canonical ordering and hashing.
@@ -250,6 +287,7 @@ impl Value {
             Value::Map(_) => 10,
             Value::Tuple(_) => 11,
             Value::Foreign(_) => 12,
+            Value::NamedTuple(_) => 13,
         }
     }
 
@@ -277,12 +315,17 @@ impl Value {
                     .map(|t| Value::default_for_type(t, code))
                     .collect(),
             ),
-            PType::NamedTuple(fields) => Value::tuple(
-                fields
+            PType::NamedTuple(fields) => {
+                let elems = fields
                     .iter()
                     .map(|(_, t)| Value::default_for_type(t, code))
-                    .collect(),
-            ),
+                    .collect();
+                if let Some(schema) = code.named_tuple_schema_for_fields(fields) {
+                    Value::named_tuple(schema, elems)
+                } else {
+                    Value::tuple(elems)
+                }
+            }
             PType::Null
             | PType::Any
             | PType::Event
@@ -389,13 +432,19 @@ impl Value {
         let Value::Seq(rc) = self else {
             return Err(VmError::InvalidOperation("expected seq".into()));
         };
-        if idx < 0 || (idx as usize) > rc.len() {
+        let Ok(u) = usize::try_from(idx) else {
+            return Err(VmError::InvalidOperation(format!(
+                "seq insert index {idx} out of bounds for len {}",
+                rc.len()
+            )));
+        };
+        if u > rc.len() {
             return Err(VmError::InvalidOperation(format!(
                 "seq insert index {idx} out of bounds for len {}",
                 rc.len()
             )));
         }
-        Rc::make_mut(rc).insert(idx as usize, val);
+        Rc::make_mut(rc).insert(u, val);
         Ok(())
     }
 
@@ -580,39 +629,54 @@ impl Value {
         Ok(rc.len())
     }
 
-    // ---- Tuple CoW helpers ----
+    // ---- Tuple CoW helpers (supports both positional Tuple and schema-tagged NamedTuple) ----
 
     pub fn tuple_get(&self, idx: usize) -> Result<&Value, VmError> {
-        let Value::Tuple(rc) = self else {
-            return Err(VmError::InvalidOperation("expected tuple".into()));
+        let slice: &[Value] = match self {
+            Value::Tuple(rc) => rc.as_slice(),
+            Value::NamedTuple(rc) => rc.1.as_slice(),
+            _ => return Err(VmError::InvalidOperation("expected tuple".into())),
         };
-        rc.get(idx).ok_or_else(|| {
+        slice.get(idx).ok_or_else(|| {
             VmError::InvalidOperation(format!(
                 "tuple index {idx} out of bounds for arity {}",
-                rc.len()
+                slice.len()
             ))
         })
     }
 
     pub fn tuple_set(&mut self, idx: usize, val: Value) -> Result<(), VmError> {
-        let Value::Tuple(rc) = self else {
-            return Err(VmError::InvalidOperation("expected tuple".into()));
-        };
-        if idx >= rc.len() {
-            return Err(VmError::InvalidOperation(format!(
-                "tuple index {idx} out of bounds for arity {}",
-                rc.len()
-            )));
+        match self {
+            Value::Tuple(rc) => {
+                if idx >= rc.len() {
+                    return Err(VmError::InvalidOperation(format!(
+                        "tuple index {idx} out of bounds for arity {}",
+                        rc.len()
+                    )));
+                }
+                Rc::make_mut(rc)[idx] = val;
+                Ok(())
+            }
+            Value::NamedTuple(rc) => {
+                if idx >= rc.1.len() {
+                    return Err(VmError::InvalidOperation(format!(
+                        "tuple index {idx} out of bounds for arity {}",
+                        rc.1.len()
+                    )));
+                }
+                Rc::make_mut(rc).1[idx] = val;
+                Ok(())
+            }
+            _ => Err(VmError::InvalidOperation("expected tuple".into())),
         }
-        Rc::make_mut(rc)[idx] = val;
-        Ok(())
     }
 
     pub fn tuple_len(&self) -> Result<usize, VmError> {
-        let Value::Tuple(rc) = self else {
-            return Err(VmError::InvalidOperation("expected tuple".into()));
-        };
-        Ok(rc.len())
+        match self {
+            Value::Tuple(rc) => Ok(rc.len()),
+            Value::NamedTuple(rc) => Ok(rc.1.len()),
+            _ => Err(VmError::InvalidOperation("expected tuple".into())),
+        }
     }
 
     // ---- Polymorphic container helpers ----
@@ -747,6 +811,30 @@ impl Value {
                     .collect();
                 format!("({})", items.join(", "))
             }
+            Value::NamedTuple(rc) => {
+                if let Some(schema) = code.named_tuple_schemas.get(rc.0 as usize)
+                    && schema.len() == rc.1.len()
+                {
+                    let items: Vec<String> = schema
+                        .iter()
+                        .zip(rc.1.iter())
+                        .map(|(&sid, v)| {
+                            format!(
+                                "{} = {}",
+                                interner.get(sid),
+                                v.format_display(interner, code)
+                            )
+                        })
+                        .collect();
+                    format!("({})", items.join(", "))
+                } else {
+                    let items: Vec<String> =
+                        rc.1.iter()
+                            .map(|v| v.format_display(interner, code))
+                            .collect();
+                    format!("({})", items.join(", "))
+                }
+            }
             Value::Foreign(fb) => format!("{:?}", fb.0),
         }
     }
@@ -767,6 +855,7 @@ impl PartialEq for Value {
             (Value::Set(a), Value::Set(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::Map(a), Value::Map(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::Tuple(a), Value::Tuple(b)) => Rc::ptr_eq(a, b) || a == b,
+            (Value::NamedTuple(a), Value::NamedTuple(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::Foreign(a), Value::Foreign(b)) => Rc::ptr_eq(a, b) || a == b,
             _ => false,
         }
@@ -791,6 +880,7 @@ impl Hash for Value {
             }
             Value::Machine(id) => id.hash(state),
             Value::Seq(rc) | Value::Set(rc) | Value::Tuple(rc) => rc.hash(state),
+            Value::NamedTuple(rc) => rc.hash(state),
             Value::Map(rc) => rc.hash(state),
             Value::Foreign(rc) => rc.hash(state),
         }
@@ -837,6 +927,18 @@ where
                 .find(|ord| ord.is_ne())
                 .unwrap_or_else(|| a.len().cmp(&b.len()))
         }
+        (Value::NamedTuple(a), Value::NamedTuple(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return Ordering::Equal;
+            }
+            a.0.cmp(&b.0).then_with(|| {
+                a.1.iter()
+                    .zip(b.1.iter())
+                    .map(|(x, y)| cmp_values(x, y, str_cmp))
+                    .find(|ord| ord.is_ne())
+                    .unwrap_or_else(|| a.1.len().cmp(&b.1.len()))
+            })
+        }
         (Value::Map(a), Value::Map(b)) => {
             if Rc::ptr_eq(a, b) {
                 return Ordering::Equal;
@@ -862,12 +964,11 @@ where
 
 #[inline]
 fn checked_index(idx: i64, len: usize, kind: &str) -> Result<usize, VmError> {
-    if idx < 0 || (idx as usize) >= len {
-        Err(VmError::InvalidOperation(format!(
+    match usize::try_from(idx) {
+        Ok(u) if u < len => Ok(u),
+        _ => Err(VmError::InvalidOperation(format!(
             "{kind} index {idx} out of bounds for len {len}"
-        )))
-    } else {
-        Ok(idx as usize)
+        ))),
     }
 }
 

@@ -1,13 +1,20 @@
 //! LSP 3.17 JSON-RPC 2.0 framing, wire types, URI helpers, and UTF-16 position conversions.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 use p_span::{SourceFile, SourceMap, Span};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 // ---- JSON-RPC 2.0 Framing ----
+
+/// Maximum allowed JSON-RPC payload size (64 MiB) to prevent OOM DoS from untrusted headers.
+pub const MAX_CONTENT_LENGTH: usize = 64 * 1024 * 1024;
+/// Maximum allowed byte length of a single LSP header line (8 KiB).
+pub const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// Maximum allowed number of headers per LSP message.
+pub const MAX_HEADERS: usize = 64;
 
 /// Standard JSON-RPC 2.0 error codes used by LSP 3.17.
 pub mod error_codes {
@@ -35,12 +42,16 @@ pub enum ReadMessageOutcome {
 pub fn read_message_outcome<R: BufRead>(reader: &mut R) -> Result<ReadMessageOutcome, String> {
     let mut content_length: Option<usize> = None;
     let mut saw_any_header = false;
-    let mut line = String::new();
+    let mut header_count = 0usize;
+    let mut leading_blank_lines = 0usize;
+    let mut raw_line = Vec::new();
 
     loop {
-        line.clear();
+        raw_line.clear();
         let n = reader
-            .read_line(&mut line)
+            .by_ref()
+            .take((MAX_HEADER_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut raw_line)
             .map_err(|e| format!("failed to read LSP header: {e}"))?;
         if n == 0 {
             if !saw_any_header {
@@ -48,15 +59,34 @@ pub fn read_message_outcome<R: BufRead>(reader: &mut R) -> Result<ReadMessageOut
             }
             return Err("unexpected EOF while reading LSP headers".to_string());
         }
+        if raw_line.len() > MAX_HEADER_LINE_BYTES {
+            return Err(format!(
+                "LSP header line exceeds maximum length of {MAX_HEADER_LINE_BYTES} bytes"
+            ));
+        }
+        let line = std::str::from_utf8(&raw_line)
+            .map_err(|e| format!("non-UTF-8 LSP header line: {e}"))?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             if !saw_any_header {
-                // Skip stray blank lines before a header block.
+                // Skip a bounded number of stray blank lines before a header block.
+                leading_blank_lines += 1;
+                if leading_blank_lines > MAX_HEADERS {
+                    return Err(format!(
+                        "too many leading blank lines before LSP headers (max {MAX_HEADERS})"
+                    ));
+                }
                 continue;
             }
             break;
         }
         saw_any_header = true;
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Err(format!(
+                "LSP message exceeds maximum of {MAX_HEADERS} headers"
+            ));
+        }
         if let Some((name, val)) = trimmed.split_once(':')
             && name.trim().eq_ignore_ascii_case("content-length")
         {
@@ -64,16 +94,41 @@ pub fn read_message_outcome<R: BufRead>(reader: &mut R) -> Result<ReadMessageOut
                 .trim()
                 .parse::<usize>()
                 .map_err(|e| format!("invalid Content-Length header '{val}': {e}"))?;
+            if parsed > MAX_CONTENT_LENGTH {
+                return Err(format!(
+                    "Content-Length {parsed} exceeds maximum allowed size of {MAX_CONTENT_LENGTH} bytes"
+                ));
+            }
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(format!(
+                    "conflicting duplicate Content-Length headers: {prev} vs {parsed}"
+                ));
+            }
             content_length = Some(parsed);
         }
     }
 
     let len =
         content_length.ok_or_else(|| "missing Content-Length header in LSP message".to_string())?;
-    let mut body = vec![0u8; len];
+    if len > MAX_CONTENT_LENGTH {
+        return Err(format!(
+            "Content-Length {len} exceeds maximum allowed size of {MAX_CONTENT_LENGTH} bytes"
+        ));
+    }
+    let mut body = Vec::with_capacity(len.min(64 * 1024));
     reader
-        .read_exact(&mut body)
+        .by_ref()
+        .take(len as u64)
+        .read_to_end(&mut body)
         .map_err(|e| format!("failed to read LSP message body ({len} bytes): {e}"))?;
+    if body.len() != len {
+        return Err(format!(
+            "unexpected EOF while reading LSP message body (expected {len} bytes, got {})",
+            body.len()
+        ));
+    }
     match serde_json::from_slice(&body) {
         Ok(value) => Ok(ReadMessageOutcome::Message(value)),
         Err(e) => Ok(ReadMessageOutcome::ParseError(format!(
@@ -461,9 +516,19 @@ pub struct DocumentSymbolParams {
 /// Normalizes a slash-delimited filesystem path (collapsing `.` and `..`).
 pub fn normalize_path(path: &str) -> String {
     let p = path.replace('\\', "/");
-    let abs = p.starts_with('/');
+    let bytes = p.as_bytes();
+    let (drive_prefix, rest) = if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/')
+    {
+        (Some(&p[..2]), &p[2..])
+    } else {
+        (None, p.as_str())
+    };
+    let abs = rest.starts_with('/') || drive_prefix.is_some();
     let mut stack: Vec<&str> = Vec::new();
-    for seg in p.split('/') {
+    for seg in rest.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
@@ -481,7 +546,9 @@ pub fn normalize_path(path: &str) -> String {
         }
     }
     let joined = stack.join("/");
-    if abs {
+    if let Some(drive) = drive_prefix {
+        format!("{drive}/{joined}")
+    } else if abs {
         format!("/{joined}")
     } else if joined.is_empty() {
         ".".to_string()
@@ -514,17 +581,43 @@ pub fn path_to_uri(path: &str) -> String {
 
 /// Converts a `file://` URI into a normalized filesystem path.
 pub fn uri_to_path(uri: &str) -> Option<String> {
-    let rest = uri
-        .strip_prefix("file://localhost")
-        .or_else(|| uri.strip_prefix("file://"))?;
-    let decoded = percent_decode(rest);
+    let scheme = uri.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let after_scheme = &uri[7..];
+    // Strip `?query` and `#fragment` before percent-decoding.
+    let without_qf = match after_scheme.find(['?', '#']) {
+        Some(idx) => &after_scheme[..idx],
+        None => after_scheme,
+    };
+    // Split into `authority` and `path`; `path` must start with `/`.
+    let slash_idx = without_qf.find('/')?;
+    let authority = &without_qf[..slash_idx];
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let raw_path = &without_qf[slash_idx..];
+    let decoded = percent_decode(raw_path)?;
     if decoded.is_empty() {
         return None;
     }
-    Some(normalize_path(&decoded))
+    // Strip leading `/` before a Windows drive prefix (`/[A-Za-z]:/` or `/[A-Za-z]:`).
+    let bytes = decoded.as_bytes();
+    let stripped = if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/')
+    {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    };
+    Some(normalize_path(stripped))
 }
 
-fn percent_decode(input: &str) -> String {
+fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -540,7 +633,7 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 fn hex_val(b: u8) -> Option<u8> {

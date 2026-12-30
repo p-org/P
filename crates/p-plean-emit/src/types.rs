@@ -76,6 +76,11 @@ impl TypeRegistry {
                 used_names.insert(sanitize_ident(&f.name));
             }
         }
+        for v in &core.vars {
+            if v.role == p_ir::p_sema::hir::VarRole::GlobalParam {
+                used_names.insert(sanitize_ident(&v.name));
+            }
+        }
 
         let mut reg = Self {
             named_tuples: Vec::new(),
@@ -93,12 +98,17 @@ impl TypeRegistry {
             reg.collect_type(core, &ev.payload, Some(&hint));
         }
 
-        // 2. Machine fields in deterministic order.
+        // 2. Machine fields & global parameters in deterministic order.
         for m in &core.machines {
             for &vid in &m.fields {
                 if let Some(v) = core.vars.get(vid.0 as usize) {
                     reg.collect_type(core, &v.ty, None);
                 }
+            }
+        }
+        for v in &core.vars {
+            if v.role == p_ir::p_sema::hir::VarRole::GlobalParam {
+                reg.collect_type(core, &v.ty, None);
             }
         }
 
@@ -608,10 +618,7 @@ impl TypeRegistry {
 /// P and with the first one in Lean, so that one goes first.
 pub(crate) fn enum_elements(en: &IrEnum) -> Vec<&(SmolStr, i64)> {
     let mut out: Vec<_> = en.elements.iter().collect();
-    if let Some(at) = (0..out.len()).min_by_key(|i| out[*i].1) {
-        let smallest = out.remove(at);
-        out.insert(0, smallest);
-    }
+    out.sort_by_key(|(_, value)| *value);
     out
 }
 
@@ -712,17 +719,29 @@ pub fn sanitize_module_name(raw: &str) -> String {
 fn is_lean_keyword(s: &str) -> bool {
     matches!(
         s,
+        // Lean 4 language keywords & core syntax
         "abbrev"
+            | "attribute"
             | "axiom"
+            | "break"
             | "by"
+            | "calc"
+            | "catch"
             | "class"
+            | "continue"
+            | "decide"
             | "def"
             | "deriving"
             | "do"
+            | "elab"
             | "else"
             | "end"
             | "example"
+            | "exists"
+            | "export"
+            | "finally"
             | "for"
+            | "forall"
             | "from"
             | "fun"
             | "have"
@@ -731,28 +750,72 @@ fn is_lean_keyword(s: &str) -> bool {
             | "in"
             | "inductive"
             | "instance"
+            | "lemma"
             | "let"
+            | "local"
             | "macro"
             | "match"
             | "mut"
+            | "mutual"
             | "namespace"
+            | "nomatch"
             | "noncomputable"
             | "opaque"
             | "open"
             | "partial"
             | "private"
             | "protected"
+            | "pure"
             | "return"
+            | "scoped"
             | "section"
+            | "set_option"
             | "show"
+            | "sorry"
             | "structure"
             | "syntax"
             | "then"
             | "theorem"
+            | "throw"
+            | "try"
             | "universe"
+            | "unsafe"
             | "variable"
             | "where"
             | "while"
             | "with"
+            // Lean core sorts & PLean built-in type/module constants
+            | "Prop"
+            | "Type"
+            | "Sort"
+            | "PLean"
+            | "PSet"
+            | "PMap"
+            // PLean DSL keywords & `#gen_module`-reserved identifiers
+            | "pmodule"
+            | "paxiom"
+            | "pinstance"
+            | "pnew"
+            | "function"
+            | "system"
+            | "observes"
+            | "done_with"
+            | "decreasing"
+            | "new_sends"
+            | "ref"
+            | "GW"
+            | "HM"
+            | "prog"
+            | "InitConditions"
+            | "AllInv"
+            | "NoHalt"
+            | "Transient"
+            | "Waiting"
+            | "safe"
+            | "safe_fifo"
+            | "hs"
+            | "pref"
+            | "suff"
+            | "exit"
     )
 }

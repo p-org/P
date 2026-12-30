@@ -17,7 +17,7 @@ use crate::runtime::{
     RuntimeConfig, TransitionCont,
 };
 use crate::transport_bag::TransportMode;
-use crate::value::{CANONICAL_NAN_BITS, ForeignBox, StrId, Value};
+use crate::value::{CANONICAL_NAN_BITS, ForeignBox, StrId, StringInterner, Value};
 
 const CODEC_MAGIC: [u8; 4] = *b"PVM1";
 
@@ -144,6 +144,13 @@ impl Encoder {
             Value::Seq(rc) | Value::Set(rc) | Value::Tuple(rc) => {
                 self.write_var_u64(rc.len() as u64);
                 for elem in rc.iter() {
+                    self.write_value(elem);
+                }
+            }
+            Value::NamedTuple(rc) => {
+                self.write_u32(rc.0);
+                self.write_var_u64(rc.1.len() as u64);
+                for elem in &rc.1 {
                     self.write_value(elem);
                 }
             }
@@ -355,6 +362,7 @@ impl<'a> Decoder<'a> {
 
     fn read_value(
         &mut self,
+        strings: &StringInterner,
         registry: &ForeignRegistry,
         foreign_decoder: Option<&ForeignDecoderFn>,
     ) -> Result<Value, String> {
@@ -380,7 +388,7 @@ impl<'a> Decoder<'a> {
                 let len = self.read_usize()?;
                 let mut elems = Vec::with_capacity(len);
                 for _ in 0..len {
-                    elems.push(self.read_value(registry, foreign_decoder)?);
+                    elems.push(self.read_value(strings, registry, foreign_decoder)?);
                 }
                 Ok(Value::Seq(Rc::new(elems)))
             }
@@ -388,25 +396,25 @@ impl<'a> Decoder<'a> {
                 let len = self.read_usize()?;
                 let mut elems = Vec::with_capacity(len);
                 for _ in 0..len {
-                    elems.push(self.read_value(registry, foreign_decoder)?);
+                    elems.push(self.read_value(strings, registry, foreign_decoder)?);
                 }
-                Ok(Value::Set(Rc::new(elems)))
+                Ok(Value::set_from_iter_with(elems, strings))
             }
             10 => {
                 let len = self.read_usize()?;
                 let mut pairs = Vec::with_capacity(len);
                 for _ in 0..len {
-                    let k = self.read_value(registry, foreign_decoder)?;
-                    let v = self.read_value(registry, foreign_decoder)?;
+                    let k = self.read_value(strings, registry, foreign_decoder)?;
+                    let v = self.read_value(strings, registry, foreign_decoder)?;
                     pairs.push((k, v));
                 }
-                Ok(Value::Map(Rc::new(pairs)))
+                Ok(Value::map_from_iter_with(pairs, strings))
             }
             11 => {
                 let len = self.read_usize()?;
                 let mut elems = Vec::with_capacity(len);
                 for _ in 0..len {
-                    elems.push(self.read_value(registry, foreign_decoder)?);
+                    elems.push(self.read_value(strings, registry, foreign_decoder)?);
                 }
                 Ok(Value::Tuple(Rc::new(elems)))
             }
@@ -433,6 +441,15 @@ impl<'a> Decoder<'a> {
                     "foreign type '{type_name}' is not registered in ForeignRegistry for decoding"
                 ))
             }
+            13 => {
+                let schema = self.read_u32()?;
+                let len = self.read_usize()?;
+                let mut elems = Vec::with_capacity(len);
+                for _ in 0..len {
+                    elems.push(self.read_value(strings, registry, foreign_decoder)?);
+                }
+                Ok(Value::NamedTuple(Rc::new((schema, elems))))
+            }
             other => Err(format!("unknown Value tag {other} in canonical snapshot")),
         }
     }
@@ -440,6 +457,7 @@ impl<'a> Decoder<'a> {
     fn read_frames(
         &mut self,
         code: &Code,
+        strings: &StringInterner,
         registry: &ForeignRegistry,
         foreign_decoder: Option<&ForeignDecoderFn>,
     ) -> Result<Vec<CallFrame>, String> {
@@ -455,7 +473,7 @@ impl<'a> Decoder<'a> {
             let reg_len = self.read_usize()?;
             let mut regs = Vec::with_capacity(reg_len);
             for _ in 0..reg_len {
-                regs.push(self.read_value(registry, foreign_decoder)?);
+                regs.push(self.read_value(strings, registry, foreign_decoder)?);
             }
             frames.push(CallFrame {
                 func_id,
@@ -469,6 +487,7 @@ impl<'a> Decoder<'a> {
 
     fn read_cont(
         &mut self,
+        strings: &StringInterner,
         registry: &ForeignRegistry,
         foreign_decoder: Option<&ForeignDecoderFn>,
     ) -> Result<TransitionCont, String> {
@@ -477,7 +496,7 @@ impl<'a> Decoder<'a> {
             1 => {
                 let target = self.read_u32()?;
                 let transition_fn = self.read_opt_u32()?;
-                let payload = self.read_value(registry, foreign_decoder)?;
+                let payload = self.read_value(strings, registry, foreign_decoder)?;
                 Ok(TransitionCont::AfterExit {
                     target,
                     transition_fn,
@@ -486,7 +505,7 @@ impl<'a> Decoder<'a> {
             }
             2 => {
                 let target = self.read_u32()?;
-                let payload = self.read_value(registry, foreign_decoder)?;
+                let payload = self.read_value(strings, registry, foreign_decoder)?;
                 Ok(TransitionCont::AfterTransitionFn { target, payload })
             }
             3 => Ok(TransitionCont::HaltAfterExit),
@@ -516,6 +535,7 @@ impl<'a> Decoder<'a> {
 
     fn read_choose_domain(
         &mut self,
+        strings: &StringInterner,
         registry: &ForeignRegistry,
         foreign_decoder: Option<&ForeignDecoderFn>,
     ) -> Result<ChooseDomain, String> {
@@ -535,7 +555,7 @@ impl<'a> Decoder<'a> {
                 }
                 let mut vs = Vec::with_capacity(len);
                 for _ in 0..len {
-                    vs.push(self.read_value(registry, foreign_decoder)?);
+                    vs.push(self.read_value(strings, registry, foreign_decoder)?);
                 }
                 Ok(ChooseDomain::Values(vs))
             }
@@ -845,6 +865,13 @@ fn sk_encode_value(buf: &mut Vec<u8>, val: &Value, strings: &crate::value::Strin
                 sk_encode_value(buf, elem, strings);
             }
         }
+        Value::NamedTuple(rc) => {
+            sk_write_var_u64(buf, rc.0 as u64);
+            sk_write_var_u64(buf, rc.1.len() as u64);
+            for elem in &rc.1 {
+                sk_encode_value(buf, elem, strings);
+            }
+        }
         Value::Set(rc) => {
             let mut items: Vec<Vec<u8>> = rc
                 .iter()
@@ -1047,7 +1074,7 @@ pub fn decode_canonical_with(
         let field_len = dec.read_usize()?;
         let mut fields = Vec::with_capacity(field_len);
         for _ in 0..field_len {
-            fields.push(dec.read_value(&registry, foreign_decoder)?);
+            fields.push(dec.read_value(&strings, &registry, foreign_decoder)?);
         }
         monitors.push(MonitorInstance {
             id,
@@ -1082,7 +1109,7 @@ pub fn decode_canonical_with(
         let field_len = dec.read_usize()?;
         let mut fields = Vec::with_capacity(field_len);
         for _ in 0..field_len {
-            fields.push(dec.read_value(&registry, foreign_decoder)?);
+            fields.push(dec.read_value(&strings, &registry, foreign_decoder)?);
         }
 
         let q_len = dec.read_usize()?;
@@ -1090,7 +1117,7 @@ pub fn decode_canonical_with(
         for _ in 0..q_len {
             let event_id = dec.read_u32()?;
             let sender = dec.read_opt_u32()?.map(MachineInstanceId);
-            let payload = dec.read_value(&registry, foreign_decoder)?;
+            let payload = dec.read_value(&strings, &registry, foreign_decoder)?;
             queue.push_back(QueuedEvent {
                 event_id,
                 payload,
@@ -1100,13 +1127,13 @@ pub fn decode_canonical_with(
 
         let stage = match dec.read_u8()? {
             0 => {
-                let payload = dec.read_value(&registry, foreign_decoder)?;
+                let payload = dec.read_value(&strings, &registry, foreign_decoder)?;
                 MachineStage::PendingEntry { payload }
             }
             1 => MachineStage::Idle,
             2 => {
-                let frames = dec.read_frames(&code, &registry, foreign_decoder)?;
-                let cont = dec.read_cont(&registry, foreign_decoder)?;
+                let frames = dec.read_frames(&code, &strings, &registry, foreign_decoder)?;
+                let cont = dec.read_cont(&strings, &registry, foreign_decoder)?;
                 let cases = dec.read_recv_cases()?;
                 MachineStage::WaitingReceive {
                     frames,
@@ -1115,11 +1142,15 @@ pub fn decode_canonical_with(
                 }
             }
             3 => {
-                let frames = dec.read_frames(&code, &registry, foreign_decoder)?;
-                let cont = dec.read_cont(&registry, foreign_decoder)?;
+                let frames = dec.read_frames(&code, &strings, &registry, foreign_decoder)?;
+                let cont = dec.read_cont(&strings, &registry, foreign_decoder)?;
                 let dst = dec.read_u16()?;
-                let fair = dec.read_u8()? != 0;
-                let choices = dec.read_choose_domain(&registry, foreign_decoder)?;
+                let fair = match dec.read_u8()? {
+                    0 => false,
+                    1 => true,
+                    b => return Err(format!("invalid fair flag {b}")),
+                };
+                let choices = dec.read_choose_domain(&strings, &registry, foreign_decoder)?;
                 MachineStage::WaitingChoose {
                     frames,
                     cont,
@@ -1129,8 +1160,8 @@ pub fn decode_canonical_with(
                 }
             }
             4 => {
-                let frames = dec.read_frames(&code, &registry, foreign_decoder)?;
-                let cont = dec.read_cont(&registry, foreign_decoder)?;
+                let frames = dec.read_frames(&code, &strings, &registry, foreign_decoder)?;
+                let cont = dec.read_cont(&strings, &registry, foreign_decoder)?;
                 MachineStage::Yielded { frames, cont }
             }
             5 => {
@@ -1139,9 +1170,9 @@ pub fn decode_canonical_with(
                 if (event_id as usize) >= code.events.len() {
                     return Err(format!("invalid event_id {event_id} in snapshot"));
                 }
-                let payload = dec.read_value(&registry, foreign_decoder)?;
-                let frames = dec.read_frames(&code, &registry, foreign_decoder)?;
-                let cont = dec.read_cont(&registry, foreign_decoder)?;
+                let payload = dec.read_value(&strings, &registry, foreign_decoder)?;
+                let frames = dec.read_frames(&code, &strings, &registry, foreign_decoder)?;
+                let cont = dec.read_cont(&strings, &registry, foreign_decoder)?;
                 MachineStage::SendInFlight {
                     target: MachineInstanceId(target),
                     event_id,

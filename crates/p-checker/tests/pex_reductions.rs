@@ -140,6 +140,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     let t_same_2 = TransitionMeta {
         actor: a1,
@@ -147,6 +148,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     assert!(!are_independent(&t_same_1, &t_same_2));
 
@@ -157,6 +159,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     let t_local_a2 = TransitionMeta {
         actor: a2,
@@ -164,6 +167,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     assert!(are_independent(&t_local_a1, &t_local_a2));
 
@@ -177,6 +181,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         }],
         created: vec![],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     let t_send_r2 = TransitionMeta {
         actor: a2,
@@ -187,6 +192,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         }],
         created: vec![],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     assert!(are_independent(&t_send_r1, &t_send_r2));
 
@@ -200,6 +206,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         }],
         created: vec![],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     assert!(!are_independent(&t_send_r1, &t_send_r1_from_a2));
     assert!(!are_independent(&t_send_r1_from_a2, &t_send_r1));
@@ -214,6 +221,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         }],
         created: vec![],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     assert!(!are_independent(&t_a1_to_a2, &t_local_a2));
     assert!(!are_independent(&t_local_a2, &t_a1_to_a2));
@@ -225,6 +233,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![],
         reads_shared_spec: true,
+        ..TransitionMeta::default()
     };
     let t_spec_a2 = TransitionMeta {
         actor: a2,
@@ -232,6 +241,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![],
         reads_shared_spec: true,
+        ..TransitionMeta::default()
     };
     assert!(!are_independent(&t_spec_a1, &t_spec_a2));
     assert!(!are_independent(&t_spec_a1, &t_local_a2));
@@ -244,6 +254,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![a2],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     assert!(!are_independent(&t_create_a2, &t_local_a2));
     assert!(!are_independent(&t_local_a2, &t_create_a2));
@@ -254,6 +265,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![child],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     let t_send_child = TransitionMeta {
         actor: a2,
@@ -264,6 +276,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         }],
         created: vec![],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     let t_create_other = TransitionMeta {
         actor: a2,
@@ -271,6 +284,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![r1],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     assert!(!are_independent(&t_create_child, &t_send_child));
     assert!(!are_independent(&t_send_child, &t_create_child));
@@ -283,6 +297,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![child],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     let t_other_creates = TransitionMeta {
         actor: a2,
@@ -290,6 +305,7 @@ fn independence_relation_covers_all_receiver_fifo_cases() {
         sends: vec![],
         created: vec![r1],
         reads_shared_spec: false,
+        ..TransitionMeta::default()
     };
     assert!(!are_independent(&t_deliver_creates, &t_send_child));
     assert!(!are_independent(&t_deliver_creates, &t_other_creates));
@@ -1614,4 +1630,583 @@ fn dpor_and_symmetry_for_plan_catch_bugs_in_plan_1_when_plan_0_is_isolated() {
         "CompositeReduction for plan 1 MUST catch the bug"
     );
     assert_eq!(bug_cat(&comp_out), Some(BugCategory::AssertionFailure));
+}
+
+// ============================================================================
+// DF-3 Formal Soundness Regression Tests (C-4, C-5, C-6, C-9, H-2)
+// ============================================================================
+
+#[test]
+fn c4_source_set_dpor_assume_false_wakes_all_ancestors() {
+    // Exact FA-3 C-4 counterexample:
+    // - Monitor M tracks `a_ran`: `on eA` sets `a_ran = true`; `on eC` runs `assume !a_ran; assert false;`.
+    // - Machine A announces `eA`; Machine C announces `eC`.
+    // When DPOR explores `A` first, `C`'s step returns `assume false` (pruned). Previously, DPOR
+    // only woke the top stack frame (where `A` had already run), NEVER waking the ancestor frame
+    // where `C` could run BEFORE `A`! With C-4 fixed, `assume false` wakes ALL ancestor frames
+    // `0..=depth` and marks `subtree_summary.opaque = true`, so `C` runs before `A` and catches the bug!
+    let src = r#"
+        event eA;
+        event eC;
+
+        spec M observes eA, eC {
+            var a_ran: bool;
+            start state S {
+                entry {
+                    a_ran = false;
+                }
+                on eA do {
+                    a_ran = true;
+                }
+                on eC do {
+                    assume !a_ran;
+                    assert false, "c4 assume_false bug";
+                }
+            }
+        }
+
+        machine A {
+            start state S {
+                entry {
+                    announce eA;
+                }
+            }
+        }
+
+        machine C {
+            start state S {
+                entry {
+                    announce eC;
+                }
+            }
+        }
+
+        machine Main {
+            start state S {
+                entry {
+                    new A();
+                    new C();
+                }
+            }
+        }
+
+        test tc [main=Main]:
+            assert M in union { Main }, { A }, { C };
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let out = run_source_set_dpor(&core, Arc::clone(&code), 0, reg, &oracle_config());
+    assert!(
+        !out.check.report.ok,
+        "C-4: run_source_set_dpor MUST wake all ancestors on `assume false` and catch assert false"
+    );
+    let bug = out.check.report.bug.as_ref().expect("expected c4 bug");
+    assert_eq!(bug.category, BugCategory::AssertionFailure);
+    assert!(
+        bug.message.contains("c4 assume_false bug"),
+        "unexpected bug message: {}",
+        bug.message
+    );
+}
+
+#[test]
+fn c5_actor_dpor_peled_c3_rejects_state_cycles_exit_cycles_and_recursive_nondet() {
+    // Variant 1: Exact FA-3 C-5 12-line counterexample:
+    // Worker toggles S0 <-> S1 using `$` (NO self-send at all!). Main spawns Worker and on `$`
+    // hits `assert false`! Because Worker has a state-transition cycle with `$`, Peled C3 MUST
+    // reject Worker from `all_non_main_isolated` so Main is NOT postponed forever!
+    let src_state_cycle = r#"
+        machine Worker {
+            start state S0 {
+                entry {
+                    if ($) {
+                        goto S1;
+                    }
+                }
+            }
+            state S1 {
+                entry {
+                    if ($) {
+                        goto S0;
+                    }
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    new Worker();
+                    if ($) {
+                        assert false, "c5 state cycle main bug";
+                    }
+                }
+            }
+        }
+    "#;
+
+    // Variant 2: Recursive function cycle containing `$` (NO while loop, NO self-send!).
+    let src_recursive_nondet = r#"
+        machine Worker {
+            fun spin(): int {
+                if ($) {
+                    return spin();
+                }
+                return 0;
+            }
+            start state S0 {
+                entry {
+                    spin();
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    new Worker();
+                    if ($) {
+                        assert false, "c5 recursive nondet main bug";
+                    }
+                }
+            }
+        }
+    "#;
+
+    // Variant 3: `exit` handler containing a cycle-forming `goto` (via self-send event dispatch).
+    let src_exit_cycle = r#"
+        event eTick;
+        machine Worker {
+            start state S0 {
+                entry {
+                    send this, eTick;
+                }
+                on eTick goto S1;
+                exit {
+                    send this, eTick;
+                }
+            }
+            state S1 {
+                on eTick goto S0;
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    new Worker();
+                    if ($) {
+                        assert false, "c5 exit cycle main bug";
+                    }
+                }
+            }
+        }
+    "#;
+
+    let reg = Arc::new(ForeignRegistry::new());
+    let cfg = ExplicitConfig {
+        mode: ExplicitMode::Dfs,
+        max_states: 10_000,
+        max_depth: 20,
+        check_liveness: false,
+        shrink_bug_trace: false,
+        ..ExplicitConfig::default()
+    };
+
+    for (label, src, expected_msg) in [
+        ("state-cycle", src_state_cycle, "c5 state cycle main bug"),
+        (
+            "recursive-nondet",
+            src_recursive_nondet,
+            "c5 recursive nondet main bug",
+        ),
+        ("exit-cycle", src_exit_cycle, "c5 exit cycle main bug"),
+    ] {
+        let (core, code) = compile_src(src);
+        let mut dpor = ActorDporReduction::for_plan(Arc::clone(&code), 0);
+        let out = ExplicitEngine::run_with_reduction(
+            &core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&reg),
+            &cfg,
+            &mut dpor,
+        );
+        assert!(
+            !out.check.report.ok,
+            "C-5 ({label}): ActorDporReduction MUST NOT starve Main behind a cyclic local Worker"
+        );
+        let bug = out.check.report.bug.as_ref().expect("expected bug");
+        assert!(
+            bug.message.contains(expected_msg),
+            "C-5 ({label}): expected '{expected_msg}', got '{}'",
+            bug.message
+        );
+    }
+}
+
+#[test]
+fn c6_multi_interface_binding_discovers_second_bound_machine_in_dpor_and_symmetry() {
+    // Same machine `Wrapper` is bound under TWO distinct interfaces (`IWrapSafe` and `IWrapBuggy`)
+    // whose `link_map` binds `ILeaf` to TWO DIFFERENT leaf machines:
+    // - `IWrapSafe`  -> `Wrapper` -> `ILeafSafe`  -> `SafeLeaf`  (isolated, dead choose)
+    // - `IWrapBuggy` -> `Wrapper` -> `ILeafBuggy` -> `BuggyLeaf` (live choose(4) bug + shared race!)
+    // Reachable machine discovery MUST key visited on `(tmid, bound_iface)` — NOT `tmid` alone —
+    // so BOTH `ActorDporReduction::for_plan` and `ChooseSymmetryReduction::for_plan` discover
+    // `BuggyLeaf`!
+    let src = r#"
+        event eA;
+        event eB;
+
+        interface ILeaf();
+        interface ILeafSafe();
+        interface ILeafBuggy();
+        interface IWrapSafe();
+        interface IWrapBuggy();
+
+        machine Wrapper {
+            start state S {
+                entry {
+                    new ILeaf();
+                }
+            }
+        }
+
+        machine SafeLeaf {
+            start state S {
+                entry {
+                    var ignored: int;
+                    ignored = choose(4);
+                }
+            }
+        }
+
+        machine BuggyLeaf {
+            start state S {
+                entry {
+                    var x: int;
+                    x = choose(4);
+                    if (x == 3) {
+                        assert false, "c6 second binding bug";
+                    }
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    new IWrapSafe();
+                    new IWrapBuggy();
+                }
+            }
+        }
+
+        module MSafe = rename Wrapper to IWrapSafe in (
+            rename ILeaf to ILeafSafe in (
+                union { Wrapper }, { SafeLeaf -> ILeaf }
+            )
+        );
+        module MBuggy = rename Wrapper to IWrapBuggy in (
+            rename ILeaf to ILeafBuggy in (
+                union { Wrapper }, { BuggyLeaf -> ILeaf }
+            )
+        );
+
+        test tc [main=Main]:
+            union { Main }, MSafe, MBuggy;
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let cfg = oracle_config();
+
+    let mut sym = ChooseSymmetryReduction::for_plan(Arc::clone(&code), 0);
+    let sym_out = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut sym,
+    );
+    assert!(
+        !sym_out.check.report.ok,
+        "C-6: ChooseSymmetryReduction::for_plan MUST discover BuggyLeaf via second (Wrapper, IWrapBuggy) binding"
+    );
+    assert!(
+        sym_out
+            .check
+            .report
+            .bug
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("c6 second binding bug")
+    );
+
+    let mut dpor = ActorDporReduction::for_plan(Arc::clone(&code), 0);
+    let dpor_out = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &cfg,
+        &mut dpor,
+    );
+    assert!(
+        !dpor_out.check.report.ok,
+        "C-6: ActorDporReduction::for_plan MUST discover BuggyLeaf via second (Wrapper, IWrapBuggy) binding"
+    );
+    assert!(
+        dpor_out
+            .check
+            .report
+            .bug
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("c6 second binding bug")
+    );
+}
+
+#[test]
+fn c9_choose_symmetry_with_symmetric_bound_never_collapses_fair_choose() {
+    // Even with `.with_symmetric_bound(2)`, a fair choice `$$` MUST NEVER be collapsed!
+    let src = r#"
+        event eDone;
+        event eStep;
+
+        spec M observes eDone {
+            start hot state Wait {
+                on eDone goto Done;
+            }
+            cold state Done {}
+        }
+
+        machine Main {
+            start state S {
+                entry {
+                    send this, eStep;
+                }
+                on eStep do {
+                    if ($$) {
+                        send this, eStep;
+                    } else {
+                        announce eDone;
+                    }
+                }
+            }
+        }
+
+        test tc [main=Main]:
+            assert M in { Main };
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let mut sym = ChooseSymmetryReduction::for_plan(Arc::clone(&code), 0).with_symmetric_bound(2);
+    let out = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            check_liveness: true,
+            max_states: 10_000,
+            max_depth: 50,
+            ..ExplicitConfig::default()
+        },
+        &mut sym,
+    );
+    assert_eq!(
+        out.stats.symmetry_pruned_actions, 0,
+        "C-9: with_symmetric_bound(2) MUST NOT collapse fair `$$` choice!"
+    );
+    assert!(
+        out.check.report.ok,
+        "C-9: fair `$$` always eventually takes `announce eDone` -> Cold, must PASS, got: {:?}",
+        out.check.report.bug
+    );
+}
+
+#[test]
+fn h2_dpor_self_loop_sleep_and_merged_summary_races_and_bfs_no_stack_leak() {
+    // 1. Self-loop + concurrent actor: self-looping actor A carries a sleep set from B;
+    //    `anc <= my_depth` prevents caching a frame that hit a sleeping self-cycle.
+    let src_self_loop = r#"
+        event ePing;
+        event eBoom;
+
+        machine Server {
+            var armed: bool;
+            start state S {
+                entry { armed = false; }
+                on ePing do { armed = !armed; }
+                on eBoom do {
+                    if (armed) {
+                        assert false, "h2 self loop race bug";
+                    }
+                }
+            }
+        }
+
+        machine Toggle {
+            var s: Server;
+            start state S {
+                entry (srv: Server) {
+                    s = srv;
+                    send s, ePing;
+                    send s, ePing;
+                }
+            }
+        }
+
+        machine Trigger {
+            start state S {
+                entry (srv: Server) {
+                    send srv, eBoom;
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    var s: Server;
+                    s = new Server();
+                    new Toggle(s);
+                    new Trigger(s);
+                }
+            }
+        }
+    "#;
+    let (core1, code1) = compile_src(src_self_loop);
+    let reg = Arc::new(ForeignRegistry::new());
+    let out1 = run_source_set_dpor(
+        &core1,
+        Arc::clone(&code1),
+        0,
+        Arc::clone(&reg),
+        &oracle_config(),
+    );
+    assert!(
+        !out1.check.report.ok,
+        "H-2: source-set DPOR must catch interleaved race between two pings and boom"
+    );
+    assert!(
+        out1.check
+            .report
+            .bug
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("h2 self loop race bug")
+    );
+
+    // 2. Merged summary race where step B sends to C (does NOT strictly create C!), and C races
+    //    with A on Server: removing `sends` from `step_strictly_causes_actor` and removing
+    //    cross-summary `eff_hb` masking guarantees DPOR explores the racing order!
+    let src_summary_race = r#"
+        event eFirst;
+        event eSecond;
+        event eWake;
+
+        machine Server {
+            var first_seen: bool;
+            start state S {
+                entry { first_seen = false; }
+                on eFirst do { first_seen = true; }
+                on eSecond do {
+                    if (!first_seen) {
+                        assert false, "h2 summary race bug";
+                    }
+                }
+            }
+        }
+
+        machine ActorA {
+            start state S {
+                entry (srv: Server) {
+                    send srv, eFirst;
+                }
+            }
+        }
+
+        machine ActorC {
+            var srv: Server;
+            start state S {
+                entry (s: Server) {
+                    srv = s;
+                }
+                on eWake do {
+                    send srv, eSecond;
+                }
+            }
+        }
+
+        machine ActorB {
+            start state S {
+                entry (c: ActorC) {
+                    send c, eWake;
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    var s: Server;
+                    var c: ActorC;
+                    s = new Server();
+                    c = new ActorC(s);
+                    new ActorA(s);
+                    new ActorB(c);
+                }
+            }
+        }
+    "#;
+    let (core2, code2) = compile_src(src_summary_race);
+    let out2 = run_source_set_dpor(
+        &core2,
+        Arc::clone(&code2),
+        0,
+        Arc::clone(&reg),
+        &oracle_config(),
+    );
+    assert!(
+        !out2.check.report.ok,
+        "H-2: source-set DPOR must catch summary race when B wakes C to race with A"
+    );
+    assert!(
+        out2.check
+            .report
+            .bug
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("h2 summary race bug")
+    );
+
+    // 3. ActorDporReduction used in BFS mode must balance on_backtrack cleanly without stack leak.
+    let mut dpor_bfs = ActorDporReduction::for_plan(Arc::clone(&code2), 0);
+    let out_bfs = ExplicitEngine::run_with_reduction(
+        &core2,
+        Arc::clone(&code2),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Bfs,
+            check_liveness: false,
+            shrink_bug_trace: false,
+            ..ExplicitConfig::default()
+        },
+        &mut dpor_bfs,
+    );
+    assert!(
+        !out_bfs.check.report.ok,
+        "H-2: ActorDporReduction in BFS mode must catch the bug cleanly"
+    );
 }

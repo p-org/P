@@ -324,14 +324,13 @@ machine Picker {
     assert_common_invariants("choose_test.p", &emitted);
     let lean = &emitted.protocol_lean;
 
-    // P `choose(n)` is [0, n-1] exclusive -> `assert (n > 0)` + `let __choose_0 ← choose (n - 1)`.
+    // P `choose(n)` is [0, n-1] exclusive, `choose(0) == 0`, `choose(n < 0)` errors ->
+    // `let __choose_0 ← choose (if (n) = (0 : Int) then (0 : Int) else (n) - (1 : Int))`.
     assert!(
-        lean.contains("assert (n > 0)"),
-        "expected `assert (n > 0)` in:\n{lean}"
-    );
-    assert!(
-        lean.contains("let __choose_0 ← choose (n - 1)"),
-        "expected `let __choose_0 ← choose (n - 1)` in:\n{lean}"
+        lean.contains(
+            "let __choose_0 ← choose (if (n) = (0 : Int) then (0 : Int) else (n) - (1 : Int))"
+        ),
+        "expected choose(0)-safe inclusive adjustment in:\n{lean}"
     );
     assert!(
         lean.contains("chosen = __choose_0"),
@@ -362,9 +361,6 @@ machine Worker {
             shadowCount = 2;
             ghost send this, eShadow, (x = shadowCount,);
         }
-        on eShadow do (p: (x: int)) {
-            shadowCount = p.x;
-        }
     }
 }
 "#;
@@ -376,6 +372,10 @@ machine Worker {
     assert!(lean.contains("event eShadow : t_eShadow"));
     assert!(lean.contains("var shadowCount : Int"));
     assert!(lean.contains("send this.ref, eShadow, (x = shadowCount)"));
+    assert!(
+        lean.contains("ignore eShadow"),
+        "concrete machine should auto-ignore unhandled ghost events:\n{lean}"
+    );
     assert!(!lean.contains("ghost "));
 }
 
@@ -528,6 +528,7 @@ machine Client {
     start state Start {
         entry {
             srv = new Server();
+            new Server();
             send srv, eReq, (src = this,);
             receive {
                 case eResp: (p: (ok: bool)) {
@@ -555,11 +556,18 @@ machine Client {
     assert!(lean.contains("(seen == expected)"));
     // `x = new Server()` needs the reference, which `pnew` does not return.
     assert!(lean.contains("PLean.H.new (PLean.MachineState.fresh Server.start_st"));
+    // Statement `new Server();` -> `pnew Server`
+    assert!(lean.contains("pnew Server"));
     // `receive` syntax
     assert!(lean.contains("receive {"));
     assert!(lean.contains("case eResp (p : t_eResp) => {"));
-    // Auto-synthesized machine-field kind invariant for `var srv: Server`
-    assert!(lean.contains("invariant auto_kind_Client_srv : ∀ m : Client, is_Server m.srv s"));
+    // Auto-synthesized machine-field kind invariant for `var srv: Server` (guarded for default null, H4)
+    assert!(
+        lean.contains(
+            "invariant auto_kind_Client_srv : ∀ m : Client, m.srv ≠ PLean.MachineRef.null → is_Server m.srv s"
+        ),
+        "expected H4 guarded auto_kind_Client_srv in:\n{lean}"
+    );
 
     // Span markers disabled -> empty markers and no `-- @p-span` comments.
     let e_no_span = emit_protocol_lean(
@@ -729,7 +737,7 @@ machine M {
     assert!(
         v0101
             .iter()
-            .any(|d| d.message.contains("tuple element assignment")),
+            .any(|d| d.message.contains("element of a tuple")),
         "expected V0101 for TupleIndex lvalue assignment, got: {v0101:?}"
     );
     assert!(
@@ -896,5 +904,107 @@ machine M { var n: int; start state S { entry {
 } ignore e; } }
 ",
     );
-    assert_eq!(error_messages(&new_exists).len(), 1);
+    assert!(error_messages(&new_exists).is_empty());
+    assert!(new_exists.protocol_lean.contains("(¬ (new_sends x =>"));
+}
+
+#[test]
+fn fa4_emitter_soundness_regressions() {
+    // 1. Division truncates and checks that the divisor is not 0, enum sorted by min value,
+    //    `on e goto T with { if (cond) return; }` forwards entry payload, `foreach` mutated var
+    //    copies via `__iter_`, and global `param` lowers to `function`.
+    let src_ok = r#"
+enum Priority { HIGH = 10, LOW = 1, MED = 5 }
+param LIMIT: int;
+event eGo: int;
+
+machine Worker {
+    var total: int;
+    var items: set[int];
+    start state Idle {
+        on eGo goto Done with (n: int) {
+            var q: int;
+            var r: int;
+            var x: int;
+            q = n / LIMIT;
+            r = n % 2;
+            total = q + r;
+            foreach (x in items) {
+                x = x + 1;
+                total = total + x;
+            }
+            if (total > LIMIT) {
+                return;
+            }
+        }
+    }
+    state Done {
+        entry (v: int) {
+            total = total + v;
+        }
+    }
+}
+"#;
+    let (sm, core) = compile_source("fa4_ok.p", src_ok);
+    let emitted = emit_protocol_lean(&sm, &core, &EmitOptions::default());
+    assert_common_invariants("fa4_ok.p", &emitted);
+    let lean = &emitted.protocol_lean;
+    assert!(
+        lean.contains("enum Priority { LOW, MED, HIGH }"),
+        "enum must sort by min numeric value (C11):\n{lean}"
+    );
+    assert!(
+        lean.contains("function LIMIT : Int"),
+        "global param must emit as uninterpreted function (H12):\n{lean}"
+    );
+    assert!(
+        lean.contains("assert ((LIMIT : Int) ≠ 0)") && lean.contains("if n ≥ 0 then"),
+        "division must truncate and check for 0 (C1/C7):\n{lean}"
+    );
+    assert!(
+        lean.contains("let payload := n") && lean.contains("goto Done, payload"),
+        "on e goto T with early return must forward original event payload (C6):\n{lean}"
+    );
+    assert!(
+        lean.contains("__iter_x"),
+        "mutated foreach binder must copy via __iter_x (C8):\n{lean}"
+    );
+
+    // 2. Unsound constructs MUST emit V0101 (`V_UNSUPPORTED_PLEAN`):
+    //    - `on null` / `on halt` (`H10`)
+    //    - `set[set[int]]` insertion (`C5`)
+    let src_bad = r#"
+event ePing;
+machine M {
+    var nested: set[set[int]];
+    start state S {
+        entry {
+            var inner: set[int];
+            nested += (inner);
+        }
+        on null do {}
+        on halt do {}
+    }
+}
+"#;
+    let (sm_bad, core_bad) = compile_source("fa4_bad.p", src_bad);
+    let em_bad = emit_protocol_lean(&sm_bad, &core_bad, &EmitOptions::default());
+    let errs: Vec<_> = em_bad
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(p_diag::codes::V_UNSUPPORTED_PLEAN))
+        .collect();
+    assert!(
+        errs.iter().any(|d| d.message.contains("null")),
+        "expected V0101 for `on null` (H10): {errs:?}"
+    );
+    assert!(
+        errs.iter().any(|d| d.message.contains("halt")),
+        "expected V0101 for `on halt` (H10): {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("set or map inside a set")),
+        "expected V0101 for set[set[int]] insertion (C5): {errs:?}"
+    );
 }

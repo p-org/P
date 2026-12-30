@@ -1120,3 +1120,949 @@ fn exact_state_key_aligns_with_hash128_for_dynamic_strings_and_unhashed_fields()
         h_off.stats.states_visited
     );
 }
+
+// ============================================================================
+// DF-3 Formal Soundness Regression Tests (C-1, C-2, C-3, C-10, C-11, H-3..H-5, M-1, M-2, M-4)
+// ============================================================================
+
+#[test]
+fn c1_emerson_lei_fair_choose_prunes_only_actor_edges_not_whole_node() {
+    // Exact FA-3 C-1 counterexample:
+    // - Spec monitor M starts Hot with `blocked: bool`: `eToggle` flips `blocked`, `eDone` goes
+    //   Cold iff `!blocked`.
+    // - Machine P loops forever doing `if ($$) { announce eDone; }` (fair choice `$$`).
+    // - Machine Q loops forever announcing `eToggle`.
+    // At state `u` (`blocked == false`, P at `$$`), P's `$$` branch 0 goes Cold (leaves Hot SCC),
+    // while Q's edge `u -> v` sets `blocked = true`! At `v` (`blocked == true`), BOTH branches of
+    // P's `$$` stay Hot! Thus `u --Q--> v --P($$ 0 & 1)--> v --Q--> u` IS a valid weakly fair AND
+    // `$$`-fair Hot cycle! Deleting whole node `u` (old bug) broke Q's cycle and falsely passed;
+    // edge-masked pruning deletes ONLY `(u, P)`'s `$$` edges and MUST catch the liveness bug.
+    let src = r#"
+        event eDone;
+        event eToggle;
+        event eStepP;
+        event eStepQ;
+
+        spec M observes eDone, eToggle {
+            var blocked: bool;
+            start hot state Wait {
+                entry {
+                    blocked = false;
+                }
+                on eToggle do {
+                    blocked = !blocked;
+                }
+                on eDone do {
+                    if (!blocked) {
+                        goto Done;
+                    }
+                }
+            }
+            cold state Done {
+                ignore eDone, eToggle;
+            }
+        }
+
+        machine P {
+            start state Loop {
+                entry {
+                    send this, eStepP;
+                }
+                on eStepP do {
+                    if ($$) {
+                        announce eDone;
+                    }
+                    send this, eStepP;
+                }
+            }
+        }
+
+        machine Q {
+            start state Loop {
+                entry {
+                    send this, eStepQ;
+                }
+                on eStepQ do {
+                    announce eToggle;
+                    send this, eStepQ;
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    new P();
+                    new Q();
+                }
+            }
+        }
+
+        test tc [main=Main]:
+            assert M in union { Main }, { P }, { Q };
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let out = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            check_liveness: true,
+            shrink_bug_trace: false,
+            max_states: 50_000,
+            max_depth: 100,
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(
+        !out.check.report.ok,
+        "C-1: fair hot cycle MUST be caught when only (u, P) fair-choose edges are pruned"
+    );
+    let bug = out
+        .check
+        .report
+        .bug
+        .as_ref()
+        .expect("expected liveness counterexample");
+    assert_eq!(bug.category, BugCategory::LivenessViolation);
+    assert!(
+        out.check
+            .trace
+            .as_ref()
+            .is_some_and(|t| !t.steps.is_empty()),
+        "expected non-empty Emerson-Lei lasso witness trace"
+    );
+}
+
+#[test]
+fn c2_single_step_hot_cold_hot_not_false_positive_in_explicit_and_bugfinding() {
+    // Exact FA-3 C-2 counterexample:
+    // Every atomic step transitions the spec monitor `Working (Hot) -> Done (Cold) -> Working (Hot)`
+    // synchronously inside a SINGLE VM step (via `Done { entry { goto Working; } }`), so the
+    // pre-step and post-step state are BOTH `Hot`, yet the monitor visits `Cold` on EVERY step!
+    // Both ExplicitEngine, BugFindingEngine, and FeedbackPctEngine MUST report PASS (0 bugs)!
+    let src = r#"
+        event ePulse;
+        event eTick;
+
+        spec M observes ePulse {
+            start hot state Working {
+                on ePulse goto Done;
+            }
+            cold state Done {
+                entry {
+                    goto Working;
+                }
+            }
+        }
+
+        machine Main {
+            start state Loop {
+                entry {
+                    send this, eTick;
+                }
+                on eTick do {
+                    announce ePulse;
+                    send this, eTick;
+                }
+            }
+        }
+
+        test tc [main=Main]:
+            assert M in { Main };
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+
+    // 1. ExplicitEngine (Emerson-Lei liveness): MUST PASS (0 bugs)!
+    let exp_out = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            check_liveness: true,
+            max_states: 10_000,
+            max_depth: 100,
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(
+        exp_out.check.report.ok,
+        "C-2: ExplicitEngine must NOT report false-positive liveness on Hot->Cold->Hot atomic step, got: {:?}",
+        exp_out.check.report.bug
+    );
+    assert!(exp_out.stats.exhaustive_completed);
+
+    // 2. BugFindingEngine (LivenessTracker): MUST PASS (0 bugs)!
+    let bf_out = p_checker::BugFindingEngine::check_plan(
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &p_checker::CheckConfig {
+            schedules: 5,
+            max_steps: 40,
+            liveness_temperature_threshold: Some(5),
+            ..p_checker::CheckConfig::default()
+        },
+    );
+    assert!(
+        bf_out.report.ok,
+        "C-2: BugFindingEngine must NOT report false-positive liveness on Hot->Cold->Hot atomic step, got: {:?}",
+        bf_out.report.bug
+    );
+
+    // 3. FeedbackPctEngine (unified LivenessTracker, max_steps=120 -> threshold=60): MUST PASS!
+    let fest_out = p_checker::fest::steering::FeedbackPctEngine::run(
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &p_checker::fest::steering::FeedbackPctConfig {
+            schedules: 5,
+            max_steps: 120,
+            ..p_checker::fest::steering::FeedbackPctConfig::default()
+        },
+    );
+    assert_eq!(
+        fest_out.bugs_found, 0,
+        "C-2: FeedbackPctEngine must NOT report false-positive liveness on Hot->Cold->Hot atomic step"
+    );
+}
+
+#[test]
+fn c3_pruned_dfs_state_not_marked_fully_expanded_for_liveness() {
+    // Protocol where actor B escapes Hot -> Cold, while actor A loops in Hot.
+    // A custom Reduction that prunes B's action leaves states NOT fully expanded; Emerson-Lei
+    // liveness MUST NOT mark pruned states `fully_expanded = true` or falsely report a Hot cycle!
+    struct DropLastActorReduction;
+    impl p_checker::Reduction for DropLastActorReduction {
+        fn select_actions(
+            &mut self,
+            _state_hash: u128,
+            enabled: &[p_vm::StepAction],
+        ) -> Vec<p_vm::StepAction> {
+            if enabled.len() > 1 {
+                vec![enabled[0]]
+            } else {
+                enabled.to_vec()
+            }
+        }
+
+        fn on_transition(
+            &mut self,
+            _state_hash: u128,
+            _action: p_vm::StepAction,
+            _meta: &p_vm::TransitionMeta,
+        ) {
+        }
+    }
+
+    let src = r#"
+        event eSpin;
+        event eEscape;
+
+        spec M observes eEscape {
+            start hot state Stuck {
+                on eEscape goto Free;
+            }
+            cold state Free {}
+        }
+
+        machine Spinner {
+            start state Loop {
+                entry {
+                    send this, eSpin;
+                }
+                on eSpin do {
+                    send this, eSpin;
+                }
+            }
+        }
+
+        machine Escaper {
+            start state Go {
+                entry {
+                    announce eEscape;
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    new Spinner();
+                    new Escaper();
+                }
+            }
+        }
+
+        test tc [main=Main]:
+            assert M in union { Main }, { Spinner }, { Escaper };
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let mut red = DropLastActorReduction;
+    let out = ExplicitEngine::run_with_reduction(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            check_liveness: true,
+            max_states: 5_000,
+            max_depth: 50,
+            ..ExplicitConfig::default()
+        },
+        &mut red,
+    );
+    assert!(
+        out.check.report.ok,
+        "C-3: pruned DFS state must NOT be marked fully_expanded and trigger a false liveness bug, got: {:?}",
+        out.check.report.bug
+    );
+}
+
+#[test]
+fn c10_parallel_explicit_handles_foreign_types_without_skipping_states() {
+    use p_vm::PForeignValue;
+    use p_vm::value::{ForeignBox, Value};
+    use std::rc::Rc;
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+    struct CustomHandle(i64);
+    impl PForeignValue for CustomHandle {
+        fn encode_canonical(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&self.0.to_le_bytes());
+        }
+        fn type_name(&self) -> &'static str {
+            "tHandle"
+        }
+    }
+
+    let mut reg = ForeignRegistry::new();
+    // Default handle has id 0, while foreign fn returns non-default handle id 99 (which
+    // `decode_canonical` without custom decoder cannot round-trip!).
+    reg.register_type("tHandle", || Box::new(CustomHandle(0)));
+    reg.register_fn("makeNonDefault", |_args| {
+        Ok(Value::Foreign(Rc::new(ForeignBox(Box::new(CustomHandle(
+            99,
+        ))))))
+    });
+    let reg = Arc::new(reg);
+
+    let src = r#"
+        type tHandle;
+        fun makeNonDefault(): tHandle;
+        event eStep;
+
+        machine Main {
+            var h: tHandle;
+            var step: int;
+            start state S {
+                entry {
+                    h = makeNonDefault();
+                    step = 0;
+                    send this, eStep;
+                }
+                on eStep do {
+                    step = step + 1;
+                    if (step == 3) {
+                        assert false, "c10 foreign bug";
+                    } else {
+                        send this, eStep;
+                    }
+                }
+            }
+        }
+    "#;
+
+    let (core, code) = compile_src(src);
+    assert!(!code.foreign_types.is_empty());
+
+    for mode in [ExplicitMode::Bfs, ExplicitMode::Dfs] {
+        let out = ExplicitEngine::run(
+            &core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&reg),
+            &ExplicitConfig {
+                mode,
+                workers: 2,
+                check_liveness: false,
+                shrink_bug_trace: false,
+                max_states: 10_000,
+                max_depth: 50,
+                ..ExplicitConfig::default()
+            },
+        );
+        assert!(
+            !out.check.report.ok,
+            "C-10: workers=2 ({mode:?}) must NOT silently skip states with non-default Value::Foreign"
+        );
+        let bug = out.check.report.bug.as_ref().expect("expected foreign bug");
+        assert!(
+            bug.message.contains("c10 foreign bug"),
+            "unexpected bug message: {}",
+            bug.message
+        );
+    }
+}
+
+#[test]
+fn c11_parallel_split_dfs_phase1_does_not_abort_siblings_on_max_depth() {
+    // Exact FA-3 C-11 counterexample:
+    // At depth 0, Main picks choose(2):
+    // - Branch 0 (sA, depth 1): sends eDeep -> depth 2 hits `max_depth` (still has enabled eDeep).
+    // - Branch 1 (sB, depth 1): sends eBoom -> depth 2 executes `assert false, "c11 sibling bug";`!
+    // Parallel split-DFS (`workers = 2`) MUST NOT abort sibling sB when sA hits `max_depth`!
+    let src = r#"
+        event eDeep;
+        event eBoom;
+
+        machine Main {
+            start state S {
+                entry {
+                    var b: int;
+                    b = choose(2);
+                    if (b == 0) {
+                        send this, eDeep;
+                    } else {
+                        send this, eBoom;
+                    }
+                }
+                on eDeep do {
+                    send this, eDeep;
+                }
+                on eBoom do {
+                    assert false, "c11 sibling bug";
+                }
+            }
+        }
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+    for depth_limit in [3usize, 4] {
+        let out = ExplicitEngine::run(
+            &core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&reg),
+            &ExplicitConfig {
+                mode: ExplicitMode::Dfs,
+                workers: 2,
+                max_depth: depth_limit,
+                check_liveness: false,
+                shrink_bug_trace: false,
+                ..ExplicitConfig::default()
+            },
+        );
+        assert!(
+            !out.check.report.ok,
+            "C-11: parallel split-DFS (workers=2, max_depth={depth_limit}) must NOT abort sibling branch sB when sA hits max_depth"
+        );
+        let bug = out.check.report.bug.as_ref().expect("expected sibling bug");
+        assert!(
+            bug.message.contains("c11 sibling bug"),
+            "unexpected bug message: {}",
+            bug.message
+        );
+    }
+}
+
+#[test]
+fn h3_depth_bounded_dfs_transposition_does_not_miss_shallower_path() {
+    // Diamond/shortcut transposition:
+    // - Branch 0 takes 2 extra padding steps (ePad1 -> ePad2) before entering state Target (depth 4 == max_depth),
+    //   so Target is depth-cutoff on branch 0 and NOT expanded.
+    // - Branch 1 jumps directly to Target at depth 2 (< max_depth), where 1 step (`eTrigger`) hits `assert false`!
+    // If branch 0 inserted unexpanded Target into `visited`, branch 1 would skip Target and MISS the bug!
+    let src = r#"
+        event ePad1;
+        event ePad2;
+        event eTrigger;
+
+        machine Main {
+            start state Choose {
+                entry {
+                    var b: int;
+                    b = choose(2);
+                    if (b == 0) {
+                        send this, ePad1;
+                    } else {
+                        goto Target;
+                    }
+                }
+                on ePad1 do {
+                    send this, ePad2;
+                }
+                on ePad2 goto Target;
+            }
+
+            state Target {
+                entry {
+                    send this, eTrigger;
+                }
+                on eTrigger do {
+                    assert false, "h3 transposition bug";
+                }
+            }
+        }
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+
+    let configs = [
+        (
+            "single-dfs",
+            ExplicitConfig {
+                mode: ExplicitMode::Dfs,
+                workers: 1,
+                max_depth: 4,
+                check_liveness: false,
+                shrink_bug_trace: false,
+                ..ExplicitConfig::default()
+            },
+        ),
+        (
+            "parallel-split-dfs",
+            ExplicitConfig {
+                mode: ExplicitMode::Dfs,
+                workers: 2,
+                max_depth: 4,
+                check_liveness: false,
+                shrink_bug_trace: false,
+                ..ExplicitConfig::default()
+            },
+        ),
+        (
+            "unordered-bag-dfs",
+            ExplicitConfig {
+                mode: ExplicitMode::Dfs,
+                transport_mode: p_checker::TransportMode::UnorderedBag,
+                workers: 1,
+                max_depth: 4,
+                check_liveness: false,
+                shrink_bug_trace: false,
+                ..ExplicitConfig::default()
+            },
+        ),
+    ];
+
+    for (label, cfg) in configs {
+        let out = ExplicitEngine::run(&core, Arc::clone(&code), 0, Arc::clone(&reg), &cfg);
+        assert!(
+            !out.check.report.ok,
+            "H-3 ({label}): depth-cutoff transposition MUST NOT hide shallower path to assert false"
+        );
+        let bug = out.check.report.bug.as_ref().expect("expected bug");
+        assert!(bug.message.contains("h3 transposition bug"));
+    }
+}
+
+#[test]
+fn h4_check_liveness_false_still_reports_specs_that_end_hot() {
+    // Spec monitor starts Hot and never turns Cold; Main terminates cleanly (or explores enough
+    // states to force Auto handoff to BugFinding). `check_liveness: false` only turns off the search
+    // for cycles: a spec that is hot when a run ends is a bug in every mode.
+    let src = r#"
+        event eStep;
+
+        spec AlwaysHot observes eStep {
+            start hot state Stuck {
+                ignore eStep;
+            }
+        }
+
+        machine Main {
+            var n: int;
+            start state S {
+                entry {
+                    var b: int;
+                    b = choose(4);
+                    n = b;
+                    send this, eStep;
+                }
+                on eStep do {
+                    if (n > 0) {
+                        n = n - 1;
+                        send this, eStep;
+                    }
+                }
+            }
+        }
+
+        test tc [main=Main]:
+            assert AlwaysHot in { Main };
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+
+    // Explicit DFS, BFS, IDDFS, parallel workers=2, and Source-Set DPOR:
+    for (mode, workers, enable_dpor) in [
+        (ExplicitMode::Dfs, 1, false),
+        (ExplicitMode::Bfs, 1, false),
+        (ExplicitMode::Iddfs, 1, false),
+        (ExplicitMode::Dfs, 2, false),
+        (ExplicitMode::Bfs, 2, false),
+        (ExplicitMode::Dfs, 1, true),
+    ] {
+        let out = ExplicitEngine::run(
+            &core,
+            Arc::clone(&code),
+            0,
+            Arc::clone(&reg),
+            &ExplicitConfig {
+                mode,
+                workers,
+                enable_dpor,
+                check_liveness: false,
+                ..ExplicitConfig::default()
+            },
+        );
+        assert!(
+            !out.check.report.ok,
+            "H-4: mode={mode:?} workers={workers} dpor={enable_dpor} with check_liveness=false must report the hot spec"
+        );
+    }
+
+    // Auto mode forcing BugFinding handoff (`max_states: 2`):
+    let auto_out = run_auto(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Auto,
+            max_states: 2,
+            check_liveness: false,
+            auto_handoff_schedules: Some(10),
+            auto_handoff_max_steps: Some(50),
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(
+        !auto_out.check.report.ok,
+        "H-4: Auto BugFinding handoff with check_liveness=false must report the hot spec"
+    );
+}
+
+#[test]
+fn h5_explicit_engine_run_wires_dpor_and_symmetry_and_iddfs_resets_reduction() {
+    // 1. Protocol with 3 independent workers + dead choose(4): `ExplicitEngine::run` with
+    //    `enable_dpor: true` and `enable_symmetry: true` MUST directly prune actions!
+    let src = r#"
+        event eWork;
+
+        machine Worker {
+            var x: int;
+            start state S {
+                entry {
+                    var ignored: int;
+                    ignored = choose(4);
+                    x = 1;
+                    send this, eWork;
+                }
+                on eWork do {
+                    x = 2;
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    new Worker();
+                    new Worker();
+                    new Worker();
+                }
+            }
+        }
+    "#;
+
+    let (core, code) = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+
+    let base = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    let dpor = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            enable_dpor: true,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    let sym = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            enable_symmetry: true,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    let both = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            enable_dpor: true,
+            enable_symmetry: true,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+
+    assert!(
+        base.check.report.ok && dpor.check.report.ok && sym.check.report.ok && both.check.report.ok
+    );
+    assert!(
+        dpor.stats.dpor_pruned_actions > 0 && dpor.stats.states_visited < base.stats.states_visited,
+        "H-5: ExplicitEngine::run(enable_dpor=true) must actively prune ({} vs {})",
+        dpor.stats.states_visited,
+        base.stats.states_visited
+    );
+    assert!(
+        sym.stats.symmetry_pruned_actions > 0
+            && sym.stats.transitions_explored < base.stats.transitions_explored,
+        "H-5: ExplicitEngine::run(enable_symmetry=true) must actively prune transitions ({} vs {}, pruned={})",
+        sym.stats.transitions_explored,
+        base.stats.transitions_explored,
+        sym.stats.symmetry_pruned_actions
+    );
+    assert!(
+        both.stats.dpor_pruned_actions > 0 && both.stats.symmetry_pruned_actions > 0,
+        "H-5: ExplicitEngine::run(enable_dpor=true, enable_symmetry=true) must compose both"
+    );
+
+    // 2. IDDFS with ActorDporReduction must reset reduction state cleanly between depth iterations
+    //    and still find a multi-step bug!
+    let bug_src = r#"
+        event eStep;
+        machine Worker {
+            var n: int;
+            start state S {
+                entry {
+                    n = 0;
+                    send this, eStep;
+                }
+                on eStep do {
+                    n = n + 1;
+                    if (n == 3) {
+                        assert false, "iddfs dpor bug";
+                    } else {
+                        send this, eStep;
+                    }
+                }
+            }
+        }
+        machine Main {
+            start state Boot {
+                entry {
+                    new Worker();
+                    new Worker();
+                }
+            }
+        }
+    "#;
+    let (core_b, code_b) = compile_src(bug_src);
+    let iddfs_out = ExplicitEngine::run(
+        &core_b,
+        Arc::clone(&code_b),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Iddfs,
+            enable_dpor: true,
+            check_liveness: false,
+            shrink_bug_trace: false,
+            max_depth: 20,
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(
+        !iddfs_out.check.report.ok,
+        "H-5: IDDFS + DPOR must catch bug"
+    );
+    assert!(
+        iddfs_out
+            .check
+            .report
+            .bug
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("iddfs dpor bug")
+    );
+}
+
+#[test]
+fn m1_m2_m4_exact_bytes_scalarset_parallel_bfs_and_mutation_assert_format() {
+    // M-1: ExactBytes + enable_scalarset computes canonical bytes once and matches Hash128 collapse.
+    let pool_src = r#"
+        event eAck;
+        machine Worker {
+            start state S {
+                entry { send this, eAck; }
+                on eAck do {}
+            }
+        }
+        machine Main {
+            start state Boot {
+                entry {
+                    new Worker();
+                    new Worker();
+                    new Worker();
+                }
+            }
+        }
+    "#;
+    let (core_p, code_p) = compile_src(pool_src);
+    let reg = Arc::new(ForeignRegistry::new());
+    let h_out = ExplicitEngine::run(
+        &core_p,
+        Arc::clone(&code_p),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            state_key_mode: StateKeyMode::Hash128,
+            enable_scalarset: true,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    let e_out = ExplicitEngine::run(
+        &core_p,
+        Arc::clone(&code_p),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            state_key_mode: StateKeyMode::ExactBytes,
+            enable_scalarset: true,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(h_out.check.report.ok && e_out.check.report.ok);
+    assert_eq!(h_out.stats.states_visited, e_out.stats.states_visited);
+
+    // M-2: Parallel BFS updates `max_depth_reached` even when next-depth children are terminal,
+    //      and stops cleanly when `max_memory_bytes` is tight.
+    let chain_src = r#"
+        event eNext;
+        machine Main {
+            var n: int;
+            start state S {
+                entry { n = 0; send this, eNext; }
+                on eNext do {
+                    n = n + 1;
+                    if (n < 3) {
+                        send this, eNext;
+                    }
+                }
+            }
+        }
+    "#;
+    let (core_c, code_c) = compile_src(chain_src);
+    let pbfs = ExplicitEngine::run(
+        &core_c,
+        Arc::clone(&code_c),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Bfs,
+            workers: 2,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(pbfs.check.report.ok && pbfs.stats.exhaustive_completed);
+    assert!(
+        pbfs.stats.max_depth_reached >= 4,
+        "M-2: parallel BFS must update max_depth_reached for terminal children, got {}",
+        pbfs.stats.max_depth_reached
+    );
+
+    let pbfs_mem = ExplicitEngine::run(
+        &core_p,
+        Arc::clone(&code_p),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Bfs,
+            workers: 2,
+            state_key_mode: StateKeyMode::ExactBytes,
+            max_memory_bytes: 1,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+    );
+    assert!(
+        !pbfs_mem.stats.exhaustive_completed,
+        "M-2: parallel BFS with max_memory_bytes=1 must respect root/memory budget and truncate"
+    );
+
+    // M-4: `feeds_direct_assert` scans past `LoadConst`/`Format` instructions to `Instr::Assert`,
+    //      so assertions with string messages or `format(...)` messages are NOT mutated into
+    //      trivially equivalent/broken spec-assertion mutants.
+    let assert_fmt_src = r#"
+        machine Main {
+            start state S {
+                entry {
+                    var x: int;
+                    x = 1;
+                    assert x == 1, "literal message";
+                    assert x == 1, format("formatted value {0}", x);
+                }
+            }
+        }
+    "#;
+    let (core_m, code_m) = compile_src(assert_fmt_src);
+    let mut_report = run_mutation_check(
+        &core_m,
+        Arc::clone(&code_m),
+        0,
+        Arc::clone(&reg),
+        &ExplicitConfig {
+            mode: ExplicitMode::Dfs,
+            check_liveness: false,
+            ..ExplicitConfig::default()
+        },
+        Some(10),
+    );
+    assert_eq!(
+        mut_report.total_mutants, 0,
+        "M-4: comparisons feeding `assert expr, \"msg\"` or `assert expr, format(...)` must be skipped by mutation testing"
+    );
+}

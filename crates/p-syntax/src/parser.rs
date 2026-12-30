@@ -25,6 +25,7 @@ pub fn parse(file: FileId, src: &str) -> ParseOutput {
         tokens: lexed.tokens,
         pos: 0,
         depth: 0,
+        in_test_assume: false,
         errors: lexed.errors,
     };
     let decls = parser.parse_program();
@@ -40,6 +41,7 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    in_test_assume: bool,
     errors: Vec<Diagnostic>,
 }
 
@@ -74,6 +76,113 @@ impl<'a> Parser<'a> {
 
     fn at_ident_text(&self, text: &str) -> bool {
         self.at(TokenKind::Ident) && self.slice(self.peek().span) == text
+    }
+
+    fn at_init_condition_start(&self) -> bool {
+        if self.at(TokenKind::InitCondition) {
+            return true;
+        }
+        let t0 = self.peek();
+        let t1 = self.peek_at(1);
+        let t2 = self.peek_at(2);
+        t0.kind == TokenKind::Ident
+            && self.slice(t0.span) == "init"
+            && t1.kind == TokenKind::Minus
+            && t2.kind == TokenKind::Ident
+            && matches!(self.slice(t2.span), "condition" | "holds")
+            && t0.span.end == t1.span.start
+            && t1.span.end == t2.span.start
+    }
+
+    fn is_twise_clause_at(&self, lparen_delta: usize) -> bool {
+        self.peek_at(lparen_delta).kind == TokenKind::LParen
+            && self.peek_at(lparen_delta + 1).kind == TokenKind::IntLit
+            && self.peek_at(lparen_delta + 2).kind == TokenKind::Wise
+    }
+
+    /// Inspects a parenthesized group starting at `self.pos + lparen_delta` (`LParen`).
+    /// Returns `Some(rparen_abs_idx)` iff the group contains a single non-empty argument
+    /// (i.e. not `()` and no top-level `,` separating multiple arguments).
+    fn single_paren_arg_end(&self, lparen_delta: usize) -> Option<usize> {
+        let lparen_idx = self.pos + lparen_delta;
+        if self.tokens.get(lparen_idx)?.kind != TokenKind::LParen {
+            return None;
+        }
+        let mut idx = lparen_idx + 1;
+        if self.tokens.get(idx)?.kind == TokenKind::RParen {
+            return None; // 0 arguments `()`
+        }
+        let mut paren_depth: usize = 1;
+        let mut brack_depth: usize = 0;
+        let mut brace_depth: usize = 0;
+        while let Some(tok) = self.tokens.get(idx) {
+            match tok.kind {
+                TokenKind::Eof => return None,
+                TokenKind::LParen => paren_depth += 1,
+                TokenKind::RParen => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        return Some(idx);
+                    }
+                }
+                TokenKind::LBrack => brack_depth += 1,
+                TokenKind::RBrack => brack_depth = brack_depth.saturating_sub(1),
+                TokenKind::LBrace => brace_depth += 1,
+                TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+                TokenKind::Comma if paren_depth == 1 && brack_depth == 0 && brace_depth == 0 => {
+                    return None; // 2+ arguments (or single-element tuple)
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    fn looks_like_while_clause_or_block(&self) -> bool {
+        if self.at(TokenKind::LBrace) || self.at(TokenKind::Invariant) {
+            return true;
+        }
+        (self.at_ident_text("done_with") || self.at_ident_text("decreasing"))
+            && !matches!(
+                self.peek_at(1).kind,
+                TokenKind::Eq
+                    | TokenKind::PlusEq
+                    | TokenKind::MinusEq
+                    | TokenKind::Dot
+                    | TokenKind::LBrack
+            )
+    }
+
+    fn try_parse_while_clause(&mut self, kw: &str) -> Option<Expr> {
+        if !self.at_ident_text(kw) {
+            return None;
+        }
+        if matches!(
+            self.peek_at(1).kind,
+            TokenKind::Eq
+                | TokenKind::PlusEq
+                | TokenKind::MinusEq
+                | TokenKind::Dot
+                | TokenKind::LBrack
+        ) {
+            return None;
+        }
+        let saved_pos = self.pos;
+        let saved_depth = self.depth;
+        let saved_err_len = self.errors.len();
+        self.bump(); // kw
+        if let Ok(e) = self.parse_expr()
+            && self.eat(TokenKind::Semi).is_some()
+            && self.errors.len() == saved_err_len
+            && self.looks_like_while_clause_or_block()
+        {
+            return Some(e);
+        }
+        self.pos = saved_pos;
+        self.depth = saved_depth;
+        self.errors.truncate(saved_err_len);
+        None
     }
 
     fn bump(&mut self) -> Token {
@@ -210,12 +319,19 @@ impl<'a> Parser<'a> {
         )
     }
 
+    fn at_top_decl_start(&self) -> bool {
+        Self::is_top_decl_start(self.peek_kind())
+            || self.at_ident_text("ghost")
+            || self.at_ident_text("paxiom")
+            || self.at_init_condition_start()
+    }
+
     fn sync_top_decl(&mut self) {
         while !self.at_eof() {
             if self.eat(TokenKind::Semi).is_some() || self.eat(TokenKind::RBrace).is_some() {
                 return;
             }
-            if Self::is_top_decl_start(self.peek_kind()) {
+            if self.at_top_decl_start() {
                 return;
             }
             self.bump();
@@ -257,24 +373,29 @@ impl<'a> Parser<'a> {
 
     fn parse_top_decl(&mut self) -> Result<TopDecl, ()> {
         use TokenKind::*;
+        if self.at(Ghost) || self.at_ident_text("ghost") {
+            let g = self.bump();
+            if self.at(Event) {
+                return self.parse_event(true, Some(g.span)).map(TopDecl::Event);
+            }
+            self.error(
+                self.peek().span,
+                format!(
+                    "expected 'event' after top-level 'ghost', found {}",
+                    self.peek_kind().describe()
+                ),
+            );
+            return Err(());
+        }
+        if self.at_ident_text("paxiom") {
+            return self.parse_axiom().map(TopDecl::Axiom);
+        }
+        if self.at_init_condition_start() {
+            return self.parse_init_condition().map(TopDecl::InitCondition);
+        }
         match self.peek_kind() {
             Type => self.parse_typedef().map(TopDecl::TypeDef),
             Enum => self.parse_enum().map(TopDecl::Enum),
-            Ghost => {
-                let g = self.bump();
-                if self.at(Event) {
-                    self.parse_event(true, Some(g.span)).map(TopDecl::Event)
-                } else {
-                    self.error(
-                        self.peek().span,
-                        format!(
-                            "expected 'event' after top-level 'ghost', found {}",
-                            self.peek_kind().describe()
-                        ),
-                    );
-                    Err(())
-                }
-            }
             Event => self.parse_event(false, None).map(TopDecl::Event),
             EventSet => self.parse_eventset().map(TopDecl::EventSet),
             Interface => self.parse_interface().map(TopDecl::Interface),
@@ -515,6 +636,14 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokenKind::Ghost => {
+                    let g = self.bump();
+                    if let Ok(v) = self.parse_var_decl(true, Some(g.span)) {
+                        vars.push(v);
+                    } else {
+                        self.sync_stmt();
+                    }
+                }
+                TokenKind::Ident if self.at_ident_text("ghost") => {
                     let g = self.bump();
                     if let Ok(v) = self.parse_var_decl(true, Some(g.span)) {
                         vars.push(v);
@@ -882,9 +1011,10 @@ impl<'a> Parser<'a> {
             let start = self.expect(TokenKind::LBrace)?.span;
             let mut vars = Vec::new();
             while self.at(TokenKind::Var)
-                || (self.at(TokenKind::Ghost) && self.peek_at(1).kind == TokenKind::Var)
+                || ((self.at(TokenKind::Ghost) || self.at_ident_text("ghost"))
+                    && self.peek_at(1).kind == TokenKind::Var)
             {
-                if self.at(TokenKind::Ghost) {
+                if self.at(TokenKind::Ghost) || self.at_ident_text("ghost") {
                     let g = self.bump();
                     vars.push(self.parse_var_decl(true, Some(g.span))?);
                 } else {
@@ -1020,22 +1150,8 @@ impl<'a> Parser<'a> {
                 while self.at(Invariant) {
                     invariants.push(self.parse_loop_invariant()?);
                 }
-                let done_with = if self.at_ident_text("done_with") {
-                    self.bump();
-                    let e = self.parse_expr()?;
-                    self.expect(Semi)?;
-                    Some(e)
-                } else {
-                    None
-                };
-                let decreasing = if self.at_ident_text("decreasing") {
-                    self.bump();
-                    let e = self.parse_expr()?;
-                    self.expect(Semi)?;
-                    Some(e)
-                } else {
-                    None
-                };
+                let done_with = self.try_parse_while_clause("done_with");
+                let decreasing = self.try_parse_while_clause("decreasing");
                 let body = Box::new(self.parse_stmt()?);
                 let span = start.merge(body.span());
                 Ok(Stmt::While {
@@ -1185,6 +1301,28 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Empty(sp))
             }
             Ident | Forall | Exists => {
+                if self.at_ident_text("ghost") {
+                    match self.peek_at(1).kind {
+                        Send => {
+                            let g = self.bump();
+                            return self.parse_send_stmt(true, Some(g.span));
+                        }
+                        Announce => {
+                            let g = self.bump();
+                            return self.parse_announce_stmt(true, Some(g.span));
+                        }
+                        Var => {
+                            let tok = self.peek();
+                            self.error_with_code(
+                                tok.span,
+                                p_diag::codes::E_VAR_DECL_ORDER,
+                                "variable declarations must appear at the beginning of a function or handler body",
+                            );
+                            return Err(());
+                        }
+                        _ => {}
+                    }
+                }
                 // Disambiguate `fun(args);` vs `lvalue (= | += | -=) ...;`
                 if self.peek_at(1).kind == LParen {
                     let name = self.expect_ident()?;
@@ -1490,9 +1628,10 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            // Verification `targets` operator binds looser than postfix `.` / `[...]` so
-            // `e2 targets e1.acceptor` parses as `e2 targets (e1.acceptor)`.
-            if min_bp <= 45 && self.at(TokenKind::Targets) {
+            // Verification `targets` operator binds tighter than unary `!`/`-` (bp 80) so
+            // `!e targets n` parses as `!(e targets n)`, while binding looser than postfix
+            // `.` / `[...]` (bp 100) so `e2 targets e1.acceptor` parses as `e2 targets (e1.acceptor)`.
+            if min_bp <= 85 && self.at(TokenKind::Targets) {
                 lhs = self.parse_targets_step(lhs)?;
                 continue;
             }
@@ -1583,7 +1722,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_targets_step(&mut self, lhs: Expr) -> Result<Expr, ()> {
         self.bump();
-        let target = self.parse_expr_bp(46)?;
+        let target = self.parse_expr_bp(86)?;
         let span = lhs.span().merge(target.span());
         Ok(Expr::Targets {
             expr: Box::new(lhs),
@@ -1615,8 +1754,10 @@ impl<'a> Parser<'a> {
             LParen => self.parse_paren_or_tuple_expr(),
             Minus | Bang | Inflight | Sent => self.parse_unary_prefix_expr(),
             Forall | Exists
-                if self.peek_at(1).kind == LParen
-                    || (self.peek_at(1).kind == New && self.peek_at(2).kind == LParen) =>
+                if (self.peek_at(1).kind == New && self.peek_at(2).kind == LParen)
+                    || (self.peek_at(1).kind == LParen
+                        && Self::is_ident_kind(self.peek_at(2).kind)
+                        && self.peek_at(3).kind == Colon) =>
             {
                 self.parse_quant_expr()
             }
@@ -1709,35 +1850,49 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
-        // Contextual PLean `received(e)` or `received e`
-        if self.at_ident_text("received") {
+        // Contextual PLean `received(e)` or `received e`, and `unsent(e)` or `unsent e` (disabled
+        // inside `test ... assume` so `assume received tc [main=M]` and `assume received (2 wise)`
+        // never misparse).
+        if !self.in_test_assume && (self.at_ident_text("received") || self.at_ident_text("unsent"))
+        {
+            let make = if self.at_ident_text("received") {
+                Expr::Received
+            } else {
+                Expr::Unsent
+            };
             let next = self.peek_at(1).kind;
             if next == LParen {
-                let start = self.bump().span;
-                self.expect(LParen)?;
-                let e = self.parse_expr()?;
-                let end = self.expect(RParen)?.span;
-                return Ok(Expr::Received(Box::new(e), start.merge(end)));
-            }
-            if Self::is_ident_kind(next) || next == This {
+                if !self.is_twise_clause_at(1)
+                    && let Some(rparen_idx) = self.single_paren_arg_end(1)
+                {
+                    let after = self.tokens.get(rparen_idx + 1).map(|t| t.kind);
+                    if matches!(after, Some(Dot | LBrack)) {
+                        // Prefix `received (a).f` or `received (a)[i]`
+                        let start = self.bump().span;
+                        let e = self.parse_expr_bp(90)?;
+                        let span = start.merge(e.span());
+                        return Ok(make(Box::new(e), span));
+                    }
+                    let start = self.bump().span;
+                    self.expect(LParen)?;
+                    let e = self.parse_expr()?;
+                    let end = self.expect(RParen)?.span;
+                    return Ok(make(Box::new(e), start.merge(end)));
+                }
+            } else if Self::is_ident_kind(next) || next == This {
                 let start = self.bump().span;
                 let e = self.parse_expr_bp(90)?;
                 let span = start.merge(e.span());
-                return Ok(Expr::Received(Box::new(e), span));
+                return Ok(make(Box::new(e), span));
             }
         }
-        // Contextual `unsent e`
-        if self.at_ident_text("unsent") {
-            let next = self.peek_at(1).kind;
-            if next == LParen || Self::is_ident_kind(next) {
-                let start = self.bump().span;
-                let e = self.parse_expr_bp(90)?;
-                let span = start.merge(e.span());
-                return Ok(Expr::Unsent(Box::new(e), span));
-            }
-        }
-        // Contextual PLean `stateOf(m)`
-        if self.at_ident_text("stateOf") && self.peek_at(1).kind == LParen {
+        // Contextual PLean `stateOf(m)` (only when called with 1 argument and not `(k wise)`).
+        if !self.in_test_assume
+            && self.at_ident_text("stateOf")
+            && self.peek_at(1).kind == LParen
+            && !self.is_twise_clause_at(1)
+            && self.single_paren_arg_end(1).is_some()
+        {
             let start = self.bump().span;
             self.expect(LParen)?;
             let e = self.parse_expr()?;
@@ -1745,7 +1900,8 @@ impl<'a> Parser<'a> {
             return Ok(Expr::StateOf(Box::new(e), start.merge(end)));
         }
         let id = self.expect_ident()?;
-        if self.eat(LParen).is_some() {
+        if self.at(LParen) && !self.is_twise_clause_at(0) {
+            self.bump(); // '('
             let args = if self.at(RParen) {
                 Vec::new()
             } else {
@@ -1781,7 +1937,13 @@ impl<'a> Parser<'a> {
                     let frac = self.bump();
                     let span = tok.span.merge(frac.span);
                     let text = format!("{}.{}", self.slice(tok.span), self.slice(frac.span));
-                    let val = text.parse::<f64>().unwrap_or(0.0);
+                    let val = match text.parse::<f64>() {
+                        Ok(v) if v.is_finite() => v,
+                        _ => {
+                            self.error(span, format!("float literal '{text}' out of range"));
+                            0.0
+                        }
+                    };
                     return Ok(Expr::Float(val, span));
                 }
                 let raw = self.slice(tok.span);
@@ -1796,7 +1958,13 @@ impl<'a> Parser<'a> {
                 let frac = self.bump();
                 let span = dot.span.merge(frac.span);
                 let text = format!("0.{}", self.slice(frac.span));
-                let val = text.parse::<f64>().unwrap_or(0.0);
+                let val = match text.parse::<f64>() {
+                    Ok(v) if v.is_finite() => v,
+                    _ => {
+                        self.error(span, format!("float literal '{text}' out of range"));
+                        0.0
+                    }
+                };
                 Ok(Expr::Float(val, span))
             }
             Float if self.peek_at(1).kind == LParen => {
@@ -2163,7 +2331,11 @@ impl<'a> Parser<'a> {
         };
 
         let assume = if self.eat(TokenKind::Assume).is_some() {
-            Some(self.parse_expr()?)
+            let prev = self.in_test_assume;
+            self.in_test_assume = true;
+            let res = self.parse_expr();
+            self.in_test_assume = prev;
+            Some(res?)
         } else {
             None
         };
@@ -2292,7 +2464,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_axiom(&mut self) -> Result<AxiomDecl, ()> {
-        let start = self.expect(TokenKind::Axiom)?.span;
+        let start = if self.at(TokenKind::Axiom) || self.at_ident_text("paxiom") {
+            self.bump().span
+        } else {
+            self.expect(TokenKind::Axiom)?.span
+        };
         // Support both PLean named `paxiom name : prop;` and legacy `axiom prop;`.
         let name =
             if Self::is_ident_kind(self.peek_kind()) && self.peek_at(1).kind == TokenKind::Colon {
@@ -2312,7 +2488,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_init_condition(&mut self) -> Result<InitConditionDecl, ()> {
-        let start = self.expect(TokenKind::InitCondition)?.span;
+        let start = if let Some(tok) = self.eat(TokenKind::InitCondition) {
+            tok.span
+        } else if self.at_init_condition_start() {
+            let t0 = self.bump();
+            let _minus = self.bump();
+            let t2 = self.bump();
+            t0.span.merge(t2.span)
+        } else {
+            self.expect(TokenKind::InitCondition)?.span
+        };
         let body = self.parse_expr()?;
         let end = self.expect(TokenKind::Semi)?.span;
         Ok(InitConditionDecl {

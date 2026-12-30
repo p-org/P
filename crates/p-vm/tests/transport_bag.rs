@@ -274,10 +274,15 @@ fn defer_still_blocks_reordered_delivery_under_unordered_bag() {
     // Step manually to inspect enabled bag actions when both [eSecond, eFirst] are in inbox.
     let rt = Runtime::new(Arc::clone(&code), 0, Arc::clone(&reg)).unwrap();
     let mut bag_rt = BagRuntime::new(rt, TransportMode::UnorderedBag);
-    // Step Main (id 0) PendingEntry -> creates DeferredReceiver (id 1) and sends eSecond, eFirst.
-    bag_rt
-        .step(BagAction::Step(StepAction::RunActor(MachineInstanceId(0))))
-        .unwrap();
+    // Step Main (id 0) through its `new` + `send eSecond` + `send eFirst` yields until Idle.
+    while bag_rt
+        .enabled_actions()
+        .contains(&BagAction::Step(StepAction::RunActor(MachineInstanceId(0))))
+    {
+        bag_rt
+            .step(BagAction::Step(StepAction::RunActor(MachineInstanceId(0))))
+            .unwrap();
+    }
     // Step DeferredReceiver (id 1) PendingEntry -> enters WaitFirst (Idle).
     bag_rt
         .step(BagAction::Step(StepAction::RunActor(MachineInstanceId(1))))
@@ -478,4 +483,87 @@ fn bag_multiset_equivalence_collapses_arrival_order_permutations() {
         .unwrap();
     assert_ne!(bag_state_hash(&rt_one), bag_state_hash(&rt_a));
     assert_ne!(bag_canonical_bytes(&rt_one), bag_canonical_bytes(&rt_a));
+}
+
+// ---------------------------------------------------------------------------
+// 6. H6: ReceiverFifo `BagRuntime::canonical_state_bytes()` uses state key
+//        (step-count and dynamic string-interning-order independent)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fifo_bag_runtime_canonical_state_bytes_ignores_step_count_and_interning_order() {
+    let src = r#"
+        event eSet: string;
+        event eNoop;
+
+        machine Main {
+            var s: set[string];
+            var tag: string;
+
+            start state S {
+                entry {
+                    var c: bool;
+                    c = choose();
+                    if (c) {
+                        // Path 0: intern "beta" before "alpha", plus an extra no-op self-send step.
+                        tag = format("be{0}", "ta");
+                        s += (tag);
+                        tag = format("alp{0}", "ha");
+                        s += (tag);
+                        send this, eNoop;
+                    } else {
+                        // Path 1: intern "alpha" before "beta", no extra step.
+                        tag = format("alp{0}", "ha");
+                        s += (tag);
+                        tag = format("be{0}", "ta");
+                        s += (tag);
+                    }
+                    tag = "done";
+                }
+                ignore eNoop;
+            }
+        }
+    "#;
+
+    let code = compile_src(src);
+    let reg = Arc::new(ForeignRegistry::new());
+
+    let run_branch = |choice: usize| -> BagRuntime {
+        let rt = Runtime::new(Arc::clone(&code), 0, Arc::clone(&reg)).unwrap();
+        let mut bag_rt = BagRuntime::new(rt, TransportMode::ReceiverFifo);
+        // Enter S, suspend at choose()
+        bag_rt
+            .step(BagAction::Step(StepAction::RunActor(MachineInstanceId(0))))
+            .unwrap();
+        // Pick branch
+        bag_rt
+            .step(BagAction::Step(StepAction::Choose {
+                actor: MachineInstanceId(0),
+                choice,
+            }))
+            .unwrap();
+        // Drain to quiescence
+        while let Some(act) = bag_rt.enabled_actions().first().copied() {
+            bag_rt.step(act).unwrap();
+        }
+        bag_rt
+    };
+
+    let mut b0 = run_branch(0);
+    let mut b1 = run_branch(1);
+    assert_ne!(
+        b0.runtime().step_count(),
+        b1.runtime().step_count(),
+        "branches should differ in step_count"
+    );
+    assert_eq!(
+        b0.state_hash_u128(),
+        b1.state_hash_u128(),
+        "state hashes must match across step-count and string-interning order"
+    );
+    assert_eq!(
+        b0.canonical_state_bytes(),
+        b1.canonical_state_bytes(),
+        "H6: ReceiverFifo BagRuntime::canonical_state_bytes() must match encode_state_key and ignore step_count / StrId order"
+    );
 }

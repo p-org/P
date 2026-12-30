@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use p_ir::p_sema::{MachineKind, Temperature};
 use p_vm::TransitionMeta;
-use p_vm::code::{Code, StateActionCode};
+use p_vm::code::Code;
 use p_vm::runtime::Runtime;
 use p_vm::value::Value;
 use rustc_hash::FxHashSet;
@@ -103,6 +103,7 @@ struct ScenarioTrack {
     schedule_newly_satisfied_ever: bool,
     schedule_new_global_states: usize,
     schedule_unsatisfied_progress: usize,
+    schedule_added_global_states: Vec<u32>,
 }
 
 impl ScenarioTrack {
@@ -117,6 +118,14 @@ impl ScenarioTrack {
         self.schedule_newly_satisfied_ever = false;
         self.schedule_new_global_states = 0;
         self.schedule_unsatisfied_progress = 0;
+        self.schedule_added_global_states.clear();
+    }
+
+    fn abort_schedule(&mut self) {
+        for sid in self.schedule_added_global_states.drain(..) {
+            self.globally_visited_states.remove(&sid);
+        }
+        self.reset_for_schedule();
     }
 
     #[inline]
@@ -140,6 +149,7 @@ impl ScenarioTrack {
     ) {
         let entered_new_in_sched = self.cur_visited_states.insert(state_id);
         if self.globally_visited_states.insert(state_id) {
+            self.schedule_added_global_states.push(state_id);
             progress.new_global_states += 1;
             self.schedule_new_global_states += 1;
             if was_unsatisfied_globally {
@@ -171,7 +181,7 @@ impl ScenarioTrack {
 /// `start cold state` before any event is never trivially marked satisfied.
 #[derive(Debug, Clone)]
 pub struct ScenarioComplianceObserver {
-    code: Arc<Code>,
+    _code: Arc<Code>,
     test_case: String,
     tracks: Vec<ScenarioTrack>,
     timeline: TimelineBuilder,
@@ -220,6 +230,7 @@ impl ScenarioComplianceObserver {
                     schedule_newly_satisfied_ever: false,
                     schedule_new_global_states: 0,
                     schedule_unsatisfied_progress: 0,
+                    schedule_added_global_states: Vec::new(),
                 }
             })
             .collect();
@@ -228,7 +239,7 @@ impl ScenarioComplianceObserver {
         tracks.sort_by(|a, b| a.name.cmp(&b.name));
 
         Self {
-            code,
+            _code: code,
             test_case,
             tracks,
             timeline: TimelineBuilder::new(timeline_repr),
@@ -269,7 +280,9 @@ impl ScenarioComplianceObserver {
                 track.cur_state = mon.state;
                 track.cur_fields = mon.fields.clone();
                 track.cur_visited_states.insert(mon.state);
-                track.globally_visited_states.insert(mon.state);
+                if track.globally_visited_states.insert(mon.state) {
+                    track.schedule_added_global_states.push(mon.state);
+                }
                 if let Some(cov) = rt.coverage() {
                     track.cur_handler_hits = cov
                         .handlers
@@ -282,6 +295,10 @@ impl ScenarioComplianceObserver {
     }
 
     /// Observes a single executed VM step against live [`Runtime`] monitor state.
+    ///
+    /// Consumes `meta.monitor_transitions` directly for transitions that occurred during THIS
+    /// step (never replaying historical `cov.states` from startup or earlier steps, which would
+    /// falsely mark a `start cold` scenario satisfied when leaving its start state into `Hot`).
     pub fn observe_step(
         &mut self,
         step: usize,
@@ -317,6 +334,10 @@ impl ScenarioComplianceObserver {
                     .sends
                     .iter()
                     .any(|send| track.observes.contains(&send.event_id));
+            let transitioned_this_step = meta
+                .monitor_transitions
+                .iter()
+                .any(|&(mid, _)| mid == mon.id);
 
             let cov_handler_hits = rt.coverage().map(|cov| {
                 cov.handlers
@@ -330,8 +351,11 @@ impl ScenarioComplianceObserver {
                 track.cur_handler_hits = hits;
             }
 
-            let saw_event =
-                state_changed || fields_changed || sent_observed_event || cov_saw_handler;
+            let saw_event = transitioned_this_step
+                || state_changed
+                || fields_changed
+                || sent_observed_event
+                || cov_saw_handler;
 
             if saw_event {
                 track.observed_any = true;
@@ -339,40 +363,11 @@ impl ScenarioComplianceObserver {
 
             let was_unsatisfied_globally = !track.was_ever_satisfied();
 
-            // Capture any intermediate states entered within a single multi-send VM step:
-            // (a) exact via CoverageTracker when attached, or
-            // (b) static Goto replay across `meta.sends` as a zero-overhead fallback.
-            //
-            // A send to a machine with a queue runs the specs in one step and puts the message in
-            // the queue in a later one. That later step lists the send but runs no spec, so there
-            // is nothing to replay (`reads_shared_spec` is false).
-            if let Some(cov) = rt.coverage() {
-                for &(mid, sid) in &cov.states {
-                    if mid == track.machine_id {
-                        track.record_visited_state(sid, was_unsatisfied_globally, &mut progress);
-                    }
-                }
-            } else if sent_observed_event
-                && meta.reads_shared_spec
-                && let Some(mdef) = self.code.machines.get(track.machine_id as usize)
-            {
-                let mut sim_state = prev_state;
-                for send in &meta.sends {
-                    if !track.observes.contains(&send.event_id) {
-                        continue;
-                    }
-                    if let Some(StateActionCode::Goto { target, .. }) = mdef
-                        .states
-                        .get(sim_state as usize)
-                        .and_then(|st| st.handlers.get(&send.event_id))
-                    {
-                        sim_state = *target;
-                        track.record_visited_state(
-                            sim_state,
-                            was_unsatisfied_globally,
-                            &mut progress,
-                        );
-                    }
+            // Record every state entered by this scenario monitor during the current step in
+            // exact execution order directly from `meta.monitor_transitions`.
+            for &(mid, sid) in &meta.monitor_transitions {
+                if mid == mon.id {
+                    track.record_visited_state(sid, was_unsatisfied_globally, &mut progress);
                 }
             }
 
@@ -387,6 +382,16 @@ impl ScenarioComplianceObserver {
         }
 
         progress
+    }
+
+    /// Discards the current schedule without recording scenario satisfaction, timelines, or
+    /// partial state progress (used when a schedule is pruned by `assume false`).
+    pub fn abort_schedule(&mut self) {
+        self.timeline.reset();
+        for track in &mut self.tracks {
+            track.abort_schedule();
+        }
+        self.schedule_active = false;
     }
 
     /// Finalizes the current schedule using an externally computed `timeline_fingerprint`.

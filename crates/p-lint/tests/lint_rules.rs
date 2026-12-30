@@ -673,3 +673,255 @@ machine Mixed {
     assert_eq!(blocking.len(), 1);
     assert_eq!(blocking[0].code, Some(codes::L_DEAD_STATE));
 }
+
+#[test]
+fn lint1_open_impl_and_passive_main_have_no_false_positive_l0103() {
+    // 1. `implementation` module containing a machine named `Main` is open (external host sends events).
+    let impl_src = r#"
+event eExternal;
+event eInternal;
+
+machine Main {
+    start state Active {
+        entry {
+            send this, eInternal;
+        }
+        on eInternal do {}
+        on eExternal do {}
+    }
+}
+
+implementation ServiceImpl: { Main };
+"#;
+    let impl_diags = lint_src(impl_src);
+    assert!(
+        impl_diags.is_empty(),
+        "open implementation module must not get L0103 false positives: {impl_diags:#?}"
+    );
+
+    // 2. Passive library machine merely named `Main` without a closed `test`.
+    let passive_main_src = r#"
+event eReq;
+
+machine Main {
+    start state Ready {
+        on eReq do {}
+    }
+}
+"#;
+    let passive_diags = lint_src(passive_main_src);
+    assert!(
+        passive_diags.is_empty(),
+        "passive machine named Main without test must not get L0103: {passive_diags:#?}"
+    );
+
+    // 3. Machine named `Main` requiring an external constructor payload (not a zero-arg driver).
+    let param_main_src = r#"
+event eReq;
+event eSelf;
+
+machine Main {
+    start state Ready {
+        entry (cfg: int) {
+            send this, eSelf;
+        }
+        on eSelf do {}
+        on eReq do {}
+    }
+}
+"#;
+    let param_diags = lint_src(param_main_src);
+    assert!(
+        param_diags.is_empty(),
+        "parameterized Main without test must not get L0103: {param_diags:#?}"
+    );
+}
+
+#[test]
+fn lint2_interprocedural_global_helper_raise_prevents_l0103_false_positive() {
+    let src = r#"
+event eAllowed;
+event eLocal;
+
+fun triggerLeaf() {
+    raise eLocal;
+}
+
+fun triggerMid() {
+    triggerLeaf();
+}
+
+machine StrictServer receives eAllowed; {
+    start state Ready {
+        entry {
+            triggerMid();
+        }
+        on eAllowed do {}
+        on eLocal do {}
+    }
+}
+"#;
+    let diags = lint_src(src);
+    assert!(
+        diags.is_empty(),
+        "event raised through global helper chain must not trigger L0103: {diags:#?}"
+    );
+}
+
+#[test]
+fn lint3_forward_definite_init_catches_use_before_assign_and_null_default() {
+    let src = r#"
+event ePing;
+
+machine Worker receives ePing; {
+    start state S {
+        on ePing do {}
+    }
+}
+
+machine Sender {
+    var nullField: machine;
+
+    start state Init {
+        entry (flag: bool) {
+            var useBeforeInit: Worker;
+            var nulledLocal: machine;
+            var defaultLocal: Worker;
+            var partialBranch: Worker;
+            var completeBranch: Worker;
+            var beforeRecv: Worker;
+
+            // 1. Use before initialization -> L0104
+            send useBeforeInit, ePing;
+            useBeforeInit = new Worker();
+
+            // 2. Assigned null / default -> L0104
+            nulledLocal = null;
+            send nulledLocal, ePing;
+
+            defaultLocal = default(Worker);
+            send defaultLocal, ePing;
+
+            // 3. Field only assigned null -> L0104
+            nullField = null;
+            send nullField, ePing;
+
+            // 4. Only initialized on one branch -> L0104
+            if (flag) {
+                partialBranch = new Worker();
+            }
+            send partialBranch, ePing;
+
+            // 5. Initialized on live branch while other returns -> OK
+            if (flag) {
+                completeBranch = new Worker();
+            } else {
+                return;
+            }
+            send completeBranch, ePing;
+
+            // 6. Outer local initialized before receive and used inside receive case -> OK
+            beforeRecv = new Worker();
+            receive {
+                case ePing: {
+                    send beforeRecv, ePing;
+                }
+            }
+        }
+    }
+}
+"#;
+    let diags = lint_src(src);
+    assert_eq!(
+        codes_of(&diags),
+        vec![
+            codes::L_UNINIT_REF,
+            codes::L_UNINIT_REF,
+            codes::L_UNINIT_REF,
+            codes::L_UNINIT_REF,
+            codes::L_UNINIT_REF,
+        ],
+        "got diagnostics: {diags:#?}"
+    );
+    assert!(diags[0].message.contains("useBeforeInit"));
+    assert!(diags[1].message.contains("nulledLocal"));
+    assert!(diags[2].message.contains("defaultLocal"));
+    assert!(diags[3].message.contains("nullField"));
+    assert!(diags[4].message.contains("partialBranch"));
+}
+
+#[test]
+fn lint4_flags_unreachable_code_after_assert_false_assume_false_and_terminating_receive() {
+    let src = r#"
+event eA;
+event eB;
+
+machine Flow {
+    var x: int;
+
+    fun deadAfterAssert() {
+        assert false;
+        x = 1;
+    }
+
+    fun deadAfterAssume() {
+        assume false;
+        x = 2;
+    }
+
+    start state S1 {
+        entry {
+            deadAfterAssert();
+            deadAfterAssume();
+            receive {
+                case eA: { return; }
+                case eB: { goto S2; }
+            }
+            x = 3;
+        }
+    }
+
+    state S2 {}
+}
+"#;
+    let diags = lint_src(src);
+    assert_eq!(
+        codes_of(&diags),
+        vec![
+            codes::L_UNREACHABLE_HANDLER,
+            codes::L_UNREACHABLE_HANDLER,
+            codes::L_UNREACHABLE_HANDLER,
+        ],
+        "got diagnostics: {diags:#?}"
+    );
+    assert!(diags.iter().any(|d| d.message.contains("assert false")));
+    assert!(diags.iter().any(|d| d.message.contains("assume false")));
+    assert!(diags.iter().any(|d| d.message.contains("receive")));
+}
+
+#[test]
+fn lint5_w0101_triggers_in_verifiable_module_without_inline_loop_invariant() {
+    let src = r#"
+machine Worker {
+    var total: int;
+
+    start state S {
+        entry {
+            var s: set[int];
+            var x: int;
+            foreach (x in s) {
+                total = total + x;
+            }
+        }
+    }
+}
+
+invariant nonneg: forall (w: Worker) :: w.total >= 0;
+"#;
+    let diags = lint_src(src);
+    assert_eq!(
+        codes_of(&diags),
+        vec![codes::W_FOREACH_ORDER_DEP],
+        "expected W0101 in verifiable module without inline loop invariant: {diags:#?}"
+    );
+}

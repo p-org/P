@@ -84,10 +84,10 @@ pub fn replay_for_bug_report(
 
     for &action in actions {
         match rt.step(action) {
-            Ok(_) => {
+            Ok(meta) => {
                 executed_steps += 1;
                 stuck = liveness
-                    .observe(&rt)
+                    .observe(&rt, &meta)
                     .filter(|&(_, streak)| streak > liveness_threshold);
                 if stuck.is_some() {
                     break;

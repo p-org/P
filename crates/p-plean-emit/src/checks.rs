@@ -7,13 +7,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{
-    FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirLoopInvariant, HirStmt,
+    FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirLoopInvariant, HirStateAction,
+    HirStmt, VarRole,
 };
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, QuantKind};
+use p_ir::p_sema::{BinOp, EVENT_HALT, EVENT_NULL, EventId, MachineKind, PureId};
 use p_ir::{CoreProgram, IrFun};
 use p_span::Span;
 
+use crate::expr::{Cast, PureMeta, cast_of};
 use crate::types::sanitize_ident;
 
 /// The Lean names a P name must not hide: everything the module declares at its top level.
@@ -34,6 +36,9 @@ pub(crate) fn global_names(core: &CoreProgram) -> BTreeMap<String, (&'static str
     for x in &core.pures {
         add(&x.name, "pure function", x.span);
     }
+    for x in (core.vars.iter()).filter(|v| v.role == VarRole::GlobalParam) {
+        add(&x.name, "param", x.span);
+    }
     for f in (core.global_funs.iter()).filter_map(|id| core.funs.get(id.0 as usize)) {
         if f.is_foreign {
             add(&f.name, "foreign function", f.span);
@@ -46,6 +51,8 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
     let mut c = Checker {
         diags,
         in_spec: false,
+        in_loop: false,
+        reads_state: PureMeta::analyze(core).state_dep_pures,
     };
     c.check_names(core);
 
@@ -70,6 +77,44 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
                     e.name
                 ),
             );
+        }
+    }
+
+    for (name, ty, span) in (core.funs.iter().map(|f| (&f.name, &f.ret, f.span)))
+        .chain(core.pures.iter().map(|p| (&p.name, &p.ret, p.span)))
+    {
+        if unordered_key(ty).is_some() {
+            c.report(
+                span,
+                format!("the result of '{name}' holds a set or map inside a set or as a map key"),
+            );
+        }
+    }
+
+    // PLean knows no value of a foreign type and cannot decide whether two are equal, so only
+    // the parameters of functions and the variables of quantifiers can have one.
+    let held = (core.vars.iter())
+        .filter(|v| !matches!(v.role, VarRole::Param | VarRole::QuantBinder))
+        .map(|v| (&v.ty, v.span))
+        .chain(core.events.iter().map(|e| (&e.payload, e.span)))
+        .chain(core.funs.iter().map(|f| (&f.ret, f.span)))
+        .chain(core.pures.iter().map(|p| (&p.ret, p.span)));
+    for (_, span) in held.filter(|(ty, _)| holds_foreign(ty)) {
+        c.report(
+            span,
+            "PLean cannot keep or compute a value of a foreign type".into(),
+        );
+    }
+
+    for m in (core.machines.iter()).filter(|m| m.kind == MachineKind::Machine) {
+        for (event, action) in m.states.iter().flat_map(|st| &st.handlers) {
+            let span = match action {
+                HirStateAction::Ignore(span)
+                | HirStateAction::Defer(span)
+                | HirStateAction::Do { span, .. }
+                | HirStateAction::Goto { span, .. } => *span,
+            };
+            c.taken_event(*event, span);
         }
     }
 
@@ -110,6 +155,9 @@ struct Checker<'a> {
     diags: &'a mut Vec<Diagnostic>,
     /// Inside an invariant, axiom, `init-condition`, loop invariant or pure function.
     in_spec: bool,
+    in_loop: bool,
+    /// The pure functions that read the state of machines or messages.
+    reads_state: BTreeSet<PureId>,
 }
 
 impl Checker<'_> {
@@ -163,6 +211,16 @@ impl Checker<'_> {
         }
     }
 
+    fn taken_event(&mut self, event: EventId, span: Span) {
+        if event == EVENT_NULL || event == EVENT_HALT {
+            let name = if event == EVENT_NULL { "null" } else { "halt" };
+            self.report(
+                span,
+                format!("PLean cannot model what a machine does with '{name}'"),
+            );
+        }
+    }
+
     fn check_fun(&mut self, f: &IrFun) {
         for s in &f.body {
             self.stmt(s);
@@ -183,8 +241,7 @@ impl Checker<'_> {
     fn stmt(&mut self, s: &HirStmt) {
         match s {
             HirStmt::Block(ss, _) => ss.iter().for_each(|s| self.stmt(s)),
-            HirStmt::Assert { cond, .. } => self.expr(cond),
-            HirStmt::Assume { cond, .. } => self.expr(cond),
+            HirStmt::Assert { cond, .. } | HirStmt::Assume { cond, .. } => self.expr(cond),
             HirStmt::Print { msg, .. } => self.message(msg),
             HirStmt::Return { value, .. } => value.iter().for_each(|v| self.expr(v)),
             HirStmt::Assign { lhs, rhs, .. } => {
@@ -212,9 +269,11 @@ impl Checker<'_> {
                 body,
                 ..
             } => {
-                self.expr(cond);
                 self.loop_invariants(invariants);
+                let outer = std::mem::replace(&mut self.in_loop, true);
+                self.expr(cond);
                 self.stmt(body);
+                self.in_loop = outer;
             }
             HirStmt::Foreach {
                 collection,
@@ -222,13 +281,12 @@ impl Checker<'_> {
                 body,
                 ..
             } => {
-                match &collection.kind {
-                    // Lean's order differs from P's, but a proof cannot use the order of a loop.
-                    HirExprKind::Values(m) => self.expr(m),
-                    _ => self.expr(collection),
-                }
+                // Lean's order differs from P's, but a proof cannot use the order of a loop.
+                self.expr(any_order(collection));
                 self.loop_invariants(invariants);
+                let outer = std::mem::replace(&mut self.in_loop, true);
                 self.stmt(body);
+                self.in_loop = outer;
             }
             HirStmt::If {
                 cond,
@@ -257,24 +315,35 @@ impl Checker<'_> {
                 self.expr(event);
                 args.iter().for_each(|a| self.expr(a));
             }
-            HirStmt::Break(_)
-            | HirStmt::Continue(_)
-            | HirStmt::Receive { .. }
-            | HirStmt::Empty(_)
-            | HirStmt::Error(_) => {}
+            // The code of the cases is in `core.funs`.
+            HirStmt::Receive { cases, .. } => {
+                for c in cases {
+                    c.events.iter().for_each(|e| self.taken_event(*e, c.span));
+                }
+            }
+            HirStmt::Break(_) | HirStmt::Continue(_) | HirStmt::Empty(_) | HirStmt::Error(_) => {}
         }
     }
 
     fn loop_invariants(&mut self, invariants: &[HirLoopInvariant]) {
-        self.in_spec = true;
-        invariants.iter().for_each(|i| self.expr(&i.body));
-        self.in_spec = false;
+        invariants.iter().for_each(|i| self.property(&i.body));
+    }
+
+    fn property(&mut self, e: &HirExpr) {
+        let outer = std::mem::replace(&mut self.in_spec, true);
+        self.expr(e);
+        self.in_spec = outer;
     }
 
     fn lvalue(&mut self, lv: &HirLValue) {
         match &lv.kind {
             HirLValueKind::Var(_) | HirLValueKind::Error => {}
-            HirLValueKind::NamedField(base, _, _) | HirLValueKind::TupleIndex(base, _) => {
+            HirLValueKind::NamedField(base, _, _) => self.lvalue(base),
+            HirLValueKind::TupleIndex(base, _) => {
+                self.report(
+                    lv.span,
+                    "PLean cannot assign to one element of a tuple; assign the whole tuple".into(),
+                );
                 self.lvalue(base);
             }
             HirLValueKind::Index(base, i) => {
@@ -307,43 +376,58 @@ impl Checker<'_> {
                                 .into(),
                         );
                     }
-                    if let HirExprKind::Values(m) = &rhs.kind {
-                        self.expr(lhs);
-                        self.expr(m);
-                        return;
-                    }
+                    self.expr(lhs);
+                    return self.expr(any_order(rhs));
+                }
+                BinOp::Mod if lhs.ty == PType::Float => {
+                    self.report(e.span, "Lean has no '%' for 'float'".into());
                 }
                 _ => {}
             },
-            HirExprKind::Sizeof(x) => {
-                if let HirExprKind::Values(m) = &x.kind {
-                    return self.expr(m);
-                }
+            HirExprKind::Sizeof(x) | HirExprKind::Choose(Some(x)) => {
+                return self.expr(any_order(x));
             }
-            HirExprKind::Values(_) => self.report(
+            HirExprKind::Keys(_) | HirExprKind::Values(_) => self.report(
                 e.span,
-                "'values' as a sequence has another order in Lean; use it only with 'in', \
-                 'sizeof' or 'foreach'"
+                "'keys' and 'values' as a sequence have another order in Lean; use them only \
+                 with 'in', 'sizeof', 'choose' or 'foreach'"
                     .into(),
             ),
+            HirExprKind::Index { base, .. } if matches!(base.ty, PType::Set(_)) => self.report(
+                e.span,
+                "the elements of a set have another order in Lean, so it cannot be indexed".into(),
+            ),
+            HirExprKind::Cast { expr, target, .. } => match cast_of(&expr.ty, target) {
+                None => self.report(
+                    e.span,
+                    "Lean cannot check this cast, which fails if the value has another type".into(),
+                ),
+                Some(Cast::IntToEnum(_)) if self.in_spec => self.report(
+                    e.span,
+                    "a number that no element of the enum has would get a value here in Lean; \
+                     cast the enum to 'int' instead"
+                        .into(),
+                ),
+                Some(_) => {}
+            },
+            HirExprKind::New { .. } if self.in_loop => self.report(
+                e.span,
+                "PLean cannot follow a machine created and stored inside a loop".into(),
+            ),
+            HirExprKind::PureCall { pure, .. }
+                if !self.in_spec && self.reads_state.contains(pure) =>
+            {
+                self.report(
+                    e.span,
+                    "a handler cannot call a 'pure' function that reads the state of machines or \
+                     messages"
+                        .into(),
+                );
+            }
             HirExprKind::Format { args, .. } if !args.is_empty() => self.report(
                 e.span,
                 "Lean would ignore the arguments of this 'format', whose result the model uses"
                     .into(),
-            ),
-            HirExprKind::Call { .. } if self.in_spec => self.report(
-                e.span,
-                "a foreign function can return another value at each call, so a property cannot \
-                 use it; declare a 'pure' function instead"
-                    .into(),
-            ),
-            HirExprKind::Quant {
-                kind: QuantKind::Exists,
-                diff: true,
-                ..
-            } => self.report(
-                e.span,
-                "'exists new' has no PLean equivalent; it would be checked as 'forall new'".into(),
             ),
             _ => {}
         }
@@ -406,10 +490,20 @@ pub(crate) fn children(e: &HirExpr) -> Vec<&HirExpr> {
     }
 }
 
+/// `m` for `keys(m)` and `values(m)`, where the order does not matter.
+fn any_order(e: &HirExpr) -> &HirExpr {
+    match &e.kind {
+        HirExprKind::Keys(m) | HirExprKind::Values(m) => m,
+        _ => e,
+    }
+}
+
 /// Whether evaluating `e` can fail, so that dropping it would hide an error.
 pub(crate) fn can_fail(e: &HirExpr) -> bool {
+    let checked_cast =
+        |from: &HirExpr, to| matches!(cast_of(&from.ty, to), Some(Cast::IntToEnum(_)));
     matches!(
-        e.kind,
+        &e.kind,
         HirExprKind::Index { .. }
             | HirExprKind::Choose(_)
             | HirExprKind::New { .. }
@@ -418,7 +512,8 @@ pub(crate) fn can_fail(e: &HirExpr) -> bool {
                 op: BinOp::Div | BinOp::Mod,
                 ..
             }
-    ) || children(e).into_iter().any(can_fail)
+    ) || matches!(&e.kind, HirExprKind::Cast { expr, target, .. } if checked_cast(expr, target))
+        || children(e).into_iter().any(can_fail)
 }
 
 /// Comparing with an empty collection never looks at an element.
@@ -448,6 +543,17 @@ fn holds_container_inside(ty: &PType) -> bool {
         PType::Map(k, v) => holds_container(k) || holds_container(v),
         PType::Tuple(ts) => ts.iter().any(holds_container),
         PType::NamedTuple(fs) => fs.iter().any(|(_, t)| holds_container(t)),
+        _ => false,
+    }
+}
+
+fn holds_foreign(ty: &PType) -> bool {
+    match ty {
+        PType::Foreign(_) => true,
+        PType::Set(t) | PType::Seq(t) | PType::Option(t) => holds_foreign(t),
+        PType::Map(k, v) => holds_foreign(k) || holds_foreign(v),
+        PType::Tuple(ts) => ts.iter().any(holds_foreign),
+        PType::NamedTuple(fs) => fs.iter().any(|(_, t)| holds_foreign(t)),
         _ => false,
     }
 }

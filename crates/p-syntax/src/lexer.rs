@@ -283,17 +283,6 @@ impl<'a> Lexer<'a> {
 
     fn lex_ident_or_keyword(&mut self) {
         let start = self.pos;
-        // Hyphenated verification keywords: `init-condition` and `init-holds` (PLean alias).
-        for kw in [b"init-condition".as_slice(), b"init-holds".as_slice()] {
-            if self.bytes[self.pos..].starts_with(kw) {
-                let after = self.pos + kw.len();
-                if after == self.bytes.len() || !is_ident_cont(self.bytes[after]) {
-                    self.pos = after;
-                    self.push(TokenKind::InitCondition, start);
-                    return;
-                }
-            }
-        }
         self.pos += 1;
         while self.pos < self.bytes.len() && is_ident_cont(self.bytes[self.pos]) {
             self.pos += 1;

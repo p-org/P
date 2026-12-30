@@ -15,9 +15,9 @@ pub use p_sema;
 
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_sema::hir::{
-    self, ConstVal, EnumId, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,
-    HirLValueKind, HirLoopInvariant, HirStmt, InterfaceId, MachineId, ModuleInfo, Program, PureId,
-    StateId, VarId, VarRole,
+    self, ConstVal, EnumId, EventId, EventSetId, FunId, FunRole, HirExpr, HirExprKind, HirFun,
+    HirLValue, HirLValueKind, HirLoopInvariant, HirStmt, InterfaceId, MachineId, ModuleInfo,
+    Program, PureId, StateId, VarId, VarRole,
 };
 use p_sema::ty::PType;
 use p_sema::{MachineKind, Temperature};
@@ -42,6 +42,7 @@ pub struct CoreProgram {
     pub foreign_types: Vec<SmolStr>,
     pub enums: Vec<IrEnum>,
     pub events: Vec<IrEvent>,
+    pub event_sets: Vec<IrEventSet>,
     pub interfaces: Vec<IrInterface>,
     pub vars: Vec<IrVar>,
     pub machines: Vec<IrMachine>,
@@ -69,6 +70,14 @@ pub struct IrEvent {
     pub is_ghost: bool,
     pub is_builtin: bool,
     pub payload: PType,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrEventSet {
+    pub id: EventSetId,
+    pub name: SmolStr,
+    pub events: BTreeSet<EventId>,
     pub span: Span,
 }
 
@@ -160,6 +169,7 @@ pub struct SystemPlan {
     pub name: SmolStr,
     pub base_test: Option<SmolStr>,
     pub main: Option<MachineId>,
+    pub main_interface: Option<InterfaceId>,
     pub interface_def: BTreeMap<InterfaceId, MachineId>,
     pub link_map: BTreeMap<InterfaceId, BTreeMap<InterfaceId, InterfaceId>>,
     pub monitor_map: BTreeMap<MachineId, Vec<InterfaceId>>,
@@ -234,6 +244,16 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
                 is_builtin: e.is_builtin,
                 payload: e.payload.clone(),
                 span: e.span,
+            })
+            .collect(),
+        event_sets: program
+            .event_sets
+            .iter()
+            .map(|es| IrEventSet {
+                id: es.id,
+                name: es.name.clone(),
+                events: es.events.clone(),
+                span: es.span,
             })
             .collect(),
         interfaces: program
@@ -358,6 +378,54 @@ fn lower_fun(f: &HirFun) -> IrFun {
     }
 }
 
+fn resolve_main_interface(
+    prog: &Program,
+    main: Option<MachineId>,
+    interface_def: &BTreeMap<InterfaceId, MachineId>,
+) -> Option<InterfaceId> {
+    let main_mid = main?;
+    let implicit = prog
+        .machines
+        .get(main_mid.0 as usize)
+        .and_then(|m| m.implicit_interface);
+    if let Some(iid) = implicit
+        && interface_def.get(&iid) == Some(&main_mid)
+    {
+        return Some(iid);
+    }
+    interface_def
+        .iter()
+        .find_map(|(&iid, &mid)| (mid == main_mid).then_some(iid))
+        .or(implicit)
+}
+
+fn synthesize_default_main(
+    prog: &Program,
+    interface_def: &BTreeMap<InterfaceId, MachineId>,
+) -> Option<MachineId> {
+    let is_bound = |mid: MachineId| interface_def.values().any(|&m| m == mid);
+    if let Some(mid) = prog
+        .machine_by_name
+        .get("Main")
+        .copied()
+        .filter(|mid| !prog.machines[mid.0 as usize].is_monitor() && is_bound(*mid))
+    {
+        return Some(mid);
+    }
+    if let Some(m) = prog
+        .machines
+        .iter()
+        .find(|m| !m.is_monitor() && is_bound(m.id))
+    {
+        return Some(m.id);
+    }
+    prog.machine_by_name
+        .get("Main")
+        .copied()
+        .filter(|mid| !prog.machines[mid.0 as usize].is_monitor())
+        .or_else(|| prog.machines.iter().find(|m| !m.is_monitor()).map(|m| m.id))
+}
+
 fn build_impl_plans(prog: &Program) -> Vec<SystemPlan> {
     let mut impls = Vec::new();
     for imp in &prog.impls {
@@ -365,6 +433,7 @@ fn build_impl_plans(prog: &Program) -> Vec<SystemPlan> {
             continue;
         };
         impls.push(plan_from_module_info(
+            prog,
             imp.name.clone(),
             None,
             imp.main,
@@ -384,6 +453,7 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
         };
         if t.param_assignments.is_empty() {
             plans.push(plan_from_module_info(
+                prog,
                 t.name.clone(),
                 Some(t.name.clone()),
                 t.main,
@@ -405,6 +475,7 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
                     .collect();
                 let inst_name = SmolStr::new(format!("{}_{}", t.name, suffix.join("_")));
                 plans.push(plan_from_module_info(
+                    prog,
                     inst_name,
                     Some(t.name.clone()),
                     t.main,
@@ -418,8 +489,15 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
 
     // If no explicit `test` declarations exist, lower `implementation` declarations first so
     // module bindings (`link_map` / `interface_def`) are preserved for `p check`.
+    // Synthesize a default `main` (and `main_interface`) when an `implementation` omitted `[main=...]`.
     if plans.is_empty() {
-        plans.extend(build_impl_plans(prog));
+        for mut plan in build_impl_plans(prog) {
+            if plan.main.is_none() {
+                plan.main = synthesize_default_main(prog, &plan.interface_def);
+                plan.main_interface = resolve_main_interface(prog, plan.main, &plan.interface_def);
+            }
+            plans.push(plan);
+        }
     }
 
     // If neither `test` nor `implementation` declarations exist, synthesize a default closed plan.
@@ -453,6 +531,7 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
             }
         }
         plans.push(plan_from_module_info(
+            prog,
             SmolStr::new_static("Default"),
             None,
             main,
@@ -466,6 +545,7 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
 }
 
 fn plan_from_module_info(
+    prog: &Program,
     name: SmolStr,
     base_test: Option<SmolStr>,
     main: Option<MachineId>,
@@ -473,10 +553,12 @@ fn plan_from_module_info(
     param_values: BTreeMap<VarId, ConstVal>,
     span: Span,
 ) -> SystemPlan {
+    let main_interface = resolve_main_interface(prog, main, &info.interface_def);
     SystemPlan {
         name,
         base_test,
         main,
+        main_interface,
         interface_def: info.interface_def.clone(),
         link_map: info.link_map.clone(),
         monitor_map: info.monitor_map.clone(),
@@ -517,22 +599,47 @@ fn inline_machine_local_helpers(
     Ok(())
 }
 
-fn strip_trailing_void_return(stmts: &[HirStmt]) -> Vec<HirStmt> {
+fn strip_trailing_void_return(stmts: &[HirStmt]) -> (Vec<HirStmt>, bool) {
     let mut out = stmts.to_vec();
     while matches!(out.last(), Some(HirStmt::Empty(_))) {
         out.pop();
     }
     if matches!(out.last(), Some(HirStmt::Return { value: None, .. })) {
         out.pop();
-    } else if let Some(HirStmt::Block(inner, sp)) = out.last().cloned() {
-        let stripped = strip_trailing_void_return(&inner);
-        if stripped.len() != inner.len() {
+        return (out, true);
+    }
+    if let Some(HirStmt::Block(inner, sp)) = out.last().cloned() {
+        let (stripped, changed) = strip_trailing_void_return(&inner);
+        if changed {
             *out.last_mut().unwrap() = HirStmt::Block(stripped, sp);
+            return (out, true);
         }
     }
-    out
+    (out, false)
 }
 
+fn contains_return_or_receive(stmt: &HirStmt) -> bool {
+    match stmt {
+        HirStmt::Return { .. } | HirStmt::Receive { .. } => true,
+        HirStmt::Block(ss, _) => ss.iter().any(contains_return_or_receive),
+        HirStmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            contains_return_or_receive(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| contains_return_or_receive(e))
+        }
+        HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => {
+            contains_return_or_receive(body)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
 fn contains_return(stmt: &HirStmt) -> bool {
     match stmt {
         HirStmt::Return { .. } => true,
@@ -566,6 +673,8 @@ fn inline_stmts(
                     && callee.role == FunRole::Method
                     && !callee.is_foreign
                     && matches!(callee.ret, PType::Null)
+                    && callee.requires.is_empty()
+                    && callee.ensures.is_empty()
                 {
                     if stack.contains(fun) {
                         diag.report(
@@ -581,10 +690,11 @@ fn inline_stmts(
                         out.push(s.clone());
                         continue;
                     }
-                    // Strip a single trailing `return;`; if any early (non-tail) `return`
-                    // remains, skip inlining so we never return out of the caller early.
-                    let inlinable_body = strip_trailing_void_return(&callee.body);
-                    if inlinable_body.iter().any(contains_return) {
+                    // Strip a single trailing `return;`; if any early (non-tail) `return` or
+                    // `receive` remains, skip inlining so we never return out of the caller early
+                    // or leave `ReceiveHandler` bodies un-rewritten.
+                    let (inlinable_body, _) = strip_trailing_void_return(&callee.body);
+                    if inlinable_body.iter().any(contains_return_or_receive) {
                         out.push(s.clone());
                         continue;
                     }
@@ -596,17 +706,19 @@ fn inline_stmts(
                         let pv = core.vars[pvid.0 as usize].clone();
                         let fresh = VarId(core.vars.len() as u32);
                         let fresh_name = SmolStr::new(format!("{}_{}", pv.name, fresh.0));
+                        let pv_ty = pv.ty.clone();
                         core.vars.push(IrVar {
                             id: fresh,
                             name: fresh_name,
-                            ..pv.clone()
+                            role: VarRole::Local,
+                            ..pv
                         });
                         subst.insert(pvid, fresh);
                         new_locals.push(fresh);
                         block_stmts.push(HirStmt::Assign {
                             lhs: HirLValue {
                                 kind: HirLValueKind::Var(fresh),
-                                ty: pv.ty,
+                                ty: pv_ty,
                                 span: *span,
                             },
                             rhs: arg.clone(),
@@ -617,13 +729,31 @@ fn inline_stmts(
                         let lv = core.vars[lvid.0 as usize].clone();
                         let fresh = VarId(core.vars.len() as u32);
                         let fresh_name = SmolStr::new(format!("{}_{}", lv.name, fresh.0));
+                        let is_ghost = lv.is_ghost;
+                        let lv_ty = lv.ty.clone();
                         core.vars.push(IrVar {
                             id: fresh,
                             name: fresh_name,
+                            role: VarRole::Local,
                             ..lv
                         });
                         subst.insert(lvid, fresh);
                         new_locals.push(fresh);
+                        if !is_ghost {
+                            block_stmts.push(HirStmt::Assign {
+                                lhs: HirLValue {
+                                    kind: HirLValueKind::Var(fresh),
+                                    ty: lv_ty.clone(),
+                                    span: *span,
+                                },
+                                rhs: HirExpr {
+                                    kind: HirExprKind::Default(lv_ty.clone()),
+                                    ty: lv_ty,
+                                    span: *span,
+                                },
+                                span: *span,
+                            });
+                        }
                     }
                     // The caller declares the locals once, but each call starts with fresh ones.
                     if in_loop {
@@ -1591,5 +1721,242 @@ machine Worker {
         assert_eq!(core2.plans.len(), 1);
         let main_mid = core2.plans[0].main.expect("fallback main");
         assert_eq!(core2.machines[main_mid.0 as usize].name, "Worker");
+    }
+
+    #[test]
+    fn helper_inlining_resets_locals_skips_receive_and_contracts_and_strips_nested_return() {
+        let src = r#"
+event ePing;
+machine M {
+    var total: int;
+
+    fun accum(delta: int) {
+        var acc: int;
+        acc = acc + delta;
+        total = total + acc;
+    }
+
+    fun waitPing() {
+        receive {
+            case ePing: {
+                return;
+            }
+        }
+    }
+
+    fun guarded(n: int) {
+        total = total + n;
+    }
+
+    fun nestedTail() {
+        {
+            total = total + 1;
+            return;
+        }
+    }
+
+    start state S {
+        entry {
+            var i: int;
+            while (i < 3) {
+                accum(i);
+                i = i + 1;
+            }
+            waitPing();
+            guarded(2);
+            nestedTail();
+        }
+    }
+}
+"#;
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("df2_inline.p", src);
+        let parsed = p_syntax::parse(fid, src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let (mut prog, sdiag) = p_sema::analyze(&sm, &[parsed.file], true);
+        assert!(!sdiag.has_errors(), "{:?}", sdiag.diagnostics);
+        // Attach a non-empty `requires` contract to `guarded` to verify M2 skips inlining it.
+        let guarded_fun = prog
+            .funs
+            .iter_mut()
+            .find(|f| f.name == "guarded")
+            .expect("guarded fun");
+        guarded_fun.requires.push(HirExpr {
+            kind: HirExprKind::Bool(true),
+            ty: PType::Bool,
+            span: Span::DUMMY,
+        });
+
+        let (core, irdiag) = lower(
+            &prog,
+            &LowerOptions {
+                inline_machine_helpers: true,
+                continue_on_error: true,
+            },
+        );
+        assert!(!irdiag.has_errors(), "{:?}", irdiag.diagnostics);
+
+        let entry_fid = core.machines[0].states[0].entry.unwrap();
+        let entry_fn = &core.funs[entry_fid.0 as usize];
+
+        // C5: Inside the while loop, inlined `accum` must emit an explicit `Default(Int)` reset
+        // for the cloned `acc` local so repeated loop iterations do not retain stale values.
+        let mut saw_default_reset = false;
+        let mut remaining_calls: Vec<&str> = Vec::new();
+        fn inspect_stmt<'a>(
+            stmt: &'a HirStmt,
+            core: &'a CoreProgram,
+            saw_default_reset: &mut bool,
+            calls: &mut Vec<&'a str>,
+        ) {
+            match stmt {
+                HirStmt::Block(ss, _) => {
+                    for s in ss {
+                        inspect_stmt(s, core, saw_default_reset, calls);
+                    }
+                }
+                HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => {
+                    inspect_stmt(body, core, saw_default_reset, calls);
+                }
+                HirStmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    inspect_stmt(then_branch, core, saw_default_reset, calls);
+                    if let Some(e) = else_branch {
+                        inspect_stmt(e, core, saw_default_reset, calls);
+                    }
+                }
+                HirStmt::Assign { lhs, rhs, .. } => {
+                    if let HirLValueKind::Var(vid) = lhs.kind
+                        && core.vars[vid.0 as usize].name.contains("acc")
+                        && matches!(rhs.kind, HirExprKind::Default(PType::Int))
+                    {
+                        *saw_default_reset = true;
+                    }
+                }
+                HirStmt::FunCall { fun, .. } => {
+                    calls.push(core.funs[fun.0 as usize].name.as_str());
+                }
+                _ => {}
+            }
+        }
+        for s in &entry_fn.body {
+            inspect_stmt(s, &core, &mut saw_default_reset, &mut remaining_calls);
+        }
+        assert!(
+            saw_default_reset,
+            "C5: inlined helper local `acc` must be reset with `default(int)` on every call"
+        );
+
+        // C6 & M2: `waitPing` (contains `receive`) and `guarded` (has `requires`) must NOT be inlined,
+        // while `accum` and `nestedTail` (depth-2 nested `{ { return; } }`) MUST be inlined cleanly.
+        assert!(
+            remaining_calls.contains(&"waitPing"),
+            "C6: helper containing `receive` must not be inlined: {remaining_calls:?}"
+        );
+        assert!(
+            remaining_calls.contains(&"guarded"),
+            "M2: helper with `requires` must not be inlined: {remaining_calls:?}"
+        );
+        assert!(
+            !remaining_calls.contains(&"accum") && !remaining_calls.contains(&"nestedTail"),
+            "M2: `accum` and `nestedTail` should have been inlined: {remaining_calls:?}"
+        );
+        assert!(
+            !entry_fn.body.iter().any(contains_return),
+            "M2: depth-2 nested tail return must be stripped during inlining"
+        );
+
+        // M2: Every inlined variable in `entry_fn.locals` (including parameter copies) must have `VarRole::Local`.
+        for &vid in &entry_fn.locals {
+            assert_eq!(
+                core.vars[vid.0 as usize].role,
+                VarRole::Local,
+                "M2: inlined local/param '{}' must have VarRole::Local",
+                core.vars[vid.0 as usize].name
+            );
+        }
+    }
+
+    #[test]
+    fn system_plan_main_interface_and_impl_fallback_synthesize_main() {
+        // H1: Multi-interface binding to Main prefers Main's implicit interface over alias IAlias.
+        let src_multi = r#"
+event ePing;
+interface IAlias() receives ePing;
+machine Main receives ePing; {
+    start state S {
+        ignore ePing;
+    }
+}
+test tcMulti [main=Main]:
+    union (rename Main to IAlias in { Main }), { Main };
+"#;
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("h1_multi.p", src_multi);
+        let parsed = p_syntax::parse(fid, src_multi);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let (prog, sdiag) = p_sema::analyze(&sm, &[parsed.file], true);
+        assert!(!sdiag.has_errors(), "{:?}", sdiag.diagnostics);
+        let (core, irdiag) = lower(&prog, &LowerOptions::default());
+        assert!(!irdiag.has_errors(), "{:?}", irdiag.diagnostics);
+
+        let plan = &core.plans[0];
+        let main_mid = plan.main.expect("main machine");
+        let main_iid = plan.main_interface.expect("main_interface");
+        assert_eq!(
+            core.interfaces[main_iid.0 as usize].implicit_machine,
+            Some(main_mid),
+            "H1: must prefer Main's implicit interface when bound alongside an alias"
+        );
+
+        // H1 fallback: when Main's implicit interface is renamed away to IMain, use IMain.
+        let src_ren = r#"
+event ePing;
+interface IMain() receives ePing;
+machine Main receives ePing; {
+    start state S {
+        ignore ePing;
+    }
+}
+test tcRenamed [main=Main]:
+    rename Main to IMain in { Main };
+"#;
+        let fid_r = sm.add_file("h1_ren.p", src_ren);
+        let parsed_r = p_syntax::parse(fid_r, src_ren);
+        assert!(parsed_r.errors.is_empty(), "{:?}", parsed_r.errors);
+        let (prog_r, sdiag_r) = p_sema::analyze(&sm, &[parsed_r.file], true);
+        assert!(!sdiag_r.has_errors(), "{:?}", sdiag_r.diagnostics);
+        let (core_r, irdiag_r) = lower(&prog_r, &LowerOptions::default());
+        assert!(!irdiag_r.has_errors(), "{:?}", irdiag_r.diagnostics);
+        let plan_r = &core_r.plans[0];
+        let ren_iid = plan_r.main_interface.expect("renamed main_interface");
+        assert_eq!(core_r.interfaces[ren_iid.0 as usize].name, "IMain");
+
+        // M1: When falling back to `implementation` with no explicit main, synthesize default main.
+        let src_impl = r#"
+event ePing;
+machine Worker {
+    start state Ready {
+        ignore ePing;
+    }
+}
+implementation ProdImpl: { Worker };
+"#;
+        let fid_i = sm.add_file("m1_impl.p", src_impl);
+        let parsed_i = p_syntax::parse(fid_i, src_impl);
+        assert!(parsed_i.errors.is_empty(), "{:?}", parsed_i.errors);
+        let (prog_i, sdiag_i) = p_sema::analyze(&sm, &[parsed_i.file], true);
+        assert!(!sdiag_i.has_errors(), "{:?}", sdiag_i.diagnostics);
+        let (core_i, irdiag_i) = lower(&prog_i, &LowerOptions::default());
+        assert!(!irdiag_i.has_errors(), "{:?}", irdiag_i.diagnostics);
+        assert_eq!(core_i.plans.len(), 1);
+        let impl_main = core_i.plans[0]
+            .main
+            .expect("M1: impl fallback must synthesize default main");
+        assert_eq!(core_i.machines[impl_main.0 as usize].name, "Worker");
+        assert!(core_i.plans[0].main_interface.is_some());
     }
 }

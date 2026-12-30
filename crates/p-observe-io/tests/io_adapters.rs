@@ -332,3 +332,178 @@ fn tcp_fail_fast_terminates_promptly_with_unbounded_connections() {
         "TCP --fail-fast must exit promptly without blocking on accept(), took {elapsed:?}"
     );
 }
+
+#[test]
+fn tcp_split_frame_across_read_timeout_reassembles_without_corruption() {
+    // Regression test for CRIT-12: sending half a JSONL line, pausing 70ms (> 50ms socket read
+    // timeout), then sending the rest MUST reassemble the exact line without losing bytes.
+    use std::time::Duration;
+
+    let p_spec = fixtures_root()
+        .join("spec")
+        .join("pSpecs")
+        .join("test_case_5.p");
+    let factory = compile_p_project_to_factory(
+        None,
+        &[p_spec],
+        &["AlternatingInts".to_string()],
+        Arc::new(ForeignRegistry::new()),
+    )
+    .expect("compile test_case_5.p");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+
+    let line1 = format!(
+        "{}\n",
+        json!({"timestamp_ns": 10, "key": "split-k", "event": "eNewAlternatingInt", "payload": {"timestamp": 10, "key": 1, "value": 0}})
+    );
+    let line2 = format!(
+        "{}\n",
+        json!({"timestamp_ns": 20, "key": "split-k", "event": "eNewAlternatingInt", "payload": {"timestamp": 20, "key": 1, "value": 1}})
+    );
+
+    let client = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mid = line1.len() / 2;
+        s.write_all(&line1.as_bytes()[..mid]).unwrap();
+        s.flush().unwrap();
+        // Exceed the 50ms TCP read timeout!
+        thread::sleep(Duration::from_millis(75));
+        s.write_all(&line1.as_bytes()[mid..]).unwrap();
+        s.write_all(line2.as_bytes()).unwrap();
+        s.flush().unwrap();
+    });
+
+    let cfg = ObserveIoConfig {
+        workers: 2,
+        format: InputFormat::Jsonl,
+        ..ObserveIoConfig::default()
+    };
+
+    let report = observe_tcp_listener_bound(listener, Some(1), || factory.instantiate(), &cfg)
+        .expect("split-frame TCP stream must parse cleanly without corruption");
+    client.join().unwrap();
+
+    assert!(report.ok, "expected valid alternating stream: {report:?}");
+    assert_eq!(report.events_processed, 2);
+}
+
+#[test]
+fn oversized_line_is_rejected_on_reader_and_tcp() {
+    // Regression test for CRIT-13: lines exceeding `max_line_bytes` (even without a newline)
+    // must be rejected cleanly with an error rather than allocating unbounded memory.
+    let p_spec = fixtures_root()
+        .join("spec")
+        .join("pSpecs")
+        .join("test_case_5.p");
+    let factory = compile_p_project_to_factory(
+        None,
+        &[p_spec],
+        &["AlternatingInts".to_string()],
+        Arc::new(ForeignRegistry::new()),
+    )
+    .expect("compile test_case_5.p");
+
+    let cfg = ObserveIoConfig {
+        workers: 1,
+        format: InputFormat::Jsonl,
+        max_line_bytes: 64,
+        ..ObserveIoConfig::default()
+    };
+
+    // 1. Reader adapter rejects oversized line (no newline DoS payload).
+    let oversized = "x".repeat(256);
+    let err = observe_reader(
+        Cursor::new(oversized.as_bytes()),
+        || factory.instantiate(),
+        &cfg,
+    )
+    .expect_err("oversized reader line must be rejected");
+    assert!(
+        err.contains("exceeds maximum allowed size"),
+        "unexpected error: {err}"
+    );
+
+    // 2. TCP adapter rejects oversized line cleanly as well.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    let client = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let _ = s.write_all(oversized.as_bytes());
+        let _ = s.flush();
+    });
+    let tcp_err = observe_tcp_listener_bound(listener, Some(1), || factory.instantiate(), &cfg)
+        .expect_err("oversized TCP line must be rejected");
+    client.join().unwrap();
+    assert!(
+        tcp_err.contains("exceeds maximum allowed size"),
+        "unexpected TCP error: {tcp_err}"
+    );
+}
+
+#[test]
+fn multi_file_windowed_ingestion_paces_files_by_timestamp() {
+    // Regression test for HIGH-9: two files with interleaved timestamps spanning 1..=400 and
+    // local per-file jitter <= 10 (window_ns = 20) MUST be paced together so neither file
+    // outruns the other's reorder window.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("p-observe-io-windowed-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let f1 = tmp_dir.join("evens.jsonl");
+    let f2 = tmp_dir.join("odds.jsonl");
+
+    // Generate 100 alternating pairs (200 events):
+    // f1 has value=0 at timestamps 2, 12, 22, ..., with adjacent pairs swapped by +/-4 (< window 20)
+    // f2 has value=1 at timestamps 6, 16, 26, ...
+    // Global sorted timestamp order alternates 0, 1, 0, 1, ... strictly!
+    let mut s1 = String::new();
+    let mut s2 = String::new();
+    for pair in 0..100u64 {
+        let base = pair * 10;
+        let t0 = base + 2;
+        let t1 = base + 6;
+        s1.push_str(&format!(
+            "{}\n",
+            json!({"timestamp_ns": t0, "key": "7", "event": "eNewAlternatingInt", "payload": {"timestamp": t0, "key": 7, "value": 0}})
+        ));
+        s2.push_str(&format!(
+            "{}\n",
+            json!({"timestamp_ns": t1, "key": "7", "event": "eNewAlternatingInt", "payload": {"timestamp": t1, "key": 7, "value": 1}})
+        ));
+    }
+    std::fs::write(&f1, s1).unwrap();
+    std::fs::write(&f2, s2).unwrap();
+
+    let p_spec = fixtures_root()
+        .join("spec")
+        .join("pSpecs")
+        .join("test_case_5.p");
+    let factory = compile_p_project_to_factory(
+        None,
+        &[p_spec],
+        &["AlternatingInts".to_string()],
+        Arc::new(ForeignRegistry::new()),
+    )
+    .unwrap();
+
+    let cfg = ObserveIoConfig {
+        workers: 2,
+        window_ns: Some(20),
+        sort_unsorted: false,
+        format: InputFormat::Jsonl,
+        ..ObserveIoConfig::default()
+    };
+
+    let report = observe_jsonl_files(&[f1, f2], || factory.instantiate(), &cfg)
+        .expect("windowed multi-file observation failed");
+    assert!(
+        report.ok,
+        "timestamp-paced multi-file windowed ingestion must preserve alternating order: {report:?}"
+    );
+    assert_eq!(report.events_processed, 200);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

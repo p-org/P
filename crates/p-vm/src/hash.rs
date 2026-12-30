@@ -164,6 +164,13 @@ fn feed_value(h: &mut Hasher128, val: &Value, strings: &StringInterner) {
                 feed_value(h, elem, strings);
             }
         }
+        Value::NamedTuple(rc) => {
+            h.write_u32_val(rc.0);
+            h.write_u64_word(rc.1.len() as u64);
+            for elem in &rc.1 {
+                feed_value(h, elem, strings);
+            }
+        }
         Value::Set(rc) => {
             // Commutative combination over canonical element hashes makes set hashes
             // independent of dynamic StringInterner StrId ordering.

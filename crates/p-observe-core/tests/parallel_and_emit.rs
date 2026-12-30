@@ -440,3 +440,385 @@ fn scenario_start_cold_requires_observed_event_and_init_error_surfaces_with_zero
             .contains("broken start entry!")
     );
 }
+
+#[test]
+fn zero_event_stream_reports_start_hot_at_end_and_scenario_unsatisfied() {
+    let p_src = r#"
+        event eDone;
+        spec MustSeeDone observes eDone {
+            start hot state Pending {
+                on eDone goto Satisfied;
+            }
+            cold state Satisfied {
+                ignore eDone;
+            }
+        }
+        scenario NeedsDone observes eDone {
+            start hot state Waiting {
+                on eDone goto Reached;
+            }
+            cold state Reached {
+                ignore eDone;
+            }
+        }
+    "#;
+    let code = compile_inline_p(p_src);
+    let factory = VmMonitorFactory::from_code(code, &[], Arc::new(ForeignRegistry::new())).unwrap();
+
+    for workers in [1usize, 2] {
+        let report = ParallelObserveEngine::new(
+            || factory.instantiate(),
+            ObserveEngineConfig::default().with_workers(workers),
+        )
+        .observe_slice(&[]);
+        assert!(
+            !report.ok,
+            "0-event stream with start-hot spec must fail (workers={workers}): {report:?}"
+        );
+        assert!(report.errors.is_empty());
+        assert!(report.verdicts.iter().any(|v| matches!(
+            v,
+            MonitorVerdict::HotAtEnd { monitor, state, partition: None }
+            if monitor == "MustSeeDone" && state == "Pending"
+        )));
+        assert!(report.verdicts.iter().any(|v| matches!(
+            v,
+            MonitorVerdict::ScenarioUnsatisfied { monitor, state, partition: None }
+            if monitor == "NeedsDone" && state == "Waiting"
+        )));
+    }
+}
+
+#[test]
+fn fail_fast_suppresses_spurious_hot_at_end_on_truncated_healthy_partitions() {
+    let p_src = r#"
+        event eStart;
+        event eFinish;
+        event eBad;
+
+        spec ProgressAndSafety observes eStart, eFinish, eBad {
+            start state Idle {
+                on eStart goto Pending;
+                on eBad do { assert false, "boom!"; }
+            }
+            hot state Pending {
+                on eFinish goto Idle;
+                on eBad do { assert false, "boom!"; }
+            }
+        }
+    "#;
+    let code = compile_inline_p(p_src);
+    let factory = VmMonitorFactory::from_code(code, &[], Arc::new(ForeignRegistry::new())).unwrap();
+
+    // Partition A enters `hot state Pending`, then partition B immediately triggers safety error
+    // BEFORE partition A's valid `eFinish` arrives. Under `fail_fast`, partition A is truncated
+    // mid-stream and MUST NOT produce a spurious `HotAtEnd` verdict.
+    let events = vec![
+        EventRecord {
+            timestamp_ns: Some(1),
+            seq: Some(0),
+            key: Some("part-A".to_string()),
+            event: "eStart".to_string(),
+            payload: serde_json::Value::Null,
+            source: None,
+        },
+        EventRecord {
+            timestamp_ns: Some(2),
+            seq: Some(1),
+            key: Some("part-B".to_string()),
+            event: "eBad".to_string(),
+            payload: serde_json::Value::Null,
+            source: None,
+        },
+        EventRecord {
+            timestamp_ns: Some(3),
+            seq: Some(2),
+            key: Some("part-A".to_string()),
+            event: "eFinish".to_string(),
+            payload: serde_json::Value::Null,
+            source: None,
+        },
+    ];
+
+    let report = ParallelObserveEngine::new(
+        || factory.instantiate(),
+        ObserveEngineConfig::default()
+            .with_workers(1)
+            .with_fail_fast(true),
+    )
+    .observe_slice(&events);
+
+    assert!(!report.ok);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].partition.as_deref(), Some("part-B"));
+    assert!(
+        !report
+            .verdicts
+            .iter()
+            .any(|v| matches!(v, MonitorVerdict::HotAtEnd { .. })),
+        "fail_fast must not emit spurious HotAtEnd for truncated healthy partition: {:?}",
+        report.verdicts
+    );
+}
+
+#[test]
+fn none_key_and_empty_string_key_are_distinct_partitions() {
+    let p_src = r#"
+        event eTick: int;
+        spec OnlyOnce observes eTick {
+            var count: int;
+            start state S {
+                on eTick do (x: int) {
+                    count = count + 1;
+                    assert count == 1, format("duplicate in partition: {0}", x);
+                }
+            }
+        }
+    "#;
+    let code = compile_inline_p(p_src);
+    let factory = VmMonitorFactory::from_code(code, &[], Arc::new(ForeignRegistry::new())).unwrap();
+
+    let events = vec![
+        EventRecord {
+            timestamp_ns: Some(1),
+            seq: Some(0),
+            key: None,
+            event: "eTick".to_string(),
+            payload: json!(1),
+            source: None,
+        },
+        EventRecord {
+            timestamp_ns: Some(2),
+            seq: Some(1),
+            key: Some(String::new()),
+            event: "eTick".to_string(),
+            payload: json!(2),
+            source: None,
+        },
+    ];
+
+    for workers in [1usize, 4] {
+        let report = ParallelObserveEngine::new(
+            || factory.instantiate(),
+            ObserveEngineConfig::default()
+                .with_workers(workers)
+                .with_batch_size(1),
+        )
+        .observe_slice(&events);
+        assert!(
+            report.ok,
+            "key=None and key=Some(\"\") must not collide (workers={workers}): {report:?}"
+        );
+        assert_eq!(report.partitions, 2);
+        assert_eq!(report.events_processed, 2);
+    }
+}
+
+#[test]
+fn vm_monitor_machine_id_namespace_assume_canonical_string_order_bounds_and_dedup() {
+    // 1. MachineInstanceId namespace isolation (`"alice"` != `1`, `"2"` == `2`), map key matching,
+    //    `assume false` ignored, and canonical lexicographical string ordering in set/map!
+    let p_src = r#"
+        event eInitMap: map[machine, int];
+        event eCheckMach: (m: machine, expected: int);
+        event eCheckDistinct: (a: machine, b: machine);
+        event eCheckAssume: int;
+        event eCheckStrOrder: seq[string];
+        event eCheckEvent: event;
+
+        spec SemanticsSpec observes eInitMap, eCheckMach, eCheckDistinct, eCheckAssume, eCheckStrOrder, eCheckEvent {
+            var scores: map[machine, int];
+            var strMap: map[string, int];
+            var strSet: set[string];
+
+            start state S {
+                on eInitMap do (m: map[machine, int]) {
+                    scores = m;
+                }
+                on eCheckMach do (r: (m: machine, expected: int)) {
+                    assert r.m in scores, "machine key missing in map";
+                    assert scores[r.m] == r.expected, "machine score mismatch";
+                }
+                on eCheckDistinct do (r: (a: machine, b: machine)) {
+                    assert r.a != r.b, "string machine ID collided with numeric machine ID!";
+                }
+                on eCheckAssume do (x: int) {
+                    assume false, "model-checking filter must be ignored at runtime";
+                    assert x > 0, "real assertion still runs";
+                }
+                on eCheckStrOrder do (items: seq[string]) {
+                    var s: string;
+                    var ks: seq[string];
+                    foreach (s in items) {
+                        strMap[s] = sizeof(strMap);
+                        strSet += (s);
+                    }
+                    ks = keys(strMap);
+                    assert ks[0] == "alpha", format("expected alpha first, got {0}", ks[0]);
+                    assert ks[1] == "middle", format("expected middle second, got {0}", ks[1]);
+                    assert ks[2] == "zebra", format("expected zebra third, got {0}", ks[2]);
+                    assert strSet[0] == "alpha", format("expected alpha first in set, got {0}", strSet[0]);
+                    assert strSet[2] == "zebra", format("expected zebra third in set, got {0}", strSet[2]);
+                }
+                on eCheckEvent do (ev: event) {
+                    assert ev != null, "event must be valid";
+                }
+            }
+        }
+    "#;
+    let code = compile_inline_p(p_src);
+
+    // MED-7: duplicate monitor names in selection list are deduplicated!
+    let dedup_factory = VmMonitorFactory::from_code(
+        Arc::clone(&code),
+        &["SemanticsSpec".to_string(), "SemanticsSpec".to_string()],
+        Arc::new(ForeignRegistry::new()),
+    )
+    .unwrap();
+    assert_eq!(dedup_factory.monitor_names(), vec!["SemanticsSpec"]);
+
+    let mut mons = dedup_factory.instantiate();
+    assert_eq!(mons.len(), 1);
+    let mon = &mut mons[0];
+
+    // CRIT-17: map key "2" matches numeric machine 2, and "alice" does NOT collide with numeric 1!
+    mon.on_event(
+        &EventRecord {
+            timestamp_ns: Some(1),
+            seq: None,
+            key: None,
+            event: "eInitMap".to_string(),
+            payload: json!({ "2": 200, "alice": 500 }),
+            source: None,
+        },
+        0,
+    )
+    .expect("eInitMap");
+    mon.on_event(
+        &EventRecord {
+            timestamp_ns: Some(2),
+            seq: None,
+            key: None,
+            event: "eCheckMach".to_string(),
+            payload: json!({ "m": 2, "expected": 200 }),
+            source: None,
+        },
+        1,
+    )
+    .expect("numeric 2 matches map key \"2\"");
+    mon.on_event(
+        &EventRecord {
+            timestamp_ns: Some(3),
+            seq: None,
+            key: None,
+            event: "eCheckMach".to_string(),
+            payload: json!({ "m": "alice", "expected": 500 }),
+            source: None,
+        },
+        2,
+    )
+    .expect("symbolic alice matches map key \"alice\"");
+    mon.on_event(
+        &EventRecord {
+            timestamp_ns: Some(4),
+            seq: None,
+            key: None,
+            event: "eCheckDistinct".to_string(),
+            payload: json!({ "a": "alice", "b": 1 }),
+            source: None,
+        },
+        3,
+    )
+    .expect("alice must never collide with numeric 1");
+
+    // CRIT-18: `assume false` is stripped/ignored, while real `assert` still triggers.
+    mon.on_event(
+        &EventRecord {
+            timestamp_ns: Some(5),
+            seq: None,
+            key: None,
+            event: "eCheckAssume".to_string(),
+            payload: json!(42),
+            source: None,
+        },
+        4,
+    )
+    .expect("assume false must be ignored");
+
+    // HIGH-13: reverse-interned strings ("zebra", "middle", "alpha") sort lexicographically!
+    mon.on_event(
+        &EventRecord {
+            timestamp_ns: Some(6),
+            seq: None,
+            key: None,
+            event: "eCheckStrOrder".to_string(),
+            payload: json!(["zebra", "middle", "alpha"]),
+            source: None,
+        },
+        5,
+    )
+    .expect("string set/map must use canonical lexicographical ordering");
+
+    // HIGH-12: out-of-range float for i64 (`1e30`) and out-of-bounds numeric Event ID (`9999`) fail!
+    let bad_float_int = mon.on_event(
+        &EventRecord {
+            timestamp_ns: Some(7),
+            seq: None,
+            key: None,
+            event: "eCheckAssume".to_string(),
+            payload: json!(1e30),
+            source: None,
+        },
+        6,
+    );
+    assert!(
+        bad_float_int.is_err(),
+        "out-of-range float 1e30 must not silently saturate to i64::MAX"
+    );
+
+    let bad_ev_id = mon.on_event(
+        &EventRecord {
+            timestamp_ns: Some(8),
+            seq: None,
+            key: None,
+            event: "eCheckEvent".to_string(),
+            payload: json!(9999),
+            source: None,
+        },
+        7,
+    );
+    assert!(
+        bad_ev_id.is_err(),
+        "out-of-bounds numeric Event ID must be rejected"
+    );
+}
+
+#[test]
+fn vm_monitor_clones_init_error_across_repeated_direct_on_event_calls() {
+    let src = r#"
+        event ePing;
+        spec InitFail observes ePing {
+            start state S {
+                entry { assert false, "init exploded"; }
+                on ePing do {}
+            }
+        }
+    "#;
+    let code = compile_inline_p(src);
+    let factory = VmMonitorFactory::from_code(code, &[], Arc::new(ForeignRegistry::new())).unwrap();
+    let mut mons = factory.instantiate();
+    let mon = &mut mons[0];
+    let rec = EventRecord {
+        timestamp_ns: Some(1),
+        seq: None,
+        key: None,
+        event: "ePing".to_string(),
+        payload: serde_json::Value::Null,
+        source: None,
+    };
+    let e1 = mon.on_event(&rec, 0).expect_err("first call fails");
+    assert!(e1.message.contains("init exploded"));
+    // Second direct call must STILL fail rather than silently swallowing `init_error`!
+    let e2 = mon.on_event(&rec, 1).expect_err("second call also fails");
+    assert!(e2.message.contains("init exploded"));
+}

@@ -1,6 +1,6 @@
-//@ verify: unsupported
+//@ verify: fail
 //@ check: pass
-// PLean can only state 'forall new'.
+// Before the first round nothing has been sent.
 event e;
 event f: int;
 machine Main {

@@ -8,10 +8,11 @@ use std::fmt::Write;
 use p_diag::{Diagnostic, codes};
 use p_ir::CoreProgram;
 use p_ir::p_sema::hir::{
-    HirExpr, HirExprKind, HirInvariant, HirInvariantGroup, HirProofBlock, IsTarget,
+    HirExpr, HirExprKind, HirInvariant, HirInvariantGroup, HirProofBlock, HirStmt, IsTarget,
+    VarRole,
 };
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, EventId, InvariantGroupKind, MachineId, MachineKind, VarId};
+use p_ir::p_sema::{BinOp, EventId, InvariantGroupKind, MachineId, MachineKind, QuantKind, VarId};
 use p_span::Span;
 
 use crate::LeanClaim;
@@ -22,8 +23,8 @@ use crate::writer::LeanWriter;
 /// Tells the calls of a foreign function apart.
 const FOREIGN_CALL_PARAM: &str = "__call";
 
-/// Emits `function` declarations for all `pure` declarations, foreign global functions,
-/// and singleton `spec` monitor references used in specifications.
+/// Emits `function` declarations for all `pure` declarations, global `param`s,
+/// foreign global functions, and singleton `spec` monitor references used in specifications.
 pub(crate) fn emit_functions(
     w: &mut LeanWriter<'_>,
     core: &CoreProgram,
@@ -44,6 +45,18 @@ pub(crate) fn emit_functions(
         }
     }
 
+    // Global `param` constants are uninterpreted functions: the proof covers every value.
+    for v in &core.vars {
+        if v.role != VarRole::GlobalParam {
+            continue;
+        }
+        let vname = sanitize_ident(&v.name);
+        let vty = types.format_ptype(core, &v.ty, false);
+        w.span_marker(format!("param:{vname}"), v.span);
+        w.writeln(&format!("function {vname} : {vty}"));
+        emitted = true;
+    }
+
     // `pure` declarations in deterministic declaration order.
     for p in &core.pures {
         if pures.inlined_pures.contains(&p.id) {
@@ -55,16 +68,14 @@ pub(crate) fn emit_functions(
         let is_state_dep = pures.state_dep_pures.contains(&p.id);
         let is_prop = pures.prop_pures.contains(&p.id);
 
-        let mut binders = Vec::with_capacity(p.params.len() + usize::from(is_state_dep));
+        let (mut binders, names) = param_binders(
+            core,
+            types,
+            &p.params,
+            if is_state_dep { &["s"] } else { &[] },
+        );
         if is_state_dep {
-            binders.push("(s : GW)".to_string());
-        }
-        for &vid in &p.params {
-            if let Some(v) = core.vars.get(vid.0 as usize) {
-                let vn = sanitize_ident(&v.name);
-                let vt = types.format_ptype(core, &v.ty, false);
-                binders.push(format!("({vn} : {vt})"));
-            }
+            binders.insert(0, "(s : GW)".to_string());
         }
 
         let ret_ty = if is_prop {
@@ -81,11 +92,11 @@ pub(crate) fn emit_functions(
 
         if let Some(body) = &p.body {
             let sb = if is_state_dep { Some("s") } else { None };
-            let mut sc = SpecExprCtx::new(core, types, pures, sb, false);
+            let mut sc = SpecExprCtx::new(core, types, pures, sb, false).with_var_renames(names);
             let body_str = if is_prop {
                 sc.emit_prop_open(body)
             } else if matches!(p.ret, PType::Bool) {
-                format!("decide ({})", sc.emit_prop_open(body))
+                sc.emit_bool_val(body)
             } else {
                 sc.emit_val(body)
             };
@@ -108,14 +119,7 @@ pub(crate) fn emit_functions(
         w.span_marker(format!("fun:{fname}"), f.span);
         // Two calls with the same arguments can return different values, so every call passes a
         // number of its own (`HandlerExprCtx::emit_foreign_call`).
-        let mut binders = Vec::with_capacity(f.params.len() + 1);
-        for &vid in &f.params {
-            if let Some(v) = core.vars.get(vid.0 as usize) {
-                let vn = sanitize_ident(&v.name);
-                let vt = types.format_ptype(core, &v.ty, false);
-                binders.push(format!("({vn} : {vt})"));
-            }
-        }
+        let (mut binders, _) = param_binders(core, types, &f.params, &[FOREIGN_CALL_PARAM]);
         let ret_ty = types.format_ptype(core, &f.ret, false);
         binders.push(format!("({FOREIGN_CALL_PARAM} : Nat)"));
         w.writeln(&format!(
@@ -126,6 +130,27 @@ pub(crate) fn emit_functions(
     }
 
     emitted
+}
+
+/// `(<name> : <type>)` for every parameter, and the names, which are all different.
+fn param_binders(
+    core: &CoreProgram,
+    types: &TypeRegistry,
+    params: &[VarId],
+    taken: &[&str],
+) -> (Vec<String>, BTreeMap<VarId, String>) {
+    let mut used: BTreeSet<String> = taken.iter().map(|n| n.to_string()).collect();
+    let (mut binders, mut names) = (Vec::new(), BTreeMap::new());
+    for v in (params.iter()).filter_map(|id| core.vars.get(id.0 as usize)) {
+        let mut name = sanitize_ident(&v.name);
+        while !used.insert(name.clone()) {
+            name.push('_');
+        }
+        let ty = types.format_ptype(core, &v.ty, false);
+        binders.push(format!("({name} : {ty})"));
+        names.insert(v.id, name);
+    }
+    (binders, names)
 }
 
 /// Emits `paxiom` declarations from `core.verif.axioms` in deterministic order.
@@ -513,11 +538,17 @@ fn emit_auto_machine_kind_invariants(
                         let m_name = sanitize_ident(&m.name);
                         let inv_name =
                             types.claim_unique_name(&format!("auto_kind_{ev_name}_{f_clean}"));
+                        // Guard with `≠ null` if any send site may pass a nullable value (`H4`).
+                        let prop = if event_field_maybe_null_at_send(core, ev.id, Some(fname)) {
+                            format!(
+                                "∀ e : {ev_name}, inflight e s → e.{f_clean} ≠ PLean.MachineRef.null → is_{m_name} e.{f_clean} s"
+                            )
+                        } else {
+                            format!("∀ e : {ev_name}, inflight e s → is_{m_name} e.{f_clean} s")
+                        };
                         synth.push(SynthKindInv {
                             name: inv_name,
-                            prop: format!(
-                                "∀ e : {ev_name}, inflight e s → is_{m_name} e.{f_clean} s"
-                            ),
+                            prop,
                         });
                     }
                 }
@@ -528,11 +559,18 @@ fn emit_auto_machine_kind_invariants(
                 {
                     let m_name = sanitize_ident(&m.name);
                     let inv_name = types.claim_unique_name(&format!("auto_kind_{ev_name}_payload"));
+                    let prop = if event_field_maybe_null_at_send(core, ev.id, None) {
+                        format!(
+                            "∀ e : {ev_name}, inflight e s → ({ev_name}_payload_of e) ≠ PLean.MachineRef.null → is_{m_name} ({ev_name}_payload_of e) s"
+                        )
+                    } else {
+                        format!(
+                            "∀ e : {ev_name}, inflight e s → is_{m_name} ({ev_name}_payload_of e) s"
+                        )
+                    };
                     synth.push(SynthKindInv {
                         name: inv_name,
-                        prop: format!(
-                            "∀ e : {ev_name}, inflight e s → is_{m_name} ({ev_name}_payload_of e) s"
-                        ),
+                        prop,
                     });
                 }
             }
@@ -556,16 +594,30 @@ fn emit_auto_machine_kind_invariants(
                         let tm_name = sanitize_ident(&tm.name);
                         let inv_name =
                             types.claim_unique_name(&format!("auto_kind_{m_name}_{v_name}"));
+                        // Default machine reference fields start at `PLean.MachineRef.null` unless
+                        // `init-holds` explicitly constrains them to be non-null (`H4`).
+                        let prop = if init_holds_establishes_non_null_field(
+                            core,
+                            m.id,
+                            vid,
+                            *target_mid,
+                        ) {
+                            format!("∀ m : {m_name}, is_{tm_name} m.{v_name} s")
+                        } else {
+                            format!(
+                                "∀ m : {m_name}, m.{v_name} ≠ PLean.MachineRef.null → is_{tm_name} m.{v_name} s"
+                            )
+                        };
                         synth.push(SynthKindInv {
                             name: inv_name,
-                            prop: format!("∀ m : {m_name}, is_{tm_name} m.{v_name} s"),
+                            prop,
                         });
                     }
                 }
                 PType::Set(inner) => {
                     if let PType::NamedMachine(target_mid) = inner.as_ref()
                         && let Some(tm) = core.machines.get(target_mid.0 as usize)
-                        && !has_existing_machine_field_kind_inv(core, m.id, vid, *target_mid)
+                        && !has_existing_machine_set_field_kind_inv(core, m.id, vid, *target_mid)
                     {
                         let tm_name = sanitize_ident(&tm.name);
                         let inv_name =
@@ -603,6 +655,148 @@ fn emit_auto_machine_kind_invariants(
     Some(grp_name)
 }
 
+/// Returns `true` if any `send` / `raise` / `announce` of `ev_id` in the program passes a
+/// possibly-nullable expression (anything other than `this` or `new`) for `field_opt` (`H4`).
+fn event_field_maybe_null_at_send(
+    core: &CoreProgram,
+    ev_id: EventId,
+    field_opt: Option<&str>,
+) -> bool {
+    core.funs
+        .iter()
+        .any(|f| stmts_send_nullable_event_field(&f.body, ev_id, field_opt))
+}
+
+fn stmts_send_nullable_event_field(
+    stmts: &[HirStmt],
+    ev_id: EventId,
+    field_opt: Option<&str>,
+) -> bool {
+    stmts
+        .iter()
+        .any(|s| stmt_sends_nullable_event_field(s, ev_id, field_opt))
+}
+
+fn stmt_sends_nullable_event_field(
+    stmt: &HirStmt,
+    ev_id: EventId,
+    field_opt: Option<&str>,
+) -> bool {
+    match stmt {
+        HirStmt::Send { event, args, .. }
+        | HirStmt::Raise { event, args, .. }
+        | HirStmt::Announce { event, args, .. } => {
+            if matches!(event.kind, HirExprKind::EventRef(eid) if eid == ev_id)
+                && let Some(p) = args.first()
+            {
+                return payload_field_maybe_null(p, field_opt);
+            }
+            false
+        }
+        HirStmt::Block(stmts, _) => stmts_send_nullable_event_field(stmts, ev_id, field_opt),
+        HirStmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            stmt_sends_nullable_event_field(then_branch, ev_id, field_opt)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| stmt_sends_nullable_event_field(e, ev_id, field_opt))
+        }
+        HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => {
+            stmt_sends_nullable_event_field(body, ev_id, field_opt)
+        }
+        _ => false,
+    }
+}
+
+fn payload_field_maybe_null(payload: &HirExpr, field_opt: Option<&str>) -> bool {
+    let field_expr = match field_opt {
+        Some(fname) => match &payload.kind {
+            HirExprKind::NamedTuple(fields) => {
+                match fields.iter().find(|(n, _)| n.as_str() == fname) {
+                    Some((_, e)) => e,
+                    None => return true,
+                }
+            }
+            _ => return true,
+        },
+        None => payload,
+    };
+    !matches!(
+        field_expr.kind,
+        HirExprKind::This(_) | HirExprKind::New { .. }
+    )
+}
+
+/// Returns `true` if `core.verif.inits` explicitly constrains `owner_machine.field_var` to be
+/// non-null (either `m.field != null` or `m.field is Target`) (`H4`).
+fn init_holds_establishes_non_null_field(
+    core: &CoreProgram,
+    owner_machine: MachineId,
+    field_var: VarId,
+    target_machine: MachineId,
+) -> bool {
+    core.verif.inits.iter().any(|ic| {
+        expr_establishes_non_null_machine_field(&ic.body, owner_machine, field_var, target_machine)
+    })
+}
+
+fn expr_establishes_non_null_machine_field(
+    e: &HirExpr,
+    owner_machine: MachineId,
+    field_var: VarId,
+    target_machine: MachineId,
+) -> bool {
+    match &e.kind {
+        HirExprKind::Quant {
+            kind: QuantKind::Forall,
+            body,
+            ..
+        } => {
+            expr_establishes_non_null_machine_field(body, owner_machine, field_var, target_machine)
+        }
+        HirExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            expr_establishes_non_null_machine_field(lhs, owner_machine, field_var, target_machine)
+                || expr_establishes_non_null_machine_field(
+                    rhs,
+                    owner_machine,
+                    field_var,
+                    target_machine,
+                )
+        }
+        HirExprKind::Binary {
+            op: BinOp::Ne,
+            lhs,
+            rhs,
+        } => {
+            let is_field = |x: &HirExpr| {
+                matches!(
+                    &x.kind,
+                    HirExprKind::MachineFieldAccess { machine, var, .. }
+                        if *machine == owner_machine && *var == field_var
+                )
+            };
+            (is_field(lhs) && matches!(rhs.kind, HirExprKind::Null))
+                || (is_field(rhs) && matches!(lhs.kind, HirExprKind::Null))
+        }
+        HirExprKind::Is {
+            expr,
+            target: IsTarget::Machine(mid),
+        } if *mid == target_machine => matches!(
+            &expr.kind,
+            HirExprKind::MachineFieldAccess { machine, var, .. }
+                if *machine == owner_machine && *var == field_var
+        ),
+        _ => false,
+    }
+}
+
 fn has_existing_event_field_kind_inv(
     core: &CoreProgram,
     ev_id: EventId,
@@ -633,11 +827,19 @@ fn expr_has_event_field_is(
     target_machine: MachineId,
 ) -> bool {
     match &e.kind {
-        HirExprKind::Quant { body, .. } => {
-            expr_has_event_field_is(body, ev_id, field, target_machine)
-        }
+        HirExprKind::Quant {
+            kind: QuantKind::Forall,
+            body,
+            ..
+        } => expr_has_event_field_is(body, ev_id, field, target_machine),
+        // Only inspect consequents (RHS of `Implies`), never antecedents (`H4`).
         HirExprKind::Binary {
-            op: BinOp::Implies | BinOp::And,
+            op: BinOp::Implies,
+            rhs,
+            ..
+        } => expr_has_event_field_is(rhs, ev_id, field, target_machine),
+        HirExprKind::Binary {
+            op: BinOp::And,
             lhs,
             rhs,
         } => {
@@ -679,11 +881,19 @@ fn expr_has_machine_field_is(
     target_machine: MachineId,
 ) -> bool {
     match &e.kind {
-        HirExprKind::Quant { body, .. } => {
-            expr_has_machine_field_is(body, owner_machine, field_var, target_machine)
-        }
+        HirExprKind::Quant {
+            kind: QuantKind::Forall,
+            body,
+            ..
+        } => expr_has_machine_field_is(body, owner_machine, field_var, target_machine),
+        // Only inspect consequents (RHS of `Implies`), never antecedents (`H4`).
         HirExprKind::Binary {
-            op: BinOp::Implies | BinOp::And,
+            op: BinOp::Implies,
+            rhs,
+            ..
+        } => expr_has_machine_field_is(rhs, owner_machine, field_var, target_machine),
+        HirExprKind::Binary {
+            op: BinOp::And,
             lhs,
             rhs,
         } => {
@@ -698,6 +908,117 @@ fn expr_has_machine_field_is(
             HirExprKind::MachineFieldAccess { machine, var, .. }
                 if *machine == owner_machine && *var == field_var
         ),
+        _ => false,
+    }
+}
+
+/// Detects existing `∀ m r, r ∈ m.field → is_Target r s` invariants for `set[Target]` fields (`H4`).
+fn has_existing_machine_set_field_kind_inv(
+    core: &CoreProgram,
+    owner_machine: MachineId,
+    field_var: VarId,
+    target_machine: MachineId,
+) -> bool {
+    let mut member_vars = BTreeSet::new();
+    core.verif.invariants.iter().any(|inv| {
+        member_vars.clear();
+        expr_has_machine_set_field_is(
+            &inv.body,
+            owner_machine,
+            field_var,
+            target_machine,
+            &member_vars,
+        )
+    })
+}
+
+fn collect_set_membership_vars(
+    e: &HirExpr,
+    owner_machine: MachineId,
+    field_var: VarId,
+    out: &mut BTreeSet<VarId>,
+) {
+    match &e.kind {
+        HirExprKind::Binary {
+            op: BinOp::In,
+            lhs,
+            rhs,
+        } => {
+            if let HirExprKind::Var(vid) = lhs.kind
+                && matches!(
+                    &rhs.kind,
+                    HirExprKind::MachineFieldAccess { machine, var, .. }
+                        if *machine == owner_machine && *var == field_var
+                )
+            {
+                out.insert(vid);
+            }
+        }
+        HirExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            collect_set_membership_vars(lhs, owner_machine, field_var, out);
+            collect_set_membership_vars(rhs, owner_machine, field_var, out);
+        }
+        _ => {}
+    }
+}
+
+fn expr_has_machine_set_field_is(
+    e: &HirExpr,
+    owner_machine: MachineId,
+    field_var: VarId,
+    target_machine: MachineId,
+    member_vars: &BTreeSet<VarId>,
+) -> bool {
+    match &e.kind {
+        HirExprKind::Quant {
+            kind: QuantKind::Forall,
+            body,
+            ..
+        } => expr_has_machine_set_field_is(
+            body,
+            owner_machine,
+            field_var,
+            target_machine,
+            member_vars,
+        ),
+        HirExprKind::Binary {
+            op: BinOp::Implies,
+            lhs,
+            rhs,
+        } => {
+            let mut next_vars = member_vars.clone();
+            collect_set_membership_vars(lhs, owner_machine, field_var, &mut next_vars);
+            expr_has_machine_set_field_is(rhs, owner_machine, field_var, target_machine, &next_vars)
+        }
+        HirExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            expr_has_machine_set_field_is(
+                lhs,
+                owner_machine,
+                field_var,
+                target_machine,
+                member_vars,
+            ) || expr_has_machine_set_field_is(
+                rhs,
+                owner_machine,
+                field_var,
+                target_machine,
+                member_vars,
+            )
+        }
+        HirExprKind::Is {
+            expr,
+            target: IsTarget::Machine(mid),
+        } if *mid == target_machine => {
+            matches!(expr.kind, HirExprKind::Var(vid) if member_vars.contains(&vid))
+        }
         _ => false,
     }
 }

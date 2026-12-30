@@ -183,12 +183,17 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
         }
     }
 
-    // 3. Pure functions, foreign global functions, and singleton spec references.
+    // 3. Pure functions, global `param`s, foreign global functions, and singleton spec references.
     let has_emitted_pure = core
         .pures
         .iter()
         .any(|p| !pures.inlined_pures.contains(&p.id));
+    let has_global_param = core
+        .vars
+        .iter()
+        .any(|v| v.role == p_ir::p_sema::hir::VarRole::GlobalParam);
     if has_emitted_pure
+        || has_global_param
         || !pures.spec_refs_used.is_empty()
         || core
             .global_funs

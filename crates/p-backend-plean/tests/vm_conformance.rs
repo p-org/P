@@ -534,6 +534,7 @@ struct MachineSnapshot {
 enum ExpectedError {
     None,
     AssertFail,
+    BadChoose,
     Unhandled,
 }
 
@@ -764,9 +765,9 @@ fn execute_macro_step(
         Err(VmError::AssertionFailed { .. }) => ExpectedError::AssertFail,
         Err(VmError::UnhandledEvent { .. }) => ExpectedError::Unhandled,
         Err(VmError::InvalidOperation(ref msg)) if msg.contains("choose") => {
-            // `choose(0)` lowers in `p-plean-emit` to `assert (0 > 0); choose (0 - 1)`,
-            // which throws `.assertFail 0` in PLean.
-            ExpectedError::AssertFail
+            // `choose(n < 0)` lowers in `p-plean-emit` to `choose (if n = 0 then 0 else n - 1)`,
+            // which passes a negative upper bound to `PLean.chooseInt` and throws `.badChoose`.
+            ExpectedError::BadChoose
         }
         Err(other) => panic!("unexpected VM error during conformance trace: {other:?}"),
     };
@@ -871,6 +872,7 @@ fn render_error_check(expr: &str, err: &ExpectedError) -> String {
         ExpectedError::AssertFail => {
             format!("(match {expr} with | some (.assertFail _) => true | _ => false)")
         }
+        ExpectedError::BadChoose => format!("({expr} == some PLean.PError.badChoose)"),
         ExpectedError::Unhandled => format!("({expr} == some PLean.PError.unhandled)"),
     }
 }
@@ -1096,19 +1098,17 @@ fn p_vm_and_live_plean_fifo_lockstep_differential_conformance() {
     // Also compile the standalone choose protocol to double-check `p-plean-emit` lowering.
     let proto_choose_standalone = compile_shared_protocol("ProtoChooseStandalone", PROTO_CHOOSE_P);
     assert!(
-        proto_choose_standalone
-            .emitted
-            .protocol_lean
-            .contains("assert (((3) : Int) > 0)"),
-        "expected choose(3) > 0 guard in PLean emission:\n{}",
+        proto_choose_standalone.emitted.protocol_lean.contains(
+            "choose (if ((3) : Int) = (0 : Int) then (0 : Int) else ((3) : Int) - (1 : Int))"
+        ),
+        "expected choose(3) inclusive adjustment in PLean emission:\n{}",
         proto_choose_standalone.emitted.protocol_lean
     );
     assert!(
-        proto_choose_standalone
-            .emitted
-            .protocol_lean
-            .contains("choose (((3) : Int) - 1)"),
-        "expected choose (((3) : Int) - 1) inclusive adjustment in PLean emission:\n{}",
+        proto_choose_standalone.emitted.protocol_lean.contains(
+            "choose (if ((0) : Int) = (0 : Int) then (0 : Int) else ((0) : Int) - (1 : Int))"
+        ),
+        "expected choose(0) == 0 parity lowering in PLean emission:\n{}",
         proto_choose_standalone.emitted.protocol_lean
     );
 
@@ -1254,15 +1254,15 @@ fn p_vm_and_live_plean_fifo_lockstep_differential_conformance() {
         // Step 2: eGoPick (`picked = pick_int` in {0, 1, 2})
         // Step 3: eGoPickOne (`pickedOne = 0`)
         // Step 4: eGoFlip (`flipped = pick_bool != 0`)
-        // Step 5: eGoNeg (`choose(-1)` -> AssertFail parity)
+        // Step 5: eGoNeg (`choose(-1)` -> BadChoose parity)
         assert_eq!(tr.steps.len(), 5, "trace {label} should run 5 steps");
         assert_eq!(tr.steps[1].post.error, ExpectedError::None);
         assert_eq!(tr.steps[2].post.error, ExpectedError::None);
         assert_eq!(tr.steps[3].post.error, ExpectedError::None);
         assert_eq!(
             tr.steps[4].post.error,
-            ExpectedError::AssertFail,
-            "choose(-1) must error in p-vm"
+            ExpectedError::BadChoose,
+            "choose(-1) must error with BadChoose in p-vm"
         );
         choose_traces.push(tr);
     }

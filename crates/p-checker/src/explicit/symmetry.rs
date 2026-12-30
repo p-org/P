@@ -233,6 +233,7 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::CastAs(d, _, _)
         | Instr::CoerceTo(d, _, _)
         | Instr::MakeTuple(d, _, _)
+        | Instr::MakeNamedTuple { dst: d, .. }
         | Instr::TupleGet(d, _, _)
         | Instr::IndexGet(d, _, _)
         | Instr::Keys(d, _)
@@ -315,6 +316,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
             out.push(c);
         }
         Instr::MakeTuple(_, base, count)
+        | Instr::MakeNamedTuple { base, count, .. }
         | Instr::Format(_, _, base, count)
         | Instr::Call(_, _, base, count) => {
             for offset in 0..count {
@@ -518,18 +520,21 @@ fn discover_creatable_non_main_machines(code: &Code, plan_idx: usize) -> Vec<u32
     };
 
     let main_iface = plan
-        .interface_def
-        .iter()
-        .find_map(|(&iid, &mid)| (mid == main_mid).then_some(iid))
+        .main_interface
+        .or_else(|| {
+            plan.interface_def
+                .iter()
+                .find_map(|(&iid, &mid)| (mid == main_mid).then_some(iid))
+        })
         .or_else(|| {
             code.machines
                 .get(main_mid as usize)
                 .and_then(|m| m.implicit_interface)
         });
 
-    let mut visited = FxHashSet::default();
+    let mut visited: FxHashSet<(u32, Option<u32>)> = FxHashSet::default();
     let mut worklist = vec![(main_mid, main_iface)];
-    visited.insert(main_mid);
+    visited.insert((main_mid, main_iface));
 
     let mut creatable = Vec::new();
 
@@ -554,7 +559,7 @@ fn discover_creatable_non_main_machines(code: &Code, plan_idx: usize) -> Vec<u32
                         if !creatable.contains(&tmid) {
                             creatable.push(tmid);
                         }
-                        if visited.insert(tmid) {
+                        if visited.insert((tmid, Some(bound_iface))) {
                             worklist.push((tmid, Some(bound_iface)));
                         }
                     }
@@ -623,6 +628,8 @@ impl ChooseSymmetryReduction {
 
     /// Explicitly marks `choose(bound)` domains of size `bound` as value-symmetric (all choices
     /// belong to a single equivalence class with canonical representative `0`).
+    ///
+    /// Fair `$$` choices (`ChooseSiteInfo::is_fair`) are NEVER collapsed even when `bound == 2`.
     pub fn with_symmetric_bound(mut self, bound: usize) -> Self {
         if bound >= 2 {
             self.explicit_symmetric_bounds.insert(bound);
@@ -644,15 +651,35 @@ impl ChooseSymmetryReduction {
         if domain_size < 2 {
             return false;
         }
-        if self.explicit_symmetric_bounds.contains(&domain_size) {
-            return true;
-        }
 
         let candidate_funs = if Some(actor) == self.main_actor_id {
             &self.main_reachable_funs
         } else {
             &self.non_main_reachable_funs
         };
+
+        // Never collapse any domain that may belong to a fair `$$` (`Instr::Nondet(_, true)`)
+        // site — even when `explicit_symmetric_bounds` includes `domain_size` (e.g. `2`).
+        let has_matching_fair_site = self.sites.iter().any(|site| {
+            candidate_funs.contains(&site.func_id)
+                && site.is_fair
+                && site.const_bound.is_none_or(|b| b == domain_size)
+        });
+        if has_matching_fair_site {
+            return false;
+        }
+        if candidate_funs.is_empty()
+            && self
+                .sites
+                .iter()
+                .any(|site| site.is_fair && site.const_bound.is_none_or(|b| b == domain_size))
+        {
+            return false;
+        }
+
+        if self.explicit_symmetric_bounds.contains(&domain_size) {
+            return true;
+        }
 
         let mut matched_any = false;
         for site in &self.sites {
@@ -820,6 +847,11 @@ impl<A: Reduction, B: Reduction> Reduction for CompositeReduction<A, B> {
     fn on_backtrack(&mut self, state_hash: u128) {
         self.first.on_backtrack(state_hash);
         self.second.on_backtrack(state_hash);
+    }
+
+    fn reset(&mut self) {
+        self.first.reset();
+        self.second.reset();
     }
 
     fn pruned_count(&self) -> usize {

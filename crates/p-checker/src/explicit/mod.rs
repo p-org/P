@@ -226,6 +226,9 @@ pub trait Reduction {
     /// Notifies the reduction that DFS is backtracking out of a state.
     fn on_backtrack(&mut self, _state_hash: u128) {}
 
+    /// Resets per-search traversal stack state (e.g. between IDDFS depth iterations).
+    fn reset(&mut self) {}
+
     /// Total number of actions pruned by this reduction.
     fn pruned_count(&self) -> usize {
         0

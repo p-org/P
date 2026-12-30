@@ -312,11 +312,9 @@ impl<'a> SteeredPctScheduler<'a> {
 
     fn pick_action(&mut self, step: usize, enabled: &[StepAction]) -> StepAction {
         debug_assert!(!enabled.is_empty());
-        if enabled.len() == 1 {
-            return enabled[0];
-        }
 
-        // Collect distinct enabled actors in deterministic order.
+        // Collect distinct enabled actors in deterministic order (always run priority and
+        // weak-fairness `wait_steps` bookkeeping even when `enabled.len() == 1`).
         self.actor_scratch.clear();
         for &act in enabled {
             let actor = action_actor(act);
@@ -551,12 +549,6 @@ impl FeedbackPctEngine {
                             }
                         }
                     }
-                    let features = timeline.build();
-                    let _ = corpus.insert(&features);
-                    let _ = scenarios.finish_schedule_with_fingerprint(
-                        sched_idx,
-                        features.timeline_fingerprint(),
-                    );
                     continue;
                 }
             };
@@ -641,7 +633,7 @@ impl FeedbackPctEngine {
                             step_bonuses.push((actor, chosen_idx, step_bonus));
                         }
 
-                        if let Some((mon_id, streak)) = liveness.observe(&rt)
+                        if let Some((mon_id, streak)) = liveness.observe(&rt, &meta)
                             && streak > liveness_threshold
                         {
                             bugs_found += 1;
@@ -697,12 +689,16 @@ impl FeedbackPctEngine {
             // Drop the immutable borrow of `steering` held by `scheduler` before updating rewards.
             drop(scheduler);
 
-            let features = timeline.build();
-            let fp = features.timeline_fingerprint();
-            let (is_new_timeline, novelty_score) = corpus.insert(&features);
-            let sc_feedback = scenarios.finish_schedule_with_fingerprint(sched_idx, fp);
+            if schedule_pruned {
+                // `assume false` pruned this schedule: discard it completely from novelty corpus,
+                // scenario satisfaction/progress, and steering rewards.
+                scenarios.abort_schedule();
+            } else {
+                let features = timeline.build();
+                let fp = features.timeline_fingerprint();
+                let (is_new_timeline, novelty_score) = corpus.insert(&features);
+                let sc_feedback = scenarios.finish_schedule_with_fingerprint(sched_idx, fp);
 
-            if !schedule_pruned {
                 for (actor, choice, bonus) in step_bonuses {
                     steering.record_step_bonus(actor, choice, bonus);
                 }

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import zlib
 from datetime import datetime
 from glob import glob
 from pathlib import Path
@@ -189,6 +190,20 @@ def find_latest_check_reports(
     return results
 
 
+def _normalize_seed(seed: Any) -> int:
+    """Convert a seed string/int into a deterministic non-negative integer."""
+    if seed is None:
+        seed = "default-seed"
+    if isinstance(seed, int) and not isinstance(seed, bool):
+        return seed if seed >= 0 else (seed & 0xFFFFFFFF)
+    seed_str = str(seed).strip()
+    try:
+        val = int(seed_str)
+        return val if val >= 0 else (val & 0xFFFFFFFF)
+    except ValueError:
+        return zlib.crc32(seed_str.encode("utf-8")) & 0xFFFFFFFF
+
+
 def run_pchecker_test_case(
     test_name: str,
     project_path: str,
@@ -212,7 +227,7 @@ def run_pchecker_test_case(
             "--max-steps",
             str(max_steps),
             "--seed",
-            str(hash(seed) & 0xFFFFFFFF),
+            str(_normalize_seed(seed)),
         ]
     )
     print(" ".join(cmd))
@@ -268,20 +283,22 @@ def run_pchecker_json(
 
 def starts_with_letter(s: str) -> bool:
     stripped = s.strip()
-    return bool(stripped and stripped[0].isalpha())
+    return bool(stripped and (stripped[0].isalpha() or stripped[0] == "_"))
 
 
 def discover_tests(project_path: str) -> List[str]:
     """Discover PChecker test cases in ``project_path``."""
     p_bin = EnvironmentDetector._find_p_compiler() or "p"
     env = EnvironmentDetector.get_environment_vars()
-    cmd = [p_bin, "check", "--list-tests"]
+    cmd = [p_bin, "check", "--list-tests", "--json"]
     result = subprocess.run(cmd, capture_output=True, cwd=project_path, env=env)
+    if result.returncode != 0:
+        return []
     stdout_text = _decode_stream(result.stdout).strip()
     if not stdout_text:
         return []
 
-    # Support structured JSON list/object output if emitted by P 4.0
+    # Support structured JSON list/object output emitted by P 4.0
     if stdout_text.startswith(("[", "{")):
         try:
             payload = json.loads(stdout_text)

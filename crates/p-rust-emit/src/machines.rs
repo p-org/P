@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::Diagnostic;
 use p_ir::p_sema::MachineKind;
-use p_ir::p_sema::hir::{EVENT_HALT, EventId, FunId, HirStateAction, VarId};
+use p_ir::p_sema::hir::{EVENT_HALT, EVENT_NULL, EventId, FunId, HirStateAction, VarId};
 use p_ir::{CoreProgram, IrMachine};
 
-use crate::expr::{EmitCtx, fun_uses_flow};
+use crate::expr::{EmitCtx, adapt_event_payload, fun_uses_flow};
 use crate::stmt::{build_local_names, emit_fun_body, state_entry_param_type};
-use crate::types::{RustTypeRegistry, claim_unique, normalize_type, sanitize_ident};
+use crate::types::{RustTypeRegistry, claim_unique, sanitize_ident};
 use crate::writer::RustWriter;
 
 pub(crate) fn emit_machines_rs(
@@ -57,15 +57,33 @@ pub(crate) fn emit_machines_rs(
 fn machine_uses_defer(core: &CoreProgram, m: &IrMachine) -> bool {
     m.states.iter().any(|st| {
         st.handlers.iter().any(|(eid, act)| {
-            !core.events.get(eid.0 as usize).is_some_and(|e| e.is_ghost)
+            *eid != EVENT_NULL
+                && !core.events.get(eid.0 as usize).is_some_and(|e| e.is_ghost)
                 && matches!(act, HirStateAction::Defer(_))
+        })
+    })
+}
+
+fn machine_uses_null_handler(m: &IrMachine) -> bool {
+    m.states.iter().any(|st| {
+        st.handlers.iter().any(|(eid, act)| {
+            *eid == EVENT_NULL
+                && matches!(act, HirStateAction::Do { .. } | HirStateAction::Goto { .. })
         })
     })
 }
 
 fn build_field_names(core: &CoreProgram, m: &IrMachine) -> BTreeMap<VarId, String> {
     let mut used = BTreeSet::new();
-    for reserved in ["id", "state", "halted", "deferred", "observed_any"] {
+    for reserved in [
+        "id",
+        "state",
+        "started",
+        "halted",
+        "deferred",
+        "next_child_seq",
+        "observed_any",
+    ] {
         used.insert(reserved.to_string());
     }
     let mut map = BTreeMap::new();
@@ -86,10 +104,13 @@ fn build_method_names(core: &CoreProgram, m: &IrMachine) -> (BTreeMap<FunId, Str
         "new",
         "start",
         "step",
+        "alloc_child_id",
         "run_loop",
         "run_entry",
         "run_exit",
         "dispatch_single",
+        "dispatch_null",
+        "has_null_handler_in_current_state",
         "is_deferred_in_current_state",
         "drain_deferred",
     ] {
@@ -155,6 +176,7 @@ fn emit_machine(
     let goto_enum = format!("{mname}Goto");
     let flow_enum = format!("{mname}Flow");
     let uses_defer = machine_uses_defer(core, m);
+    let uses_null = machine_uses_null_handler(m);
     let field_names = build_field_names(core, m);
     let (method_names, all_funs) = build_method_names(core, m);
 
@@ -218,6 +240,7 @@ fn emit_machine(
         w.writeln(&format!("Goto({goto_enum}),"));
         w.writeln(&format!("Enter({goto_enum}),"));
         w.writeln("Raise(Event),");
+        w.writeln("Dispatch(Event),");
     });
     w.blank();
 
@@ -226,7 +249,9 @@ fn emit_machine(
     w.block(&format!("pub struct {mname}"), |w| {
         w.writeln("pub id: MachineId,");
         w.writeln(&format!("pub state: {state_enum},"));
+        w.writeln("pub started: bool,");
         w.writeln("pub halted: bool,");
+        w.writeln("next_child_seq: u64,");
         if uses_defer {
             w.writeln("deferred: VecDeque<Event>,");
         }
@@ -248,7 +273,9 @@ fn emit_machine(
             w.block("Self", |w| {
                 w.writeln("id,");
                 w.writeln(&format!("state: {state_enum}::{start_state_rust},"));
+                w.writeln("started: false,");
                 w.writeln("halted: false,");
+                w.writeln("next_child_seq: 1,");
                 if uses_defer {
                     w.writeln("deferred: VecDeque::new(),");
                 }
@@ -264,18 +291,38 @@ fn emit_machine(
         });
         w.blank();
 
+        // `alloc_child_id` (deterministic non-zero child MachineId allocation)
+        w.block("fn alloc_child_id(&mut self) -> MachineId", |w| {
+            w.writeln("let __p_tmp_seq = self.next_child_seq;");
+            w.writeln("self.next_child_seq = self.next_child_seq.wrapping_add(1);");
+            w.block("if self.next_child_seq == 0", |w| {
+                w.writeln("self.next_child_seq = 1;");
+            });
+            w.writeln("let __p_tmp_raw = self.id.0.wrapping_shl(32) ^ __p_tmp_seq;");
+            w.writeln("MachineId(if __p_tmp_raw == 0 { 1 } else { __p_tmp_raw })");
+        });
+        w.blank();
+
         // `start`
         w.block(
             &format!(
-                "pub fn start(&mut self, payload: Option<{start_payload_rust}>) -> Result<Vec<Effect>, StepError>"
+                "pub fn start(&mut self, payload: std::option::Option<{start_payload_rust}>) -> std::result::Result<std::vec::Vec<Effect>, StepError>"
             ),
             |w| {
-                w.writeln("let mut effects = Vec::new();");
+                w.block("if self.started", |w| {
+                    w.writeln(
+                        "return std::result::Result::Err(StepError::InvalidOperation(\"machine has already been started\".to_string()));",
+                    );
+                });
+                w.writeln("self.started = true;");
+                w.writeln("let mut effects = std::vec::Vec::new();");
                 if let Some(pty) = &start_payload_ptype {
                     let def = reg.default_expr(pty, true);
-                    w.writeln(&format!("let _payload = payload.unwrap_or_else(|| {def});"));
                     w.writeln(&format!(
-                        "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}(_payload)), &mut effects)?;"
+                        "let __p_tmp_payload = payload.unwrap_or_else(|| {def});"
+                    ));
+                    w.writeln(&format!(
+                        "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}(__p_tmp_payload)), &mut effects)?;"
                     ));
                 } else {
                     w.writeln("let _ = payload;");
@@ -283,72 +330,144 @@ fn emit_machine(
                         "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}), &mut effects)?;"
                     ));
                 }
-                w.writeln("Ok(effects)");
+                w.writeln("std::result::Result::Ok(effects)");
             },
         );
         w.blank();
 
         // `step`
         w.block(
-            "pub fn step(&mut self, event: Event) -> Result<Vec<Effect>, StepError>",
+            "pub fn step(&mut self, event: Event) -> std::result::Result<std::vec::Vec<Effect>, StepError>",
             |w| {
                 w.block("if self.halted", |w| {
-                    w.writeln("return Ok(Vec::new());");
+                    w.writeln("return std::result::Result::Ok(std::vec::Vec::new());");
                 });
-                w.writeln("let mut effects = Vec::new();");
+                w.writeln("let mut effects = std::vec::Vec::new();");
+                w.block("if !self.started", |w| {
+                    if start_payload_ptype.is_none() {
+                        w.writeln("self.started = true;");
+                        w.writeln(&format!(
+                            "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}), &mut effects)?;"
+                        ));
+                        w.block("if self.halted", |w| {
+                            w.writeln("return std::result::Result::Ok(effects);");
+                        });
+                    } else {
+                        w.writeln(
+                            "return std::result::Result::Err(StepError::InvalidOperation(\"machine requires start(Some(payload)) before step()\".to_string()));",
+                        );
+                    }
+                });
                 w.writeln(&format!(
-                    "self.run_loop({flow_enum}::Raise(event), &mut effects)?;"
+                    "self.run_loop({flow_enum}::Dispatch(event), &mut effects)?;"
                 ));
-                w.writeln("Ok(effects)");
+                w.writeln("std::result::Result::Ok(effects)");
             },
         );
         w.blank();
 
-        // `run_loop`
+        // `run_loop` (iterative outer loop: O(1) stack depth for deferred draining + bounded `on null`)
         w.block(
             &format!(
-                "fn run_loop(&mut self, initial: {flow_enum}<()>, effects: &mut Vec<Effect>) -> Result<(), StepError>"
+                "fn run_loop(&mut self, initial: {flow_enum}<()>, effects: &mut std::vec::Vec<Effect>) -> std::result::Result<(), StepError>"
             ),
             |w| {
-                w.writeln("let mut pending = Some(initial);");
-                if uses_defer {
-                    w.writeln("let mut state_changed = false;");
+                w.writeln("let mut __p_tmp_pending = std::option::Option::Some(initial);");
+                if uses_null {
+                    w.writeln("const __P_MAX_NULL_STEPS: usize = 1024;");
+                    w.writeln("let mut __p_tmp_null_steps: usize = 0;");
                 }
-                w.block("while let Some(action) = pending.take()", |w| {
+                w.block("loop", |w| {
+                    w.block(
+                        "while let std::option::Option::Some(__p_tmp_action) = __p_tmp_pending.take()",
+                        |w| {
+                            w.block("if self.halted", |w| {
+                                w.writeln("return std::result::Result::Ok(());");
+                            });
+                            w.block("match __p_tmp_action", |w| {
+                                w.writeln(&format!("{flow_enum}::Done(()) => {{}}"));
+                                w.block(&format!("{flow_enum}::Goto(__p_tmp_target) =>"), |w| {
+                                    w.writeln("self.run_exit(effects)?;");
+                                    w.writeln(&format!(
+                                        "__p_tmp_pending = std::option::Option::Some({flow_enum}::Enter(__p_tmp_target));"
+                                    ));
+                                });
+                                w.block(&format!("{flow_enum}::Enter(__p_tmp_target) =>"), |w| {
+                                    w.writeln(
+                                        "let __p_tmp_next = self.run_entry(__p_tmp_target, effects)?;",
+                                    );
+                                    w.block("match __p_tmp_next", |w| {
+                                        w.writeln(&format!("{flow_enum}::Done(()) => {{}}"));
+                                        w.writeln(
+                                            "__p_tmp_other => __p_tmp_pending = std::option::Option::Some(__p_tmp_other),",
+                                        );
+                                    });
+                                });
+                                w.block(&format!("{flow_enum}::Raise(__p_tmp_ev) =>"), |w| {
+                                    w.writeln(
+                                        "let __p_tmp_next = self.dispatch_single(__p_tmp_ev, true, effects)?;",
+                                    );
+                                    w.block("match __p_tmp_next", |w| {
+                                        w.writeln(&format!("{flow_enum}::Done(()) => {{}}"));
+                                        w.writeln(
+                                            "__p_tmp_other => __p_tmp_pending = std::option::Option::Some(__p_tmp_other),",
+                                        );
+                                    });
+                                });
+                                w.block(&format!("{flow_enum}::Dispatch(__p_tmp_ev) =>"), |w| {
+                                    w.writeln(
+                                        "let __p_tmp_next = self.dispatch_single(__p_tmp_ev, false, effects)?;",
+                                    );
+                                    w.block("match __p_tmp_next", |w| {
+                                        w.writeln(&format!("{flow_enum}::Done(()) => {{}}"));
+                                        w.writeln(
+                                            "__p_tmp_other => __p_tmp_pending = std::option::Option::Some(__p_tmp_other),",
+                                        );
+                                    });
+                                });
+                            });
+                        },
+                    );
                     w.block("if self.halted", |w| {
                         w.writeln("break;");
                     });
-                    w.block("match action", |w| {
-                        w.writeln(&format!("{flow_enum}::Done(()) => {{}}"));
-                        w.block(&format!("{flow_enum}::Goto(target) =>"), |w| {
-                            w.writeln("self.run_exit(effects)?;");
-                            w.writeln(&format!("pending = Some({flow_enum}::Enter(target));"));
-                        });
-                        w.block(&format!("{flow_enum}::Enter(target) =>"), |w| {
-                            if uses_defer {
-                                w.writeln("state_changed = true;");
-                            }
-                            w.writeln("let next = self.run_entry(target, effects)?;");
-                            w.block("match next", |w| {
-                                w.writeln(&format!("{flow_enum}::Done(()) => {{}}"));
-                                w.writeln("other => pending = Some(other),");
+                    if uses_defer {
+                        w.block(
+                            "if let std::option::Option::Some(__p_tmp_idx) = self.deferred.iter().position(|__p_tmp_ev| !self.is_deferred_in_current_state(__p_tmp_ev))",
+                            |w| {
+                                w.block(
+                                    "if let std::option::Option::Some(__p_tmp_ev) = self.deferred.remove(__p_tmp_idx)",
+                                    |w| {
+                                        w.writeln(&format!(
+                                            "__p_tmp_pending = std::option::Option::Some({flow_enum}::Dispatch(__p_tmp_ev));"
+                                        ));
+                                        w.writeln("continue;");
+                                    },
+                                );
+                            },
+                        );
+                    }
+                    if uses_null {
+                        w.block("if self.has_null_handler_in_current_state()", |w| {
+                            w.writeln("__p_tmp_null_steps += 1;");
+                            w.block("if __p_tmp_null_steps > __P_MAX_NULL_STEPS", |w| {
+                                w.writeln(
+                                    "return std::result::Result::Err(StepError::InvalidOperation(\"exceeded maximum null transition steps (1024)\".to_string()));",
+                                );
                             });
-                        });
-                        w.block(&format!("{flow_enum}::Raise(ev) =>"), |w| {
-                            w.writeln("let next = self.dispatch_single(ev, effects)?;");
-                            w.block("match next", |w| {
+                            w.writeln("let __p_tmp_next = self.dispatch_null(effects)?;");
+                            w.block("match __p_tmp_next", |w| {
                                 w.writeln(&format!("{flow_enum}::Done(()) => {{}}"));
-                                w.writeln("other => pending = Some(other),");
+                                w.writeln(
+                                    "__p_tmp_other => __p_tmp_pending = std::option::Option::Some(__p_tmp_other),",
+                                );
                             });
+                            w.writeln("continue;");
                         });
-                    });
+                    }
+                    w.writeln("break;");
                 });
-                if uses_defer {
-                    w.block("if state_changed && !self.halted", |w| {
-                        w.writeln("self.drain_deferred(effects)?;");
-                    });
-                }
-                w.writeln("Ok(())");
+                w.writeln("std::result::Result::Ok(())");
             },
         );
         w.blank();
@@ -356,20 +475,20 @@ fn emit_machine(
         // `run_entry`
         w.block(
             &format!(
-                "fn run_entry(&mut self, target: {goto_enum}, effects: &mut Vec<Effect>) -> Result<{flow_enum}<()>, StepError>"
+                "fn run_entry(&mut self, target: {goto_enum}, effects: &mut std::vec::Vec<Effect>) -> std::result::Result<{flow_enum}<()>, StepError>"
             ),
             |w| {
                 w.block("match target", |w| {
                     if m.states.is_empty() {
                         w.writeln(&format!(
-                            "{goto_enum}::Init => {{ self.state = {state_enum}::Init; Ok({flow_enum}::Done(())) }}"
+                            "{goto_enum}::Init => {{ self.state = {state_enum}::Init; std::result::Result::Ok({flow_enum}::Done(())) }}"
                         ));
                     } else {
                         for st in &m.states {
                             let sname = &reg.state_names[&(m.id, st.id)];
                             let has_param = state_entry_param_type(core, m.id, st.id).is_some();
                             let pat = if has_param {
-                                format!("{goto_enum}::{sname}(_payload)")
+                                format!("{goto_enum}::{sname}(__p_tmp_payload)")
                             } else {
                                 format!("{goto_enum}::{sname}")
                             };
@@ -380,7 +499,7 @@ fn emit_machine(
                                 {
                                     let emname = &method_names[&entry_fid];
                                     let call = if has_param {
-                                        format!("self.{emname}(_payload, effects)?")
+                                        format!("self.{emname}(__p_tmp_payload, effects)?")
                                     } else {
                                         format!("self.{emname}(effects)?")
                                     };
@@ -388,25 +507,32 @@ fn emit_machine(
                                         w.writeln(&format!("match {call} {{"));
                                         w.indent();
                                         w.writeln(&format!(
-                                            "{flow_enum}::Done(_) => Ok({flow_enum}::Done(())),"
+                                            "{flow_enum}::Done(_) => std::result::Result::Ok({flow_enum}::Done(())),"
                                         ));
                                         w.writeln(&format!(
-                                            "{flow_enum}::Goto(g) => Ok({flow_enum}::Goto(g)),"
+                                            "{flow_enum}::Goto(__p_tmp_g) => std::result::Result::Ok({flow_enum}::Goto(__p_tmp_g)),"
                                         ));
                                         w.writeln(&format!(
-                                            "{flow_enum}::Enter(g) => Ok({flow_enum}::Enter(g)),"
+                                            "{flow_enum}::Enter(__p_tmp_g) => std::result::Result::Ok({flow_enum}::Enter(__p_tmp_g)),"
                                         ));
                                         w.writeln(&format!(
-                                            "{flow_enum}::Raise(e) => Ok({flow_enum}::Raise(e)),"
+                                            "{flow_enum}::Raise(__p_tmp_e) => std::result::Result::Ok({flow_enum}::Raise(__p_tmp_e)),"
+                                        ));
+                                        w.writeln(&format!(
+                                            "{flow_enum}::Dispatch(__p_tmp_e) => std::result::Result::Ok({flow_enum}::Dispatch(__p_tmp_e)),"
                                         ));
                                         w.dedent();
                                         w.writeln("}");
                                     } else {
                                         w.writeln(&format!("let _ = {call};"));
-                                        w.writeln(&format!("Ok({flow_enum}::Done(()))"));
+                                        w.writeln(&format!(
+                                            "std::result::Result::Ok({flow_enum}::Done(()))"
+                                        ));
                                     }
                                 } else {
-                                    w.writeln(&format!("Ok({flow_enum}::Done(()))"));
+                                    w.writeln(&format!(
+                                        "std::result::Result::Ok({flow_enum}::Done(()))"
+                                    ));
                                 }
                             });
                         }
@@ -416,24 +542,37 @@ fn emit_machine(
         );
         w.blank();
 
-        // `run_exit`
+        // `run_exit` (rejects `goto`/`raise` inside `exit` handlers)
         w.block(
-            "fn run_exit(&mut self, effects: &mut Vec<Effect>) -> Result<(), StepError>",
+            "fn run_exit(&mut self, effects: &mut std::vec::Vec<Effect>) -> std::result::Result<(), StepError>",
             |w| {
                 w.block("match self.state", |w| {
                     for st in &m.states {
                         if let Some(exit_fid) = st.exit
-                            && core.funs.get(exit_fid.0 as usize).is_some()
+                            && let Some(xfun) = core.funs.get(exit_fid.0 as usize)
                         {
                             let sname = &reg.state_names[&(m.id, st.id)];
                             let xmname = &method_names[&exit_fid];
                             w.block(&format!("{state_enum}::{sname} =>"), |w| {
-                                w.writeln(&format!("let _ = self.{xmname}(effects)?;"));
-                                w.writeln("Ok(())");
+                                if fun_uses_flow(xfun) {
+                                    w.writeln(&format!("match self.{xmname}(effects)? {{"));
+                                    w.indent();
+                                    w.writeln(&format!(
+                                        "{flow_enum}::Done(_) => std::result::Result::Ok(()),"
+                                    ));
+                                    w.writeln(&format!(
+                                        "{flow_enum}::Goto(_) | {flow_enum}::Enter(_) | {flow_enum}::Raise(_) | {flow_enum}::Dispatch(_) => std::result::Result::Err(StepError::InvalidOperation(\"goto/raise is not permitted inside exit handler\".to_string())),"
+                                    ));
+                                    w.dedent();
+                                    w.writeln("}");
+                                } else {
+                                    w.writeln(&format!("let _ = self.{xmname}(effects)?;"));
+                                    w.writeln("std::result::Result::Ok(())");
+                                }
                             });
                         }
                     }
-                    w.writeln("_ => Ok(()),");
+                    w.writeln("_ => std::result::Result::Ok(()),");
                 });
             },
         );
@@ -442,19 +581,30 @@ fn emit_machine(
         // `dispatch_single`
         w.block(
             &format!(
-                "fn dispatch_single(&mut self, event: Event, effects: &mut Vec<Effect>) -> Result<{flow_enum}<()>, StepError>"
+                "fn dispatch_single(&mut self, event: Event, from_raise: bool, effects: &mut std::vec::Vec<Effect>) -> std::result::Result<{flow_enum}<()>, StepError>"
             ),
             |w| {
+                w.writeln("let _ = from_raise;");
+                w.block("if matches!(event, Event::Null)", |w| {
+                    w.writeln(
+                        "return std::result::Result::Err(StepError::InvalidOperation(\"cannot dispatch null event\".to_string()));",
+                    );
+                });
                 w.block("match self.state", |w| {
                     if m.states.is_empty() {
                         w.block(&format!("{state_enum}::Init =>"), |w| {
                             w.block("if matches!(event, Event::Halt)", |w| {
+                                if uses_defer {
+                                    w.writeln("self.deferred.clear();");
+                                }
                                 w.writeln("self.halted = true;");
                                 w.writeln("effects.push(Effect::Halt);");
-                                w.writeln(&format!("return Ok({flow_enum}::Done(()));"));
+                                w.writeln(&format!(
+                                    "return std::result::Result::Ok({flow_enum}::Done(()));"
+                                ));
                             });
                             w.writeln(&format!(
-                                "Err(StepError::UnhandledEvent {{ machine: {:?}, state: self.state.name(), event: event.event_name() }})",
+                                "std::result::Result::Err(StepError::UnhandledEvent {{ machine: {:?}, state: self.state.name(), event: event.event_name() }})",
                                 m.name.as_str()
                             ));
                         });
@@ -466,6 +616,9 @@ fn emit_machine(
                             w.block(&format!("{state_enum}::{sname} =>"), |w| {
                                 w.block("match event", |w| {
                                     for (eid, act) in &st.handlers {
+                                        if *eid == EVENT_NULL {
+                                            continue;
+                                        }
                                         let Some(ev_meta) = reg.event_meta(*eid) else {
                                             continue;
                                         };
@@ -478,9 +631,7 @@ fn emit_machine(
                                             &goto_enum,
                                             &method_names,
                                             *eid,
-                                            &ev_meta.variant_name,
-                                            ev_meta.is_unit,
-                                            ev_meta.is_boxed,
+                                            ev_meta,
                                             act,
                                         );
                                     }
@@ -490,13 +641,18 @@ fn emit_machine(
                                             if st.exit.is_some() {
                                                 w.writeln("self.run_exit(effects)?;");
                                             }
+                                            if uses_defer {
+                                                w.writeln("self.deferred.clear();");
+                                            }
                                             w.writeln("self.halted = true;");
                                             w.writeln("effects.push(Effect::Halt);");
-                                            w.writeln(&format!("Ok({flow_enum}::Done(()))"));
+                                            w.writeln(&format!(
+                                                "std::result::Result::Ok({flow_enum}::Done(()))"
+                                            ));
                                         });
                                     }
                                     w.writeln(&format!(
-                                        "_other => Err(StepError::UnhandledEvent {{ machine: {:?}, state: self.state.name(), event: _other.event_name() }}),",
+                                        "__p_tmp_other => std::result::Result::Err(StepError::UnhandledEvent {{ machine: {:?}, state: self.state.name(), event: __p_tmp_other.event_name() }}),",
                                         m.name.as_str()
                                     ));
                                 });
@@ -507,67 +663,116 @@ fn emit_machine(
             },
         );
 
-        // `is_deferred_in_current_state` + `drain_deferred`
-        if uses_defer {
+        // `has_null_handler_in_current_state` + `dispatch_null` (for `on null` handlers)
+        if uses_null {
             w.blank();
-            w.block("fn is_deferred_in_current_state(&self, event: &Event) -> bool", |w| {
-                w.block("match self.state", |w| {
-                    for st in &m.states {
-                        let deferred_evs: Vec<EventId> = st
-                            .handlers
-                            .iter()
-                            .filter_map(|(eid, act)| {
-                                if matches!(act, HirStateAction::Defer(_))
-                                    && reg.event_meta(*eid).is_some()
-                                {
-                                    Some(*eid)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        if deferred_evs.is_empty() {
-                            continue;
-                        }
-                        let sname = &reg.state_names[&(m.id, st.id)];
-                        let pats: Vec<String> = deferred_evs
-                            .iter()
-                            .filter_map(|eid| {
-                                let meta = reg.event_meta(*eid)?;
-                                if meta.is_unit {
-                                    Some(format!("Event::{}", meta.variant_name))
-                                } else {
-                                    Some(format!("Event::{}(_)", meta.variant_name))
-                                }
-                            })
-                            .collect();
-                        w.writeln(&format!(
-                            "{state_enum}::{sname} => matches!(event, {}),",
-                            pats.join(" | ")
-                        ));
-                    }
-                    w.writeln("_ => false,");
-                });
+            w.block("fn has_null_handler_in_current_state(&self) -> bool", |w| {
+                let null_states: Vec<String> = m
+                    .states
+                    .iter()
+                    .filter(|st| {
+                        st.handlers.iter().any(|(eid, act)| {
+                            *eid == EVENT_NULL
+                                && matches!(
+                                    act,
+                                    HirStateAction::Do { .. } | HirStateAction::Goto { .. }
+                                )
+                        })
+                    })
+                    .map(|st| format!("{state_enum}::{}", reg.state_names[&(m.id, st.id)]))
+                    .collect();
+                if null_states.is_empty() {
+                    w.writeln("false");
+                } else {
+                    w.writeln(&format!(
+                        "matches!(self.state, {})",
+                        null_states.join(" | ")
+                    ));
+                }
             });
             w.blank();
             w.block(
-                "fn drain_deferred(&mut self, effects: &mut Vec<Effect>) -> Result<(), StepError>",
+                &format!(
+                    "fn dispatch_null(&mut self, effects: &mut std::vec::Vec<Effect>) -> std::result::Result<{flow_enum}<()>, StepError>"
+                ),
                 |w| {
-                    w.block("loop", |w| {
-                        w.block("if self.halted", |w| {
-                            w.writeln("break;");
-                        });
-                        w.writeln(
-                            "let pos = self.deferred.iter().position(|ev| !self.is_deferred_in_current_state(ev));",
-                        );
-                        w.writeln("let Some(idx) = pos else { break; };");
-                        w.writeln("let Some(ev) = self.deferred.remove(idx) else { break; };");
-                        w.writeln("let next = self.dispatch_single(ev, effects)?;");
-                        w.block(&format!("if !matches!(next, {flow_enum}::Done(()))"), |w| {
-                            w.writeln("self.run_loop(next, effects)?;");
-                        });
+                    w.block("match self.state", |w| {
+                        for st in &m.states {
+                            let Some((_, act)) = st.handlers.iter().find(|(eid, act)| {
+                                *eid == EVENT_NULL
+                                    && matches!(
+                                        act,
+                                        HirStateAction::Do { .. } | HirStateAction::Goto { .. }
+                                    )
+                            }) else {
+                                continue;
+                            };
+                            let sname = &reg.state_names[&(m.id, st.id)];
+                            w.block(&format!("{state_enum}::{sname} =>"), |w| {
+                                emit_null_action_body(
+                                    w,
+                                    core,
+                                    reg,
+                                    m,
+                                    &flow_enum,
+                                    &goto_enum,
+                                    &method_names,
+                                    act,
+                                );
+                            });
+                        }
+                        w.writeln(&format!(
+                            "_ => std::result::Result::Ok({flow_enum}::Done(())),"
+                        ));
                     });
-                    w.writeln("Ok(())");
+                },
+            );
+        }
+
+        // `is_deferred_in_current_state`
+        if uses_defer {
+            w.blank();
+            w.block(
+                "fn is_deferred_in_current_state(&self, event: &Event) -> bool",
+                |w| {
+                    w.block("match self.state", |w| {
+                        for st in &m.states {
+                            let deferred_evs: Vec<EventId> = st
+                                .handlers
+                                .iter()
+                                .filter_map(|(eid, act)| {
+                                    if *eid != EVENT_NULL
+                                        && matches!(act, HirStateAction::Defer(_))
+                                        && reg.event_meta(*eid).is_some()
+                                    {
+                                        Some(*eid)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            if deferred_evs.is_empty() {
+                                continue;
+                            }
+                            let sname = &reg.state_names[&(m.id, st.id)];
+                            let pats: Vec<String> = deferred_evs
+                                .iter()
+                                .filter_map(|eid| {
+                                    let meta = reg.event_meta(*eid)?;
+                                    if meta.is_unit {
+                                        Some(format!("Event::{}", meta.variant_name))
+                                    } else {
+                                        Some(format!("Event::{}(_)", meta.variant_name))
+                                    }
+                                })
+                                .collect();
+                            w.writeln(&format!(
+                                "{state_enum}::{sname} => matches!(event, {}),",
+                                pats.join(" | ")
+                            ));
+                        }
+                        w.writeln("_ => false,");
+                    });
                 },
             );
         }
@@ -589,13 +794,13 @@ fn emit_machine(
                     params_sig.push(format!("mut {pname}: {}", reg.format_ptype(&pv.ty, true)));
                 }
             }
-            params_sig.push("effects: &mut Vec<Effect>".to_string());
+            params_sig.push("effects: &mut std::vec::Vec<Effect>".to_string());
             let ret_ty_str = reg.format_ptype(&f.ret, true);
             let uses_flow = fun_uses_flow(f);
             let full_ret = if uses_flow {
-                format!("Result<{flow_enum}<{ret_ty_str}>, StepError>")
+                format!("std::result::Result<{flow_enum}<{ret_ty_str}>, StepError>")
             } else {
-                format!("Result<{ret_ty_str}, StepError>")
+                format!("std::result::Result<{ret_ty_str}, StepError>")
             };
 
             w.block(
@@ -611,9 +816,11 @@ fn emit_machine(
                         ));
                         let def = reg.default_expr(&f.ret, true);
                         if uses_flow {
-                            w.writeln(&format!("Ok({flow_enum}::Done({def}))"));
+                            w.writeln(&format!(
+                                "std::result::Result::Ok({flow_enum}::Done({def}))"
+                            ));
                         } else {
-                            w.writeln(&format!("Ok({def})"));
+                            w.writeln(&format!("std::result::Result::Ok({def})"));
                         }
                         return;
                     }
@@ -631,6 +838,7 @@ fn emit_machine(
                         local_names,
                         ret_var: f.ret_var,
                         ret_ty: f.ret.clone(),
+                        tmp_counter: 0,
                         warnings,
                     };
                     emit_fun_body(w, &mut ctx, f);
@@ -638,6 +846,120 @@ fn emit_machine(
             );
         }
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_null_action_body(
+    w: &mut RustWriter,
+    core: &CoreProgram,
+    reg: &RustTypeRegistry,
+    m: &IrMachine,
+    flow_enum: &str,
+    goto_enum: &str,
+    method_names: &BTreeMap<FunId, String>,
+    act: &HirStateAction,
+) {
+    match act {
+        HirStateAction::Do { handler, .. } => {
+            let Some(hfun) = core.funs.get(handler.0 as usize) else {
+                w.writeln(&format!("std::result::Result::Ok({flow_enum}::Done(()))"));
+                return;
+            };
+            let hmname = &method_names[handler];
+            let param_ty = hfun
+                .params
+                .first()
+                .and_then(|vid| core.vars.get(vid.0 as usize))
+                .filter(|v| !v.is_ghost)
+                .map(|v| &v.ty);
+            let call = if let Some(pty) = param_ty {
+                let def = reg.default_expr(pty, true);
+                format!("self.{hmname}({def}, effects)?")
+            } else {
+                format!("self.{hmname}(effects)?")
+            };
+            if fun_uses_flow(hfun) {
+                w.writeln(&format!("match {call} {{"));
+                w.indent();
+                w.writeln(&format!(
+                    "{flow_enum}::Done(_) => std::result::Result::Ok({flow_enum}::Done(())),"
+                ));
+                w.writeln(&format!(
+                    "{flow_enum}::Goto(__p_tmp_g) => std::result::Result::Ok({flow_enum}::Goto(__p_tmp_g)),"
+                ));
+                w.writeln(&format!(
+                    "{flow_enum}::Enter(__p_tmp_g) => std::result::Result::Ok({flow_enum}::Enter(__p_tmp_g)),"
+                ));
+                w.writeln(&format!(
+                    "{flow_enum}::Raise(__p_tmp_e) => std::result::Result::Ok({flow_enum}::Raise(__p_tmp_e)),"
+                ));
+                w.writeln(&format!(
+                    "{flow_enum}::Dispatch(__p_tmp_e) => std::result::Result::Ok({flow_enum}::Dispatch(__p_tmp_e)),"
+                ));
+                w.dedent();
+                w.writeln("}");
+            } else {
+                w.writeln(&format!("let _ = {call};"));
+                w.writeln(&format!("std::result::Result::Ok({flow_enum}::Done(()))"));
+            }
+        }
+        HirStateAction::Goto {
+            target,
+            transition_fn,
+            ..
+        } => {
+            let target_name = &reg.state_names[&(m.id, *target)];
+            let target_entry_ty = state_entry_param_type(core, m.id, *target);
+            let target_expr = if let Some(pty) = &target_entry_ty {
+                let def = reg.default_expr(pty, true);
+                format!("{goto_enum}::{target_name}({def})")
+            } else {
+                format!("{goto_enum}::{target_name}")
+            };
+            if let Some(tf_id) = transition_fn
+                && let Some(tfun) = core.funs.get(tf_id.0 as usize)
+            {
+                let tfname = &method_names[tf_id];
+                let tf_param_ty = tfun
+                    .params
+                    .first()
+                    .and_then(|vid| core.vars.get(vid.0 as usize))
+                    .filter(|v| !v.is_ghost)
+                    .map(|v| &v.ty);
+                w.writeln("self.run_exit(effects)?;");
+                let call = if let Some(pty) = tf_param_ty {
+                    let def = reg.default_expr(pty, true);
+                    format!("self.{tfname}({def}, effects)?")
+                } else {
+                    format!("self.{tfname}(effects)?")
+                };
+                if fun_uses_flow(tfun) {
+                    w.writeln(&format!("match {call} {{"));
+                    w.indent();
+                    w.writeln(&format!(
+                        "{flow_enum}::Done(_) => std::result::Result::Ok({flow_enum}::Enter({target_expr})),"
+                    ));
+                    w.writeln(&format!(
+                        "{flow_enum}::Goto(_) | {flow_enum}::Enter(_) | {flow_enum}::Raise(_) | {flow_enum}::Dispatch(_) => std::result::Result::Err(StepError::InvalidOperation(\"goto/raise is not permitted inside transition function\".to_string())),"
+                    ));
+                    w.dedent();
+                    w.writeln("}");
+                } else {
+                    w.writeln(&format!("let _ = {call};"));
+                    w.writeln(&format!(
+                        "std::result::Result::Ok({flow_enum}::Enter({target_expr}))"
+                    ));
+                }
+            } else {
+                w.writeln(&format!(
+                    "std::result::Result::Ok({flow_enum}::Goto({target_expr}))"
+                ));
+            }
+        }
+        _ => {
+            w.writeln(&format!("std::result::Result::Ok({flow_enum}::Done(()))"));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -649,12 +971,15 @@ fn emit_handler_arm(
     flow_enum: &str,
     goto_enum: &str,
     method_names: &BTreeMap<FunId, String>,
-    eid: EventId,
-    variant_name: &str,
-    is_unit: bool,
-    is_boxed: bool,
+    _eid: EventId,
+    ev_meta: &crate::types::EventMeta,
     act: &HirStateAction,
 ) {
+    let variant_name = ev_meta.variant_name.as_str();
+    let is_unit = ev_meta.is_unit;
+    let is_boxed = ev_meta.is_boxed;
+    let mut tmp_counter = 0usize;
+
     match act {
         HirStateAction::Ignore(_) => {
             let pat = if is_unit {
@@ -662,17 +987,25 @@ fn emit_handler_arm(
             } else {
                 format!("Event::{variant_name}(_)")
             };
-            w.writeln(&format!("{pat} => Ok({flow_enum}::Done(())),"));
+            w.writeln(&format!(
+                "{pat} => std::result::Result::Ok({flow_enum}::Done(())),"
+            ));
         }
         HirStateAction::Defer(_) => {
             let pat = if is_unit {
-                format!("_ev @ Event::{variant_name}")
+                format!("__p_tmp_ev @ Event::{variant_name}")
             } else {
-                format!("_ev @ Event::{variant_name}(_)")
+                format!("__p_tmp_ev @ Event::{variant_name}(_)")
             };
             w.block(&format!("{pat} =>"), |w| {
-                w.writeln("self.deferred.push_back(_ev);");
-                w.writeln(&format!("Ok({flow_enum}::Done(()))"));
+                w.block("if from_raise", |w| {
+                    w.writeln(&format!(
+                        "return std::result::Result::Err(StepError::InvalidOperation(format!(\"cannot raise deferred event '{{}}' in {}::{{}}\", __p_tmp_ev.event_name(), self.state.name())));",
+                        m.name.as_str()
+                    ));
+                });
+                w.writeln("self.deferred.push_back(__p_tmp_ev);");
+                w.writeln(&format!("std::result::Result::Ok({flow_enum}::Done(()))"));
             });
         }
         HirStateAction::Do { handler, .. } => {
@@ -680,24 +1013,41 @@ fn emit_handler_arm(
                 return;
             };
             let hmname = &method_names[handler];
-            let takes_param = !hfun.params.is_empty()
-                && core
-                    .vars
-                    .get(hfun.params[0].0 as usize)
-                    .is_some_and(|v| !v.is_ghost);
+            let param_ty = hfun
+                .params
+                .first()
+                .and_then(|vid| core.vars.get(vid.0 as usize))
+                .filter(|v| !v.is_ghost)
+                .map(|v| &v.ty);
+            let adapted_arg = if !is_unit {
+                param_ty.and_then(|pty| {
+                    adapt_event_payload(
+                        reg,
+                        true,
+                        "__p_tmp_payload",
+                        &ev_meta.payload_ptype,
+                        pty,
+                        &mut tmp_counter,
+                    )
+                })
+            } else {
+                None
+            };
+            let bind_payload = adapted_arg.is_some();
             let pat = if is_unit {
                 format!("Event::{variant_name}")
-            } else if takes_param {
-                format!("Event::{variant_name}(_payload)")
+            } else if bind_payload {
+                format!("Event::{variant_name}(__p_tmp_payload)")
             } else {
                 format!("Event::{variant_name}(_)")
             };
             w.block(&format!("{pat} =>"), |w| {
-                let call = if !is_unit && takes_param {
-                    let arg = if is_boxed { "*_payload" } else { "_payload" };
+                if bind_payload && is_boxed {
+                    w.writeln("let __p_tmp_payload = *__p_tmp_payload;");
+                }
+                let call = if let Some(arg) = adapted_arg {
                     format!("self.{hmname}({arg}, effects)?")
-                } else if takes_param {
-                    let pty = &core.vars[hfun.params[0].0 as usize].ty;
+                } else if let Some(pty) = param_ty {
                     let def = reg.default_expr(pty, true);
                     format!("self.{hmname}({def}, effects)?")
                 } else {
@@ -707,22 +1057,25 @@ fn emit_handler_arm(
                     w.writeln(&format!("match {call} {{"));
                     w.indent();
                     w.writeln(&format!(
-                        "{flow_enum}::Done(_) => Ok({flow_enum}::Done(())),"
+                        "{flow_enum}::Done(_) => std::result::Result::Ok({flow_enum}::Done(())),"
                     ));
                     w.writeln(&format!(
-                        "{flow_enum}::Goto(g) => Ok({flow_enum}::Goto(g)),"
+                        "{flow_enum}::Goto(__p_tmp_g) => std::result::Result::Ok({flow_enum}::Goto(__p_tmp_g)),"
                     ));
                     w.writeln(&format!(
-                        "{flow_enum}::Enter(g) => Ok({flow_enum}::Enter(g)),"
+                        "{flow_enum}::Enter(__p_tmp_g) => std::result::Result::Ok({flow_enum}::Enter(__p_tmp_g)),"
                     ));
                     w.writeln(&format!(
-                        "{flow_enum}::Raise(e) => Ok({flow_enum}::Raise(e)),"
+                        "{flow_enum}::Raise(__p_tmp_e) => std::result::Result::Ok({flow_enum}::Raise(__p_tmp_e)),"
+                    ));
+                    w.writeln(&format!(
+                        "{flow_enum}::Dispatch(__p_tmp_e) => std::result::Result::Ok({flow_enum}::Dispatch(__p_tmp_e)),"
                     ));
                     w.dedent();
                     w.writeln("}");
                 } else {
                     w.writeln(&format!("let _ = {call};"));
-                    w.writeln(&format!("Ok({flow_enum}::Done(()))"));
+                    w.writeln(&format!("std::result::Result::Ok({flow_enum}::Done(()))"));
                 }
             });
         }
@@ -733,49 +1086,75 @@ fn emit_handler_arm(
         } => {
             let target_name = &reg.state_names[&(m.id, *target)];
             let target_entry_ty = state_entry_param_type(core, m.id, *target);
-            let ev_payload_ty = reg.event_meta(eid).map(|em| &em.payload);
-            let pass_payload = match (&target_entry_ty, is_unit, ev_payload_ty) {
-                (Some(ety), false, Some(ep)) => &normalize_type(ety) == ep,
-                _ => false,
+            let adapted_entry = if !is_unit {
+                target_entry_ty.as_ref().and_then(|ety| {
+                    adapt_event_payload(
+                        reg,
+                        true,
+                        "__p_tmp_payload",
+                        &ev_meta.payload_ptype,
+                        ety,
+                        &mut tmp_counter,
+                    )
+                })
+            } else {
+                None
             };
+
             if let Some(tf_id) = transition_fn
                 && let Some(tfun) = core.funs.get(tf_id.0 as usize)
             {
                 let tfname = &method_names[tf_id];
-                let takes_param = !tfun.params.is_empty()
-                    && core
-                        .vars
-                        .get(tfun.params[0].0 as usize)
-                        .is_some_and(|v| !v.is_ghost);
-                let bind_payload = !is_unit && (takes_param || pass_payload);
+                let tf_param_ty = tfun
+                    .params
+                    .first()
+                    .and_then(|vid| core.vars.get(vid.0 as usize))
+                    .filter(|v| !v.is_ghost)
+                    .map(|v| &v.ty);
+                let tf_src_expr = if adapted_entry.is_some() && !reg.is_copy_norm(&ev_meta.payload)
+                {
+                    "__p_tmp_payload.clone()"
+                } else {
+                    "__p_tmp_payload"
+                };
+                let adapted_tf = if !is_unit {
+                    tf_param_ty.and_then(|pty| {
+                        adapt_event_payload(
+                            reg,
+                            true,
+                            tf_src_expr,
+                            &ev_meta.payload_ptype,
+                            pty,
+                            &mut tmp_counter,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let bind_payload = adapted_tf.is_some() || adapted_entry.is_some();
                 let pat = if is_unit {
                     format!("Event::{variant_name}")
                 } else if bind_payload {
-                    format!("Event::{variant_name}(_payload)")
+                    format!("Event::{variant_name}(__p_tmp_payload)")
                 } else {
                     format!("Event::{variant_name}(_)")
                 };
                 w.block(&format!("{pat} =>"), |w| {
                     if bind_payload && is_boxed {
-                        w.writeln("let _payload = *_payload;");
+                        w.writeln("let __p_tmp_payload = *__p_tmp_payload;");
                     }
                     w.writeln("self.run_exit(effects)?;");
-                    let call = if !is_unit && takes_param {
-                        if pass_payload {
-                            format!("self.{tfname}(_payload.clone(), effects)?")
-                        } else {
-                            format!("self.{tfname}(_payload, effects)?")
-                        }
-                    } else if takes_param {
-                        let pty = &core.vars[tfun.params[0].0 as usize].ty;
+                    let call = if let Some(arg) = adapted_tf {
+                        format!("self.{tfname}({arg}, effects)?")
+                    } else if let Some(pty) = tf_param_ty {
                         let def = reg.default_expr(pty, true);
                         format!("self.{tfname}({def}, effects)?")
                     } else {
                         format!("self.{tfname}(effects)?")
                     };
                     let enter_target = if let Some(pty) = &target_entry_ty {
-                        if pass_payload {
-                            format!("{goto_enum}::{target_name}(_payload)")
+                        if let Some(earg) = adapted_entry {
+                            format!("{goto_enum}::{target_name}({earg})")
                         } else {
                             let def = reg.default_expr(pty, true);
                             format!("{goto_enum}::{target_name}({def})")
@@ -787,41 +1166,47 @@ fn emit_handler_arm(
                         w.writeln(&format!("match {call} {{"));
                         w.indent();
                         w.writeln(&format!(
-                            "{flow_enum}::Done(_) => Ok({flow_enum}::Enter({enter_target})),"
+                            "{flow_enum}::Done(_) => std::result::Result::Ok({flow_enum}::Enter({enter_target})),"
                         ));
                         w.writeln(&format!(
-                            "{flow_enum}::Goto(g) | {flow_enum}::Enter(g) => Ok({flow_enum}::Enter(g)),"
-                        ));
-                        w.writeln(&format!(
-                            "{flow_enum}::Raise(e) => Ok({flow_enum}::Raise(e)),"
+                            "{flow_enum}::Goto(_) | {flow_enum}::Enter(_) | {flow_enum}::Raise(_) | {flow_enum}::Dispatch(_) => std::result::Result::Err(StepError::InvalidOperation(\"goto/raise is not permitted inside transition function\".to_string())),"
                         ));
                         w.dedent();
                         w.writeln("}");
                     } else {
                         w.writeln(&format!("let _ = {call};"));
-                        w.writeln(&format!("Ok({flow_enum}::Enter({enter_target}))"));
+                        w.writeln(&format!(
+                            "std::result::Result::Ok({flow_enum}::Enter({enter_target}))"
+                        ));
                     }
                 });
             } else {
+                let bind_payload = adapted_entry.is_some();
                 let pat = if is_unit {
                     format!("Event::{variant_name}")
-                } else if pass_payload {
-                    format!("Event::{variant_name}(_payload)")
+                } else if bind_payload {
+                    format!("Event::{variant_name}(__p_tmp_payload)")
                 } else {
                     format!("Event::{variant_name}(_)")
                 };
-                let goto_expr = if let Some(ety) = &target_entry_ty {
-                    if pass_payload {
-                        let arg = if is_boxed { "*_payload" } else { "_payload" };
-                        format!("{goto_enum}::{target_name}({arg})")
-                    } else {
-                        let def = reg.default_expr(ety, true);
-                        format!("{goto_enum}::{target_name}({def})")
+                w.block(&format!("{pat} =>"), |w| {
+                    if bind_payload && is_boxed {
+                        w.writeln("let __p_tmp_payload = *__p_tmp_payload;");
                     }
-                } else {
-                    format!("{goto_enum}::{target_name}")
-                };
-                w.writeln(&format!("{pat} => Ok({flow_enum}::Goto({goto_expr})),"));
+                    let goto_expr = if let Some(ety) = &target_entry_ty {
+                        if let Some(earg) = adapted_entry {
+                            format!("{goto_enum}::{target_name}({earg})")
+                        } else {
+                            let def = reg.default_expr(ety, true);
+                            format!("{goto_enum}::{target_name}({def})")
+                        }
+                    } else {
+                        format!("{goto_enum}::{target_name}")
+                    };
+                    w.writeln(&format!(
+                        "std::result::Result::Ok({flow_enum}::Goto({goto_expr}))"
+                    ));
+                });
             }
         }
     }

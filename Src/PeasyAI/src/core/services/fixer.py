@@ -12,6 +12,7 @@ Enhanced with:
 
 import re
 import json
+import zlib
 import logging
 import traceback
 from pathlib import Path
@@ -264,6 +265,62 @@ class FixerService(BaseService):
         
         return None
 
+    @staticmethod
+    def _compile_error_key(resolved_file_path: str, error: ParsedError) -> str:
+        """Build a deterministic tracker key for a compilation error."""
+        msg = (error.message or "").strip()
+        digest = zlib.crc32(msg.encode("utf-8")) & 0xFFFFFFFF
+        return f"compile:{resolved_file_path}:{digest:08x}"
+
+    @staticmethod
+    def _checker_error_key(
+        project_path: str,
+        trace_log: str,
+        error_category: Optional[str] = None,
+    ) -> str:
+        """Build a structured, deterministic tracker key from checker error metadata."""
+        cat = (error_category or "unknown").strip().lower()
+        failing_machine = ""
+        state = ""
+        event = ""
+        msg = ""
+
+        parsed_from_structured = False
+        if HAS_CHECKER_FIXERS and trace_log:
+            try:
+                err = PCheckerErrorParser().parse(trace_log)
+                if err is not None:
+                    cat = err.category.value
+                    failing_machine = err.machine or err.machine_type or ""
+                    state = err.machine_state or ""
+                    event = err.event_name or ""
+                    msg = (err.message or "").strip()[:120]
+                    parsed_from_structured = True
+            except Exception:
+                parsed_from_structured = False
+
+        if not parsed_from_structured:
+            stripped = (trace_log or "").strip()
+            if stripped.startswith("{"):
+                try:
+                    data = json.loads(stripped)
+                    if isinstance(data, dict):
+                        bug = data.get("bug") if isinstance(data.get("bug"), dict) else data
+                        if isinstance(bug, dict):
+                            cat = str(bug.get("category") or cat).strip().lower()
+                            failing_machine = str(bug.get("failing_machine") or "").strip()
+                            state = str(bug.get("state") or "").strip()
+                            event = str(bug.get("event") or "").strip()
+                            msg = str(bug.get("message") or "").strip()[:120]
+                            parsed_from_structured = True
+                except json.JSONDecodeError:
+                    pass
+            if not parsed_from_structured:
+                msg = stripped[:120]
+
+        key_tuple = (cat, failing_machine, state, event, msg)
+        return f"checker:{project_path}:{json.dumps(key_tuple, separators=(',', ':'))}"
+
     def fix_compilation_error(
         self,
         project_path: str,
@@ -284,7 +341,7 @@ class FixerService(BaseService):
             FixResult with fix details
         """
         resolved_file_path = self._resolve_error_file_path(project_path, error.file_path)
-        error_key = f"compile:{resolved_file_path}:{hash(error.message)}"
+        error_key = self._compile_error_key(resolved_file_path, error)
         attempt = self._tracker.get_attempt_count(error_key) + 1
         
         self._status(f"Fixing compilation error (attempt {attempt}): {error.message[:50]}...")
@@ -342,6 +399,7 @@ class FixerService(BaseService):
                 project_path,
                 user_guidance,
                 all_project_files=self._compilation.get_project_files(project_path),
+                error_key=error_key,
             )
             
             # Get system prompt
@@ -429,7 +487,7 @@ class FixerService(BaseService):
         Returns:
             FixResult with fix details and analysis
         """
-        error_key = f"checker:{project_path}:{hash(trace_log[:500])}"
+        error_key = self._checker_error_key(project_path, trace_log, error_category=error_category)
         attempt = self._tracker.get_attempt_count(error_key) + 1
         
         self._status(f"Fixing checker error (attempt {attempt})...")
@@ -826,18 +884,36 @@ class FixerService(BaseService):
                 results["total_iterations"] = i
                 break
             
-            # Parse error – try stdout first, then stderr as fallback
-            combined = compile_result.stdout or ""
-            if compile_result.stderr:
-                combined = combined + "\n" + compile_result.stderr
-            error = self._compilation.parse_error(combined)
+            # Parse error – prefer stdout JSON and structured diagnostics first so
+            # non-empty stderr never corrupts json.loads on CompileReport v1.
+            error = None
+            if getattr(compile_result, "stdout", None):
+                error = self._compilation.parse_error(compile_result.stdout)
+            if error is None and getattr(compile_result, "diagnostics", None):
+                first_diag = compile_result.diagnostics[0]
+                if isinstance(first_diag, dict):
+                    error = ParsedError(
+                        file_path=str(first_diag.get("file", "")),
+                        line_number=int(first_diag.get("line", 0) or 0),
+                        column_number=int(first_diag.get("column", 0) or 0),
+                        message=str(first_diag.get("message", "")),
+                        error_type=str(first_diag.get("error_type", "error")),
+                        code=first_diag.get("code"),
+                        category=first_diag.get("category"),
+                        suggestion=first_diag.get("suggestion"),
+                    )
+            if error is None and getattr(compile_result, "stderr", None):
+                error = self._compilation.parse_error(compile_result.stderr)
             
             if error is None:
+                combined_out = "\n".join(
+                    part for part in (compile_result.stdout, compile_result.stderr) if part
+                )
                 self._error("Could not parse compilation error")
                 results["iterations"].append({
                     "iteration": i + 1,
                     "error": "Could not parse error",
-                    "output": combined[:500],
+                    "output": combined_out[:500],
                 })
                 break
             
@@ -991,7 +1067,7 @@ class FixerService(BaseService):
                 for match in re.finditer(spec_pattern, content):
                     spec_name = match.group(1)
                     events_str = match.group(2).strip()
-                    events = [e.strip() for e in events_str.split(',')]
+                    events = [e.strip() for e in events_str.split(',') if e.strip()]
                     spec_events[spec_name] = events
 
             if not spec_events:
@@ -1004,20 +1080,21 @@ class FixerService(BaseService):
             warnings = []
             for spec_name, events in spec_events.items():
                 for event in events:
-                    # Check if any protocol machine still sends this event
+                    # Check if any protocol machine still emits this event via send or announce
                     has_sender = False
+                    send_pattern = rf'\bsend\s+[^,;]+\s*,\s*{re.escape(event)}\b'
+                    announce_pattern = rf'\bannounce\s+{re.escape(event)}\b'
                     for filepath, content in current_files.items():
                         if filepath.startswith('PSpec/') or filepath.startswith('PTst/'):
                             continue
-                        send_pattern = rf'send\s+[^,]+\s*,\s*{re.escape(event)}\b'
-                        if re.search(send_pattern, content):
+                        if re.search(send_pattern, content) or re.search(announce_pattern, content):
                             has_sender = True
                             break
 
                     if not has_sender:
                         warnings.append(
                             f"Spec '{spec_name}' observes event '{event}' but no "
-                            f"protocol machine sends it — the spec may pass vacuously."
+                            f"protocol machine sends or announces it — the spec may pass vacuously."
                         )
 
             if warnings:
@@ -1040,6 +1117,9 @@ class FixerService(BaseService):
         candidate = Path(file_path)
         if candidate.is_absolute() and candidate.exists():
             return str(candidate)
+        project_rel = Path(project_path) / file_path
+        if project_rel.exists():
+            return str(project_rel.resolve())
         if candidate.exists():
             return str(candidate.resolve())
 
@@ -1059,6 +1139,7 @@ class FixerService(BaseService):
         project_path: str,
         user_guidance: Optional[str],
         all_project_files: Optional[Dict[str, str]] = None,
+        error_key: Optional[str] = None,
     ) -> List[Message]:
         """Build messages for compilation error fixing, including cross-file context."""
         messages = []
@@ -1114,9 +1195,12 @@ Compilation error at line {error.line_number}, column {error.column_number}:
 """
         ))
         
-        # Add previous attempts
-        error_key = f"compile:{error.file_path}:{hash(error.message)}"
-        previous = self._tracker.get_attempts(error_key)
+        # Add previous attempts using consistent resolved error_key
+        resolved_key = error_key or self._compile_error_key(
+            self._resolve_error_file_path(project_path, error.file_path),
+            error,
+        )
+        previous = self._tracker.get_attempts(resolved_key)
         if previous:
             messages.append(Message(
                 role=MessageRole.USER,

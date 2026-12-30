@@ -27,7 +27,7 @@ use p_span::Span;
 
 use crate::NotCovered;
 use crate::checks::{can_fail, children, global_names};
-use crate::expr::{PureMeta, SpecExprCtx, expr_uses_world_state};
+use crate::expr::{Cast, PureMeta, SpecExprCtx, cast_of, expr_uses_world_state, is_enum_value};
 use crate::types::{TypeRegistry, is_extensional_container, sanitize_ident};
 use crate::writer::LeanWriter;
 
@@ -828,6 +828,11 @@ impl<'a> Lowering<'a> {
                 rhs,
                 ..
             } => ok = and(ok, format!("({} ≠ 0)", cx.emit_val(rhs))),
+            HirExprKind::Cast { expr, target, .. } => {
+                if let Some(Cast::IntToEnum(en)) = cast_of(&expr.ty, target) {
+                    ok = and(ok, is_enum_value(self.core, en, &cx.emit_val(expr)));
+                }
+            }
             _ => {}
         }
         Ok(ok)

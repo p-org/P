@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_ir::p_sema::hir::FunRole;
+use p_ir::p_sema::hir::{EventId, FunRole};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{MachineKind, Temperature};
 use p_span::Span;
@@ -138,6 +138,13 @@ pub enum Instr {
     // ---- Tuples & CoW containers ----
     /// `regs[dst] = Value::tuple(regs[args_base .. args_base + args_count])`
     MakeTuple(Reg, u16, u16),
+    /// `regs[dst] = Value::named_tuple(schema, regs[base .. base + count])`
+    MakeNamedTuple {
+        dst: Reg,
+        schema: u32,
+        base: u16,
+        count: u16,
+    },
     /// `regs[dst] = regs[tuple].tuple_get(field_idx)`
     TupleGet(Reg, Reg, u16),
     /// CoW in-place `regs[tuple].tuple_set(field_idx, regs[val])`
@@ -348,6 +355,9 @@ pub struct CodePlan {
     pub name: SmolStr,
     pub base_test: Option<SmolStr>,
     pub main: Option<u32>,
+    /// Bound interface ID for `main` (prefers `main`'s implicit interface if bound in
+    /// `interface_def`, falling back to a bound interface only when renamed away).
+    pub main_interface: Option<u32>,
     /// InterfaceId -> Implementing MachineId
     pub interface_def: BTreeMap<u32, u32>,
     /// Creator InterfaceId -> (Target InterfaceId -> Bound Target InterfaceId)
@@ -371,12 +381,18 @@ pub struct Code {
     pub consts: Vec<CodeConst>,
     /// Deduplicated P type table referenced by `LoadDefault`, `CastAs`, `CoerceTo`.
     pub types: Vec<PType>,
+    /// Interned named-tuple field-name schemas indexed by schema ID (`Value::NamedTuple`).
+    pub named_tuple_schemas: Vec<Vec<StrId>>,
     /// Foreign type names indexed by `ForeignTypeId.0`.
     pub foreign_types: Vec<SmolStr>,
     /// Compiled enum metadata indexed by `EnumId.0`.
     pub enums: Vec<CodeEnum>,
     /// Dense non-ghost events (`0 = null`, `1 = halt`, `2.. = non-ghost user events`).
     pub events: Vec<CodeEvent>,
+    /// Mapping from HIR `EventId.0` to dense non-ghost `CodeEvent::id` (`None` for stripped ghost events).
+    pub hir_event_map: Vec<Option<u32>>,
+    /// Compiled event sets indexed by `EventSetId.0` (dense non-ghost event IDs).
+    pub event_sets: Vec<BTreeSet<u32>>,
     /// Compiled interface metadata indexed by `InterfaceId.0`.
     pub interfaces: Vec<CodeInterface>,
     /// Compiled global `param` declarations indexed by `slot`.
@@ -417,6 +433,26 @@ impl Code {
             .get(event_id as usize)
             .map(|e| e.name.as_str())
             .unwrap_or("<unknown>")
+    }
+
+    /// Maps an HIR [`EventId`] to its dense non-ghost runtime event ID (`None` if ghost/unknown).
+    #[inline]
+    pub fn map_hir_event(&self, eid: EventId) -> Option<u32> {
+        self.hir_event_map.get(eid.0 as usize).copied().flatten()
+    }
+
+    /// Looks up the interned schema ID for a `PType::NamedTuple` field list, if registered.
+    pub fn named_tuple_schema_for_fields(&self, fields: &[(SmolStr, PType)]) -> Option<u32> {
+        self.named_tuple_schemas
+            .iter()
+            .position(|schema| {
+                schema.len() == fields.len()
+                    && schema
+                        .iter()
+                        .zip(fields.iter())
+                        .all(|(&sid, (name, _))| self.resolve_str(sid) == Some(name.as_str()))
+            })
+            .map(|idx| idx as u32)
     }
 
     /// Looks up a machine definition by name.

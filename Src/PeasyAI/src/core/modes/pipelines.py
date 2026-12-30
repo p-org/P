@@ -5,7 +5,10 @@ from core.services.compilation import CompilationService
 from core.pipelining.prompting_pipeline import PromptingPipeline
 from utils.constants import *
 from utils.generate_p_code import extract_filenames, extract_validate_and_log_Pcode
-import re, os, json
+import re, os, json, shutil, subprocess
+from pathlib import Path
+
+_PEASYAI_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
 
 def _safe_format(template: str, **kwargs) -> str:
@@ -437,6 +440,10 @@ Please fix the issue with the patch and give it back.
 def create_base_pipeline_fewshot():
     p_few_shot = 'resources/context_files/modular-fewshot/p-fewshot-formatted.txt'
     p_nuances = 'resources/context_files/p_nuances.txt'
+    if not os.path.exists(p_few_shot):
+        p_few_shot = str(_PEASYAI_ROOT / p_few_shot)
+    if not os.path.exists(p_nuances):
+        p_nuances = str(_PEASYAI_ROOT / p_nuances)
 
     system_prompt = \
         "You are an AI assistant dedicated to help with the P language. " + \
@@ -574,7 +581,9 @@ def test_fix_pchecker_errors(task, filter_tests=[], model=CLAUDE_3_7, temperatur
     
     orig_results, _, orig_trace_logs = checker_utils.try_pchecker(project_root, "/tmp")
     test_cases_to_fix = sorted([t for t in get_failing_test_names(orig_results) if t in filter_tests])
-    subprocess.run(['cp', '-r', f'{project_root}/../std_streams', f"{test_name_dir}/original_std_streams"])
+    orig_std_streams = os.path.join(project_root, "..", "std_streams")
+    if os.path.isdir(orig_std_streams):
+        shutil.copytree(orig_std_streams, f"{test_name_dir}/original_std_streams", dirs_exist_ok=True)
     all_tests_fixed = False
     latest_results = {}
     latest_trace_logs = {}
@@ -585,7 +594,7 @@ def test_fix_pchecker_errors(task, filter_tests=[], model=CLAUDE_3_7, temperatur
         max_attempts = 3
         grace_points = 1.0
         attempt = 0
-        prev_error_category = identify_error_category(orig_trace_logs[test_case])
+        prev_error_category = identify_error_category((orig_trace_logs or {}).get(test_case, ""))
         error_category = prev_error_category
 
         
@@ -621,7 +630,8 @@ def test_fix_pchecker_errors(task, filter_tests=[], model=CLAUDE_3_7, temperatur
             # test_case = list(trace_dicts.keys())[0]
 
             prev_error_category = error_category
-            error_category = identify_error_category(trace_logs[test_case])
+            current_trace_log = (trace_logs or {}).get(test_case, "")
+            error_category = identify_error_category(current_trace_log)
 
             if error_category != prev_error_category:
                 # Give the model a few more chances if it made some progress
@@ -640,7 +650,7 @@ def test_fix_pchecker_errors(task, filter_tests=[], model=CLAUDE_3_7, temperatur
                 prev_project_state = current_project_state
                 current_project_state = attempt_fix_iteration(
                     pipeline, current_project_state, test_case,
-                    trace_dicts[test_case], trace_logs[test_case], 
+                    (trace_dicts or {}).get(test_case, {}), current_trace_log, 
                     error_category, attempt_dir
                 )
                 total_tokens_input += pipeline.get_total_input_tokens()

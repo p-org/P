@@ -23,7 +23,7 @@ use crate::compile::{CompileOptions, compile};
 use crate::host::Host;
 use crate::report::{
     render_check_json, render_check_text, render_legacy_outputs_with_strategy,
-    render_mermaid_sequence, render_ndjson_final, render_ndjson_progress,
+    render_mermaid_sequence, render_ndjson_final, render_ndjson_progress, sanitize_mermaid_label,
 };
 
 /// Parsed CLI options for `p check`.
@@ -70,6 +70,14 @@ struct ListTestsJson {
     tests: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct MutationReportJson<'a> {
+    schema_version: u32,
+    ok: bool,
+    #[serde(flatten)]
+    report: &'a MutationReport,
+}
+
 /// Parses CLI arguments for `p check`. Returns `Ok(None)` when `-h`/`--help` was requested.
 pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, String> {
     let mut opts = CheckCliOptions::default();
@@ -80,15 +88,22 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
             "--pproj" | "-pp" => {
                 let val = args
                     .get(i + 1)
+                    .filter(|v| !v.starts_with('-'))
                     .ok_or_else(|| "--pproj requires a path argument".to_string())?;
                 opts.compile.pproj = Some(val.clone());
                 i += 2;
             }
             "--pfiles" | "-pf" => {
                 i += 1;
+                let before = opts.compile.pfiles.len();
                 while i < args.len() && !args[i].starts_with('-') {
                     opts.compile.pfiles.push(args[i].clone());
                     i += 1;
+                }
+                if opts.compile.pfiles.len() == before {
+                    return Err(
+                        "-pf/--pfiles requires at least one file or directory path".to_string()
+                    );
                 }
             }
             "--list-tests" => {
@@ -98,6 +113,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
             "-tc" | "--testcase" | "--test-case" => {
                 let val = args
                     .get(i + 1)
+                    .filter(|v| !v.starts_with('-'))
                     .ok_or_else(|| "-tc/--testcase requires a test case name".to_string())?;
                 opts.test_case = Some(val.clone());
                 i += 2;
@@ -304,8 +320,11 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 let secs: f64 = val
                     .parse()
                     .map_err(|_| format!("invalid --timeout value '{val}'"))?;
-                if secs < 0.0 || secs.is_nan() {
-                    return Err("--timeout must be non-negative".to_string());
+                const MAX_TIMEOUT_SECS: f64 = 86_400.0 * 365.0;
+                if !secs.is_finite() || secs < 0.0 || secs > MAX_TIMEOUT_SECS {
+                    return Err(format!(
+                        "--timeout must be a finite duration between 0 and {MAX_TIMEOUT_SECS} seconds"
+                    ));
                 }
                 let ms = (secs * 1000.0).round() as u64;
                 opts.config.timeout_ms = Some(ms);
@@ -353,6 +372,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
             "-o" | "--outdir" | "--out-dir" => {
                 let val = args
                     .get(i + 1)
+                    .filter(|v| !v.starts_with('-'))
                     .ok_or_else(|| "-o/--outdir requires a directory path".to_string())?;
                 opts.out_dir = Some(val.clone());
                 i += 2;
@@ -383,6 +403,10 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 return Err(format!("unrecognized option '{other}'"));
             }
         }
+    }
+
+    if opts.json && opts.ndjson {
+        return Err("--json and --ndjson are mutually exclusive".to_string());
     }
 
     Ok(Some(opts))
@@ -544,7 +568,11 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     // 4. Select plan(s) to check.
     let selected_indices = match select_plans(&code, opts.test_case.as_deref(), &opts) {
         Ok(indices) => indices,
-        Err(msg) => {
+        Err(SelectPlanError::Usage(msg)) => {
+            host.write_stderr(&format!("error: {msg}\n"));
+            return 2;
+        }
+        Err(SelectPlanError::NotFound(msg)) => {
             if opts.json || opts.ndjson {
                 let report = CheckReport::not_run(
                     opts.test_case.clone().unwrap_or_default(),
@@ -583,8 +611,13 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 None,
             );
             if opts.json {
+                let payload = MutationReportJson {
+                    schema_version: CHECK_SCHEMA_VERSION,
+                    ok: report.survived == 0,
+                    report: &report,
+                };
                 let json =
-                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string());
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
                 host.write_stdout(&format!("{json}\n"));
             } else {
                 host.write_stdout(&format!(
@@ -748,7 +781,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 host.write_stdout(&render_mermaid_sequence(trace));
             } else {
                 host.write_stdout(&format!(
-                    "sequenceDiagram\n    Note over System: {}\n",
+                    "sequenceDiagram\n    participant System as System\n    Note over System: {}\n",
                     mermaid_note(&outcome.report)
                 ));
             }
@@ -764,6 +797,11 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     } else {
         exit_code_for(&reports)
     }
+}
+
+enum SelectPlanError {
+    Usage(String),
+    NotFound(String),
 }
 
 fn run_explicit_plan(
@@ -839,10 +877,20 @@ fn select_plans(
     code: &p_vm::code::Code,
     requested: Option<&str>,
     opts: &CheckCliOptions,
-) -> Result<Vec<usize>, String> {
+) -> Result<Vec<usize>, SelectPlanError> {
     if code.plans.is_empty() {
-        return Err("no test cases or runnable Main machine found in project".to_string());
+        return Err(SelectPlanError::NotFound(
+            "no test cases or runnable Main machine found in project".to_string(),
+        ));
     }
+
+    let single_doc_flag = if opts.json {
+        Some("--json")
+    } else if opts.mermaid {
+        Some("--mermaid")
+    } else {
+        None
+    };
 
     if let Some(name) = requested {
         if let Some((idx, _)) = code.plan_by_name(name) {
@@ -857,23 +905,38 @@ fn select_plans(
             .map(|(idx, _)| idx)
             .collect();
         if !param_matches.is_empty() {
-            if opts.json || opts.mermaid {
-                return Ok(vec![param_matches[0]]);
+            if param_matches.len() > 1
+                && let Some(flag) = single_doc_flag
+            {
+                let names: Vec<&str> = param_matches
+                    .iter()
+                    .map(|&idx| code.plans[idx].name.as_str())
+                    .collect();
+                return Err(SelectPlanError::Usage(format!(
+                    "{flag} produces a single document and cannot silently skip parametric test cases for '{name}'; select one explicitly with -tc <name> ({}) or use --ndjson",
+                    names.join(", ")
+                )));
             }
             return Ok(param_matches);
         }
         let available: Vec<&str> = code.plans.iter().map(|p| p.name.as_str()).collect();
-        return Err(format!(
+        return Err(SelectPlanError::NotFound(format!(
             "test case '{name}' not found (available: {})",
             available.join(", ")
-        ));
+        )));
     }
 
-    if code.plans.len() == 1 || opts.json || opts.mermaid {
-        Ok(vec![0])
-    } else {
-        Ok((0..code.plans.len()).collect())
+    if code.plans.len() > 1
+        && let Some(flag) = single_doc_flag
+    {
+        let available: Vec<&str> = code.plans.iter().map(|p| p.name.as_str()).collect();
+        return Err(SelectPlanError::Usage(format!(
+            "{flag} requires selecting a single test case when multiple test cases exist (pass -tc <name> or use --ndjson; available: {})",
+            available.join(", ")
+        )));
     }
+
+    Ok((0..code.plans.len()).collect())
 }
 
 fn emit_compile_failure(
@@ -917,7 +980,8 @@ fn mermaid_note(report: &CheckReport) -> String {
     };
     format!(
         "{} {result} ({covered}, {} bugs)",
-        report.test_case, report.bugs_found
+        sanitize_mermaid_label(&report.test_case),
+        report.bugs_found
     )
 }
 

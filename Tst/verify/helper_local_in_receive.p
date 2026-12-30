@@ -1,4 +1,4 @@
-//@ verify: fail
+//@ verify: unsupported
 //@ check: fail
 // A helper's local inside 'receive' is not the caller's local of the same name.
 event e: int;

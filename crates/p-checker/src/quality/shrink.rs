@@ -7,7 +7,7 @@ use p_span::Span;
 use p_vm::code::Code;
 use p_vm::replay::TraceRecorder;
 use p_vm::runtime::{Runtime, RuntimeConfig};
-use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmError, VmStepper};
+use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, TransitionMeta, VmError, VmStepper};
 
 use crate::limits::LimitKind;
 use crate::quality::trace_convert::{
@@ -115,25 +115,26 @@ pub fn shrink_bug_trace(
             self.attempts < self.max_replay_attempts && self.steps < MAX_SHRINK_STEPS
         }
 
-        fn test_candidate(&mut self, cand: &[StepAction]) -> bool {
+        /// The number of steps after which `cand` shows the target bug, if it does.
+        fn test_candidate(&mut self, cand: &[StepAction]) -> Option<usize> {
             if !self.has_budget() {
-                return false;
+                return None;
             }
             self.attempts += 1;
             self.steps += cand.len();
-            replay_signature(
+            let (found, steps) = replay_signature(
                 Arc::clone(&self.code),
                 self.plan_idx,
                 Arc::clone(&self.registry),
                 self.runtime_config.clone(),
                 self.liveness_threshold,
                 cand,
-            )
-            .is_some_and(|found| found == self.target)
+            )?;
+            (found == self.target).then_some(steps)
         }
     }
 
-    let Some(target) = replay_signature(
+    let Some((target, steps_to_bug)) = replay_signature(
         Arc::clone(&code),
         plan_idx,
         Arc::clone(&registry),
@@ -141,7 +142,7 @@ pub fn shrink_bug_trace(
         liveness_threshold,
         original_actions,
     )
-    .filter(|sig| sig.category == target_category) else {
+    .filter(|(sig, _)| sig.category == target_category) else {
         return ShrinkResult {
             actions: original_actions.to_vec(),
             replay_attempts: 0,
@@ -160,16 +161,19 @@ pub fn shrink_bug_trace(
         steps: 0,
     };
 
-    let mut best = original_actions.to_vec();
+    // What follows the step that shows the bug plays no part in it.
+    let mut best = original_actions[..steps_to_bug].to_vec();
 
     // Phase 1: Quick prefix binary search (handles bugs reproducible on a strict prefix).
-    if best.len() > 2 && ctx.test_candidate(&best[..best.len() / 2]) {
+    if best.len() > 2
+        && let Some(steps) = ctx.test_candidate(&best[..best.len() / 2])
+    {
         let mut lo = 0usize;
-        let mut hi = best.len() / 2;
+        let mut hi = steps;
         while lo < hi && ctx.has_budget() {
             let mid = lo + (hi - lo) / 2;
-            if ctx.test_candidate(&best[..mid]) {
-                hi = mid;
+            if let Some(steps) = ctx.test_candidate(&best[..mid]) {
+                hi = steps;
             } else {
                 lo = mid + 1;
             }
@@ -193,7 +197,8 @@ pub fn shrink_bug_trace(
             candidate.extend_from_slice(&best[..start]);
             candidate.extend_from_slice(&best[end..]);
 
-            if ctx.test_candidate(&candidate) {
+            if let Some(steps) = ctx.test_candidate(&candidate) {
+                candidate.truncate(steps);
                 best = candidate;
                 reduced = true;
                 n = (n.saturating_sub(1)).max(2).min(best.len().max(1));
@@ -218,9 +223,9 @@ pub fn shrink_bug_trace(
 
 /// Counts, for each `spec`, the steps it has been hot since it was last cold.
 ///
-/// A step that leaves the spec hot adds one, one that leaves it cold starts again from zero, and
-/// warm changes nothing. This is P 3's liveness temperature. No step runs a spec twice, because a
-/// handler pauses before every further send of an observed event, so nothing is missed in between.
+/// A step that leaves the spec hot adds one, one in which it was cold at any moment starts again
+/// from zero, and warm changes nothing. This is P 3's liveness temperature. A spec can be cold for
+/// a moment inside a step, when the entry of a cold state goes on to another state.
 #[derive(Debug, Clone)]
 pub struct LivenessTracker {
     hot_steps_since_cold: Vec<usize>,
@@ -234,14 +239,22 @@ impl LivenessTracker {
         }
     }
 
-    /// Accounts for the step `rt` just took. Returns the spec with the highest count, if any.
-    pub fn observe(&mut self, rt: &Runtime) -> Option<(MachineInstanceId, usize)> {
+    /// Accounts for the step `meta` that `rt` just took. Returns the spec with the highest count,
+    /// if any.
+    pub fn observe(
+        &mut self,
+        rt: &Runtime,
+        meta: &TransitionMeta,
+    ) -> Option<(MachineInstanceId, usize)> {
         let mut worst: Option<(MachineInstanceId, usize)> = None;
         for ((mon_id, temp), count) in rt
             .spec_monitor_temperatures()
             .into_iter()
             .zip(&mut self.hot_steps_since_cold)
         {
+            if meta.cold_visited_monitors.contains(&mon_id) {
+                *count = 0;
+            }
             match temp {
                 Temperature::Hot => *count += 1,
                 Temperature::Warm => {}
@@ -255,8 +268,8 @@ impl LivenessTracker {
     }
 }
 
-/// Replays `candidate` and returns the bug it ends in, or `None` if it is not a feasible
-/// schedule or shows no bug.
+/// Replays `candidate` and returns the bug it shows and the number of steps to it, or `None` if it
+/// is not a feasible schedule or shows no bug.
 fn replay_signature(
     code: Arc<Code>,
     plan_idx: usize,
@@ -264,40 +277,43 @@ fn replay_signature(
     runtime_config: RuntimeConfig,
     liveness_threshold: usize,
     candidate: &[StepAction],
-) -> Option<BugSignature> {
+) -> Option<(BugSignature, usize)> {
     let mut rt =
         match Runtime::new_with_config(Arc::clone(&code), plan_idx, registry, runtime_config) {
             Ok(rt) => rt,
             Err(err) => {
-                return classify_vm_error(&err).bug().map(|category| BugSignature {
+                let category = classify_vm_error(&err).bug()?;
+                let sig = BugSignature {
                     category,
                     message: format_vm_error(&code, None, &err),
                     state: None,
                     span: None,
-                });
+                };
+                return Some((sig, 0));
             }
         };
 
     let mut liveness = LivenessTracker::new(&rt);
 
-    for &action in candidate {
+    for (i, &action) in candidate.iter().enumerate() {
         if !rt.enabled_actions().contains(&action) {
             return None;
         }
         // Tracing the step costs little and gives the source position of a failure.
         rt.attach_trace(TraceRecorder::new(""));
         match rt.step(action) {
-            Ok(_) => {
+            Ok(meta) => {
                 rt.take_trace();
-                if let Some((mon_id, streak)) = liveness.observe(&rt)
+                if let Some((mon_id, streak)) = liveness.observe(&rt, &meta)
                     && streak > liveness_threshold
                 {
-                    return Some(BugSignature {
+                    let sig = BugSignature {
                         category: BugCategory::LivenessViolation,
                         message: format!("monitor {} stays hot", mon_id.0),
                         state: None,
                         span: None,
-                    });
+                    };
+                    return Some((sig, i + 1));
                 }
             }
             Err(err) => {
@@ -305,13 +321,14 @@ fn replay_signature(
                 let span = rt
                     .take_trace()
                     .and_then(|t| t.into_trace().events.last().and_then(|e| e.span));
-                return Some(BugSignature {
+                let sig = BugSignature {
                     category,
                     message: format_vm_error(&code, Some(&rt), &err),
                     state: failing_machine(&err)
                         .and_then(|id| instance_state_and_span(&code, &rt, id).0),
                     span,
-                });
+                };
+                return Some((sig, i + 1));
             }
         }
     }
@@ -319,23 +336,24 @@ fn replay_signature(
     if !rt.enabled_actions().is_empty() {
         return None;
     }
-    if rt.has_hot_monitor() {
+    let sig = if rt.has_hot_monitor() {
         let (machine, state, span) = find_hot_monitor_info(&code, &rt);
-        Some(BugSignature {
+        BugSignature {
             category: BugCategory::LivenessViolation,
             message: format!("{} at the end of the run", machine.unwrap_or_default()),
             state,
             span,
-        })
+        }
     } else if rt.is_deadlocked() {
         let (_, state, span) = find_deadlocked_machine_info(&code, &rt);
-        Some(BugSignature {
+        BugSignature {
             category: BugCategory::Deadlock,
             message: deadlock_message(&code, &rt),
             state,
             span,
-        })
+        }
     } else {
-        None
-    }
+        return None;
+    };
+    Some((sig, candidate.len()))
 }

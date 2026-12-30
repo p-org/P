@@ -78,11 +78,91 @@ fn looks_like_otel(val: &Value) -> bool {
     obj.contains_key("resourceLogs")
         || obj.contains_key("resourceSpans")
         || obj.contains_key("scopeLogs")
+        || obj.contains_key("scopeSpans")
         || obj.contains_key("logRecords")
+        || obj.contains_key("spans")
         || obj.contains_key("p.event")
         || obj.contains_key("timeUnixNano")
         || obj.contains_key("startTimeUnixNano")
         || (obj.contains_key("attributes") && !obj.contains_key("event"))
+}
+
+fn require_array<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+) -> Result<Option<&'a Vec<Value>>, String> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(Value::Array(arr)) => Ok(Some(arr)),
+        Some(other) => Err(format!(
+            "invalid OTel envelope: '{field}' must be an array, found {other}"
+        )),
+    }
+}
+
+fn extract_scope_logs(
+    scope_logs: &[Value],
+    default_source: Option<&str>,
+    out: &mut Vec<EventRecord>,
+) -> Result<(), String> {
+    for sl in scope_logs {
+        let Some(sl_obj) = sl.as_object() else {
+            return Err(format!(
+                "invalid OTel envelope: scopeLogs entry must be an object, found {sl}"
+            ));
+        };
+        if let Some(records) = require_array(sl_obj, "logRecords")? {
+            for lr in records {
+                if let Some(rec) = extract_otel_record_object(lr, default_source)? {
+                    out.push(rec);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_spans(
+    spans: &[Value],
+    default_source: Option<&str>,
+    out: &mut Vec<EventRecord>,
+) -> Result<(), String> {
+    for span in spans {
+        let Some(span_obj) = span.as_object() else {
+            return Err(format!(
+                "invalid OTel envelope: spans entry must be an object, found {span}"
+            ));
+        };
+        if let Some(rec) = extract_otel_record_object(span, default_source)? {
+            out.push(rec);
+        }
+        if let Some(events) = require_array(span_obj, "events")? {
+            for ev in events {
+                if let Some(rec) = extract_otel_record_object(ev, default_source)? {
+                    out.push(rec);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_scope_spans(
+    scope_spans: &[Value],
+    default_source: Option<&str>,
+    out: &mut Vec<EventRecord>,
+) -> Result<(), String> {
+    for ss in scope_spans {
+        let Some(ss_obj) = ss.as_object() else {
+            return Err(format!(
+                "invalid OTel envelope: scopeSpans entry must be an object, found {ss}"
+            ));
+        };
+        if let Some(spans) = require_array(ss_obj, "spans")? {
+            extract_spans(spans, default_source, out)?;
+        }
+    }
+    Ok(())
 }
 
 fn extract_otel_value(val: &Value) -> Result<Vec<EventRecord>, String> {
@@ -90,79 +170,80 @@ fn extract_otel_value(val: &Value) -> Result<Vec<EventRecord>, String> {
         return Err("OTel line must be a JSON object".to_string());
     };
     let mut out = Vec::new();
+    let mut matched_envelope = false;
 
-    if let Some(resource_logs) = obj.get("resourceLogs").and_then(Value::as_array) {
+    if let Some(resource_logs) = require_array(obj, "resourceLogs")? {
+        matched_envelope = true;
         for rl in resource_logs {
-            let resource_source = extract_resource_service_name(rl.get("resource"));
-            if let Some(scope_logs) = rl.get("scopeLogs").and_then(Value::as_array) {
-                for sl in scope_logs {
-                    if let Some(records) = sl.get("logRecords").and_then(Value::as_array) {
-                        for lr in records {
-                            if let Some(rec) =
-                                extract_otel_record_object(lr, resource_source.as_deref())?
-                            {
-                                out.push(rec);
-                            }
-                        }
-                    }
-                }
+            let Some(rl_obj) = rl.as_object() else {
+                return Err(format!(
+                    "invalid OTel envelope: resourceLogs entry must be an object, found {rl}"
+                ));
+            };
+            let resource_source = extract_resource_service_name(rl_obj.get("resource"));
+            if let Some(scope_logs) = require_array(rl_obj, "scopeLogs")? {
+                extract_scope_logs(scope_logs, resource_source.as_deref(), &mut out)?;
             }
         }
-        return Ok(out);
     }
 
-    if let Some(scope_logs) = obj.get("scopeLogs").and_then(Value::as_array) {
-        for sl in scope_logs {
-            if let Some(records) = sl.get("logRecords").and_then(Value::as_array) {
-                for lr in records {
-                    if let Some(rec) = extract_otel_record_object(lr, None)? {
-                        out.push(rec);
-                    }
-                }
-            }
-        }
-        return Ok(out);
+    if let Some(scope_logs) = require_array(obj, "scopeLogs")? {
+        matched_envelope = true;
+        extract_scope_logs(scope_logs, None, &mut out)?;
     }
 
-    if let Some(records) = obj.get("logRecords").and_then(Value::as_array) {
+    if let Some(records) = require_array(obj, "logRecords")? {
+        matched_envelope = true;
         for lr in records {
             if let Some(rec) = extract_otel_record_object(lr, None)? {
                 out.push(rec);
             }
         }
-        return Ok(out);
     }
 
-    if let Some(resource_spans) = obj.get("resourceSpans").and_then(Value::as_array) {
+    if let Some(resource_spans) = require_array(obj, "resourceSpans")? {
+        matched_envelope = true;
         for rs in resource_spans {
-            let resource_source = extract_resource_service_name(rs.get("resource"));
-            if let Some(scope_spans) = rs.get("scopeSpans").and_then(Value::as_array) {
-                for ss in scope_spans {
-                    if let Some(spans) = ss.get("spans").and_then(Value::as_array) {
-                        for span in spans {
-                            if let Some(rec) =
-                                extract_otel_record_object(span, resource_source.as_deref())?
-                            {
-                                out.push(rec);
-                            }
-                            if let Some(events) = span.get("events").and_then(Value::as_array) {
-                                for ev in events {
-                                    if let Some(rec) =
-                                        extract_otel_record_object(ev, resource_source.as_deref())?
-                                    {
-                                        out.push(rec);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            let Some(rs_obj) = rs.as_object() else {
+                return Err(format!(
+                    "invalid OTel envelope: resourceSpans entry must be an object, found {rs}"
+                ));
+            };
+            let resource_source = extract_resource_service_name(rs_obj.get("resource"));
+            if let Some(scope_spans) = require_array(rs_obj, "scopeSpans")? {
+                extract_scope_spans(scope_spans, resource_source.as_deref(), &mut out)?;
             }
         }
+    }
+
+    if let Some(scope_spans) = require_array(obj, "scopeSpans")? {
+        matched_envelope = true;
+        extract_scope_spans(scope_spans, None, &mut out)?;
+    }
+
+    if let Some(spans) = require_array(obj, "spans")? {
+        matched_envelope = true;
+        extract_spans(spans, None, &mut out)?;
+    }
+
+    if matched_envelope {
         return Ok(out);
     }
 
-    // Flat OTel log/span record object.
+    // Flat OTel log/span record object: require at least one OTel/event field so arbitrary
+    // invalid JSON objects aren't silently swallowed as empty OTel envelopes.
+    let has_otel_field = obj.contains_key("p.event")
+        || obj.contains_key("event")
+        || obj.contains_key("attributes")
+        || obj.contains_key("body")
+        || obj.contains_key("timeUnixNano")
+        || obj.contains_key("observedTimeUnixNano")
+        || obj.contains_key("startTimeUnixNano")
+        || obj.contains_key("endTimeUnixNano");
+    if !has_otel_field {
+        return Err("invalid OTel envelope: unrecognized OTel JSON object".to_string());
+    }
+
     if let Some(rec) = extract_otel_record_object(val, None)? {
         out.push(rec);
     }
@@ -178,21 +259,44 @@ fn extract_resource_service_name(resource: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn parse_otel_string_payload(s: &str) -> Value {
+    let trimmed = s.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || trimmed == "null"
+        || trimmed == "true"
+        || trimmed == "false"
+        || trimmed.parse::<i64>().is_ok()
+        || trimmed.parse::<f64>().is_ok_and(|f| f.is_finite())
+    {
+        serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(s.to_string()))
+    } else {
+        Value::String(s.to_string())
+    }
+}
+
 fn extract_otel_record_object(
     val: &Value,
     default_source: Option<&str>,
 ) -> Result<Option<EventRecord>, String> {
     let Some(obj) = val.as_object() else {
-        return Ok(None);
+        return Err(format!("invalid OTel record: expected object, found {val}"));
     };
 
     let mut attrs = collect_attributes(obj.get("attributes"));
+    // Track whether `p.payload` originated from an OTel attribute (which may serialize JSON
+    // inside `stringValue`) vs. a native JSON `body` or flat `payload` field (which already has
+    // exact JSON types and must NOT mutate `"null"` / `"123"` strings).
+    let attr_p_payload = attrs.get("p.payload").cloned();
+    let mut body_attrs: Map<String, Value> = Map::new();
 
     // Also inspect `body.kvlistValue` or JSON string body if present.
     if let Some(body) = obj.get("body") {
         let decoded_body = decode_otel_any_value(body);
         if let Value::Object(body_map) = decoded_body {
             for (k, v) in body_map {
+                body_attrs.entry(k.clone()).or_insert_with(|| v.clone());
                 attrs.entry(k).or_insert(v);
             }
         } else if let Value::String(s) = decoded_body {
@@ -201,6 +305,7 @@ fn extract_otel_record_object(
                 && let Ok(Value::Object(body_map)) = serde_json::from_str::<Value>(trimmed)
             {
                 for (k, v) in body_map {
+                    body_attrs.entry(k.clone()).or_insert_with(|| v.clone());
                     attrs.entry(k).or_insert(v);
                 }
             }
@@ -208,48 +313,61 @@ fn extract_otel_record_object(
     }
 
     // Also allow flat top-level `p.*` fields directly on the object.
+    let mut flat_p_payload = None;
     for (k, v) in obj {
         if k.starts_with("p.") {
+            if k == "p.payload" {
+                flat_p_payload = Some(v.clone());
+            }
             attrs.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
 
-    let event_name = attrs
+    // Resolve event name strictly: reject non-string `p.event` / `event` with `Err`.
+    let raw_event = attrs
         .get("p.event")
-        .and_then(Value::as_str)
-        .or_else(|| obj.get("event").and_then(Value::as_str))
-        .map(str::to_string);
-
-    let Some(event) = event_name else {
-        return Ok(None);
+        .or_else(|| attrs.get("event"))
+        .or_else(|| obj.get("event"));
+    let event = match raw_event {
+        None => return Ok(None),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => {
+            return Err(format!(
+                "invalid OTel event name: expected string, found {other}"
+            ));
+        }
     };
 
-    let payload = match attrs.get("p.payload").or_else(|| obj.get("payload")) {
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-                || trimmed == "null"
-                || trimmed == "true"
-                || trimmed == "false"
-                || trimmed.parse::<i64>().is_ok()
-            {
-                serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(s.clone()))
-            } else {
-                Value::String(s.clone())
-            }
+    // Resolve payload:
+    // - OTel `attributes["p.payload"]` or flat `"p.payload"` `stringValue` may carry serialized
+    //   JSON (objects, arrays, numbers including floats, bools, null, or JSON-quoted strings).
+    // - Native JSON `body` (`payload` / `p.payload`) and top-level `obj["payload"]` preserve
+    //   JSON strings verbatim without mutating `"null"` or `"123"`.
+    let payload = if let Some(v) = attr_p_payload.or(flat_p_payload) {
+        match v {
+            Value::String(s) => parse_otel_string_payload(&s),
+            other => other,
         }
-        Some(v) => v.clone(),
-        None => Value::Null,
+    } else if let Some(v) = body_attrs
+        .get("p.payload")
+        .or_else(|| body_attrs.get("payload"))
+        .or_else(|| obj.get("payload"))
+        .or_else(|| attrs.get("payload"))
+    {
+        v.clone()
+    } else {
+        Value::Null
     };
 
     let key = attrs
         .get("p.key")
+        .or_else(|| attrs.get("key"))
         .or_else(|| obj.get("key"))
         .and_then(json_scalar_to_string);
 
     let seq = attrs
         .get("p.seq")
+        .or_else(|| attrs.get("seq"))
         .or_else(|| obj.get("seq"))
         .and_then(json_to_u64);
 
@@ -260,11 +378,13 @@ fn extract_otel_record_object(
         .or_else(|| obj.get("endTimeUnixNano"))
         .or_else(|| obj.get("timestamp_ns"))
         .or_else(|| attrs.get("p.timestamp_ns"))
+        .or_else(|| attrs.get("timestamp_ns"))
         .and_then(json_to_u64);
 
     let source = attrs
         .get("p.source")
         .or_else(|| attrs.get("service.name"))
+        .or_else(|| attrs.get("source"))
         .or_else(|| obj.get("source"))
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -328,6 +448,12 @@ fn decode_otel_any_value(val: &Value) -> Value {
         return i.clone();
     }
     if let Some(d) = obj.get("doubleValue") {
+        if let Some(s) = d.as_str()
+            && let Ok(f) = s.parse::<f64>()
+            && f.is_finite()
+        {
+            return Value::from(f);
+        }
         return d.clone();
     }
     if let Some(arr) = obj
@@ -422,5 +548,97 @@ mod tests {
         // Auto detection handles both seamlessly.
         assert_eq!(parse_event_line(jsonl, WireFormat::Auto).unwrap().len(), 1);
         assert_eq!(parse_event_line(otel, WireFormat::Auto).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn otel_supports_json_body_scope_spans_combined_envelopes_floats_and_strict_validation() {
+        // 1. JSON body with `event` and native string payloads `"null"` and `"123"` preserved verbatim.
+        let body_rec = r#"{
+            "logRecords": [
+                {
+                    "timeUnixNano": "10",
+                    "body": { "stringValue": "{\"event\":\"eMsg\",\"payload\":\"null\",\"key\":\"k1\"}" }
+                },
+                {
+                    "timeUnixNano": "20",
+                    "body": { "stringValue": "{\"event\":\"eMsg\",\"payload\":\"123\",\"key\":\"k1\"}" }
+                }
+            ]
+        }"#;
+        let recs = parse_otel_log_line(body_rec).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].event, "eMsg");
+        assert_eq!(recs[0].payload, Value::String("null".to_string()));
+        assert_eq!(recs[0].key.as_deref(), Some("k1"));
+        assert_eq!(recs[1].payload, Value::String("123".to_string()));
+
+        // 2. Top-level `scopeSpans` and `spans` (via Auto and Otel).
+        let scope_spans = r#"{
+            "scopeSpans": [{
+                "spans": [{
+                    "startTimeUnixNano": "100",
+                    "attributes": [
+                        { "key": "p.event", "value": { "stringValue": "eFloat" } },
+                        { "key": "p.payload", "value": { "stringValue": "2.75" } }
+                    ],
+                    "events": [{
+                        "timeUnixNano": "105",
+                        "attributes": [
+                            { "key": "p.event", "value": { "stringValue": "eQuotedStr" } },
+                            { "key": "p.payload", "value": { "stringValue": "\"null\"" } }
+                        ]
+                    }]
+                }]
+            }]
+        }"#;
+        let span_recs = parse_event_line(scope_spans, WireFormat::Auto).unwrap();
+        assert_eq!(span_recs.len(), 2);
+        assert_eq!(span_recs[0].event, "eFloat");
+        assert_eq!(span_recs[0].payload.as_f64(), Some(2.75));
+        assert_eq!(span_recs[1].event, "eQuotedStr");
+        assert_eq!(span_recs[1].payload, Value::String("null".to_string()));
+
+        let top_spans = r#"{
+            "spans": [{
+                "startTimeUnixNano": "200",
+                "attributes": [{ "key": "p.event", "value": { "stringValue": "eSpanOnly" } }]
+            }]
+        }"#;
+        let top_span_recs = parse_event_line(top_spans, WireFormat::Auto).unwrap();
+        assert_eq!(top_span_recs.len(), 1);
+        assert_eq!(top_span_recs[0].event, "eSpanOnly");
+
+        // 3. Combined `resourceLogs` AND `resourceSpans` in the same JSON object.
+        let combined = r#"{
+            "resourceLogs": [{
+                "scopeLogs": [{
+                    "logRecords": [{
+                        "attributes": [{ "key": "p.event", "value": { "stringValue": "eFromLog" } }]
+                    }]
+                }]
+            }],
+            "resourceSpans": [{
+                "scopeSpans": [{
+                    "spans": [{
+                        "attributes": [{ "key": "p.event", "value": { "stringValue": "eFromSpan" } }]
+                    }]
+                }]
+            }]
+        }"#;
+        let comb_recs = parse_otel_log_line(combined).unwrap();
+        assert_eq!(comb_recs.len(), 2);
+        assert_eq!(comb_recs[0].event, "eFromLog");
+        assert_eq!(comb_recs[1].event, "eFromSpan");
+
+        // 4. Invalid OTel envelopes and non-string `p.event` return `Err`.
+        assert!(parse_otel_log_line(r#"{"resourceLogs": 123}"#).is_err());
+        assert!(parse_otel_log_line(r#"{"scopeSpans": "bad"}"#).is_err());
+        assert!(parse_otel_log_line(r#"{"unrecognized": true}"#).is_err());
+        assert!(
+            parse_otel_log_line(
+                r#"{"logRecords":[{"attributes":[{"key":"p.event","value":{"intValue":42}}]}]}"#
+            )
+            .is_err()
+        );
     }
 }

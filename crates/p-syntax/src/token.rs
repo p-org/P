@@ -278,8 +278,7 @@ impl TokenKind {
 
             // Verification / PLean
             "invariant" => Invariant,
-            "axiom" | "paxiom" => Axiom,
-            "ghost" => Ghost,
+            "axiom" => Axiom,
             "is" => Is,
             "inflight" => Inflight,
             "targets" => Targets,

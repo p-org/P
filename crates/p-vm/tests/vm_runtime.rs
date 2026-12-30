@@ -8,14 +8,14 @@ use std::sync::Arc;
 use p_ir::{LowerOptions, lower};
 use p_span::SourceMap;
 use p_vm::VmStepper;
-use p_vm::code::Code;
-use p_vm::codec::{decode_canonical, decode_canonical_with, encode_canonical};
+use p_vm::code::{CODE_EVENT_HALT, Code, Instr};
+use p_vm::codec::{decode_canonical, decode_canonical_with, encode_canonical, encode_state_key};
 use p_vm::compile::compile_program;
 use p_vm::foreign::{ForeignRegistry, PForeignValue};
 use p_vm::hash::{hash_full, incremental_state_hash};
-use p_vm::meta::{ActionKind, StepAction, TemperatureSummary, VmError};
+use p_vm::meta::{ActionKind, MachineInstanceId, StepAction, TemperatureSummary, VmError};
 use p_vm::replay::{ReplayDriver, TraceEventKind};
-use p_vm::runtime::{MachineStage, Runtime, RuntimeConfig};
+use p_vm::runtime::{MachineStage, Runtime, RuntimeConfig, TransitionCont};
 use p_vm::value::{ForeignBox, Value};
 
 fn compile_p_sources(files: &[(&str, &str)]) -> Arc<Code> {
@@ -595,7 +595,7 @@ machine Main {
 "#;
     let code = compile_p_sources(&[("halt.p", src)]);
     let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
-    // Run Main entry (creates Worker, sends ePing to self)
+    // Run Main entry (creates Worker, yields before `send this, ePing`, then sends ePing to self).
     let main_id = rt.machines()[0].id;
     rt.run_handler(StepAction::RunActor(main_id)).unwrap();
     // Run Worker entry first so Worker halts!
@@ -603,8 +603,10 @@ machine Main {
     rt.step(StepAction::RunActor(worker_id)).unwrap();
     assert!(rt.machines()[1].halted);
     assert_eq!(rt.live_machine_count(), 1);
-    // Now Main handles ePing and sends to halted Worker -> no error!
-    rt.run_handler(StepAction::RunActor(main_id)).unwrap();
+    // Finish Main entry (`send this, ePing`) and drain `on ePing` (`send w, ePing; send w, halt;`).
+    while let Some(act) = rt.enabled_actions().first().copied() {
+        rt.step(act).unwrap();
+    }
     assert!(rt.enabled_actions().is_empty());
     assert!(rt.machines()[1].queue.is_empty());
 }
@@ -649,13 +651,21 @@ test tc [main=Main]:
         }
     );
 
-    // Step 1: Main executes entry:
-    //   - `announce eStart` moves monitor to `hot` state Busy
-    //   - `send this, eFinish` ALSO notifies monitor synchronously -> moves monitor to `warm` state Done!
-    // Let's also check intermediate hot state with a two-step program below.
+    // Step 1: `announce eStart` moves monitor to `hot` state Busy and yields before `send this, eFinish`.
     let main_id = rt.machines()[0].id;
-    let meta = rt.run_handler(StepAction::RunActor(main_id)).unwrap();
-    assert!(meta.reads_shared_spec);
+    let meta1 = rt.step(StepAction::RunActor(main_id)).unwrap();
+    assert!(meta1.reads_shared_spec);
+    assert_eq!(
+        rt.is_accepting_or_hot(),
+        TemperatureSummary {
+            any_hot: true,
+            all_cold: false
+        }
+    );
+
+    // Step 2: `send this, eFinish` notifies monitor synchronously -> moves monitor to `warm` state Done!
+    let meta2 = rt.step(StepAction::RunActor(main_id)).unwrap();
+    assert!(meta2.reads_shared_spec);
     assert_eq!(
         rt.is_accepting_or_hot(),
         TemperatureSummary {
@@ -703,7 +713,8 @@ test tc3 [main=Main]:
         }
     );
     let m3 = rt3.machines()[0].id;
-    rt3.run_handler(StepAction::RunActor(m3)).unwrap();
+    // Step 1: `announce eReq` transitions Live to Hot `Pending` and yields before `send this, eTrigger`.
+    rt3.step(StepAction::RunActor(m3)).unwrap();
     assert_eq!(
         rt3.is_accepting_or_hot(),
         TemperatureSummary {
@@ -712,6 +723,8 @@ test tc3 [main=Main]:
         }
     );
     assert!(rt3.has_hot_monitor());
+    // Step 2: resume entry -> `send this, eTrigger`; Step 3: handle `eTrigger` -> `announce eDone` -> cold `Init`.
+    rt3.step(StepAction::RunActor(m3)).unwrap();
     rt3.step(StepAction::RunActor(m3)).unwrap();
     assert_eq!(
         rt3.is_accepting_or_hot(),
@@ -899,11 +912,15 @@ machine Main {
     };
     let mut rt_q =
         Runtime::new_with_config(code_q, 0, Arc::new(ForeignRegistry::new()), cfg).unwrap();
-    let act = rt_q.enabled_actions()[0];
-    assert!(matches!(
-        rt_q.run_handler(act),
-        Err(VmError::QueueOverflow { .. })
-    ));
+    let mut overflow_err = None;
+    for _ in 0..8 {
+        let act = rt_q.enabled_actions()[0];
+        if let Err(err) = rt_q.step(act) {
+            overflow_err = Some(err);
+            break;
+        }
+    }
+    assert!(matches!(overflow_err, Some(VmError::QueueOverflow { .. })));
 
     // 2. Infinite loop instruction budget guard
     let src_loop = r#"
@@ -1420,4 +1437,1443 @@ test tc [main=Main]: assert Count in { Main, Box };
         assert_eq!(back.enabled_actions(), rt.enabled_actions(), "step {i}");
     }
     assert!(!rt.is_mid_handler(main_id));
+}
+
+// ============================================================================
+// 6. DF-2 Formal Semantics, Bisimulation & Telemetry Regression Suite
+// ============================================================================
+
+/// Helper: exhaustive BFS over `Runtime` (capped at `max_states`) returning the first `VmError` found.
+fn bfs_find_first_error(
+    code: Arc<Code>,
+    plan_idx: usize,
+    reg: Arc<ForeignRegistry>,
+    max_states: usize,
+) -> Option<VmError> {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut init = Runtime::new(code, plan_idx, reg).expect("Runtime::new");
+    let mut visited: HashSet<Box<[u8]>> = HashSet::new();
+    visited.insert(encode_state_key(&init, true));
+    let mut queue = VecDeque::new();
+    queue.push_back(init.clone());
+    // Also exercise state_hash_u128 sanity on init
+    let _ = init.state_hash_u128();
+
+    while let Some(cur) = queue.pop_front() {
+        for act in cur.enabled_actions() {
+            let mut next = cur.clone();
+            match next.step(act) {
+                Err(err) => return Some(err),
+                Ok(_) => {
+                    let key = encode_state_key(&next, true);
+                    if visited.insert(key) {
+                        if visited.len() >= max_states {
+                            return None;
+                        }
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn c1_canonical_utf8_set_map_and_choose_bisimulation() {
+    // Exact FA-2 C1 counterexample: two interleavings intern "alpha" and "beta" in opposite order,
+    // yet both MUST produce canonical UTF-8 sorted set ["alpha", "beta"], canonical map key order,
+    // canonical choose(s) / choose(m) ordering, and identical hashes + state keys!
+    let src = r#"
+event eAdd: string;
+
+machine Collector {
+    var s: set[string];
+    var mp: map[string, int];
+    var count: int;
+
+    start state Wait {
+        on eAdd do (k: string) {
+            s += (k);
+            mp[k] = count;
+            count = count + 1;
+            if (count == 2) {
+                assert s[0] == "alpha", format("expected alpha first, got {0}", s[0]);
+                assert s[1] == "beta", format("expected beta second, got {0}", s[1]);
+                assert keys(mp)[0] == "alpha";
+                assert keys(mp)[1] == "beta";
+                goto Pick;
+            }
+        }
+    }
+
+    state Pick {
+        entry {
+            var pickedSet: string;
+            var pickedMap: string;
+            pickedSet = choose(s);
+            pickedMap = choose(mp);
+            assert pickedSet == "alpha" || pickedSet == "beta";
+            assert pickedMap == "alpha" || pickedMap == "beta";
+        }
+    }
+}
+
+machine SenderAlpha {
+    start state S {
+        entry (c: Collector) {
+            send c, eAdd, format("alp{0}", "ha");
+        }
+    }
+}
+
+machine SenderBeta {
+    start state S {
+        entry (c: Collector) {
+            send c, eAdd, format("be{0}", "ta");
+        }
+    }
+}
+
+machine Main {
+    start state S {
+        entry {
+            var c: Collector;
+            c = new Collector();
+            new SenderAlpha(c);
+            new SenderBeta(c);
+        }
+    }
+}
+"#;
+    let code = compile_p_sources(&[("c1_bisim.p", src)]);
+    let reg = Arc::new(ForeignRegistry::new());
+
+    // Exhaustively check that NO interleaving violates `assert s[0] == "alpha"`.
+    let err = bfs_find_first_error(code.clone(), 0, reg.clone(), 2_000);
+    assert!(
+        err.is_none(),
+        "C1: canonical UTF-8 ordering must never fail: {err:?}"
+    );
+
+    // Drive both opposite arrival orders to `Pick` (WaitingChoose on `choose(s)`) and compare hashes/keys.
+    let drive_order = |beta_first: bool| -> Runtime {
+        let mut rt = Runtime::new(code.clone(), 0, reg.clone()).unwrap();
+        // Main spawns Collector (1), SenderAlpha (2), SenderBeta (3).
+        rt.step(StepAction::RunActor(MachineInstanceId(0))).unwrap();
+        // Collector enters Wait.
+        rt.step(StepAction::RunActor(MachineInstanceId(1))).unwrap();
+        let (first, second) = if beta_first {
+            (MachineInstanceId(3), MachineInstanceId(2))
+        } else {
+            (MachineInstanceId(2), MachineInstanceId(3))
+        };
+        rt.step(StepAction::RunActor(first)).unwrap();
+        rt.step(StepAction::RunActor(MachineInstanceId(1))).unwrap();
+        rt.step(StepAction::RunActor(second)).unwrap();
+        rt.step(StepAction::RunActor(MachineInstanceId(1))).unwrap();
+        rt
+    };
+
+    let mut rt_ab = drive_order(false);
+    let mut rt_ba = drive_order(true);
+
+    // At Pick's `choose(s)`, choice 0 must resolve to `"alpha"` and choice 1 to `"beta"` on BOTH paths.
+    for rt in [&rt_ab, &rt_ba] {
+        let MachineStage::WaitingChoose { choices, .. } = &rt.machines()[1].stage else {
+            panic!("expected Collector in WaitingChoose");
+        };
+        assert_eq!(choices.len(), 2);
+        let c0 = choices.resolve(0).unwrap();
+        let c1 = choices.resolve(1).unwrap();
+        assert_eq!(c0.format_display(rt.strings(), rt.code()), "alpha");
+        assert_eq!(c1.format_display(rt.strings(), rt.code()), "beta");
+    }
+
+    // Also test direct identical state equivalence (same map values, opposite interning order).
+    let eq_src = r#"
+machine Main {
+    var s: set[string];
+    var mp: map[string, int];
+    start state S {
+        entry {
+            var b: bool;
+            b = choose();
+            if (b) {
+                s += (format("be{0}", "ta"));
+                s += (format("alp{0}", "ha"));
+                mp[format("be{0}", "ta")] = 2;
+                mp[format("alp{0}", "ha")] = 1;
+            } else {
+                s += (format("alp{0}", "ha"));
+                s += (format("be{0}", "ta"));
+                mp[format("alp{0}", "ha")] = 1;
+                mp[format("be{0}", "ta")] = 2;
+            }
+            assert s[0] == "alpha";
+            assert s[1] == "beta";
+        }
+    }
+}
+"#;
+    let eq_code = compile_p_sources(&[("c1_eq.p", eq_src)]);
+    let mut r0 = Runtime::new(eq_code.clone(), 0, reg.clone()).unwrap();
+    r0.step(StepAction::RunActor(MachineInstanceId(0))).unwrap();
+    let mut r1 = r0.clone();
+    r0.step(StepAction::Choose {
+        actor: MachineInstanceId(0),
+        choice: 0,
+    })
+    .unwrap();
+    r1.step(StepAction::Choose {
+        actor: MachineInstanceId(0),
+        choice: 1,
+    })
+    .unwrap();
+    assert_eq!(r0.state_hash_u128(), r1.state_hash_u128());
+    assert_eq!(hash_full(&r0), hash_full(&r1));
+    assert_eq!(encode_state_key(&r0, true), encode_state_key(&r1, true));
+
+    // Codec round-trip preserves canonical ordering and hashes.
+    let snap = encode_canonical(&rt_ba);
+    let mut decoded = decode_canonical(code, reg, &snap).unwrap();
+    assert_eq!(decoded.state_hash_u128(), rt_ba.state_hash_u128());
+    assert_eq!(
+        encode_state_key(&decoded, true),
+        encode_state_key(&rt_ba, true)
+    );
+    let _ = rt_ab.state_hash_u128();
+}
+
+#[test]
+fn c2_unhandled_halt_executes_exit_handler_and_survives_codec_roundtrip() {
+    // Unhandled `raise halt;` AND sent `halt` must run `exit { announce eCleanup; }` before halting,
+    // and `TransitionCont::HaltAfterExit` must survive canonical codec & hashing if `exit` suspends.
+    let src = r#"
+event eCleanup;
+
+spec MustCleanup observes eCleanup {
+    start hot state Pending {
+        on eCleanup goto Cleaned;
+    }
+    cold state Cleaned {}
+}
+
+machine Worker {
+    start state Active {
+        entry {
+            raise halt;
+        }
+        exit {
+            var x: int;
+            x = choose(2);
+            announce eCleanup;
+        }
+    }
+}
+
+test tc [main=Worker]:
+    assert MustCleanup in { Worker };
+"#;
+    let code = compile_p_sources(&[("c2_halt_exit.p", src)]);
+    let reg = Arc::new(ForeignRegistry::new());
+    let mut rt = Runtime::new(code.clone(), 0, reg.clone()).unwrap();
+    let worker_id = rt.machines()[0].id;
+
+    // Step 1: Worker runs entry -> `raise halt` -> pushes `exit` with `HaltAfterExit`, suspends on `choose(2)`.
+    rt.step(StepAction::RunActor(worker_id)).unwrap();
+    assert!(
+        !rt.machines()[0].halted,
+        "Worker must not halt before exit finishes"
+    );
+    assert!(matches!(
+        rt.machines()[0].stage,
+        MachineStage::WaitingChoose {
+            cont: TransitionCont::HaltAfterExit,
+            ..
+        }
+    ));
+
+    // Codec round-trip + full/incremental hash parity while suspended in `HaltAfterExit`!
+    let bytes = encode_canonical(&rt);
+    let mut decoded = decode_canonical(code, reg, &bytes).expect("decode HaltAfterExit");
+    assert_eq!(decoded.state_hash_u128(), rt.state_hash_u128());
+    assert_eq!(hash_full(&decoded), hash_full(&rt));
+    assert_eq!(
+        encode_state_key(&decoded, true),
+        encode_state_key(&rt, true)
+    );
+
+    // Step 2: resolve choose -> `exit` announces `eCleanup` -> `HaltAfterExit` halts Worker!
+    let meta = decoded
+        .step(StepAction::Choose {
+            actor: worker_id,
+            choice: 1,
+        })
+        .unwrap();
+    assert!(decoded.machines()[0].halted);
+    assert_eq!(
+        decoded.is_accepting_or_hot(),
+        TemperatureSummary {
+            any_hot: false,
+            all_cold: true
+        }
+    );
+    assert!(
+        !meta.cold_visited_monitors.is_empty(),
+        "MustCleanup must visit cold state Cleaned via exit handler on halt"
+    );
+}
+
+#[test]
+fn c3_halt_during_waiting_receive_follows_the_rule_of_the_state() {
+    // (a) Exact FA-2 C3 counterexample: Worker blocked in `receive` inside state with `on halt goto Cleanup;`.
+    let src_goto = r#"
+event eNever;
+event eCleaned;
+
+spec CleanupSpec observes eCleaned {
+    start hot state Waiting {
+        on eCleaned goto Done;
+    }
+    cold state Done {}
+}
+
+machine Worker {
+    start state Busy {
+        entry {
+            receive {
+                case eNever: {}
+            }
+        }
+        on halt goto Cleanup;
+    }
+    state Cleanup {
+        entry {
+            announce eCleaned;
+        }
+    }
+}
+
+machine Main {
+    start state S {
+        entry {
+            var w: Worker;
+            w = new Worker();
+            send w, halt;
+        }
+    }
+}
+
+test tc [main=Main]:
+    assert CleanupSpec in { Main, Worker };
+"#;
+    let code_g = compile_p_sources(&[("c3_goto.p", src_goto)]);
+    let reg = Arc::new(ForeignRegistry::new());
+    let mut rt = Runtime::new(code_g, 0, reg.clone()).unwrap();
+    let main_id = rt.machines()[0].id;
+    // Main spawns Worker, yields.
+    rt.step(StepAction::RunActor(main_id)).unwrap();
+    let worker_id = rt.machines()[1].id;
+    // Worker enters Busy -> blocks in WaitingReceive.
+    rt.step(StepAction::RunActor(worker_id)).unwrap();
+    assert!(matches!(
+        rt.machines()[1].stage,
+        MachineStage::WaitingReceive { .. }
+    ));
+    // Main sends `halt` to Worker.
+    rt.step(StepAction::RunActor(main_id)).unwrap();
+    // Worker dequeues `halt` during WaitingReceive -> transitions to Cleanup (ALIVE, NOT halted!).
+    rt.step(StepAction::RunActor(worker_id)).unwrap();
+    assert!(
+        !rt.machines()[1].halted,
+        "C3: on halt goto Cleanup must NOT halt Worker"
+    );
+    assert_eq!(
+        rt.is_accepting_or_hot(),
+        TemperatureSummary {
+            any_hot: false,
+            all_cold: true
+        }
+    );
+
+    // (b) Taking `halt` abandons the waiting handler, also if the state ignores `halt`: Worker is
+    //     idle again and `eResume` has no handler (`Docs/p4-rust/SEMANTICS.md`, 2.8).
+    let src_ign = r#"
+event eResume;
+machine Worker {
+    var resumed: bool;
+    start state S {
+        ignore halt;
+        entry {
+            receive {
+                case eResume: {
+                    resumed = true;
+                }
+            }
+        }
+    }
+}
+machine Main {
+    start state S {
+        entry {
+            var w: Worker;
+            w = new Worker();
+            send w, halt;
+            send w, eResume;
+        }
+    }
+}
+"#;
+    let code_i = compile_p_sources(&[("c3_ignore.p", src_ign)]);
+    let mut rt_i = Runtime::new(code_i, 0, reg.clone()).unwrap();
+    // Main creates Worker (yields), Worker blocks in receive.
+    rt_i.step(StepAction::RunActor(MachineInstanceId(0)))
+        .unwrap();
+    rt_i.step(StepAction::RunActor(MachineInstanceId(1)))
+        .unwrap();
+    // Main sends halt (yields), Worker takes and ignores it.
+    rt_i.step(StepAction::RunActor(MachineInstanceId(0)))
+        .unwrap();
+    rt_i.step(StepAction::RunActor(MachineInstanceId(1)))
+        .unwrap();
+    assert!(!rt_i.machines()[1].halted);
+    assert!(matches!(rt_i.machines()[1].stage, MachineStage::Idle));
+    rt_i.step(StepAction::RunActor(MachineInstanceId(0)))
+        .unwrap();
+    assert!(matches!(
+        rt_i.step(StepAction::RunActor(MachineInstanceId(1))),
+        Err(VmError::UnhandledEvent { .. })
+    ));
+    assert_eq!(rt_i.machines()[1].fields[0], Value::Bool(false));
+
+    // (c) Incoming `halt` while `exit` is blocked in `receive` must halt immediately without double-running `exit`!
+    let src_exit_recv = r#"
+event eNever;
+event eGo;
+machine Worker {
+    var exitCount: int;
+    start state S1 {
+        on eGo goto S2;
+        exit {
+            exitCount = exitCount + 1;
+            assert exitCount == 1, "exit ran twice!";
+            receive {
+                case eNever: {}
+            }
+        }
+    }
+    state S2 {}
+}
+machine Main {
+    start state S {
+        entry {
+            var w: Worker;
+            w = new Worker();
+            send w, eGo;
+            send w, halt;
+        }
+    }
+}
+"#;
+    let code_e = compile_p_sources(&[("c3_exit_recv.p", src_exit_recv)]);
+    let mut rt_e = Runtime::new(code_e, 0, reg).unwrap();
+    while let Some(act) = rt_e.enabled_actions().first().copied() {
+        rt_e.step(act).unwrap();
+    }
+    assert!(rt_e.machines()[1].halted);
+    assert_eq!(rt_e.machines()[1].fields[0], Value::Int(1));
+}
+
+#[test]
+fn c4_yield_on_comm_exposes_all_three_interleaving_counterexamples() {
+    let reg = Arc::new(ForeignRegistry::new());
+
+    // (a) Spec monitor race: `new B(); send b, eReq; announce eAfter;` vs B's `announce eBefore;`.
+    let src_spec_race = r#"
+event eReq;
+event eBefore;
+event eAfter;
+
+spec OrderSpec observes eBefore, eAfter {
+    var sawAfter: bool;
+    start state S {
+        on eAfter do {
+            sawAfter = true;
+        }
+        on eBefore do {
+            assert sawAfter, "C4a: B announced eBefore before Main announced eAfter!";
+        }
+    }
+}
+
+machine B {
+    start state S {
+        on eReq do {
+            announce eBefore;
+        }
+    }
+}
+
+machine Main {
+    start state S {
+        entry {
+            var b: B;
+            b = new B();
+            send b, eReq;
+            announce eAfter;
+        }
+    }
+}
+
+test tc [main=Main]:
+    assert OrderSpec in { Main, B };
+"#;
+    let err_a = bfs_find_first_error(
+        compile_p_sources(&[("c4a.p", src_spec_race)]),
+        0,
+        reg.clone(),
+        500,
+    );
+    assert!(
+        matches!(err_a, Some(VmError::AssertionFailed { ref message, .. }) if message.contains("C4a")),
+        "C4a spec race must be exposed by default yield_on_comm: {err_a:?}"
+    );
+
+    // (b) 3-machine FIFO inversion: `send c, eTrig, b; send b, e1;` vs C's `send b, e2;`.
+    let src_fifo_inv = r#"
+event eTrig: B;
+event e1;
+event e2;
+
+machine B {
+    var got1: bool;
+    start state S {
+        on e1 do { got1 = true; }
+        on e2 do { assert got1, "C4b: e2 arrived at B before e1!"; }
+    }
+}
+
+machine C {
+    start state S {
+        on eTrig do (b: B) {
+            send b, e2;
+        }
+    }
+}
+
+machine Main {
+    start state S {
+        entry {
+            var b: B;
+            var c: C;
+            b = new B();
+            c = new C();
+            send c, eTrig, b;
+            send b, e1;
+        }
+    }
+}
+"#;
+    let err_b = bfs_find_first_error(
+        compile_p_sources(&[("c4b.p", src_fifo_inv)]),
+        0,
+        reg.clone(),
+        500,
+    );
+    assert!(
+        matches!(err_b, Some(VmError::AssertionFailed { ref message, .. }) if message.contains("C4b")),
+        "C4b 3-machine FIFO inversion must be exposed by default yield_on_comm: {err_b:?}"
+    );
+
+    // (c) `receive { case null }`: `b = new B(); send b, eF;` where B can hit `case null` before `send b, eF;`.
+    let src_recv_null = r#"
+event eF;
+
+machine B {
+    start state S {
+        entry {
+            receive {
+                case eF: {}
+                case null: {
+                    assert false, "C4c: B took null receive before Main sent eF!";
+                }
+            }
+        }
+    }
+}
+
+machine Main {
+    start state S {
+        entry {
+            var b: B;
+            b = new B();
+            send b, eF;
+        }
+    }
+}
+"#;
+    let err_c = bfs_find_first_error(compile_p_sources(&[("c4c.p", src_recv_null)]), 0, reg, 500);
+    assert!(
+        matches!(err_c, Some(VmError::AssertionFailed { ref message, .. }) if message.contains("C4c")),
+        "C4c receive case null interleaving must be exposed: {err_c:?}"
+    );
+}
+
+#[test]
+fn c5_inlined_helper_in_loop_resets_locals_at_runtime() {
+    let src = r#"
+machine Main {
+    var total: int;
+    fun addOnce(v: int) {
+        var acc: int;
+        acc = acc + v;
+        total = total + acc;
+    }
+    start state S {
+        entry {
+            var i: int;
+            while (i < 4) {
+                addOnce(i);
+                i = i + 1;
+            }
+            assert total == 6, format("expected 0+1+2+3=6, got {0}", total);
+        }
+    }
+}
+"#;
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("c5_e2e.p", src);
+    let parsed = p_syntax::parse(fid, src);
+    assert!(parsed.errors.is_empty());
+    let (prog, sdiag) = p_sema::analyze(&sm, &[parsed.file], true);
+    assert!(!sdiag.has_errors());
+    let (core, irdiag) = lower(
+        &prog,
+        &LowerOptions {
+            inline_machine_helpers: true,
+            continue_on_error: true,
+        },
+    );
+    assert!(!irdiag.has_errors());
+    let code = compile_program(&core).unwrap();
+    let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
+    rt.step(StepAction::RunActor(MachineInstanceId(0))).unwrap();
+    assert_eq!(rt.machines()[0].fields[0], Value::Int(6));
+}
+
+#[test]
+fn c7_goto_and_raise_inside_exit_or_transition_fn_rejected() {
+    let reg = Arc::new(ForeignRegistry::new());
+
+    // Base program with `S1 -> S2` (via entry goto or `on eGo goto S2 with { ... }`), `exit`, and `S3`.
+    let base_src = r#"
+event eGo;
+event eOther;
+machine Main {
+    var exits: int;
+    start state S1 {
+        entry { goto S2; }
+        on eOther do {}
+        exit {
+            exits = exits + 1;
+            assert exits == 1;
+        }
+    }
+    state S2 {}
+    state S3 {}
+}
+"#;
+    let base_code = compile_p_sources(&[("c7_base.p", base_src)]);
+    let exit_fid = base_code.machines[0].states[0].exit.expect("S1 exit");
+    let e_other_id = base_code
+        .events
+        .iter()
+        .find(|e| e.name == "eOther")
+        .unwrap()
+        .id;
+
+    // 1. `Instr::Goto(S3)` inside `exit` (`TransitionCont::AfterExit`) rejected!
+    let mut c_goto_exit: Code = (*base_code).clone();
+    {
+        let f = &mut c_goto_exit.funs[exit_fid as usize];
+        f.instructions = vec![Instr::Goto(2, None), Instr::Return(None)];
+        f.spans = vec![f.span; 2];
+    }
+    let mut rt1 = Runtime::new(Arc::new(c_goto_exit), 0, reg.clone()).unwrap();
+    let err1 = rt1
+        .step(StepAction::RunActor(rt1.machines()[0].id))
+        .unwrap_err();
+    assert!(
+        matches!(err1, VmError::InvalidOperation(ref s) if s.contains("goto")),
+        "expected goto-in-exit error, got {err1:?}"
+    );
+
+    // 2. `Instr::Raise(eOther)` inside `exit` rejected!
+    let mut c_raise_exit: Code = (*base_code).clone();
+    let c_other = c_raise_exit.consts.len() as u32;
+    c_raise_exit
+        .consts
+        .push(p_vm::code::CodeConst::Event(e_other_id));
+    {
+        let f = &mut c_raise_exit.funs[exit_fid as usize];
+        f.num_regs = f.num_regs.max(1);
+        f.instructions = vec![
+            Instr::LoadConst(0, c_other),
+            Instr::Raise(0, None),
+            Instr::Return(None),
+        ];
+        f.spans = vec![f.span; 3];
+    }
+    let mut rt2 = Runtime::new(Arc::new(c_raise_exit), 0, reg.clone()).unwrap();
+    let err2 = rt2
+        .step(StepAction::RunActor(rt2.machines()[0].id))
+        .unwrap_err();
+    assert!(
+        matches!(err2, VmError::InvalidOperation(ref s) if s.contains("raise")),
+        "expected raise-in-exit error, got {err2:?}"
+    );
+
+    // 3. `Instr::Goto(S3)` inside transition function (`TransitionCont::AfterTransitionFn`) rejected!
+    let tf_src = r#"
+event eGo;
+machine Main {
+    var touched: bool;
+    start state S1 {
+        entry { raise eGo; }
+        on eGo goto S2 with { touched = true; }
+    }
+    state S2 {}
+    state S3 {}
+}
+"#;
+    let tf_base = compile_p_sources(&[("c7_tf.p", tf_src)]);
+    let mut c_goto_tf: Code = (*tf_base).clone();
+    let e_go_id = c_goto_tf
+        .events
+        .iter()
+        .find(|e| e.name == "eGo")
+        .unwrap()
+        .id;
+    let Some(p_vm::code::StateActionCode::Goto {
+        transition_fn: Some(tf_fid),
+        ..
+    }) = c_goto_tf.machines[0].states[0]
+        .handlers
+        .get(&e_go_id)
+        .cloned()
+    else {
+        panic!("expected transition_fn");
+    };
+    {
+        let f = &mut c_goto_tf.funs[tf_fid as usize];
+        f.instructions = vec![Instr::Goto(2, None), Instr::Return(None)];
+        f.spans = vec![f.span; 2];
+    }
+    let mut rt3 = Runtime::new(Arc::new(c_goto_tf), 0, reg.clone()).unwrap();
+    let err3 = rt3
+        .step(StepAction::RunActor(rt3.machines()[0].id))
+        .unwrap_err();
+    assert!(
+        matches!(err3, VmError::InvalidOperation(ref s) if s.contains("goto")),
+        "expected goto-in-tf error, got {err3:?}"
+    );
+
+    // 4. `raise halt` inside `exit` is no exception.
+    let mut c_halt_exit: Code = (*base_code).clone();
+    let c_halt = c_halt_exit.consts.len() as u32;
+    c_halt_exit
+        .consts
+        .push(p_vm::code::CodeConst::Event(CODE_EVENT_HALT));
+    {
+        let f = &mut c_halt_exit.funs[exit_fid as usize];
+        let tmp = f.num_regs;
+        f.num_regs = tmp + 1;
+        // Pop trailing `Return(None)` and append `raise halt;` after `exits = exits + 1; assert exits == 1;`.
+        if matches!(f.instructions.last(), Some(Instr::Return(_))) {
+            f.instructions.pop();
+            f.spans.pop();
+        }
+        let sp = f.span;
+        f.instructions.push(Instr::LoadConst(tmp, c_halt));
+        f.spans.push(sp);
+        f.instructions.push(Instr::Raise(tmp, None));
+        f.spans.push(sp);
+        f.instructions.push(Instr::Return(None));
+        f.spans.push(sp);
+    }
+    let mut rt4 = Runtime::new(Arc::new(c_halt_exit), 0, reg).unwrap();
+    let err4 = rt4
+        .step(StepAction::RunActor(rt4.machines()[0].id))
+        .unwrap_err();
+    assert!(
+        matches!(err4, VmError::InvalidOperation(ref s) if s.contains("raise")),
+        "expected raise-in-exit error, got {err4:?}"
+    );
+}
+
+#[test]
+fn h1_runtime_uses_plan_main_interface_for_multi_interface_main_binding() {
+    // When `Main` is bound to both `IAlias` and `Main` in `interface_def`, `Runtime::new` must
+    // assign `Main`'s implicit interface (from `plan.main_interface`) so monitors attached to
+    // `{ Main }` observe `Main`'s events!
+    let src = r#"
+event ePing;
+interface IAlias() receives ePing;
+
+spec WatchMain observes ePing {
+    start hot state Waiting {
+        on ePing goto Seen;
+    }
+    cold state Seen {}
+}
+
+machine Main receives ePing; {
+    start state S {
+        entry {
+            announce ePing;
+        }
+        ignore ePing;
+    }
+}
+
+test tc [main=Main]:
+    union (rename Main to IAlias in { Main }), (assert WatchMain in { Main });
+"#;
+    let code = compile_p_sources(&[("h1_rt.p", src)]);
+    let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
+    let main_id = rt.machines()[0].id;
+    rt.step(StepAction::RunActor(main_id)).unwrap();
+    assert_eq!(
+        rt.is_accepting_or_hot(),
+        TemperatureSummary {
+            any_hot: false,
+            all_cold: true
+        },
+        "H1: monitor attached to Main's implicit interface must observe Main's announcement"
+    );
+}
+
+#[test]
+fn h2_and_m4_dynamic_event_payload_validation_receives_and_monitor_announce() {
+    let reg = Arc::new(ForeignRegistry::new());
+
+    // 1. A send of an event held in a variable must have the declared payload: leaving it out is
+    //    an error, not a default value (`Docs/p4-rust/SEMANTICS.md`, 10.5).
+    let src_default = r#"
+event eNum: int;
+machine Main {
+    var got: int;
+    start state S {
+        entry {
+            var ev: event;
+            got = -1;
+            ev = eNum;
+            send this, ev;
+        }
+        on eNum do (x: int) {
+            got = x + 10;
+            assert got == 10;
+        }
+    }
+}
+"#;
+    let mut rt_def = Runtime::new(
+        compile_p_sources(&[("h2_def.p", src_default)]),
+        0,
+        reg.clone(),
+    )
+    .unwrap();
+    let err_def = rt_def
+        .step(StepAction::RunActor(MachineInstanceId(0)))
+        .unwrap_err();
+    assert!(
+        matches!(err_def, VmError::InvalidOperation(ref s) if s.contains("payload")),
+        "expected a payload error, got {err_def:?}"
+    );
+
+    // 2. Dynamic `event`-var send with wrong payload type rejected!
+    let src_bad_payload = r#"
+event eNum: int;
+machine Main {
+    start state S {
+        entry {
+            var ev: event;
+            ev = eNum;
+            send this, ev, "not_an_int";
+        }
+        on eNum do (x: int) {}
+    }
+}
+"#;
+    let mut rt_bad = Runtime::new(
+        compile_p_sources(&[("h2_bad.p", src_bad_payload)]),
+        0,
+        reg.clone(),
+    )
+    .unwrap();
+    let err_bad = rt_bad
+        .step(StepAction::RunActor(rt_bad.machines()[0].id))
+        .unwrap_err();
+    assert!(
+        matches!(err_bad, VmError::InvalidOperation(ref s) if s.contains("payload")),
+        "expected dynamic payload mismatch error, got {err_bad:?}"
+    );
+
+    // 3. Dynamic `announce halt;` rejected!
+    let src_ann_halt = r#"
+machine Main {
+    start state S {
+        entry {
+            var ev: event;
+            ev = halt;
+            announce ev;
+        }
+    }
+}
+"#;
+    let mut rt_ah = Runtime::new(
+        compile_p_sources(&[("h2_ah.p", src_ann_halt)]),
+        0,
+        reg.clone(),
+    )
+    .unwrap();
+    let err_ah = rt_ah
+        .step(StepAction::RunActor(rt_ah.machines()[0].id))
+        .unwrap_err();
+    assert!(
+        matches!(err_ah, VmError::InvalidOperation(ref s) if s.contains("halt")),
+        "expected announce-halt error, got {err_ah:?}"
+    );
+
+    // 4. Dynamic `send` of an event outside target's explicit `receives` set rejected!
+    let src_unlisted = r#"
+event eAllowed;
+event eForbidden;
+machine Target receives eAllowed; {
+    start state S {
+        ignore eAllowed;
+    }
+}
+machine Main {
+    start state S {
+        entry {
+            var t: Target;
+            var ev: event;
+            t = new Target();
+            ev = eForbidden;
+            send t, ev;
+        }
+    }
+}
+"#;
+    let mut rt_ul = Runtime::new(
+        compile_p_sources(&[("h2_ul.p", src_unlisted)]),
+        0,
+        reg.clone(),
+    )
+    .unwrap();
+    let err_ul = rt_ul
+        .step(StepAction::RunActor(MachineInstanceId(0)))
+        .unwrap_err();
+    assert!(
+        matches!(err_ul, VmError::InvalidOperation(ref s) if s.contains("receives set")),
+        "expected explicit receives violation, got {err_ul:?}"
+    );
+
+    // 5. M4: Monitor attempting `Instr::Announce` is rejected with `InvalidOperation`.
+    let src_mon = r#"
+event eTrig;
+spec BadMon observes eTrig {
+    start state S {
+        on eTrig do {}
+    }
+}
+machine Main {
+    start state S {
+        entry { announce eTrig; }
+    }
+}
+test tc [main=Main]: assert BadMon in { Main };
+"#;
+    let base_code = compile_p_sources(&[("m4_mon.p", src_mon)]);
+    let mut mutated: Code = (*base_code).clone();
+    let mon_def = mutated.machine_by_name("BadMon").unwrap();
+    let mon_mid = mon_def.id;
+    let e_trig_id = mutated
+        .events
+        .iter()
+        .find(|e| e.name == "eTrig")
+        .unwrap()
+        .id;
+    let Some(p_vm::code::StateActionCode::Do { handler }) = mutated.machines[mon_mid as usize]
+        .states[0]
+        .handlers
+        .get(&e_trig_id)
+        .cloned()
+    else {
+        panic!("expected Do handler on BadMon");
+    };
+    let const_idx = mutated.consts.len() as u32;
+    mutated.consts.push(p_vm::code::CodeConst::Event(e_trig_id));
+    let f = &mut mutated.funs[handler as usize];
+    f.num_regs = f.num_regs.max(1);
+    f.instructions = vec![
+        Instr::LoadConst(0, const_idx),
+        Instr::Announce(0, None),
+        Instr::Return(None),
+    ];
+    f.spans = vec![f.span; 3];
+    let mut rt_m4 = Runtime::new(Arc::new(mutated), 0, reg).unwrap();
+    let main_m4 = rt_m4.machines()[0].id;
+    let err_m4 = rt_m4.step(StepAction::RunActor(main_m4)).unwrap_err();
+    assert!(
+        matches!(err_m4, VmError::InvalidOperation(ref s) if s.contains("monitor")),
+        "M4: monitor announce must be rejected, got {err_m4:?}"
+    );
+}
+
+#[test]
+fn h3_named_tuple_preserves_schema_in_equality_casts_defaults_and_codec() {
+    let src = r#"
+type tAB = (a: int, b: int);
+type tPQ = (p: int, q: int);
+
+machine Main {
+    var nt: tAB;
+    start state S {
+        entry {
+            var a1: any;
+            var a2: any;
+            var a3: any;
+            var okCast: tAB;
+
+            assert nt == (a = 0, b = 0);
+            nt = (a = 1, b = 2);
+            a1 = nt;
+            a2 = (1, 2);
+            a3 = (p = 1, q = 2);
+
+            // NamedTuple != positional Tuple, and different schemas are NOT equal!
+            assert a1 != a2;
+            assert a1 != a3;
+            assert a2 != a3;
+
+            // Matching schema cast succeeds.
+            okCast = a1 as tAB;
+            assert okCast.a == 1 && okCast.b == 2;
+        }
+    }
+}
+"#;
+    let code = compile_p_sources(&[("h3_ok.p", src)]);
+    let reg = Arc::new(ForeignRegistry::new());
+    let mut rt = Runtime::new(code.clone(), 0, reg.clone()).unwrap();
+    rt.step(StepAction::RunActor(MachineInstanceId(0))).unwrap();
+    assert!(matches!(rt.machines()[0].fields[0], Value::NamedTuple(_)));
+
+    // Codec round-trip & hash parity on Value::NamedTuple.
+    let bytes = encode_canonical(&rt);
+    let mut decoded = decode_canonical(code, reg.clone(), &bytes).unwrap();
+    assert_eq!(decoded.state_hash_u128(), rt.state_hash_u128());
+    assert_eq!(hash_full(&decoded), hash_full(&rt));
+    assert_eq!(
+        encode_state_key(&decoded, true),
+        encode_state_key(&rt, true)
+    );
+
+    // Mismatched NamedTuple schema cast `a as (p: int, q: int)` MUST fail at runtime!
+    let src_bad_cast = r#"
+machine Main {
+    start state S {
+        entry {
+            var a: any;
+            var bad: (p: int, q: int);
+            a = (a = 1, b = 2);
+            bad = a as (p: int, q: int);
+        }
+    }
+}
+"#;
+    let mut rt_bad = Runtime::new(
+        compile_p_sources(&[("h3_bad.p", src_bad_cast)]),
+        0,
+        reg.clone(),
+    )
+    .unwrap();
+    let err = rt_bad
+        .step(StepAction::RunActor(MachineInstanceId(0)))
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::InvalidOperation(ref s) if s.contains("as")),
+        "H3: casting (a:int,b:int) to (p:int,q:int) must fail, got {err:?}"
+    );
+
+    // Positional tuple cast to NamedTuple MUST also fail!
+    let src_pos_to_named = r#"
+machine Main {
+    start state S {
+        entry {
+            var a: any;
+            var bad: (a: int, b: int);
+            a = (1, 2);
+            bad = a as (a: int, b: int);
+        }
+    }
+}
+"#;
+    let mut rt_pos =
+        Runtime::new(compile_p_sources(&[("h3_pos.p", src_pos_to_named)]), 0, reg).unwrap();
+    let err2 = rt_pos
+        .step(StepAction::RunActor(MachineInstanceId(0)))
+        .unwrap_err();
+    assert!(
+        matches!(err2, VmError::InvalidOperation(ref s) if s.contains("as")),
+        "H3: casting positional tuple to named tuple must fail, got {err2:?}"
+    );
+}
+
+#[test]
+fn h4_runtime_permissions_eventset_narrow_interface_event_instance_and_data_foreign() {
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+    struct OpaqueHandle(i64);
+    impl PForeignValue for OpaqueHandle {
+        fn encode_canonical(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&self.0.to_le_bytes());
+        }
+        fn type_name(&self) -> &'static str {
+            "tHandle"
+        }
+    }
+    let mut reg = ForeignRegistry::new();
+    reg.register_type("tHandle", || Box::new(OpaqueHandle(7)));
+    let reg = Arc::new(reg);
+
+    // 1. `(this as any) as Worker` succeeds when instantiated via narrower interface `INarrow -> Worker`,
+    //    AND `EventSet` checks actual machine receives!
+    let src_perm = r#"
+event eA;
+event eB;
+eventset esAB = { eA, eB };
+interface INarrow() receives eA;
+
+machine Worker receives eA, eB; {
+    start state S {
+        entry {
+            var a: any;
+            var selfRef: Worker;
+            var esRef: esAB;
+            a = this;
+            selfRef = a as Worker;
+            esRef = a as esAB;
+            assert selfRef == this;
+            assert esRef == this;
+        }
+        ignore eA, eB;
+    }
+}
+
+machine Main {
+    start state S {
+        entry {
+            var w: INarrow;
+            w = new INarrow();
+        }
+    }
+}
+
+test tc [main=Main]:
+    union { Main }, { Worker -> INarrow };
+"#;
+    let mut rt_p = Runtime::new(
+        compile_p_sources(&[("h4_perm.p", src_perm)]),
+        0,
+        reg.clone(),
+    )
+    .unwrap();
+    while let Some(act) = rt_p.enabled_actions().first().copied() {
+        rt_p.step(act).unwrap();
+    }
+
+    // 2. Casting a machine that only receives `eA` to `eventset esAB = { eA, eB }` MUST fail!
+    let src_es_fail = r#"
+event eA;
+event eB;
+eventset esAB = { eA, eB };
+
+machine OnlyA receives eA; {
+    start state S {
+        entry {
+            var a: any;
+            var bad: esAB;
+            a = this;
+            bad = a as esAB;
+        }
+        ignore eA;
+    }
+}
+"#;
+    let mut rt_es = Runtime::new(
+        compile_p_sources(&[("h4_es_fail.p", src_es_fail)]),
+        0,
+        reg.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        rt_es.step(StepAction::RunActor(rt_es.machines()[0].id)),
+        Err(VmError::InvalidOperation(_))
+    ));
+
+    // 3. `PType::Data` MUST reject `Value::Foreign(_)` (even nested in a NamedTuple)!
+    let src_data_foreign = r#"
+type tHandle;
+machine Main {
+    var h: tHandle;
+    start state S {
+        entry {
+            var a: any;
+            var d: data;
+            a = (wrap = h, n = 1);
+            d = a as data;
+        }
+    }
+}
+"#;
+    let mut rt_df = Runtime::new(
+        compile_p_sources(&[("h4_df.p", src_data_foreign)]),
+        0,
+        reg.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        rt_df.step(StepAction::RunActor(rt_df.machines()[0].id)),
+        Err(VmError::InvalidOperation(_))
+    ));
+
+    // 4. `PType::EventInstance(eA)` rejects `eB` even when a `ghost event` shifts dense runtime event IDs!
+    let src_ev_inst = r#"
+ghost event eGhost;
+event eA;
+event eB;
+machine Main {
+    start state S {
+        entry {
+            var a: any;
+            a = eB;
+        }
+    }
+}
+"#;
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("h4_ev_inst.p", src_ev_inst);
+    let parsed = p_syntax::parse(fid, src_ev_inst);
+    let (prog, _) = p_sema::analyze(&sm, &[parsed.file], true);
+    let (core, _) = lower(&prog, &LowerOptions::default());
+    let e_a_hir_id = core.events.iter().find(|e| e.name == "eA").unwrap().id;
+    let base = compile_program(&core).unwrap();
+    let mut mutated: Code = (*base).clone();
+    // Append `PType::EventInstance(eA)` and inject `CastAs` of `eB` to `EventInstance(eA)` in Main.entry.
+    let ty_idx = mutated.types.len() as u32;
+    mutated
+        .types
+        .push(p_ir::p_sema::ty::PType::EventInstance(e_a_hir_id));
+    let e_b_code_id = mutated.events.iter().find(|e| e.name == "eB").unwrap().id;
+    let e_a_code_id = mutated.events.iter().find(|e| e.name == "eA").unwrap().id;
+    assert_ne!(
+        e_a_hir_id.0, e_a_code_id,
+        "ghost event must shift dense code ID"
+    );
+    let c_eb = mutated.consts.len() as u32;
+    mutated
+        .consts
+        .push(p_vm::code::CodeConst::Event(e_b_code_id));
+    let entry_fid = mutated.machines[0].states[0].entry.unwrap();
+    let f = &mut mutated.funs[entry_fid as usize];
+    f.num_regs = f.num_regs.max(2);
+    f.instructions = vec![
+        Instr::LoadConst(0, c_eb),
+        Instr::CastAs(1, 0, ty_idx),
+        Instr::Return(None),
+    ];
+    f.spans = vec![f.span; 3];
+    let mut rt_ev = Runtime::new(Arc::new(mutated), 0, reg).unwrap();
+    assert!(
+        matches!(
+            rt_ev.step(StepAction::RunActor(rt_ev.machines()[0].id)),
+            Err(VmError::InvalidOperation(_))
+        ),
+        "H4: EventInstance(eA) must reject eB even when ghost events shift runtime IDs"
+    );
+}
+
+#[test]
+fn h5_assume_verif_only_pure_is_cleanly_skipped() {
+    let src = r#"
+pure isValidNode(x: int): bool;
+
+machine Main {
+    var v: int;
+    start state S {
+        entry {
+            v = 42;
+            assume isValidNode(v);
+            assert v == 42;
+        }
+    }
+}
+"#;
+    let code = compile_p_sources(&[("h5_verif_pure.p", src)]);
+    let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
+    rt.step(StepAction::RunActor(rt.machines()[0].id)).unwrap();
+    assert_eq!(rt.machines()[0].fields[0], Value::Int(42));
+}
+
+#[test]
+fn m3_and_m6_out_of_bounds_choose_preserves_stage_and_codec_rejects_invalid_fair_byte() {
+    let src = r#"
+machine Main {
+    var x: int;
+    start state S {
+        entry {
+            x = choose(2);
+            assert x == 0 || x == 1;
+        }
+    }
+}
+"#;
+    let code = compile_p_sources(&[("m3_m6.p", src)]);
+    let reg = Arc::new(ForeignRegistry::new());
+    let mut rt = Runtime::new(code.clone(), 0, reg.clone()).unwrap();
+    let main_id = rt.machines()[0].id;
+    rt.step(StepAction::RunActor(main_id)).unwrap();
+    assert!(matches!(
+        rt.machines()[0].stage,
+        MachineStage::WaitingChoose { .. }
+    ));
+
+    // M3: Out-of-bounds choice must fail AND preserve WaitingChoose stage!
+    let err = rt
+        .step(StepAction::Choose {
+            actor: main_id,
+            choice: 99,
+        })
+        .unwrap_err();
+    assert!(matches!(err, VmError::InvalidOperation(_)));
+    assert!(
+        matches!(rt.machines()[0].stage, MachineStage::WaitingChoose { .. }),
+        "M3: failed Choose must preserve WaitingChoose stage"
+    );
+
+    // M6: In canonical snapshot layout, WaitingChoose ends with `[fair=0, ChooseDomain::Int=1, bound=2]`.
+    let mut bytes = encode_canonical(&rt);
+    let len = bytes.len();
+    assert_eq!(&bytes[len - 3..], &[0u8, 1u8, 2u8]);
+    bytes[len - 3] = 2; // invalid boolean byte
+    let dec_err = decode_canonical(code, reg, &bytes);
+    assert!(
+        dec_err.is_err(),
+        "M6: decode_canonical must reject invalid fair byte (2)"
+    );
+
+    // Subsequent valid choice 0 on `rt` still succeeds!
+    rt.step(StepAction::Choose {
+        actor: main_id,
+        choice: 0,
+    })
+    .unwrap();
+    assert_eq!(rt.machines()[0].fields[0], Value::Int(0));
+}
+
+#[test]
+fn df3_transition_meta_records_transient_cold_visits_and_monitor_transitions() {
+    // Spec monitor transitions Hot -> Cold -> Hot in a single step (`on eBounce goto ColdBounce`,
+    // `ColdBounce { entry { goto HotWait; } }`), AND a scenario monitor transitions via `Do` + `goto`.
+    let src = r#"
+event eBounce;
+event eScenarioStep;
+
+spec BounceSpec observes eBounce {
+    start hot state HotWait {
+        on eBounce goto ColdBounce;
+    }
+    cold state ColdBounce {
+        entry {
+            goto HotWait;
+        }
+    }
+}
+
+scenario FlowScenario observes eScenarioStep {
+    start hot state Init {
+        on eScenarioStep do {
+            goto Reached;
+        }
+    }
+    cold state Reached {}
+}
+
+machine Main {
+    start state S {
+        entry {
+            announce eBounce;
+            announce eScenarioStep;
+        }
+    }
+}
+
+test tc [main=Main]:
+    assert BounceSpec, FlowScenario in { Main };
+"#;
+    let code = compile_p_sources(&[("df3_hooks.p", src)]);
+    let reg = Arc::new(ForeignRegistry::new());
+    let mut rt = Runtime::new(code.clone(), 0, reg).unwrap();
+    let main_id = rt.machines()[0].id;
+
+    let bounce_mon_id = rt.monitors()[0].id;
+    let scen_mon_id = rt.monitors()[1].id;
+    let bounce_mdef = code.machine_by_name("BounceSpec").unwrap();
+    let hot_state = bounce_mdef
+        .states
+        .iter()
+        .find(|s| s.name == "HotWait")
+        .unwrap()
+        .id;
+    let cold_state = bounce_mdef
+        .states
+        .iter()
+        .find(|s| s.name == "ColdBounce")
+        .unwrap()
+        .id;
+    let scen_mdef = code.machine_by_name("FlowScenario").unwrap();
+    let reached_state = scen_mdef
+        .states
+        .iter()
+        .find(|s| s.name == "Reached")
+        .unwrap()
+        .id;
+
+    // Step 1: `announce eBounce` causes `BounceSpec` to bounce `HotWait -> ColdBounce -> HotWait`!
+    // Even though `BounceSpec` ends in `HotWait` (`any_hot == true`), `cold_visited_monitors` MUST
+    // contain `bounce_mon_id`, and `monitor_transitions` MUST record both `(bounce_mon_id, cold_state)`
+    // and `(bounce_mon_id, hot_state)`.
+    let meta1 = rt.step(StepAction::RunActor(main_id)).unwrap();
+    assert!(rt.is_accepting_or_hot().any_hot);
+    assert_eq!(meta1.cold_visited_monitors, vec![bounce_mon_id]);
+    assert_eq!(
+        meta1.monitor_transitions,
+        vec![(bounce_mon_id, cold_state), (bounce_mon_id, hot_state)]
+    );
+
+    // Step 2: `announce eScenarioStep` transitions `FlowScenario` via `Do` handler `goto Reached`.
+    // Scenario monitors are recorded in `monitor_transitions`, NOT `cold_visited_monitors`!
+    let meta2 = rt.step(StepAction::RunActor(main_id)).unwrap();
+    assert!(
+        meta2.cold_visited_monitors.is_empty(),
+        "scenario monitors must not appear in cold_visited_monitors"
+    );
+    assert_eq!(
+        meta2.monitor_transitions,
+        vec![(scen_mon_id, reached_state)]
+    );
 }

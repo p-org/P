@@ -49,7 +49,7 @@ class InteractiveModeState:
     previous_test_name: str = ""
     current_project_state: Dict[str, str] = field(default_factory=dict)
     new_files_dict: Dict[str, str] = field(default_factory=dict) 
-    patches: Dict[str, str] = ""
+    patches: Dict[str, str] = field(default_factory=dict)
     new_project_state: Dict[str, str] = field(default_factory=dict) 
     current_error_analysis: str = ""
     current_error_category: str = ""
@@ -58,7 +58,7 @@ class InteractiveModeState:
     tests_to_fix: List[str] = field(default_factory=list)
     selected_files: List[str] = field(default_factory=list)
     additional_user_guidance: str = ""
-    current_pipeline: PromptingPipeline = pipelines.create_base_pipeline_fewshot()
+    current_pipeline: Optional[PromptingPipeline] = None
     debug_str: str = ""
     recent_compile_output: str = ""
     patch_debug_info: Dict[str, tuple] = field(default_factory=dict) 
@@ -249,7 +249,7 @@ class PCheckerMode:
         st.button("🔧 Auto Fix", key=f"fix_{test_name}", on_click=lambda: self.handle_auto_fix(
             test_name=test_name,
             project_path=state.latest_project_path,
-            trace_log=state.trace_logs[test_name],
+            trace_log=(state.trace_logs or {}).get(test_name, ""),
             progress_bar=progress_bar,
             spinner_column = spinner_column     
         ))
@@ -275,15 +275,19 @@ class PCheckerMode:
 
     def initialize_interactive_mode(self, state, failed_tests, ui_elements):
         print("[initialize_interactive_mode]")
+        if not failed_tests:
+            state.interactive_mode_active = False
+            return
         first_test_name = failed_tests[0]
+        first_trace_log = (state.trace_logs or {}).get(first_test_name, "")
         state.interactive_mode_active = True
         state.current_interactive_mode_state = InteractiveModeState()
         state.current_interactive_mode_state.tests_to_fix = failed_tests
         state.current_interactive_mode_state.current_test_name = first_test_name
         state.current_interactive_mode_state.current_stage = Stages.RUNNING_FILE_ANALYSIS
-        state.current_interactive_mode_state.current_trace_log = state.trace_logs[first_test_name]
+        state.current_interactive_mode_state.current_trace_log = first_trace_log
         state.current_interactive_mode_state.current_project_state = file_utils.capture_project_state(state.project_path)
-        state.current_interactive_mode_state.current_error_category = pipelines.identify_error_category(state.trace_logs[first_test_name])
+        state.current_interactive_mode_state.current_error_category = pipelines.identify_error_category(first_trace_log)
 
 
     def _handle_interactive_fix_all(self, state, failed_tests, ui_elements):
@@ -334,7 +338,11 @@ class PCheckerMode:
         print("[display_fix_success_dialog]")
         st.text(f"Test case {im_state.previous_test_name} was successfully fixed!")
         if st.button("Continue"):
-            im_state.current_stage = Stages.RUNNING_FILE_ANALYSIS
+            if im_state.tests_to_fix:
+                im_state.current_stage = Stages.RUNNING_FILE_ANALYSIS
+            else:
+                state.interactive_mode_active = False
+                im_state.current_stage = Stages.INITIAL
             st.rerun()
 
     @st.dialog("Saved!")
@@ -482,7 +490,7 @@ class PCheckerMode:
     def display_current_goal(self, state, im_state):
         st.markdown(f"#### Current Goal")
         st.write(f"Fixing `{im_state.current_error_category}` for `{im_state.current_test_name}`")
-        stx.scrollableTextbox(state.trace_logs[im_state.current_test_name], height=300)
+        stx.scrollableTextbox((state.trace_logs or {}).get(im_state.current_test_name, ""), height=300)
 
     def display_save_recent_project(self, state, im_state):
         st.markdown("#### Save Most Recent Project")
@@ -705,22 +713,33 @@ class PCheckerMode:
             st.rerun()
 
     def move_to_next_test_case(self, state, im_state):
-        failed_tests = sorted([t for t in state.results.keys() if not state.results[t]])
-        next_test_name = failed_tests[0]
+        failed_tests = sorted([t for t in (state.results or {}).keys() if not state.results[t]])
 
         im_state.current_project_state = {**im_state.new_project_state}
-        im_state.current_test_name = next_test_name
-        im_state.current_trace_log = state.trace_logs[next_test_name]
         im_state.new_files_dict = {}
         im_state.new_project_state = {}
         im_state.current_error_analysis = ""
-        im_state.current_error_category = ""
         im_state.tests_to_fix = failed_tests
         im_state.selected_files = []
         im_state.additional_user_guidance = ""
         im_state.current_pipeline = pipelines.create_base_pipeline_fewshot()
         im_state.debug_str = ""
         im_state.recent_compile_output = ""
+
+        if not failed_tests:
+            im_state.current_test_name = ""
+            im_state.current_trace_log = ""
+            im_state.current_error_category = ""
+            state.interactive_mode_active = False
+            return
+
+        next_test_name = failed_tests[0]
+        next_trace_log = (state.trace_logs or {}).get(next_test_name, "")
+        im_state.current_test_name = next_test_name
+        im_state.current_trace_log = next_trace_log
+        im_state.current_error_category = (
+            pipelines.identify_error_category(next_trace_log) if next_trace_log else ""
+        )
 
     def run_pchecker_on_fix(self, state, im_state):
         print("[run_pchecker_on_fix]")
@@ -734,21 +753,22 @@ class PCheckerMode:
             
             current_test = im_state.current_test_name
 
-
-            im_state.previous_error_category = im_state.current_error_category
-            im_state.current_error_category = pipelines.identify_error_category(trace_logs[current_test])
-            im_state.current_trace_log = trace_logs[current_test]
-
-
             state.results = results
             state.trace_dicts = trace_dicts
             state.trace_logs = trace_logs
-            
-            if results[current_test]:
+
+            im_state.previous_error_category = im_state.current_error_category
+
+            if results.get(current_test):
+                im_state.current_trace_log = (trace_logs or {}).get(current_test, "")
+                im_state.current_error_category = ""
                 im_state.previous_test_name = current_test
                 self.move_to_next_test_case(state, im_state)
                 im_state.current_stage = Stages.PCHECKER_PASSED
             else:
+                current_trace_log = (trace_logs or {}).get(current_test, "")
+                im_state.current_error_category = pipelines.identify_error_category(current_trace_log)
+                im_state.current_trace_log = current_trace_log
                 im_state.current_stage = Stages.PCHECKER_FAILED
 
         st.rerun()

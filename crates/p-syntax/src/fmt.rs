@@ -1493,7 +1493,7 @@ impl<'a> Formatter<'a> {
                 self.flush_inline_comments(value.span().start, comma.map(|s| s.end), true, false);
                 self.format_expr(value, 0, true);
                 let rparen = self
-                    .find_token_in_range(TokenKind::RParen, value.span().end, span.end)
+                    .find_last_token_in_range(TokenKind::RParen, value.span().end, span.end)
                     .map(|t| t.span);
                 if let Some(rp) = rparen {
                     self.flush_inline_comments(rp.start, Some(value.span().end), false, true);
@@ -1515,7 +1515,7 @@ impl<'a> Formatter<'a> {
                 self.flush_inline_comments(value.span().start, peq.map(|s| s.end), true, false);
                 self.format_expr(value, 0, true);
                 let rparen = self
-                    .find_token_in_range(TokenKind::RParen, value.span().end, span.end)
+                    .find_last_token_in_range(TokenKind::RParen, value.span().end, span.end)
                     .map(|t| t.span);
                 if let Some(rp) = rparen {
                     self.flush_inline_comments(rp.start, Some(value.span().end), false, true);
@@ -1550,8 +1550,32 @@ impl<'a> Formatter<'a> {
                 self.out.push_str("while (");
                 self.flush_inline_comments(cond.span().start, Some(span.start + 5), true, false);
                 self.format_expr(cond, 0, true);
+                let after_cond_bound = invariants
+                    .first()
+                    .map(|inv| inv.span.start)
+                    .or_else(|| {
+                        done_with.as_ref().map(|e| {
+                            self.find_token_in_range(
+                                TokenKind::Ident,
+                                cond.span().end,
+                                e.span().start,
+                            )
+                            .map_or(e.span().start, |t| t.span.start)
+                        })
+                    })
+                    .or_else(|| {
+                        decreasing.as_ref().map(|e| {
+                            self.find_token_in_range(
+                                TokenKind::Ident,
+                                cond.span().end,
+                                e.span().start,
+                            )
+                            .map_or(e.span().start, |t| t.span.start)
+                        })
+                    })
+                    .unwrap_or(body.span().start);
                 let rparen = self
-                    .find_token_in_range(TokenKind::RParen, cond.span().end, body.span().start)
+                    .find_last_token_in_range(TokenKind::RParen, cond.span().end, after_cond_bound)
                     .map(|t| t.span);
                 if let Some(rp) = rparen {
                     self.flush_inline_comments(rp.start, Some(cond.span().end), false, true);
@@ -1684,11 +1708,14 @@ impl<'a> Formatter<'a> {
                     false,
                 );
                 self.format_expr(collection, 0, true);
+                let after_coll_bound = invariants
+                    .first()
+                    .map_or(body.span().start, |inv| inv.span.start);
                 let rparen = self
-                    .find_token_in_range(
+                    .find_last_token_in_range(
                         TokenKind::RParen,
                         collection.span().end,
-                        body.span().start,
+                        after_coll_bound,
                     )
                     .map(|t| t.span);
                 if let Some(rp) = rparen {
@@ -1738,7 +1765,7 @@ impl<'a> Formatter<'a> {
                 self.flush_inline_comments(cond.span().start, Some(span.start + 2), true, false);
                 self.format_expr(cond, 0, true);
                 let rparen = self
-                    .find_token_in_range(
+                    .find_last_token_in_range(
                         TokenKind::RParen,
                         cond.span().end,
                         then_branch.span().start,
@@ -2025,7 +2052,7 @@ impl<'a> Formatter<'a> {
             .last()
             .map_or(lparen.map_or(callee_end, |s| s.end), |a| a.span().end);
         let rparen = self
-            .find_token_in_range(TokenKind::RParen, args_end_hint, call_end)
+            .find_last_token_in_range(TokenKind::RParen, args_end_hint, call_end)
             .map(|t| t.span);
 
         if let Some(lp) = lparen {
@@ -2482,7 +2509,7 @@ impl<'a> Formatter<'a> {
                 self.out.push_str(kind.as_str());
             }
             Expr::Targets { expr, target, .. } => {
-                self.format_expr(expr, 45, false);
+                self.format_expr(expr, 85, false);
                 let tok = self
                     .find_token_in_range(TokenKind::Targets, expr.span().end, target.span().start)
                     .map(|t| t.span);
@@ -2492,7 +2519,7 @@ impl<'a> Formatter<'a> {
                 self.push_space_unless_line_indent();
                 self.out.push_str("targets ");
                 self.flush_inline_comments(target.span().start, tok.map(|s| s.end), true, false);
-                self.format_expr(target, 46, allow_open_binder);
+                self.format_expr(target, 86, allow_open_binder);
             }
             Expr::Inflight(inner, sp) => {
                 self.out.push_str("inflight ");
@@ -2934,8 +2961,9 @@ impl<'a> Formatter<'a> {
             self.push_space_unless_line_indent();
             self.out.push_str("assume ");
             self.flush_inline_comments(assume.span().start, atok.map(|s| s.end), true, false);
-            // Wrap in parens if followed by `(k wise)` to avoid `ident(k wise)` call ambiguity.
-            if matches!(t.twise, Some(TWise::Wise(_))) {
+            // Wrap in parens if followed by `(k wise)` (to avoid `ident(k wise)` call ambiguity)
+            // or if `assume` ends with bare `received` (to avoid `received tc` prefix ambiguity).
+            if matches!(t.twise, Some(TWise::Wise(_))) || expr_ends_with_received(assume) {
                 self.out.push('(');
                 self.format_expr(assume, 0, true);
                 self.out.push(')');
@@ -3494,9 +3522,9 @@ fn binop_token_kind(op: BinOp) -> TokenKind {
 fn expr_bp(expr: &Expr) -> u8 {
     match expr {
         Expr::Binary { op, .. } => binop_bp(*op).0,
-        Expr::Targets { .. } => 45,
         Expr::Cast { .. } => 50,
         Expr::Unary { .. } => 80,
+        Expr::Targets { .. } => 85,
         Expr::Inflight(_, _) | Expr::Sent(_, _) | Expr::Unsent(_, _) => 90,
         Expr::FieldAccess { .. }
         | Expr::TupleAccess { .. }
@@ -3504,5 +3532,19 @@ fn expr_bp(expr: &Expr) -> u8 {
         | Expr::Is { .. } => 100,
         Expr::Quant { .. } | Expr::NewSends { .. } => 0,
         _ => 110,
+    }
+}
+
+fn expr_ends_with_received(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(id) => matches!(id.as_str(), "received" | "unsent"),
+        Expr::Unary { expr, .. }
+        | Expr::Inflight(expr, _)
+        | Expr::Sent(expr, _)
+        | Expr::NewSends { body: expr, .. }
+        | Expr::Quant { body: expr, .. } => expr_ends_with_received(expr),
+        Expr::Binary { rhs, .. } => expr_ends_with_received(rhs),
+        Expr::Targets { target, .. } => expr_ends_with_received(target),
+        _ => false,
     }
 }

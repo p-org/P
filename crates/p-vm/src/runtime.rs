@@ -114,7 +114,7 @@ impl ChooseDomain {
     }
 }
 
-/// Multi-phase state transition continuation (`exit` -> `transition_fn` -> `entry`).
+/// Multi-phase state transition continuation (`exit` -> `transition_fn` -> `entry`, or `exit` -> `halt`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransitionCont {
     None,
@@ -237,6 +237,8 @@ struct StepCtx {
     sends: Vec<SendTarget>,
     created: Vec<MachineInstanceId>,
     reads_shared_spec: bool,
+    cold_visited_monitors: Vec<MachineInstanceId>,
+    monitor_transitions: Vec<(MachineInstanceId, u32)>,
     /// Remaining instruction budget of this step.
     budget: Option<usize>,
     /// Something another machine could react to (a send, an observed `announce`, a `new`, or the
@@ -261,6 +263,8 @@ impl StepCtx {
             sends: self.sends,
             created: self.created,
             reads_shared_spec: self.reads_shared_spec,
+            cold_visited_monitors: self.cold_visited_monitors,
+            monitor_transitions: self.monitor_transitions,
         }
     }
 }
@@ -378,9 +382,22 @@ impl Runtime {
         //    start entry is scheduled cleanly by the checker).
         if let Some(main_mid) = rt.code.plans[plan_idx].main {
             let main_iface = rt.code.plans[plan_idx]
-                .interface_def
-                .iter()
-                .find_map(|(&iid, &mid)| (mid == main_mid).then_some(iid))
+                .main_interface
+                .or_else(|| {
+                    rt.code
+                        .machines
+                        .get(main_mid as usize)
+                        .and_then(|m| m.implicit_interface)
+                        .filter(|iid| {
+                            rt.code.plans[plan_idx].interface_def.get(iid) == Some(&main_mid)
+                        })
+                })
+                .or_else(|| {
+                    rt.code.plans[plan_idx]
+                        .interface_def
+                        .iter()
+                        .find_map(|(&iid, &mid)| (mid == main_mid).then_some(iid))
+                })
                 .or_else(|| {
                     rt.code
                         .machines
@@ -663,13 +680,75 @@ impl Runtime {
                     .map(|t| self.default_value_for_type(t))
                     .collect(),
             ),
-            PType::NamedTuple(fields) => Value::tuple(
-                fields
+            PType::NamedTuple(fields) => {
+                let elems = fields
                     .iter()
                     .map(|(_, t)| self.default_value_for_type(t))
+                    .collect();
+                if let Some(schema) = self.code.named_tuple_schema_for_fields(fields) {
+                    Value::named_tuple(schema, elems)
+                } else {
+                    Value::tuple(elems)
+                }
+            }
+            _ => Value::default_for_type(ty, &self.code),
+        }
+    }
+
+    fn normalize_foreign_value(&self, val: Value, ty: &PType) -> Value {
+        match (val, ty) {
+            (Value::Tuple(rc), PType::NamedTuple(fields)) if rc.len() == fields.len() => {
+                let elems: Vec<Value> = rc
+                    .iter()
+                    .zip(fields.iter())
+                    .map(|(v, (_, fty))| self.normalize_foreign_value(v.clone(), fty))
+                    .collect();
+                if let Some(schema) = self.code.named_tuple_schema_for_fields(fields) {
+                    Value::named_tuple(schema, elems)
+                } else {
+                    Value::tuple(elems)
+                }
+            }
+            (Value::NamedTuple(rc), PType::NamedTuple(fields)) if rc.1.len() == fields.len() => {
+                let elems: Vec<Value> =
+                    rc.1.iter()
+                        .zip(fields.iter())
+                        .map(|(v, (_, fty))| self.normalize_foreign_value(v.clone(), fty))
+                        .collect();
+                Value::named_tuple(rc.0, elems)
+            }
+            (Value::Tuple(rc), PType::Tuple(ts)) if rc.len() == ts.len() => Value::tuple(
+                rc.iter()
+                    .zip(ts.iter())
+                    .map(|(v, t)| self.normalize_foreign_value(v.clone(), t))
                     .collect(),
             ),
-            _ => Value::default_for_type(ty, &self.code),
+            (Value::Seq(rc), PType::Seq(elem_ty)) => Value::seq(
+                rc.iter()
+                    .map(|v| self.normalize_foreign_value(v.clone(), elem_ty))
+                    .collect(),
+            ),
+            (Value::Set(rc), PType::Set(elem_ty)) => Value::set_from_iter_with(
+                rc.iter()
+                    .map(|v| self.normalize_foreign_value(v.clone(), elem_ty)),
+                &self.strings,
+            ),
+            (Value::Map(rc), PType::Map(k_ty, v_ty)) => Value::map_from_iter_with(
+                rc.iter().map(|(k, v)| {
+                    (
+                        self.normalize_foreign_value(k.clone(), k_ty),
+                        self.normalize_foreign_value(v.clone(), v_ty),
+                    )
+                }),
+                &self.strings,
+            ),
+            (v, PType::Option(inner)) if !matches!(v, Value::Null) => {
+                self.normalize_foreign_value(v, inner)
+            }
+            (mut v, _) => {
+                v.normalize(&self.strings);
+                v
+            }
         }
     }
 
@@ -782,6 +861,7 @@ impl Runtime {
             Value::Null,
             &mut frames,
             &mut cont,
+            &mut ctx,
         );
 
         if !frames.is_empty() {
@@ -975,6 +1055,12 @@ impl Runtime {
             meta.sends.extend(next.sends);
             meta.created.extend(next.created);
             meta.reads_shared_spec |= next.reads_shared_spec;
+            for mon_id in next.cold_visited_monitors {
+                if !meta.cold_visited_monitors.contains(&mon_id) {
+                    meta.cold_visited_monitors.push(mon_id);
+                }
+            }
+            meta.monitor_transitions.extend(next.monitor_transitions);
         }
         Ok(meta)
     }
@@ -1038,6 +1124,7 @@ impl Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enter_state(
         &mut self,
         owner: ExecOwner,
@@ -1046,12 +1133,25 @@ impl Runtime {
         payload: Value,
         frames: &mut Vec<CallFrame>,
         cont: &mut TransitionCont,
+        ctx: &mut StepCtx,
     ) {
         self.set_owner_state(owner, target_state);
         *cont = TransitionCont::None;
 
         if let Some(ref mut cov) = self.coverage {
             cov.record_state(machine_id, target_state);
+        }
+
+        if let ExecOwner::Monitor(mon_idx) = owner {
+            let mon_id = self.monitors[mon_idx].id;
+            ctx.monitor_transitions.push((mon_id, target_state));
+            let mdef = &self.code.machines[machine_id as usize];
+            if mdef.kind != MachineKind::Scenario
+                && mdef.states[target_state as usize].temperature == Temperature::Cold
+                && !ctx.cold_visited_monitors.contains(&mon_id)
+            {
+                ctx.cold_visited_monitors.push(mon_id);
+            }
         }
 
         let state_def = &self.code.machines[machine_id as usize].states[target_state as usize];
@@ -1099,6 +1199,7 @@ impl Runtime {
         already_exiting: bool,
         frames: &mut Vec<CallFrame>,
         cont: &mut TransitionCont,
+        ctx: &mut StepCtx,
     ) -> Result<(), VmError> {
         let machine_id = self.owner_machine_id(owner);
         let cur_state = self.owner_state(owner);
@@ -1150,7 +1251,7 @@ impl Runtime {
             return Ok(());
         }
 
-        self.enter_state(owner, machine_id, target_state, payload, frames, cont);
+        self.enter_state(owner, machine_id, target_state, payload, frames, cont, ctx);
         Ok(())
     }
 
@@ -1164,6 +1265,7 @@ impl Runtime {
         already_exited: bool,
         frames: &mut Vec<CallFrame>,
         cont: &mut TransitionCont,
+        ctx: &mut StepCtx,
     ) -> Result<(), VmError> {
         let machine_id = self.owner_machine_id(owner);
         let cur_state = self.owner_state(owner);
@@ -1208,9 +1310,10 @@ impl Runtime {
                 target,
                 transition_fn,
                 payload,
-                false,
+                already_exited,
                 frames,
                 cont,
+                ctx,
             ),
             None => {
                 if event_id == CODE_EVENT_HALT && matches!(owner, ExecOwner::Actor(_)) {
@@ -1290,6 +1393,7 @@ impl Runtime {
                 false,
                 &mut frames,
                 &mut cont,
+                &mut mon_ctx,
             )?;
 
             if !frames.is_empty() {
@@ -1308,6 +1412,12 @@ impl Runtime {
                     }
                 }
             }
+            for mon_id in mon_ctx.cold_visited_monitors {
+                if !ctx.cold_visited_monitors.contains(&mon_id) {
+                    ctx.cold_visited_monitors.push(mon_id);
+                }
+            }
+            ctx.monitor_transitions.extend(mon_ctx.monitor_transitions);
 
             let new_state = self.monitors[mon_idx].state;
             if let Some(ref mut trace) = self.trace {
@@ -1642,6 +1752,17 @@ impl Runtime {
                         let elems = frame.regs[start..end].to_vec();
                         frame.regs[dst as usize] = Value::tuple(elems);
                     }
+                    Instr::MakeNamedTuple {
+                        dst,
+                        schema,
+                        base,
+                        count,
+                    } => {
+                        let start = base as usize;
+                        let end = start + count as usize;
+                        let elems = frame.regs[start..end].to_vec();
+                        frame.regs[dst as usize] = Value::named_tuple(schema, elems);
+                    }
                     Instr::TupleGet(dst, tup, idx) => {
                         let v = frame.regs[tup as usize].tuple_get(idx as usize)?.clone();
                         frame.regs[dst as usize] = v;
@@ -1736,8 +1857,9 @@ impl Runtime {
                             VmError::InvalidOperation(format!("invalid callee func_id {callee_id}"))
                         })?;
                         if callee.is_foreign {
-                            let mut res = self.registry.call_fn(callee.name.as_str(), &args)?;
-                            res.normalize(&self.strings);
+                            let ret_ty = self.code.types[callee.ret_ty as usize].clone();
+                            let raw_res = self.registry.call_fn(callee.name.as_str(), &args)?;
+                            let res = self.normalize_foreign_value(raw_res, &ret_ty);
                             frames.last_mut().unwrap().regs[dst as usize] = res;
                         } else {
                             if frames.len() >= MAX_CALL_DEPTH {
@@ -1923,6 +2045,11 @@ impl Runtime {
                         self.enqueue_event(sender_id, target_id, ev_id, payload, ctx)?;
                     }
                     Instr::Announce(ev_reg, opt_payload) => {
+                        let ExecOwner::Actor(actor_idx) = owner else {
+                            return Err(VmError::InvalidOperation(
+                                "monitor cannot execute 'announce'".into(),
+                            ));
+                        };
                         let ev_val = frame.regs[ev_reg as usize].clone();
                         let payload = opt_payload
                             .map(|r| frame.regs[r as usize].clone())
@@ -1931,6 +2058,11 @@ impl Runtime {
                             Value::Null | Value::Event(CODE_EVENT_NULL) => {
                                 return Err(VmError::InvalidOperation(
                                     "cannot announce null event".into(),
+                                ));
+                            }
+                            Value::Event(CODE_EVENT_HALT) => {
+                                return Err(VmError::InvalidOperation(
+                                    "cannot announce halt event".into(),
                                 ));
                             }
                             Value::Event(id) => id,
@@ -1942,19 +2074,16 @@ impl Runtime {
                             }
                         };
 
-                        let sender_iface = match owner {
-                            ExecOwner::Actor(i) => self.machines[i].interface_id,
-                            ExecOwner::Monitor(_) => None,
-                        };
-                        let sender_id = self.owner_id(owner);
+                        let sender_iface = self.machines[actor_idx].interface_id;
+                        let sender_id = self.machines[actor_idx].id;
                         let observed = self.is_observed(sender_iface, ev_id);
-                        if matches!(owner, ExecOwner::Actor(_)) && ctx.visible && observed {
+                        if ctx.visible && observed {
                             frame.pc = pc;
                             return Ok(StepOutcome::SuspendYield { frames, cont });
                         }
                         if self.trace.is_some() {
                             let sender_name = self.code.machines
-                                [self.owner_machine_id(owner) as usize]
+                                [self.machines[actor_idx].machine_id as usize]
                                 .name
                                 .to_string();
                             let event_name = self.code.event_name(ev_id).to_string();
@@ -2016,6 +2145,13 @@ impl Runtime {
                             }
                         };
 
+                        if !matches!(cont, TransitionCont::None) {
+                            return Err(VmError::InvalidOperation(
+                                "cannot execute 'raise' inside exit handler or transition function"
+                                    .into(),
+                            ));
+                        }
+
                         if self.trace.is_some() {
                             let owner_id = self.owner_id(owner);
                             let machine_name = self.code.machines
@@ -2039,12 +2175,6 @@ impl Runtime {
                         }
 
                         // Unwind active handler frames and dispatch `ev_id` synchronously in current state.
-                        if matches!(cont, TransitionCont::HaltAfterExit) {
-                            return Err(VmError::InvalidOperation(
-                                "cannot 'raise' in the exit code of a machine that halts".into(),
-                            ));
-                        }
-                        let already_exited = !matches!(cont, TransitionCont::None);
                         frames.clear();
                         cont = TransitionCont::None;
                         self.dispatch_event_in_state(
@@ -2052,22 +2182,22 @@ impl Runtime {
                             ev_id,
                             payload,
                             true,
-                            already_exited,
+                            false,
                             &mut frames,
                             &mut cont,
+                            ctx,
                         )?;
                     }
                     Instr::Goto(target_state, opt_payload) => {
+                        if !matches!(cont, TransitionCont::None) {
+                            return Err(VmError::InvalidOperation(
+                                "cannot execute 'goto' inside exit handler or transition function"
+                                    .into(),
+                            ));
+                        }
                         let payload = opt_payload
                             .map(|r| frame.regs[r as usize].clone())
                             .unwrap_or(Value::Null);
-                        let already_exiting = matches!(cont, TransitionCont::AfterExit { .. });
-                        if matches!(cont, TransitionCont::HaltAfterExit) {
-                            return Err(VmError::InvalidOperation(
-                                "cannot 'goto' in the exit code of a machine that halts".into(),
-                            ));
-                        }
-
                         if self.trace.is_some() {
                             let owner_id = self.owner_id(owner);
                             let mid = self.owner_machine_id(owner) as usize;
@@ -2107,9 +2237,10 @@ impl Runtime {
                             target_state,
                             None,
                             payload,
-                            already_exiting,
+                            false,
                             &mut frames,
                             &mut cont,
+                            ctx,
                         )?;
                     }
                     Instr::Receive(cases) => {
@@ -2153,17 +2284,17 @@ impl Runtime {
                                     continue;
                                 }
                                 Value::Int(n) => {
-                                    if *n < 0 {
-                                        return Err(VmError::InvalidOperation(format!(
+                                    let bound = usize::try_from(*n).map_err(|_| {
+                                        VmError::InvalidOperation(format!(
                                             "choose({n}) requires a non-negative integer bound"
-                                        )));
-                                    }
-                                    if (*n as usize) > MAX_CHOICES {
+                                        ))
+                                    })?;
+                                    if bound > MAX_CHOICES {
                                         return Err(VmError::InvalidOperation(format!(
                                             "choose({n}) exceeds maximum allowed choices ({MAX_CHOICES})"
                                         )));
                                     }
-                                    ChooseDomain::Int(*n as usize)
+                                    ChooseDomain::Int(bound)
                                 }
                                 Value::Seq(rc) | Value::Set(rc) => {
                                     if rc.is_empty() {
@@ -2314,12 +2445,21 @@ impl Runtime {
                             payload,
                             &mut frames,
                             &mut cont,
+                            ctx,
                         );
                     }
                 }
                 TransitionCont::AfterTransitionFn { target, payload } => {
                     let machine_id = self.owner_machine_id(owner);
-                    self.enter_state(owner, machine_id, target, payload, &mut frames, &mut cont);
+                    self.enter_state(
+                        owner,
+                        machine_id,
+                        target,
+                        payload,
+                        &mut frames,
+                        &mut cont,
+                        ctx,
+                    );
                 }
                 TransitionCont::HaltAfterExit => {
                     let ExecOwner::Actor(actor_idx) = owner else {
@@ -2341,9 +2481,7 @@ impl Runtime {
                         let machine_name = mdef.name.to_string();
                         let state_name = sdef.name.to_string();
                         let span = sdef.span;
-                        if sdef.exit.is_some()
-                            && let Some(ref mut trace) = self.trace
-                        {
+                        if let Some(ref mut trace) = self.trace {
                             trace.record(
                                 self.step_count,
                                 TraceEventKind::StateExit {
@@ -2408,13 +2546,18 @@ impl Runtime {
     fn value_matches_type(&self, val: &Value, ty: &PType) -> bool {
         match ty {
             PType::Any | PType::Error => true,
-            PType::Data => !value_contains_machine(val),
+            PType::Data => !value_contains_machine_or_foreign(val),
             PType::Null => matches!(val, Value::Null),
             PType::Bool => matches!(val, Value::Bool(_)),
             PType::Int => matches!(val, Value::Int(_)),
             PType::Float => matches!(val, Value::Float(_)),
             PType::String => matches!(val, Value::Str(_)),
-            PType::Event | PType::EventInstance(_) => matches!(val, Value::Null | Value::Event(_)),
+            PType::Event => matches!(val, Value::Null | Value::Event(_)),
+            PType::EventInstance(eid) => match val {
+                Value::Null => true,
+                Value::Event(ev_id) => self.code.map_hir_event(*eid) == Some(*ev_id),
+                _ => false,
+            },
             PType::Enum(eid) => matches!(val, Value::Enum(e, _) if *e == eid.0),
             PType::Machine => matches!(val, Value::Null | Value::Machine(_)),
             PType::NamedMachine(target_mid) => match val {
@@ -2433,9 +2576,13 @@ impl Runtime {
                 ),
                 _ => false,
             },
-            PType::EventSet(_) => match val {
+            PType::EventSet(es_id) => match val {
                 Value::Null => true,
-                Value::Machine(inst_id) => self.actor_index(*inst_id).is_some(),
+                Value::Machine(inst_id) => self
+                    .code
+                    .event_sets
+                    .get(es_id.0 as usize)
+                    .is_some_and(|req| self.machine_supports_permissions(*inst_id, req)),
                 _ => false,
             },
             PType::Seq(elem_ty) => {
@@ -2451,7 +2598,27 @@ impl Runtime {
                 matches!(val, Value::Tuple(rc) if rc.len() == ts.len() && rc.iter().zip(ts).all(|(v, t)| self.value_matches_type(v, t)))
             }
             PType::NamedTuple(fs) => {
-                matches!(val, Value::Tuple(rc) if rc.len() == fs.len() && rc.iter().zip(fs).all(|(v, (_, t))| self.value_matches_type(v, t)))
+                let Value::NamedTuple(rc) = val else {
+                    return false;
+                };
+                let (schema_id, elems) = rc.as_ref();
+                if elems.len() != fs.len() {
+                    return false;
+                }
+                let Some(schema) = self.code.named_tuple_schemas.get(*schema_id as usize) else {
+                    return false;
+                };
+                if schema.len() != fs.len() {
+                    return false;
+                }
+                schema
+                    .iter()
+                    .zip(elems.iter())
+                    .zip(fs.iter())
+                    .all(|((&sid, v), (fname, t))| {
+                        self.code.resolve_str(sid) == Some(fname.as_str())
+                            && self.value_matches_type(v, t)
+                    })
             }
             PType::Foreign(fid) => match val {
                 Value::Null => true,
@@ -2476,7 +2643,10 @@ impl Runtime {
         let Some(idx) = self.actor_index(inst_id) else {
             return false;
         };
-        required.is_subset(self.instance_receives(&self.machines[idx]))
+        // As in `check_send_allowed`: the reference may come from `new I()` or from `this`.
+        let inst = &self.machines[idx];
+        required.is_subset(self.instance_receives(inst))
+            || required.is_subset(&self.code.machines[inst.machine_id as usize].receives)
     }
 
     fn coerce_value(&self, val: Value, target_ty: &PType) -> Result<Value, VmError> {
@@ -2594,25 +2764,26 @@ impl Runtime {
                         actor.0
                     )));
                 }
-                let stage =
-                    std::mem::replace(&mut self.machines[actor_idx].stage, MachineStage::Idle);
+                let (bound, chosen_val) = match &self.machines[actor_idx].stage {
+                    MachineStage::WaitingChoose { choices, .. } => {
+                        (choices.len(), choices.resolve(choice)?)
+                    }
+                    _ => {
+                        return Err(VmError::InvalidOperation(format!(
+                            "actor {} is not waiting on choose",
+                            actor.0
+                        )));
+                    }
+                };
                 let MachineStage::WaitingChoose {
                     mut frames,
                     cont,
                     dst,
-                    choices,
-                    fair: _,
-                } = stage
+                    ..
+                } = std::mem::replace(&mut self.machines[actor_idx].stage, MachineStage::Idle)
                 else {
-                    self.machines[actor_idx].stage = stage;
-                    return Err(VmError::InvalidOperation(format!(
-                        "actor {} is not waiting on choose",
-                        actor.0
-                    )));
+                    unreachable!("validated WaitingChoose above");
                 };
-
-                let bound = choices.len();
-                let chosen_val = choices.resolve(choice)?;
 
                 if let Some(ref mut trace) = self.trace {
                     let mid = self.machines[actor_idx].machine_id;
@@ -2682,6 +2853,7 @@ impl Runtime {
                             payload,
                             &mut frames,
                             &mut cont,
+                            ctx,
                         );
                         (actor, actor_idx, ActionKind::Control, frames, cont)
                     }
@@ -2748,6 +2920,7 @@ impl Runtime {
                                 false,
                                 &mut frames,
                                 &mut cont,
+                                ctx,
                             )?;
                             (
                                 actor,
@@ -2775,6 +2948,7 @@ impl Runtime {
                                 false,
                                 &mut frames,
                                 &mut cont,
+                                ctx,
                             )?;
                             (actor, actor_idx, ActionKind::Control, frames, cont)
                         } else {
@@ -2839,6 +3013,26 @@ impl Runtime {
                                         event_id: qe.event_id,
                                     };
                                     *started = Some((actor, kind.clone()));
+                                    if let Some(ref mut trace) = self.trace {
+                                        let mid = self.machines[actor_idx].machine_id;
+                                        let mdef = &self.code.machines[mid as usize];
+                                        trace.record(
+                                            self.step_count,
+                                            TraceEventKind::DequeueEvent {
+                                                machine_name: mdef.name.to_string(),
+                                                machine_id: actor,
+                                                sender: qe.sender,
+                                                event_name: self
+                                                    .code
+                                                    .event_name(qe.event_id)
+                                                    .to_string(),
+                                                payload: qe
+                                                    .payload
+                                                    .format_display(&self.strings, &self.code),
+                                            },
+                                            None,
+                                        );
+                                    }
                                     let already_exited = !matches!(cont, TransitionCont::None);
                                     let mut frames = Vec::new();
                                     let mut cont = TransitionCont::None;
@@ -2850,6 +3044,7 @@ impl Runtime {
                                         already_exited,
                                         &mut frames,
                                         &mut cont,
+                                        ctx,
                                     )?;
                                     (actor, actor_idx, kind, frames, cont)
                                 }
@@ -3135,13 +3330,16 @@ fn compare_ordered(
     }
 }
 
-fn value_contains_machine(val: &Value) -> bool {
+fn value_contains_machine_or_foreign(val: &Value) -> bool {
     match val {
-        Value::Machine(_) => true,
-        Value::Seq(rc) | Value::Set(rc) | Value::Tuple(rc) => rc.iter().any(value_contains_machine),
-        Value::Map(rc) => rc
-            .iter()
-            .any(|(k, v)| value_contains_machine(k) || value_contains_machine(v)),
+        Value::Machine(_) | Value::Foreign(_) => true,
+        Value::Seq(rc) | Value::Set(rc) | Value::Tuple(rc) => {
+            rc.iter().any(value_contains_machine_or_foreign)
+        }
+        Value::NamedTuple(rc) => rc.1.iter().any(value_contains_machine_or_foreign),
+        Value::Map(rc) => rc.iter().any(|(k, v)| {
+            value_contains_machine_or_foreign(k) || value_contains_machine_or_foreign(v)
+        }),
         _ => false,
     }
 }

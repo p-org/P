@@ -1078,3 +1078,259 @@ fn nested_container_taint_in_tuple_is_rejected_soundly() {
         Some(IneligibilityReason::OrderedSetIndexing)
     );
 }
+
+// ============================================================================
+// DF-3 Formal Soundness Regression Tests (C-7, C-8)
+// ============================================================================
+
+#[test]
+fn c7_eventset_typed_set_sent_to_coordinator_is_tainted_and_rejected_soundly() {
+    // Exact FA-3 C-7 counterexample:
+    // `eventset esWork = { eWork };` — Main inserts two Worker instances into `set[esWork]` and
+    // sends it to Coordinator, which picks `s[0]` (ordered by machine ID!) and triggers a bug
+    // depending on which Worker arrived first. `PType::EventSet(_)` MUST taint all machine refs
+    // so `ScalarsetSymmetry::analyze` rejects Worker soundly and ExplicitEngine catches the bug!
+    let src = r#"
+        event eWork;
+        event eBatch: set[esWork];
+        eventset esWork = { eWork };
+
+        machine Worker receives eWork; {
+            start state S {
+                ignore eWork;
+            }
+        }
+
+        machine Coordinator {
+            var has_first: bool;
+            var first: esWork;
+            var picked: esWork;
+            start state S {
+                entry {
+                    has_first = false;
+                }
+                on eBatch do (s: set[esWork]) {
+                    picked = s[0];
+                    if (has_first && picked == first) {
+                        assert false, "c7 eventset ordered set bug";
+                    }
+                    first = picked;
+                    has_first = true;
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    var c: Coordinator;
+                    var w1: Worker;
+                    var w2: Worker;
+                    var s: set[esWork];
+                    c = new Coordinator();
+                    w1 = new Worker();
+                    w2 = new Worker();
+                    s += (w1 as esWork);
+                    s += (w2 as esWork);
+                    send c, eBatch, s;
+                    send c, eBatch, s;
+                }
+            }
+        }
+    "#;
+
+    let (core, code) = compile_src(src);
+    let sym = ScalarsetSymmetry::analyze(&code, 0, &ScalarsetConfig::default());
+    let worker_rep = sym
+        .pool_reports()
+        .iter()
+        .find(|r| r.machine_name == "Worker")
+        .expect("Worker report");
+    assert!(
+        !worker_rep.eligible,
+        "C-7: set[esWork] indexed via s[0] MUST reject Worker from scalarset symmetry, got eligible!"
+    );
+    assert_eq!(
+        worker_rep.reason,
+        Some(IneligibilityReason::OrderedSetIndexing)
+    );
+
+    let out = ExplicitEngine::run(
+        &core,
+        Arc::clone(&code),
+        0,
+        Arc::new(ForeignRegistry::new()),
+        &ExplicitConfig {
+            enable_scalarset: true,
+            ..base_cfg()
+        },
+    );
+    assert!(
+        !out.check.report.ok,
+        "C-7: ExplicitEngine must catch the bug"
+    );
+    assert_eq!(bug_cat(&out), Some(BugCategory::AssertionFailure));
+}
+
+#[test]
+fn c8_permission_subtyped_interface_and_payload_taint_rejected_soundly() {
+    // Exact FA-3 C-8 counterexample (two variants):
+    // Variant 1: Permission-subtyped `interface IReceiver() receives eWork;` where `Worker`
+    // receives `eWork, eExtra` (NOT explicitly bound to `IReceiver` via `plan.interface_def`!).
+    // Main sends `set[IReceiver]` containing `Worker` instances to Coordinator, which indexes `s[0]`.
+    let src_subtype = r#"
+        event eWork;
+        event eExtra;
+        event eBatch: set[IReceiver];
+        interface IReceiver() receives eWork;
+
+        machine Worker receives eWork, eExtra; {
+            start state S {
+                ignore eWork, eExtra;
+            }
+        }
+
+        machine Coordinator {
+            var count: int;
+            start state S {
+                on eBatch do (s: set[IReceiver]) {
+                    var picked: IReceiver;
+                    picked = s[0];
+                    send picked, eWork;
+                    count = count + 1;
+                    if (count == 1) {
+                        assert false, "c8 permission subtype bug";
+                    }
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    var c: Coordinator;
+                    var w1: Worker;
+                    var w2: Worker;
+                    var s: set[IReceiver];
+                    c = new Coordinator();
+                    w1 = new Worker();
+                    w2 = new Worker();
+                    s += (w1 to IReceiver);
+                    s += (w2 to IReceiver);
+                    send c, eBatch, s;
+                }
+            }
+        }
+    "#;
+
+    let (core1, code1) = compile_src(src_subtype);
+    let sym1 = ScalarsetSymmetry::analyze(&code1, 0, &ScalarsetConfig::default());
+    let worker_rep1 = sym1
+        .pool_reports()
+        .iter()
+        .find(|r| r.machine_name == "Worker")
+        .expect("Worker report");
+    assert!(
+        !worker_rep1.eligible,
+        "C-8 (subtype): permission-subtyped set[IReceiver] indexed via s[0] MUST reject Worker!"
+    );
+    assert_eq!(
+        worker_rep1.reason,
+        Some(IneligibilityReason::OrderedSetIndexing)
+    );
+
+    let out1 = ExplicitEngine::run(
+        &core1,
+        Arc::clone(&code1),
+        0,
+        Arc::new(ForeignRegistry::new()),
+        &ExplicitConfig {
+            enable_scalarset: true,
+            ..base_cfg()
+        },
+    );
+    assert!(
+        !out1.check.report.ok,
+        "C-8 (subtype): ExplicitEngine must catch the bug"
+    );
+    assert!(
+        out1.check
+            .report
+            .bug
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("c8 permission subtype bug")
+    );
+
+    // Variant 2: Payload register taint propagated through `Send` -> `Receive` and `Create` -> `entry`
+    // using an opaque `any` payload (so static parameter type alone would be `Any`, OR testing exact
+    // taint flow into a `receive` case handler).
+    let src_payload = r#"
+        event eDeliver: any;
+
+        machine Worker {
+            start state S {}
+        }
+
+        machine Coordinator {
+            start state Wait {
+                entry {
+                    receive {
+                        case eDeliver: (raw: any) {
+                            var s: set[Worker];
+                            var picked: Worker;
+                            s = raw as set[Worker];
+                            picked = s[0];
+                            assert picked == picked;
+                            assert false, "c8 receive payload bug";
+                        }
+                    }
+                }
+            }
+        }
+
+        machine Main {
+            start state Boot {
+                entry {
+                    var c: Coordinator;
+                    var w1: Worker;
+                    var w2: Worker;
+                    var s: set[Worker];
+                    c = new Coordinator();
+                    w1 = new Worker();
+                    w2 = new Worker();
+                    s += (w1);
+                    s += (w2);
+                    send c, eDeliver, s;
+                }
+            }
+        }
+    "#;
+
+    let (core2, code2) = compile_src(src_payload);
+    let sym2 = ScalarsetSymmetry::analyze(&code2, 0, &ScalarsetConfig::default());
+    let worker_rep2 = sym2
+        .pool_reports()
+        .iter()
+        .find(|r| r.machine_name == "Worker")
+        .expect("Worker report");
+    assert!(
+        !worker_rep2.eligible,
+        "C-8 (payload): Send -> Receive payload taint must reject Worker on s[0]!"
+    );
+    let out2 = ExplicitEngine::run(
+        &core2,
+        Arc::clone(&code2),
+        0,
+        Arc::new(ForeignRegistry::new()),
+        &ExplicitConfig {
+            enable_scalarset: true,
+            ..base_cfg()
+        },
+    );
+    assert!(
+        !out2.check.report.ok,
+        "C-8 (payload): ExplicitEngine must catch the bug"
+    );
+}

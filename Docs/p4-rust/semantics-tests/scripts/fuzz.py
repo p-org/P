@@ -82,15 +82,15 @@ def emit(m,target,where):
     mod='{ '+', '.join(names)+' }'
     o.append(f"test tc [main=Main]: "+(f"assert Sp in {mod};" if where=='spec' or m['opt']['spec'] else mod+';'))
     return '\n'.join(o)
-# ---------- independent explorer (atomic segments; pause at choose/receive/after send to machine type having null handler)
+# ---------- independent explorer (SEMANTICS 2.2: other machines may run before every send, announce and receive, and at choose)
 # machine: (kind,state,x,queue tuple,cont,halted)  cont: None idle | ('entry',) | ('k',stmts tuple list) | ('recv',ev,stmts)
 INIT=99; HALT=98
 class Bug(Exception): pass
 class Prune(Exception): pass
 class Big(Exception): pass
 def tup(b): return tuple(b)
-def explore(m,bag,limit=6000):
-    insts=m['insts']; hasnull=[any(s['null'] is not None for s in m['types'][t]) for t in insts]
+def explore(m,bag,limit=int(os.environ.get('MAX_STATES','20000'))):
+    insts=m['insts']
     nm=len(insts)
     # C state = log ; spec state = log
     # state: (Clog, Cqueue, speclog, machines)
@@ -122,6 +122,7 @@ def explore(m,bag,limit=6000):
             elif k=='ann':
                 v=x if a[2]=='x' else a[2]
                 if spec_on: slog=slog+(a[1]*10+v,)
+                if stmts: return save(('k',tuple(stmts)))
             elif k in('send','killsend'):
                 j=a[1]; 
                 if k=='send':
@@ -134,7 +135,7 @@ def explore(m,bag,limit=6000):
                     t=ms[j-1]
                     if not t[4]:
                         ms[j-1]=(t[0],t[1],t[2]+((ev,v,i),),t[3],t[4])
-                        if hasnull[j-1]: return save(('k',tuple(stmts)))
+                if stmts: return save(('k',tuple(stmts)))
             elif k=='halt': 
                 h=True; q=[]; return save(None)
             elif k=='goto':
@@ -148,18 +149,16 @@ def explore(m,bag,limit=6000):
             try: push(f())
             except Prune: pass
             except Bug as b: bugs.add(str(b))
-        # main: sends init to machines in order, pausing after each send to null machine
+        # main: sends init to machines in order, pausing after each send
         if mpc<nm:
             en=True
             pc=mpc; l=list(ms)
             while pc<nm:
                 t=l[pc]
-                nul=hasnull[pc]
                 if not t[4]:
                     l[pc]=(t[0],t[1],t[2]+((INIT,0,-1),),t[3],t[4])
                 pc+=1
-                if nul and not t[4]: break
-            # if last send paused, Main still has empty continuation step: harmless
+                break
             push((pc,clog,cq,slog,tuple(l),cp))
         # C
         if cq:
@@ -208,7 +207,8 @@ MODES={'fifo':[['--mode','pex'],['--bfs'],['--iddfs'],['--mode','pex','--exact-s
  'bag':[['--transport','bag'],['--transport','bag','--exact-state'],['--transport','bag','--scalarset'],['--transport','bag','--symmetry'],['--transport','bag','--bfs']]}
 def runp(path,flags):
     r=subprocess.run([P,'check','-pf',path,'--max-depth','100000','--max-states','2000000','--timeout','20','--no-shrink']+flags,capture_output=True,text=True)
-    if r.returncode==3: return 'incomplete'
+    # Every run discarded by `assume`: nothing to report, but not a bug either.
+    if r.returncode==3: return 'ok' if 'NOTHING CHECKED' in r.stdout else 'incomplete'
     if r.returncode not in(0,1) or '[' not in r.stdout: return 'ERR '+(r.stderr+r.stdout)[:300]
     return 'BUG' if r.returncode else 'ok'
 def main():

@@ -811,19 +811,27 @@ fn main() {
     let fx = acc.step(Event::ESum(vec![10, -5, 20, 999, 100])).unwrap();
     assert_eq!(acc.total, 32);
     assert!((acc.ratio - 16.0).abs() < 1e-9);
+    assert_eq!(fx.len(), 3);
+    let created_id = match &fx[0] {
+        Effect::Create {
+            id,
+            machine_type,
+            payload,
+        } => {
+            assert_ne!(*id, MachineId(0), "new Worker() must allocate non-zero MachineId");
+            assert_eq!(*machine_type, "Worker");
+            assert_eq!(*payload, None);
+            *id
+        }
+        other => panic!("expected Effect::Create, got {other:?}"),
+    };
+    assert_eq!(fx[1], Effect::Print("total=32".to_string()));
     assert_eq!(
-        fx,
-        vec![
-            Effect::Create {
-                machine_type: "Worker",
-                payload: None,
-            },
-            Effect::Print("total=32".to_string()),
-            Effect::Send {
-                target: MachineId(0),
-                event: Event::EResult(32),
-            },
-        ]
+        fx[2],
+        Effect::Send {
+            target: created_id,
+            event: Event::EResult(32),
+        }
     );
 
     // on eJump goto Active with (pair: (int, string)) runs exit of Idle once, then transition fn, then enters Active
@@ -992,17 +1000,17 @@ fn main() {
     .unwrap();
     assert_eq!(m3.wrappedSeen, 42);
 
-    // 4. Map `+=` duplicate key and `-=` missing key return StepError::InvalidOperation
+    // 4. Map `+=` duplicate key returns StepError::InvalidOperation; `-=` on missing key is a silent no-op
     m3.step(Event::EMapInsert((10, 100))).unwrap();
     let dup_err = m3
         .step(Event::EMapInsert((10, 200)))
         .expect_err("duplicate map += must fail");
     assert!(matches!(dup_err, StepError::InvalidOperation(_)));
-    let miss_err = m3
-        .step(Event::EMapRemove(999))
-        .expect_err("missing map -= must fail");
-    assert!(matches!(miss_err, StepError::InvalidOperation(_)));
+    m3.step(Event::EMapRemove(999))
+        .expect("missing map -= must be a silent no-op");
+    assert_eq!(m3.mp.get(&10), Some(&100));
     m3.step(Event::EMapRemove(10)).unwrap();
+    assert!(m3.mp.is_empty());
 
     // 5. Scenario monitor: `observed_any == false` initially even in `start cold state`,
     //    and `on eStep goto Done with tf` forwards payload to `Done::entry`.
@@ -1030,4 +1038,769 @@ fn main() {
 "#;
 
     compile_and_run_generated("flow_and_maps", &emitted, Some(harness));
+}
+
+#[test]
+fn on_null_transitions_and_bounded_loop_guard_compile_and_run() {
+    let src = r#"
+event ePing;
+
+machine AutoStepper {
+    var count: int;
+    var pings: int;
+
+    start state Boot {
+        on null goto Counting;
+    }
+
+    state Counting {
+        on null do {
+            count = count + 1;
+            if (count == 3) {
+                goto Ready;
+            }
+        }
+    }
+
+    state Ready {
+        on ePing do {
+            pings = pings + 1;
+        }
+    }
+}
+
+machine InfiniteNull {
+    var n: int;
+
+    start state Spin {
+        on null do {
+            n = n + 1;
+        }
+    }
+}
+"#;
+
+    let core = compile_source("OnNull.p", src);
+    let emitted = emit_rust(
+        &core,
+        &RustEmitOptions {
+            crate_name: Some("on_null_gen".to_string()),
+            emit_machines: true,
+            emit_monitors: false,
+            p_observe_core_path: None,
+        },
+    )
+    .expect("emit OnNull");
+
+    let harness = r#"
+use on_null_gen::machines::{AutoStepper, AutoStepperState, InfiniteNull};
+use on_null_gen::types::{Event, MachineId, StepError};
+
+fn main() {
+    let mut stepper = AutoStepper::new(MachineId(1));
+    stepper.start(None).unwrap();
+    assert_eq!(stepper.state, AutoStepperState::Ready);
+    assert_eq!(stepper.count, 3);
+    stepper.step(Event::EPing).unwrap();
+    assert_eq!(stepper.pings, 1);
+
+    let mut inf = InfiniteNull::new(MachineId(2));
+    let err = inf
+        .start(None)
+        .expect_err("unbounded on null loop must hit MAX_NULL_STEPS guard");
+    assert!(
+        matches!(err, StepError::InvalidOperation(ref s) if s.contains("1024")),
+        "unexpected error: {err:?}"
+    );
+}
+"#;
+
+    compile_and_run_generated("on_null", &emitted, Some(harness));
+}
+
+#[test]
+fn ghost_asserts_wrapping_int_arithmetic_and_choose_zero_compile_and_run() {
+    let src = r#"
+event eRun: (a: int, b: int);
+event eCheckGhostMsg: int;
+event eDivZero: int;
+event eChoose: int;
+
+machine ArithAndGhost {
+    ghost var gCount: int;
+    var q: int;
+    var rem: int;
+    var negMin: int;
+    var wrapAdd: int;
+    var wrapSub: int;
+    var wrapMul: int;
+    var chosen: int;
+
+    start state Ready {
+        on eRun do (p: (a: int, b: int)) {
+            gCount = gCount + 1;
+            // Ghost-reading assert must be stripped (must NOT lower `gCount` to 0 and fail!).
+            assert gCount > 0, format("ghost count was {0}", gCount);
+            q = p.a / p.b;
+            rem = p.a % p.b;
+            negMin = -p.a;
+            wrapAdd = (p.a - 1) + 1;
+            wrapSub = p.a - 1;
+            wrapMul = p.a * 2;
+        }
+
+        on eCheckGhostMsg do (x: int) {
+            // Non-ghost condition with ghost message: condition still checked, message replaced safely.
+            assert x > 0, format("ghost={0}", gCount);
+        }
+
+        on eDivZero do (x: int) {
+            q = x / 0;
+        }
+
+        on eChoose do (n: int) {
+            chosen = choose(n);
+        }
+    }
+}
+"#;
+
+    let core = compile_source("ArithAndGhost.p", src);
+    let emitted = emit_rust(
+        &core,
+        &RustEmitOptions {
+            crate_name: Some("arith_ghost_gen".to_string()),
+            emit_machines: true,
+            emit_monitors: false,
+            p_observe_core_path: None,
+        },
+    )
+    .expect("emit ArithAndGhost");
+
+    let harness = r#"
+use arith_ghost_gen::machines::ArithAndGhost;
+use arith_ghost_gen::types::{ERunPayload, Event, MachineId, StepError};
+
+fn main() {
+    let mut m = ArithAndGhost::new(MachineId(1));
+    m.start(None).unwrap();
+
+    // i64::MIN / -1, i64::MIN % -1, -i64::MIN, wrapping add/sub/mul must NOT panic.
+    m.step(Event::ERun(ERunPayload { a: i64::MIN, b: -1 })).unwrap();
+    assert_eq!(m.q, i64::MIN);
+    assert_eq!(m.rem, 0);
+    assert_eq!(m.negMin, i64::MIN);
+    assert_eq!(m.wrapSub, i64::MAX);
+    assert_eq!(m.wrapAdd, i64::MIN);
+    assert_eq!(m.wrapMul, 0);
+
+    // Non-ghost assert with ghost msg still checks condition!
+    m.step(Event::ECheckGhostMsg(5)).unwrap();
+    let aerr = m
+        .step(Event::ECheckGhostMsg(0))
+        .expect_err("non-ghost assert false must fail");
+    assert!(matches!(aerr, StepError::AssertionFailed(_)));
+
+    // Division by zero still returns StepError::InvalidOperation.
+    let derr = m
+        .step(Event::EDivZero(10))
+        .expect_err("div by zero must return InvalidOperation");
+    assert!(matches!(derr, StepError::InvalidOperation(_)));
+
+    // choose(0) returns 0i64; choose(-1) fails with InvalidOperation.
+    m.step(Event::EChoose(0)).unwrap();
+    assert_eq!(m.chosen, 0);
+    let cerr = m
+        .step(Event::EChoose(-1))
+        .expect_err("choose(-1) must return InvalidOperation");
+    assert!(matches!(cerr, StepError::InvalidOperation(_)));
+}
+"#;
+
+    compile_and_run_generated("arith_ghost", &emitted, Some(harness));
+}
+
+#[test]
+fn pfloat_pany_checked_casts_data_and_covariant_collections_compile_and_run() {
+    let src = r#"
+enum Color { RED = 1, GREEN = 2 }
+event eTest;
+event eBadCast;
+event eBadData;
+event eBadNestedData;
+
+machine DynamicTypes {
+    var fset: set[float];
+    var fmap: map[float, int];
+    var amap: map[any, any];
+    var eset: set[event];
+    var aseq: seq[any];
+    var nanEq: bool;
+    var negZeroEq: bool;
+    var nanLt: bool;
+    var anyEqInt: bool;
+    var intInAnySet: bool;
+    var strInIntSet: bool;
+    var foreachSum: int;
+    var castOkInt: int;
+    var castOkColor: Color;
+
+    start state Ready {
+        on eTest do {
+            var nan1: float;
+            var nan2: float;
+            var nz: float;
+            var pz: float;
+            var a: any;
+            var d: data;
+            var iseq: seq[int];
+            var iset: set[int];
+            var aset: set[any];
+            var item: any;
+
+            nan1 = 0.0 / 0.0;
+            nan2 = 0.0 / 0.0;
+            nz = -0.0;
+            pz = 0.0;
+            nanEq = (nan1 == nan2);
+            negZeroEq = (nz == pz);
+            nanLt = (nan1 < 1.0);
+
+            fset += (nan1);
+            fset += (nan2);
+            fset += (nz);
+            fset += (pz);
+            fmap[1.5] = 10;
+            fmap[nz] = 20;
+
+            eset += (eTest);
+            eset += (eBadCast);
+
+            a = 42;
+            anyEqInt = (a == 42);
+            castOkInt = a as int;
+            d = a as data;
+
+            a = GREEN;
+            castOkColor = a as Color;
+
+            amap[1] = "one";
+            amap["two"] = 2;
+
+            iseq += (0, 3);
+            iseq += (1, 4);
+            aseq = iseq;
+
+            aset += (42);
+            intInAnySet = 42 in aset;
+
+            a = "not_an_int";
+            strInIntSet = a in aset;
+
+            foreach (item in iseq) {
+                foreachSum = foreachSum + (item as int);
+            }
+        }
+
+        on eBadCast do {
+            var a: any;
+            var x: int;
+            a = "hello";
+            x = a as int;
+        }
+
+        on eBadData do {
+            var a: any;
+            var d: data;
+            a = this;
+            d = a as data;
+        }
+
+        on eBadNestedData do {
+            var a: any;
+            var d: data;
+            a = (1, this);
+            d = a as data;
+        }
+    }
+}
+"#;
+
+    let core = compile_source("DynamicTypes.p", src);
+    let emitted = emit_rust(
+        &core,
+        &RustEmitOptions {
+            crate_name: Some("dynamic_types_gen".to_string()),
+            emit_machines: true,
+            emit_monitors: false,
+            p_observe_core_path: None,
+        },
+    )
+    .expect("emit DynamicTypes");
+
+    let harness = r#"
+use dynamic_types_gen::machines::DynamicTypes;
+use dynamic_types_gen::types::{Color, Event, MachineId, PAny, PFloat, StepError};
+
+fn main() {
+    let mut m = DynamicTypes::new(MachineId(5));
+    m.start(None).unwrap();
+    m.step(Event::ETest).unwrap();
+
+    assert!(m.nanEq, "NaN == NaN must be true matching p-vm");
+    assert!(m.negZeroEq, "-0.0 == 0.0 must be true");
+    assert!(!m.nanLt, "IEEE NaN < 1.0 must be false");
+    assert_eq!(m.fset.len(), 2, "fset must deduplicate NaN and -0.0/0.0");
+    assert_eq!(m.fmap.get(&PFloat::new(1.5)), Some(&10));
+    assert_eq!(m.fmap.get(&PFloat::new(0.0)), Some(&20));
+    assert_eq!(m.eset.len(), 2);
+    assert!(m.anyEqInt);
+    assert_eq!(m.castOkInt, 42);
+    assert_eq!(m.castOkColor, Color::GREEN);
+    assert_eq!(m.amap.get(&PAny::Int(1)), Some(&PAny::String("one".to_string())));
+    assert_eq!(m.amap.get(&PAny::String("two".to_string())), Some(&PAny::Int(2)));
+    assert_eq!(m.aseq, vec![PAny::Int(3), PAny::Int(4)]);
+    assert!(m.intInAnySet);
+    assert!(!m.strInIntSet);
+    assert_eq!(m.foreachSum, 7);
+
+    // Checked `as` downcast must return InvalidOperation on mismatch (never silently 0).
+    let bad_cast = m.step(Event::EBadCast).expect_err("string as int must error");
+    assert!(matches!(bad_cast, StepError::InvalidOperation(_)));
+
+    // `data` cast must reject machines directly or inside tuples.
+    let bad_data = m.step(Event::EBadData).expect_err("machine as data must error");
+    assert!(matches!(bad_data, StepError::InvalidOperation(_)));
+
+    let bad_nested = m
+        .step(Event::EBadNestedData)
+        .expect_err("(1, this) as data must error");
+    assert!(matches!(bad_nested, StepError::InvalidOperation(_)));
+}
+"#;
+
+    compile_and_run_generated("dynamic_types", &emitted, Some(harness));
+}
+
+#[test]
+fn event_null_dynamic_send_child_ids_defer_raise_halt_exit_and_lifecycle_compile_and_run() {
+    let src = r#"
+enum Priority { HIGH = 10, LOW = -5, MID = 0 }
+
+event eVal: int;
+event eOneTuple: (int);
+event eDeferred;
+event eRaiseDeferred;
+event eSendNull;
+event eRaiseNull;
+event eAnnounceNull;
+event eDynSend: int;
+event eSpawnTwo;
+
+machine Worker {
+    start state S {}
+}
+
+machine Lifecycle {
+    var defEvIsHalt: bool;
+    var defPri: Priority;
+    var seenAny: int;
+    var seenUnpacked: int;
+    var tfSeen: int;
+    var entrySeen: int;
+    var exitRuns: int;
+    var spawn1: Worker;
+    var spawn2: Worker;
+
+    start state Ready {
+        entry {
+            var d: event;
+            d = default(event);
+            defEvIsHalt = (d == halt);
+            defPri = default(Priority);
+        }
+
+        exit {
+            exitRuns = exitRuns + 1;
+        }
+
+        defer eDeferred;
+
+        on eRaiseDeferred do {
+            raise eDeferred;
+        }
+
+        on eSendNull do {
+            var d: event;
+            send this, d;
+        }
+
+        on eRaiseNull do {
+            var d: event;
+            raise d;
+        }
+
+        on eAnnounceNull do {
+            var d: event;
+            announce d;
+        }
+
+        on eDynSend do (v: int) {
+            var ev: event;
+            ev = eVal;
+            send this, ev, v;
+        }
+
+        on eSpawnTwo do {
+            spawn1 = new Worker();
+            spawn2 = new Worker();
+        }
+
+        on eOneTuple do (x: int) {
+            seenUnpacked = x;
+        }
+
+        on eVal goto Target with (a: any) {
+            tfSeen = a as int;
+        }
+    }
+
+    state Target {
+        entry (v: any) {
+            entrySeen = v as int;
+            seenAny = entrySeen;
+        }
+
+        on eDeferred do {
+            seenAny = seenAny + 100;
+        }
+    }
+
+    state Done {}
+}
+
+machine NeedsPayload {
+    var v: int;
+    start state S {
+        entry (x: int) {
+            v = x;
+        }
+        on eVal do (x: int) {
+            v = v + x;
+        }
+    }
+}
+"#;
+
+    let core = compile_source("Lifecycle.p", src);
+    let emitted = emit_rust(
+        &core,
+        &RustEmitOptions {
+            crate_name: Some("lifecycle_gen".to_string()),
+            emit_machines: true,
+            emit_monitors: false,
+            p_observe_core_path: None,
+        },
+    )
+    .expect("emit Lifecycle");
+
+    let harness = r#"
+use lifecycle_gen::machines::{Lifecycle, LifecycleState, NeedsPayload};
+use lifecycle_gen::types::{Effect, Event, MachineId, Priority, StepError};
+
+fn main() {
+    // 1. Unit-payload machine auto-starts on first step() if start() was not called,
+    //    and double-start() fails with InvalidOperation.
+    let mut m = Lifecycle::new(MachineId(3));
+    assert!(!m.started);
+    let fx = m.step(Event::EDynSend(99)).unwrap();
+    assert!(m.started);
+    assert!(!m.defEvIsHalt, "default(event) must be Event::Null, never Event::Halt");
+    assert_eq!(Event::default(), Event::Null);
+    assert_ne!(Event::default(), Event::Halt);
+    assert_eq!(m.defPri, Priority::LOW, "enum default must be minimum numeric value (-5)");
+    assert_eq!(
+        fx,
+        vec![Effect::Send {
+            target: MachineId(3),
+            event: Event::EVal(99),
+        }]
+    );
+    let dbl = m.start(None).expect_err("double start() must fail");
+    assert!(matches!(dbl, StepError::InvalidOperation(_)));
+
+    // 2. Payload-requiring machine rejects step() before start(Some(payload)).
+    let mut np = NeedsPayload::new(MachineId(9));
+    let pre = np
+        .step(Event::EVal(1))
+        .expect_err("payload-requiring machine must reject step() before start()");
+    assert!(matches!(pre, StepError::InvalidOperation(_)));
+    np.start(Some(10)).unwrap();
+    np.step(Event::EVal(5)).unwrap();
+    assert_eq!(np.v, 15);
+
+    // 3. Reject Event::Null in step, send, raise, announce.
+    assert!(matches!(m.step(Event::Null), Err(StepError::InvalidOperation(_))));
+    assert!(matches!(m.step(Event::ESendNull), Err(StepError::InvalidOperation(_))));
+    assert!(matches!(m.step(Event::ERaiseNull), Err(StepError::InvalidOperation(_))));
+    assert!(matches!(m.step(Event::EAnnounceNull), Err(StepError::InvalidOperation(_))));
+
+    // 4. `new Worker()` produces distinct non-zero MachineIds matching Effect::Create.
+    let spawn_fx = m.step(Event::ESpawnTwo).unwrap();
+    assert_eq!(spawn_fx.len(), 2);
+    assert_ne!(m.spawn1, MachineId(0));
+    assert_ne!(m.spawn2, MachineId(0));
+    assert_ne!(m.spawn1, m.spawn2);
+    assert!(matches!(spawn_fx[0], Effect::Create { id, machine_type: "Worker", .. } if id == m.spawn1));
+    assert!(matches!(spawn_fx[1], Effect::Create { id, machine_type: "Worker", .. } if id == m.spawn2));
+
+    // 5. `raise` of deferred event fails, while external `step(EDeferred)` defers cleanly.
+    assert!(matches!(m.step(Event::ERaiseDeferred), Err(StepError::InvalidOperation(_))));
+    m.step(Event::EDeferred).unwrap();
+    assert_eq!(m.state, LifecycleState::Ready);
+
+    // 6. 1-tuple unpacking on `on eOneTuple do (x: int)`
+    m.step(Event::EOneTuple((77,))).unwrap();
+    assert_eq!(m.seenUnpacked, 77);
+
+    // 7. `on eVal goto Target with (a: any)` + `Target::entry(v: any)` + deferred drain in Target!
+    m.step(Event::EVal(23)).unwrap();
+    assert_eq!(m.state, LifecycleState::Target);
+    assert_eq!(m.tfSeen, 23);
+    assert_eq!(m.entrySeen, 23);
+    assert_eq!(m.seenAny, 123); // 23 from entry + 100 from drained deferred eDeferred!
+
+    // 8. Unhandled `Event::Halt` runs exit handler and clears deferred queue.
+    let mut mh = Lifecycle::new(MachineId(4));
+    mh.start(None).unwrap();
+    mh.step(Event::EDeferred).unwrap();
+    assert_eq!(mh.exitRuns, 0);
+    let hfx = mh.step(Event::Halt).unwrap();
+    assert!(mh.halted);
+    assert_eq!(mh.exitRuns, 1, "unhandled Event::Halt must invoke current state's exit handler");
+    assert_eq!(hfx, vec![Effect::Halt]);
+}
+"#;
+
+    compile_and_run_generated("lifecycle", &emitted, Some(harness));
+
+    // 9. HIGH-3 defense-in-depth: even if IR contains goto/raise inside exit or `with tf`,
+    //    both machines and monitors reject it at runtime with StepError::InvalidOperation.
+    let bad_flow_src = r#"
+event eTfJump;
+event eExitJump;
+
+machine BadFlowMachine {
+    fun jump() { goto Done; }
+    start state S {
+        on eTfJump goto Done with { jump(); }
+        on eExitJump goto BadExit;
+    }
+    state BadExit {
+        exit { jump(); }
+        on eExitJump goto Done;
+    }
+    state Done {}
+}
+
+spec BadFlowSpec observes eTfJump, eExitJump {
+    fun jump() { goto Done; }
+    start state S {
+        on eTfJump goto Done with { jump(); }
+        on eExitJump goto BadExit;
+    }
+    state BadExit {
+        exit { jump(); }
+        on eExitJump goto Done;
+    }
+    state Done {
+        ignore eTfJump, eExitJump;
+    }
+}
+"#;
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("BadFlow.p", bad_flow_src);
+    let parsed = p_syntax::parse(fid, bad_flow_src);
+    assert!(
+        parsed.errors.is_empty(),
+        "parse errors: {:?}",
+        parsed.errors
+    );
+    let (prog, _sdiag) = p_sema::analyze(&sm, &[parsed.file], true);
+    let (bad_core, _) = p_ir::lower(
+        &prog,
+        &LowerOptions {
+            inline_machine_helpers: false,
+            continue_on_error: true,
+        },
+    );
+    let bad_emitted = emit_rust(
+        &bad_core,
+        &RustEmitOptions {
+            crate_name: Some("bad_flow_gen".to_string()),
+            emit_machines: true,
+            emit_monitors: true,
+            p_observe_core_path: None,
+        },
+    )
+    .expect("emit BadFlow");
+
+    let bad_harness = r#"
+use bad_flow_gen::machines::BadFlowMachine;
+use bad_flow_gen::monitors::BadFlowSpecMonitor;
+use bad_flow_gen::types::{Event, MachineId, StepError};
+
+fn main() {
+    let mut m_tf = BadFlowMachine::new(MachineId(1));
+    m_tf.start(None).unwrap();
+    assert!(matches!(m_tf.step(Event::ETfJump), Err(StepError::InvalidOperation(_))));
+
+    let mut m_ex = BadFlowMachine::new(MachineId(2));
+    m_ex.start(None).unwrap();
+    m_ex.step(Event::EExitJump).unwrap();
+    assert!(matches!(m_ex.step(Event::EExitJump), Err(StepError::InvalidOperation(_))));
+
+    let mut s_tf = BadFlowSpecMonitor::try_new().unwrap();
+    assert!(matches!(s_tf.on_event(&Event::ETfJump), Err(StepError::InvalidOperation(_))));
+
+    let mut s_ex = BadFlowSpecMonitor::try_new().unwrap();
+    s_ex.on_event(&Event::EExitJump).unwrap();
+    assert!(matches!(s_ex.on_event(&Event::EExitJump), Err(StepError::InvalidOperation(_))));
+}
+"#;
+    compile_and_run_generated("bad_flow", &bad_emitted, Some(bad_harness));
+}
+
+#[test]
+fn hygienic_temps_prelude_collisions_and_monitor_init_error_observed_any_compile_and_run() {
+    let src = r#"
+enum Default { foo = 0, Foo = 1 }
+event eCheck: int;
+event eRec: (a: int, b: Default);
+
+machine Result {
+    var out: int;
+
+    fun helper(_l: int, _r: int, _arg0: int, __p_tmp_l: int) : int {
+        var _val: int;
+        var _idx: int;
+        var _key: int;
+        var _rhs: int;
+        var _lv_ref: int;
+        _val = _l / _r;
+        _idx = _arg0 + __p_tmp_l;
+        _key = _val + _idx;
+        _rhs = _key;
+        _lv_ref = _rhs;
+        return _lv_ref;
+    }
+
+    start state S {
+        on eCheck do (x: int) {
+            out = helper(x, 2, 3, 4);
+        }
+    }
+}
+
+scenario StrictScenario observes eCheck {
+    start cold state Init {
+        on eCheck do (x: int) {
+            assert x > 0, "must be positive";
+        }
+    }
+}
+
+spec InitFailSpec observes eCheck, eRec {
+    start state S {
+        entry {
+            assert false, "bad init";
+        }
+        ignore eCheck, eRec;
+    }
+}
+"#;
+
+    let core = compile_source("Hygiene.p", src);
+    let emitted = emit_rust(
+        &core,
+        &RustEmitOptions {
+            crate_name: Some("hygiene_gen".to_string()),
+            emit_machines: true,
+            emit_monitors: true,
+            p_observe_core_path: Some("crates/p-observe-core".to_string()),
+        },
+    )
+    .expect("emit Hygiene");
+
+    // CRIT-5: Monitor impl must override `take_init_error` with event "<entry>".
+    assert!(
+        emitted
+            .monitors_rs
+            .contains("fn take_init_error(&mut self)"),
+        "expected take_init_error override in:\n{}",
+        emitted.monitors_rs
+    );
+    assert!(
+        emitted
+            .monitors_rs
+            .contains("event: \"<entry>\".to_string()"),
+        "expected <entry> event in take_init_error:\n{}",
+        emitted.monitors_rs
+    );
+
+    // HIGH-7: FromJsonVal improvements present in types.rs.
+    assert!(
+        emitted.types_rs.contains("fn from_map_key_str(k: &str)"),
+        "expected from_map_key_str in types.rs"
+    );
+    assert!(
+        emitted.types_rs.contains("if h == 0 { 1 } else { h }"),
+        "expected non-zero FNV-1a machine hash guard in types.rs"
+    );
+    assert!(
+        emitted
+            .types_rs
+            .contains("\"foo\" => return std::result::Result::Ok("),
+        "expected exact original enum name pass in types.rs"
+    );
+    assert!(
+        emitted
+            .types_rs
+            .contains("obj.contains_key(\"key\") && obj.contains_key(\"value\")"),
+        "expected key/value object map decoding in types.rs"
+    );
+
+    let harness = r#"
+use hygiene_gen::machines::Result_1;
+use hygiene_gen::monitors::{InitFailSpecMonitor, StrictScenarioMonitor};
+use hygiene_gen::types::{Default_1, Event, MachineId, StepError};
+
+fn main() {
+    // 1. Machine named `Result`, enum named `Default`, and locals named `_l`, `_r`, `_arg0`, `__p_tmp_l`
+    //    all compile with -D warnings and evaluate without shadowing!
+    let mut m = Result_1::new(MachineId(1));
+    m.start(None).unwrap();
+    m.step(Event::ECheck(20)).unwrap();
+    assert_eq!(m.out, 17); // 20/2 + (3 + 4) = 17
+    assert_eq!(Default_1::default(), Default_1::Foo);
+
+    // 2. MED-3: `observed_any` must remain `false` when the first event fails an assertion!
+    let mut scen = StrictScenarioMonitor::try_new().unwrap();
+    assert!(!scen.observed_any);
+    let err = scen.on_event(&Event::ECheck(-1)).expect_err("negative must fail");
+    assert!(matches!(err, StepError::AssertionFailed(_)));
+    assert!(
+        !scen.observed_any,
+        "observed_any must stay false when on_event fails"
+    );
+    scen.on_event(&Event::ECheck(5)).unwrap();
+    assert!(scen.observed_any);
+
+    // 3. InitFailSpec captures init_error on construction.
+    let bad = InitFailSpecMonitor::new();
+    assert!(bad.init_error.is_some());
+}
+"#;
+
+    compile_and_run_generated("hygiene", &emitted, Some(harness));
 }

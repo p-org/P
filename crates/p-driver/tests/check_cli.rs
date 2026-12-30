@@ -658,3 +658,133 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
         host.stderr
     );
 }
+
+#[test]
+fn fa6_10_to_14_cli_driver_hardening_regressions() {
+    let multi_src = r#"
+        machine M1 { start state S { entry {} } }
+        machine M2 { start state S { entry { assert false, "bug in second plan"; } } }
+        test tcOne [main=M1]: { M1 };
+        test tcTwo [main=M2]: { M2 };
+    "#;
+
+    // FA6-10: `--timeout inf` and negative timeout MUST return usage error (exit 2), never panic!
+    for bad_timeout in ["inf", "-inf", "NaN", "-1", "1e20"] {
+        let mut host = MemHost::new();
+        host.add_file("/work/Multi.p", multi_src);
+        let rc = run_cli(
+            args(&[
+                "check",
+                "-pf",
+                "/work/Multi.p",
+                "-tc",
+                "tcOne",
+                "--timeout",
+                bad_timeout,
+            ]),
+            &mut host,
+        );
+        assert_eq!(
+            rc, 2,
+            "--timeout {bad_timeout} must exit 2, stderr={}",
+            host.stderr
+        );
+    }
+
+    // FA6-11: `--json` + `--ndjson` mutually exclusive -> exit 2.
+    {
+        let mut host = MemHost::new();
+        host.add_file("/work/Multi.p", multi_src);
+        let rc = run_cli(
+            args(&[
+                "check",
+                "-pf",
+                "/work/Multi.p",
+                "-tc",
+                "tcOne",
+                "--json",
+                "--ndjson",
+            ]),
+            &mut host,
+        );
+        assert_eq!(rc, 2, "--json + --ndjson must exit 2");
+    }
+
+    // FA6-11: Multi-plan `p check --json` without `-tc` MUST NOT silently skip tcTwo and pass!
+    {
+        let mut host = MemHost::new();
+        host.add_file("/work/Multi.p", multi_src);
+        let rc = run_cli(
+            args(&["check", "-pf", "/work/Multi.p", "--json"]),
+            &mut host,
+        );
+        assert_eq!(
+            rc, 2,
+            "multi-plan --json without -tc must exit 2 rather than silently skipping tcTwo"
+        );
+        assert!(host.stderr.contains("-tc") || host.stderr.contains("--ndjson"));
+    }
+
+    // FA6-13: Mermaid sanitization neutralizes `%%`, HTML tags, colons, and declares System for empty machine.
+    let sanitized = p_driver::sanitize_mermaid_label("a%%{init}%%<b>x:y</b>\u{2028}z");
+    assert!(!sanitized.contains("%%"), "got: {sanitized}");
+    assert!(
+        !sanitized.contains('<') && !sanitized.contains('>'),
+        "got: {sanitized}"
+    );
+    assert!(!sanitized.contains(':'), "got: {sanitized}");
+    assert!(!sanitized.contains('\u{2028}'), "got: {sanitized}");
+
+    let trace = p_checker::ExecutionTrace {
+        test_case: "tc%%bad".to_string(),
+        seed: 0,
+        steps: vec![p_checker::TraceStep {
+            step: 0,
+            kind: "error".to_string(),
+            machine: String::new(),
+            state: None,
+            event: None,
+            target: None,
+            payload: None,
+            detail: Some("%%{init: {'theme':'dark'}}%% <script>".to_string()),
+        }],
+    };
+    let mmd = p_driver::render_mermaid_sequence(&trace);
+    assert!(
+        mmd.contains("participant M0 as System"),
+        "empty machine must declare System participant:\n{mmd}"
+    );
+    assert!(!mmd.contains("%%"), "Mermaid directive leaked:\n{mmd}");
+    assert!(!mmd.contains("<script>"), "HTML tag leaked:\n{mmd}");
+
+    // FA6-14: `merge-scenario-coverage` on nonexistent path fails exit 1; empty `-pf` fails exit 2.
+    {
+        let mut host = MemHost::new();
+        let rc = run_cli(
+            args(&["merge-scenario-coverage", "/does/not/exist"]),
+            &mut host,
+        );
+        assert_eq!(rc, 1, "nonexistent path must exit 1");
+
+        let rc_empty_pf = run_cli(args(&["compile", "-pf", "--json"]), &mut host);
+        assert_eq!(rc_empty_pf, 2, "empty -pf must exit 2");
+    }
+
+    // FA6-14: `--mutation --json` includes the schema version of check reports and an `ok` boolean.
+    {
+        let mut host = MemHost::new();
+        host.add_file(
+            "/work/Mut.p",
+            "machine Main { var x: int; start state S { entry { x = 1; assert x == 1; } } }\n",
+        );
+        let rc = run_cli(
+            args(&["check", "-pf", "/work/Mut.p", "--mutation", "--json"]),
+            &mut host,
+        );
+        assert!(rc == 0 || rc == 1, "unexpected rc={rc}");
+        let v: serde_json::Value =
+            serde_json::from_str(&host.stdout).expect("valid MutationReportJson");
+        assert_eq!(v["schema_version"], p_checker::CHECK_SCHEMA_VERSION);
+        assert!(v["ok"].is_boolean());
+    }
+}

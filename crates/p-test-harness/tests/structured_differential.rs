@@ -22,6 +22,7 @@ fn structured_random_multi_actor_seven_way_pex_differential() {
     let mut total_baseline_states = 0usize;
     let mut total_dpor_states = 0usize;
     let mut total_scalarset_states = 0usize;
+    let mut bag_cases_verified = 0usize;
 
     for i in 0..multi_cases {
         let seed = 0x5034_0000_0001_u64.wrapping_add(i as u64);
@@ -36,17 +37,33 @@ fn structured_random_multi_actor_seven_way_pex_differential() {
         total_baseline_states += res.baseline_states;
         total_dpor_states += res.dpor_states;
         total_scalarset_states += res.scalarset_states;
+        if res.bag_verified {
+            bag_cases_verified += 1;
+        }
     }
 
     println!(
-        "Structured multi-actor differential: {multi_cases} protocols ({passed_count} pass, {buggy_count} bug) verified across 7 PEx configs + fmt + VM hash/codec in {:.2}s (states: base={total_baseline_states}, dpor={total_dpor_states}, scalarset={total_scalarset_states})",
+        "Structured multi-actor differential: {multi_cases} protocols ({passed_count} pass, {buggy_count} bug, {bag_cases_verified} bag-verified) verified across 7 PEx configs + fmt + VM hash/codec in {:.2}s (states: base={total_baseline_states}, dpor={total_dpor_states}, scalarset={total_scalarset_states})",
         start.elapsed().as_secs_f64()
     );
 
-    // Ensure the generator produces a healthy mix of both passing and bug-triggering protocols.
+    // Ensure the generator produces a healthy mix of both passing and bug-triggering protocols,
+    // exercises UnorderedBag differential checking, and achieves genuine state-space reduction.
     assert!(
         passed_count > 0 && buggy_count > 0,
         "expected both passing and buggy generated protocols, got pass={passed_count}, bug={buggy_count}"
+    );
+    assert!(
+        bag_cases_verified > 0,
+        "expected at least one UnorderedBag cross-engine differential verification"
+    );
+    assert!(
+        total_dpor_states < total_baseline_states,
+        "expected non-vacuous DPOR reduction: dpor={total_dpor_states} vs baseline={total_baseline_states}"
+    );
+    assert!(
+        total_scalarset_states < total_baseline_states,
+        "expected non-vacuous scalarset symmetry reduction: scalarset={total_scalarset_states} vs baseline={total_baseline_states}"
     );
 }
 

@@ -40,7 +40,7 @@ impl Ord for SequencedEntry {
 /// Min-heap buffered sequencer for out-of-order event streams.
 ///
 /// Supports two modes:
-/// - **Sliding watermark (`window_ns`)**: holds events until `max_seen_ts - window_ns >= ts`
+/// - **Sliding watermark (`window_ns`)**: holds events until `top.ts < max_seen_ts - window_ns`
 ///   (and optionally bounds heap memory via `max_buffer`), emitting ordered events online.
 /// - **Offline total sort (`sort_all`)**: buffers the entire stream and emits every event in
 ///   strict `(timestamp_ns, seq, arrival_order)` order on [`WindowedSequencer::finish`].
@@ -52,6 +52,8 @@ pub struct WindowedSequencer {
     sort_all: bool,
     max_seen_ts: u64,
     next_arrival: u64,
+    last_emitted: Option<(u64, u64)>,
+    late_events: usize,
 }
 
 impl WindowedSequencer {
@@ -64,6 +66,8 @@ impl WindowedSequencer {
             sort_all: false,
             max_seen_ts: 0,
             next_arrival: 0,
+            last_emitted: None,
+            late_events: 0,
         }
     }
 
@@ -76,6 +80,8 @@ impl WindowedSequencer {
             sort_all: false,
             max_seen_ts: 0,
             next_arrival: 0,
+            last_emitted: None,
+            late_events: 0,
         }
     }
 
@@ -88,6 +94,8 @@ impl WindowedSequencer {
             sort_all: true,
             max_seen_ts: 0,
             next_arrival: 0,
+            last_emitted: None,
+            late_events: 0,
         }
     }
 
@@ -101,6 +109,22 @@ impl WindowedSequencer {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.heap.is_empty()
+    }
+
+    /// Number of out-of-window late events observed after a strictly greater `(timestamp_ns, seq)`
+    /// had already been emitted.
+    #[inline]
+    pub fn late_events(&self) -> usize {
+        self.late_events
+    }
+
+    #[inline]
+    fn record_emitted(&mut self, ts: u64, seq: u64) {
+        let key = (ts, seq);
+        match self.last_emitted {
+            Some(prev) if key < prev => {}
+            _ => self.last_emitted = Some(key),
+        }
     }
 
     /// Pushes a record into the sequencer and returns any records ready to emit in order.
@@ -122,6 +146,12 @@ impl WindowedSequencer {
         let arrival = self.next_arrival;
         self.next_arrival += 1;
 
+        if let Some(last) = self.last_emitted
+            && (ts, seq) < last
+        {
+            self.late_events += 1;
+        }
+
         if ts > self.max_seen_ts {
             self.max_seen_ts = ts;
         }
@@ -138,19 +168,22 @@ impl WindowedSequencer {
             return;
         }
 
-        let watermark = self.max_seen_ts.saturating_sub(self.window_ns);
-        while let Some(Reverse(top)) = self.heap.peek() {
-            if top.ts <= watermark {
-                let Reverse(entry) = self.heap.pop().unwrap();
-                out.push((entry.event_index, entry.record));
-            } else {
-                break;
+        if let Some(watermark) = self.max_seen_ts.checked_sub(self.window_ns) {
+            while let Some(Reverse(top)) = self.heap.peek() {
+                if top.ts < watermark {
+                    let Reverse(entry) = self.heap.pop().unwrap();
+                    self.record_emitted(entry.ts, entry.seq);
+                    out.push((entry.event_index, entry.record));
+                } else {
+                    break;
+                }
             }
         }
 
         if let Some(limit) = self.max_buffer {
             while self.heap.len() > limit {
                 let Reverse(entry) = self.heap.pop().unwrap();
+                self.record_emitted(entry.ts, entry.seq);
                 out.push((entry.event_index, entry.record));
             }
         }
@@ -160,6 +193,7 @@ impl WindowedSequencer {
     pub fn finish(&mut self) -> Vec<EventRecord> {
         let mut out = Vec::with_capacity(self.heap.len());
         while let Some(Reverse(entry)) = self.heap.pop() {
+            self.record_emitted(entry.ts, entry.seq);
             out.push(entry.record);
         }
         out
@@ -169,6 +203,7 @@ impl WindowedSequencer {
     pub fn finish_indexed(&mut self) -> Vec<(usize, EventRecord)> {
         let mut out = Vec::with_capacity(self.heap.len());
         while let Some(Reverse(entry)) = self.heap.pop() {
+            self.record_emitted(entry.ts, entry.seq);
             out.push((entry.event_index, entry.record));
         }
         out
@@ -299,5 +334,65 @@ mod tests {
         let merged: Vec<EventRecord> = KWayMerger::new(vec![s1, s2, s3]).collect();
         let names: Vec<&str> = merged.iter().map(|r| r.event.as_str()).collect();
         assert_eq!(names, vec!["a", "b", "x", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn windowed_sequencer_holds_boundary_equal_timestamps_and_orders_ts_zero() {
+        // 1. Boundary equal-timestamp events stay buffered across the full window (strict `<`).
+        let mut seq = WindowedSequencer::new(50);
+        assert!(seq.push(mk(100, Some(2), "e_100_2")).is_empty());
+        // At ts=150, watermark=100; ts=100 is NOT strictly < 100 so it stays buffered!
+        assert!(seq.push(mk(150, Some(3), "e_150_3")).is_empty());
+        // A second event at ts=100 with smaller seq=1 arrives and is properly ordered before seq=2!
+        assert!(seq.push(mk(100, Some(1), "e_100_1")).is_empty());
+        // Advancing to ts=151 moves watermark to 101, flushing both ts=100 events in seq order.
+        let flushed = seq.push(mk(151, Some(4), "e_151_4"));
+        let flushed_names: Vec<&str> = flushed.iter().map(|r| r.event.as_str()).collect();
+        assert_eq!(flushed_names, vec!["e_100_1", "e_100_2"]);
+        assert_eq!(seq.late_events(), 0);
+
+        let rest = seq.finish();
+        let rest_names: Vec<&str> = rest.iter().map(|r| r.event.as_str()).collect();
+        assert_eq!(rest_names, vec!["e_150_3", "e_151_4"]);
+
+        // 2. ts == 0 / timestamp_ns: None events are NOT prematurely flushed when max_seen_ts < window_ns.
+        let mut seq_zero = WindowedSequencer::new(100);
+        let none_2 = EventRecord {
+            timestamp_ns: None,
+            seq: Some(2),
+            key: None,
+            event: "none_2".to_string(),
+            payload: serde_json::Value::Null,
+            source: None,
+        };
+        let zero_1 = mk(0, Some(1), "zero_1");
+        assert!(seq_zero.push(none_2).is_empty());
+        assert!(seq_zero.push(zero_1).is_empty());
+        let drained = seq_zero.finish();
+        let zero_names: Vec<&str> = drained.iter().map(|r| r.event.as_str()).collect();
+        assert_eq!(zero_names, vec!["zero_1", "none_2"]);
+        assert_eq!(seq_zero.late_events(), 0);
+    }
+
+    #[test]
+    fn windowed_sequencer_counts_late_events() {
+        let mut seq = WindowedSequencer::new(10);
+        assert!(seq.push(mk(100, Some(1), "e100")).is_empty());
+        // ts=120 -> watermark=110 -> flushes ts=100 (last_emitted = (100, 1)).
+        let emitted = seq.push(mk(120, Some(2), "e120"));
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].event, "e100");
+        assert_eq!(seq.late_events(), 0);
+
+        // Out-of-window late event with ts=90 (< 100) increments late_events!
+        let late_out = seq.push(mk(90, Some(0), "e90_late"));
+        assert_eq!(late_out.len(), 1);
+        assert_eq!(late_out[0].event, "e90_late");
+        assert_eq!(seq.late_events(), 1);
+
+        // Another late event at ts=95 (< high-water last_emitted=100) also increments late_events!
+        let late_out2 = seq.push(mk(95, Some(5), "e95_late"));
+        assert_eq!(late_out2.len(), 1);
+        assert_eq!(seq.late_events(), 2);
     }
 }

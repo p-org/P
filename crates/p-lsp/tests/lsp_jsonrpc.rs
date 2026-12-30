@@ -1063,3 +1063,793 @@ fn lifecycle_errors_exit_code_and_malformed_json_recovery() {
         "server must continue handling valid requests after PARSE_ERROR"
     );
 }
+
+/// Applies a single LSP `TextEdit` JSON object to `src` and returns the edited source string.
+fn apply_lsp_edit(src: &str, edit: &Value) -> String {
+    let sf = p_span::SourceFile::new(p_span::FileId(0), "edit.p".to_string(), src.to_string());
+    let start = p_lsp::protocol::Position {
+        line: edit.pointer("/range/start/line").unwrap().as_u64().unwrap() as u32,
+        character: edit
+            .pointer("/range/start/character")
+            .unwrap()
+            .as_u64()
+            .unwrap() as u32,
+    };
+    let end = p_lsp::protocol::Position {
+        line: edit.pointer("/range/end/line").unwrap().as_u64().unwrap() as u32,
+        character: edit
+            .pointer("/range/end/character")
+            .unwrap()
+            .as_u64()
+            .unwrap() as u32,
+    };
+    let s_off = p_lsp::protocol::position_to_offset(&sf, start) as usize;
+    let e_off = p_lsp::protocol::position_to_offset(&sf, end) as usize;
+    let new_text = edit.get("newText").unwrap().as_str().unwrap();
+    let mut out = src.to_string();
+    out.replace_range(s_off..e_off, new_text);
+    out
+}
+
+#[test]
+fn fa6_01_bounded_content_length_and_header_dos_rejection() {
+    use p_lsp::protocol::{
+        MAX_CONTENT_LENGTH, MAX_HEADER_LINE_BYTES, MAX_HEADERS, read_message_outcome,
+    };
+
+    // 1. Oversized Content-Length (> 64 MiB) is rejected immediately without allocating.
+    let huge = format!("Content-Length: {}\r\n\r\n", MAX_CONTENT_LENGTH + 1);
+    let err = read_message_outcome(&mut Cursor::new(huge.as_bytes())).unwrap_err();
+    assert!(
+        err.contains("exceeds maximum"),
+        "expected max content length error, got: {err}"
+    );
+
+    // Extreme usize-fitting Content-Length (e.g. 999 GiB) must also fail cleanly with zero OOM.
+    let extreme = b"Content-Length: 999999999999\r\n\r\n";
+    let err = read_message_outcome(&mut Cursor::new(&extreme[..])).unwrap_err();
+    assert!(
+        err.contains("exceeds maximum") || err.contains("invalid Content-Length"),
+        "unexpected error for extreme Content-Length: {err}"
+    );
+
+    // 2. Unterminated header line exceeding MAX_HEADER_LINE_BYTES is rejected cleanly.
+    let long_header = vec![b'A'; MAX_HEADER_LINE_BYTES + 128];
+    let err = read_message_outcome(&mut Cursor::new(long_header)).unwrap_err();
+    assert!(
+        err.contains("header line exceeds maximum"),
+        "expected max header line error, got: {err}"
+    );
+
+    // 3. Excessive header count (> MAX_HEADERS) is rejected cleanly.
+    let mut many_headers = String::new();
+    for i in 0..=MAX_HEADERS {
+        many_headers.push_str(&format!("X-Pad-{i}: val\r\n"));
+    }
+    many_headers.push_str("Content-Length: 2\r\n\r\n{}");
+    let err = read_message_outcome(&mut Cursor::new(many_headers.as_bytes())).unwrap_err();
+    assert!(
+        err.contains("exceeds maximum of"),
+        "expected max header count error, got: {err}"
+    );
+
+    // 4. Duplicate conflicting Content-Length headers are rejected cleanly.
+    let conflicting = b"Content-Length: 10\r\nContent-Length: 20\r\n\r\n{}";
+    let err = read_message_outcome(&mut Cursor::new(&conflicting[..])).unwrap_err();
+    assert!(
+        err.contains("conflicting duplicate Content-Length"),
+        "expected conflicting Content-Length error, got: {err}"
+    );
+}
+
+#[test]
+fn fa6_02_jsonrpc_2_0_dispatch_validation() {
+    use p_lsp::protocol::error_codes;
+
+    let responses = run_session(&[
+        // 1. Batch array (non-object) must emit INVALID_REQUEST (-32600) with id=null.
+        json!([]),
+        // 2. Scalar (non-object) must emit INVALID_REQUEST (-32600) with id=null.
+        json!(42),
+        // 3. Wrong jsonrpc version must emit INVALID_REQUEST (-32600) echoing valid id=10.
+        json!({ "jsonrpc": "1.0", "id": 10, "method": "initialize", "params": {} }),
+        // 4. Invalid id types (object, array, bool) must emit INVALID_REQUEST (-32600) with id=null.
+        json!({ "jsonrpc": "2.0", "id": { "bad": 1 }, "method": "initialize", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": [1], "method": "initialize", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": true, "method": "initialize", "params": {} }),
+        // 5. Client responses (no `method`, with `result` or `error`) MUST be silently ignored!
+        json!({ "jsonrpc": "2.0", "id": 777, "result": null }),
+        json!({ "jsonrpc": "2.0", "id": 778, "error": { "code": -1, "message": "client err" } }),
+        // 6. Initialize + shutdown + exit to verify server stays healthy.
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init-ok",
+            "method": "initialize",
+            "params": { "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    // Verify client responses 777 & 778 produced NO bogus error response.
+    assert!(
+        !responses
+            .iter()
+            .any(|m| m.get("id") == Some(&json!(777)) || m.get("id") == Some(&json!(778))),
+        "client responses must be silently ignored, got: {responses:#?}"
+    );
+
+    // Expect exactly 6 INVALID_REQUEST responses (batch, scalar, bad jsonrpc, 3 bad ids)
+    // plus 2 valid responses (initialize with string id, shutdown).
+    let invalid_reqs: Vec<&Value> = responses
+        .iter()
+        .filter(|m| m.pointer("/error/code") == Some(&json!(error_codes::INVALID_REQUEST)))
+        .collect();
+    assert_eq!(
+        invalid_reqs.len(),
+        6,
+        "expected 6 INVALID_REQUEST errors, got: {responses:#?}"
+    );
+    assert!(
+        invalid_reqs.iter().any(|m| m.get("id") == Some(&json!(10))),
+        "bad jsonrpc with valid id=10 should echo id=10"
+    );
+    assert_eq!(
+        invalid_reqs
+            .iter()
+            .filter(|m| m.get("id") == Some(&Value::Null))
+            .count(),
+        5,
+        "non-objects and bad id types must return id=null"
+    );
+
+    // String id initialize succeeded cleanly.
+    let init = responses
+        .iter()
+        .find(|m| m.get("id") == Some(&json!("init-ok")))
+        .expect("string id initialize response");
+    assert!(init.get("result").is_some());
+}
+
+#[test]
+fn fa6_03_quickfix_syntactic_validity_via_p_syntax_parse() {
+    // 1. Single-line `on eA do { return; x = 1; }` -> comment-out quickfix must not comment out `}`.
+    let inline_uri = "file:///virtual/p_lsp_fa6_03/inline.p";
+    let inline_src = "\
+event eA;
+machine M {
+    var x: int;
+    start state S {
+        on eA do { return; x = 1; }
+    }
+}
+";
+    let (stmt_line, stmt_col) = pos_of(inline_src, "x = 1;");
+
+    // 2. L0102 missing accepting cold state when `state Done` already exists -> picks `Done1`!
+    let done_uri = "file:///virtual/p_lsp_fa6_03/done_collision.p";
+    let done_src = "\
+event eGo;
+scenario S observes eGo {
+    start hot state Done {
+        on eGo do {}
+    }
+}
+";
+    let (scen_line, scen_col) = pos_of(done_src, "scenario S");
+    let scen_name_col = scen_col + "scenario ".len() as u32;
+
+    // 3. L0103 multi-event handler `on ePing, ePong do {}` where only `ePong` is unreachable.
+    let multi_uri = "file:///virtual/p_lsp_fa6_03/multi_ev.p";
+    let multi_src = "\
+event ePing;
+event ePong;
+scenario Mon observes ePing {
+    start hot state S {
+        on ePing, ePong do {}
+        on ePing goto End;
+    }
+    cold state End {}
+}
+";
+    // Note: use a single handler `on ePing, ePong goto End;` so ePing isn't duplicated.
+    let multi_src_clean = "\
+event ePing;
+event ePong;
+scenario Mon observes ePing {
+    start hot state S {
+        on ePing, ePong goto End;
+    }
+    cold state End {}
+}
+";
+    let _ = multi_src;
+    let (multi_line, multi_col) = pos_of(multi_src_clean, "on ePing, ePong goto End;");
+
+    // 4. L0103 single-case `receive { case eNever: {} }` must NEVER offer empty `receive { }`.
+    let recv_uri = "file:///virtual/p_lsp_fa6_03/single_recv.p";
+    let recv_src = "\
+event eGood;
+event eNever;
+machine Main {
+    receives eGood;
+    start state S {
+        entry {
+            send this, eGood;
+            receive {
+                case eNever: {}
+            }
+        }
+        on eGood do {}
+    }
+}
+test tcMain [main = Main] : { Main };
+";
+    let (recv_line, recv_col) = pos_of(recv_src, "case eNever: {}");
+
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_fa6_03", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        // Test 1: inline comment-out
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": inline_uri, "languageId": "p", "version": 1, "text": inline_src } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": inline_uri },
+                "range": {
+                    "start": { "line": stmt_line, "character": stmt_col },
+                    "end": { "line": stmt_line, "character": stmt_col + 6 }
+                }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "textDocument/didClose", "params": { "textDocument": { "uri": inline_uri } } }),
+        // Test 2: L0102 Done collision
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": done_uri, "languageId": "p", "version": 1, "text": done_src } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": done_uri },
+                "range": {
+                    "start": { "line": scen_line, "character": scen_name_col },
+                    "end": { "line": scen_line, "character": scen_name_col + 1 }
+                }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "textDocument/didClose", "params": { "textDocument": { "uri": done_uri } } }),
+        // Test 3: L0103 multi-event handler
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": multi_uri, "languageId": "p", "version": 1, "text": multi_src_clean } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": multi_uri },
+                "range": {
+                    "start": { "line": multi_line, "character": multi_col },
+                    "end": { "line": multi_line, "character": multi_col + 25 }
+                }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "textDocument/didClose", "params": { "textDocument": { "uri": multi_uri } } }),
+        // Test 4: L0103 single-case receive
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": recv_uri, "languageId": "p", "version": 1, "text": recv_src } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": recv_uri },
+                "range": {
+                    "start": { "line": recv_line, "character": recv_col },
+                    "end": { "line": recv_line, "character": recv_col + 15 }
+                }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    // Check 1: Comment-out quickfix on single-line `on eA do { return; x = 1; }` parses cleanly!
+    let inline_actions = find_response(&responses, 2)
+        .get("result")
+        .and_then(Value::as_array)
+        .expect("inline actions");
+    let comment_action = inline_actions
+        .iter()
+        .find(|a| {
+            a.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("Comment out"))
+        })
+        .expect("expected Comment out action");
+    let comment_edit = comment_action
+        .pointer(&format!("/edit/changes/{}/0", escape_ptr(inline_uri)))
+        .unwrap();
+    let edited_inline = apply_lsp_edit(inline_src, comment_edit);
+    assert!(
+        edited_inline.contains("/* x = 1; */ }"),
+        "expected inline block comment preserving closing brace, got:\n{edited_inline}"
+    );
+    let parsed_inline = p_syntax::parse(p_span::FileId(0), &edited_inline);
+    assert!(
+        parsed_inline.errors.is_empty(),
+        "comment-out quickfix produced syntax errors: {:?}\nsource:\n{edited_inline}",
+        parsed_inline.errors
+    );
+
+    // Check 2: L0102 inserts `cold state Done1 {}` (not colliding `Done`) and parses cleanly!
+    let done_actions = find_response(&responses, 3)
+        .get("result")
+        .and_then(Value::as_array)
+        .expect("done actions");
+    assert!(!done_actions.is_empty(), "expected L0102 quickfix");
+    let done_edit = done_actions[0]
+        .pointer(&format!("/edit/changes/{}/0", escape_ptr(done_uri)))
+        .unwrap();
+    let edited_done = apply_lsp_edit(done_src, done_edit);
+    assert!(
+        edited_done.contains("cold state Done1 {}"),
+        "expected non-colliding `cold state Done1 {{}}`, got:\n{edited_done}"
+    );
+    let parsed_done = p_syntax::parse(p_span::FileId(0), &edited_done);
+    assert!(
+        parsed_done.errors.is_empty(),
+        "L0102 quickfix produced syntax errors: {:?}",
+        parsed_done.errors
+    );
+
+    // Check 3: Multi-event L0103 removes ONLY `, ePong` (preserving `on ePing goto End;`) and parses cleanly!
+    let multi_actions = find_response(&responses, 4)
+        .get("result")
+        .and_then(Value::as_array)
+        .expect("multi-event actions");
+    let remove_ev_action = multi_actions
+        .iter()
+        .find(|a| {
+            a.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("Remove unreachable event 'ePong'"))
+        })
+        .unwrap_or_else(|| panic!("expected single-event removal action, got: {multi_actions:#?}"));
+    // Must NOT offer full-handler removal/comment-out that destroys reachable `ePing`.
+    assert!(
+        !multi_actions.iter().any(|a| {
+            a.get("title").and_then(Value::as_str).is_some_and(|t| {
+                t.contains("Remove unreachable handler") || t.contains("Comment out")
+            })
+        }),
+        "multi-event handler must not offer whole-handler delete/comment: {multi_actions:#?}"
+    );
+    let multi_edit = remove_ev_action
+        .pointer(&format!("/edit/changes/{}/0", escape_ptr(multi_uri)))
+        .unwrap();
+    let edited_multi = apply_lsp_edit(multi_src_clean, multi_edit);
+    assert!(
+        edited_multi.contains("on ePing goto End;"),
+        "expected `on ePing goto End;` after removing ePong, got:\n{edited_multi}"
+    );
+    let parsed_multi = p_syntax::parse(p_span::FileId(0), &edited_multi);
+    assert!(
+        parsed_multi.errors.is_empty(),
+        "multi-event L0103 quickfix produced syntax errors: {:?}",
+        parsed_multi.errors
+    );
+
+    // Check 4: Single-case `receive` emits NO invalid delete-case / comment-case quick-fix!
+    let recv_actions = find_response(&responses, 5)
+        .get("result")
+        .and_then(Value::as_array)
+        .expect("single-case receive actions");
+    for act in recv_actions {
+        if let Some(edit) = act.pointer(&format!("/edit/changes/{}/0", escape_ptr(recv_uri))) {
+            let edited = apply_lsp_edit(recv_src, edit);
+            let parsed = p_syntax::parse(p_span::FileId(0), &edited);
+            assert!(
+                parsed.errors.is_empty(),
+                "single-case receive quickfix produced invalid P syntax: {:?}\nsource:\n{edited}",
+                parsed.errors
+            );
+        }
+    }
+    assert!(
+        !recv_actions.iter().any(|a| {
+            a.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("Remove unreachable") || t.contains("Comment out"))
+        }),
+        "single-case receive must omit delete/comment case quick-fixes: {recv_actions:#?}"
+    );
+}
+
+#[test]
+fn fa6_04_workspace_rename_collision_and_shadowing_capture_rejection() {
+    use p_lsp::protocol::error_codes;
+
+    let uri = "file:///virtual/p_lsp_fa6_04/rename_conflict.p";
+    let src = "\
+fun GlobalHelper(): int {
+    return 1;
+}
+machine M {
+    var x: int;
+    var z: int;
+    start state S1 {
+        entry {
+            var y: int;
+            y = x + z + Helper();
+        }
+    }
+    state S2 {}
+    fun Helper(): int {
+        var localInMethod: int;
+        localInMethod = x;
+        return localInMethod;
+    }
+}
+";
+    let (y_line, y_base) = pos_of(src, "var y: int;");
+    let y_col = y_base + "var ".len() as u32;
+
+    let (x_line, x_base) = pos_of(src, "var x: int;");
+    let x_col = x_base + "var ".len() as u32;
+
+    let (s1_line, s1_base) = pos_of(src, "start state S1");
+    let s1_col = s1_base + "start state ".len() as u32;
+
+    let (h_line, h_base) = pos_of(src, "fun Helper(): int");
+    let h_col = h_base + "fun ".len() as u32;
+
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_fa6_04", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "p", "version": 1, "text": src } }
+        }),
+        // 1. Rename local `y` -> `x` (shadows enclosing machine field `x`) -> INVALID_PARAMS
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": y_line, "character": y_col },
+                "newName": "x"
+            }
+        }),
+        // 2. Rename field `x` -> `localInMethod` (captured by method local `localInMethod`) -> INVALID_PARAMS
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": x_line, "character": x_col },
+                "newName": "localInMethod"
+            }
+        }),
+        // 3. Rename field `x` -> `z` (duplicate machine field) -> INVALID_PARAMS
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": x_line, "character": x_col },
+                "newName": "z"
+            }
+        }),
+        // 4. Rename state `S1` -> `S2` (duplicate state in machine) -> INVALID_PARAMS
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": s1_line, "character": s1_col },
+                "newName": "S2"
+            }
+        }),
+        // 5. Rename method `Helper` -> `GlobalHelper` (shadows global function) -> INVALID_PARAMS
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": h_line, "character": h_col },
+                "newName": "GlobalHelper"
+            }
+        }),
+        // 6. Rename local `y` -> `freshLocal` (conflict-free) -> SUCCEEDS!
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": y_line, "character": y_col },
+                "newName": "freshLocal"
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 8, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    for id in [2, 3, 4, 5, 6] {
+        let resp = find_response(&responses, id);
+        assert_eq!(
+            resp.pointer("/error/code"),
+            Some(&json!(error_codes::INVALID_PARAMS)),
+            "rename id={id} should have been rejected with INVALID_PARAMS, got: {resp:#?}"
+        );
+    }
+
+    let ok_rename = find_response(&responses, 7);
+    let edits = ok_rename
+        .pointer(&format!("/result/changes/{}", escape_ptr(uri)))
+        .and_then(Value::as_array)
+        .expect("conflict-free rename must return edits");
+    assert_eq!(
+        edits.len(),
+        2,
+        "expected decl + use edits for `y`: {edits:#?}"
+    );
+}
+
+#[test]
+fn fa6_05_and_06_uri_symlinks_unopened_didchange_and_scoped_typos() {
+    use p_lsp::analysis::{WorkspaceState, canonical_or_normalized};
+    use p_lsp::protocol::uri_to_path;
+
+    // 1. URI normalization edge cases (FA6-05).
+    assert_eq!(
+        uri_to_path("file:///C:/Users/Alice/Main.p").as_deref(),
+        Some("C:/Users/Alice/Main.p")
+    );
+    assert_eq!(
+        uri_to_path("file:///c%3A/Users/Alice/Main.p?v=1#L12").as_deref(),
+        Some("c:/Users/Alice/Main.p")
+    );
+    assert_eq!(
+        uri_to_path("file:///tmp/dir/a.p?query=1#frag").as_deref(),
+        Some("/tmp/dir/a.p")
+    );
+    assert_eq!(
+        uri_to_path("file://localhost/tmp/dir/a.p").as_deref(),
+        Some("/tmp/dir/a.p")
+    );
+    assert_eq!(uri_to_path("file://remote.example.com/tmp/a.p"), None);
+    assert_eq!(uri_to_path("file:///tmp/%FF%FEbad.p"), None);
+
+    // 2. Symlinked unsaved file resolution & .pproj discovery (Unix symlinks).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("p4-lsp-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_ws = base.join("real_ws");
+        let real_psrc = real_ws.join("PSrc");
+        let link_ws = base.join("link_ws");
+        std::fs::create_dir_all(&real_psrc).unwrap();
+        std::fs::write(
+            real_ws.join("Demo.pproj"),
+            "<Project><ProjectName>Demo</ProjectName><InputFiles><PFile>./PSrc</PFile></InputFiles></Project>\n",
+        )
+        .unwrap();
+        std::fs::write(real_psrc.join("Shared.p"), "event eShared;\n").unwrap();
+        symlink(&real_ws, &link_ws).unwrap();
+
+        let unsaved_via_link = link_ws.join("PSrc/UnsavedNew.p");
+        let unsaved_via_real = real_ws.join("PSrc/UnsavedNew.p");
+        assert_eq!(
+            canonical_or_normalized(&unsaved_via_link.to_string_lossy()),
+            canonical_or_normalized(&unsaved_via_real.to_string_lossy()),
+            "unsaved file under symlinked workspace must canonicalize to real path"
+        );
+
+        let unsaved_uri = path_to_uri(&unsaved_via_link.to_string_lossy());
+        let root_uri = path_to_uri(&link_ws.to_string_lossy());
+        let unsaved_src = "machine UsesShared { start state S { on eShared do {} } }\n";
+
+        let responses = run_session(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": root_uri, "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": unsaved_uri,
+                        "languageId": "p",
+                        "version": 1,
+                        "text": unsaved_src
+                    }
+                }
+            }),
+            // Unopened incremental didChange must be ignored cleanly!
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": "file:///virtual/never_opened.p", "version": 2 },
+                    "contentChanges": [{
+                        "range": {
+                            "start": { "line": 0, "character": 0 },
+                            "end": { "line": 0, "character": 1 }
+                        },
+                        "text": "broken"
+                    }]
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ]);
+
+        // UnsavedNew.p discovered Demo.pproj and resolved `eShared` from Shared.p with zero errors!
+        let pubs = published_for_uri(&responses, &unsaved_uri);
+        assert!(
+            !pubs.is_empty(),
+            "expected publishDiagnostics for unsaved symlink file"
+        );
+        let diags = pubs
+            .last()
+            .unwrap()
+            .pointer("/params/diagnostics")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(
+            diags.is_empty(),
+            "unsaved file under symlinked .pproj should resolve Shared.p cleanly, got: {diags:#?}"
+        );
+
+        // Unopened incremental didChange emitted zero publishDiagnostics.
+        assert!(
+            published_for_uri(&responses, "file:///virtual/never_opened.p").is_empty(),
+            "unopened incremental didChange must not publish diagnostics"
+        );
+
+        // Closing one symlink alias preserves the other open alias in `path_to_uri`.
+        let mut ws = WorkspaceState::new();
+        let real_uri = path_to_uri(&real_psrc.join("Shared.p").to_string_lossy());
+        let link_uri = path_to_uri(&link_ws.join("PSrc/Shared.p").to_string_lossy());
+        ws.open_document(real_uri.clone(), 1, "event eShared;\n".to_string());
+        ws.open_document(link_uri.clone(), 1, "event eShared;\n".to_string());
+        ws.close_document(&link_uri);
+        let canon_shared = canonical_or_normalized(&real_psrc.join("Shared.p").to_string_lossy());
+        assert_eq!(
+            ws.path_to_uri.get(&canon_shared).map(String::as_str),
+            Some(real_uri.as_str()),
+            "closing one symlink alias must not clobber remaining open URI"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // 3. Scoped typo suggestions (FA6-06): private vars/states of unrelated MachineA must NOT leak into MachineB.
+    let scope_uri = "file:///virtual/p_lsp_fa6_06/scoped_typos.p";
+    let scope_src = "\
+machine MachineA {
+    var secretAlpha: int;
+    start state AlphaState {
+        entry {
+            secretAlpha = 1;
+        }
+    }
+}
+machine MachineB {
+    var betaCount: int;
+    start state BetaState {
+        entry {
+            betaCount = secretAlph;
+            goto AlphaStat;
+        }
+    }
+}
+";
+    let (var_line, var_col) = pos_of(scope_src, "secretAlph;");
+    let (st_line, st_col) = pos_of(scope_src, "AlphaStat;");
+
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_fa6_06", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": scope_uri, "languageId": "p", "version": 1, "text": scope_src } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": scope_uri },
+                "range": {
+                    "start": { "line": var_line, "character": var_col },
+                    "end": { "line": var_line, "character": var_col + 10 }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": scope_uri },
+                "range": {
+                    "start": { "line": st_line, "character": st_col },
+                    "end": { "line": st_line, "character": st_col + 9 }
+                }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+
+    let var_actions = find_response(&responses, 2)
+        .get("result")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(
+        !var_actions.iter().any(|a| {
+            a.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("secretAlpha"))
+        }),
+        "typo in MachineB must not suggest private field `secretAlpha` from MachineA: {var_actions:#?}"
+    );
+
+    let st_actions = find_response(&responses, 3)
+        .get("result")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(
+        !st_actions.iter().any(|a| {
+            a.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("AlphaState"))
+        }),
+        "typo in MachineB must not suggest state `AlphaState` from MachineA: {st_actions:#?}"
+    );
+}

@@ -12,7 +12,7 @@ use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind, UnaryOp};
 use p_ir::{CoreProgram, IrFun, IrPure};
 use p_span::Span;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
 use crate::code::{
@@ -39,15 +39,20 @@ struct CodeBuilder<'a> {
     const_index: FxHashMap<CodeConst, ConstIdx>,
     types: Vec<PType>,
     type_index: FxHashMap<PType, TypeIdx>,
+    named_tuple_schemas: Vec<Vec<StrId>>,
+    named_tuple_schema_index: FxHashMap<Vec<StrId>, u32>,
 
     enums: Vec<CodeEnum>,
     events: Vec<CodeEvent>,
     event_id_map: FxHashMap<EventId, u32>,
+    hir_event_map: Vec<Option<u32>>,
+    event_sets: Vec<BTreeSet<u32>>,
     interfaces: Vec<CodeInterface>,
     global_params: Vec<CodeGlobalParam>,
     global_param_slot: FxHashMap<VarId, u16>,
     field_slot: FxHashMap<VarId, u16>,
     pure_fn_map: FxHashMap<PureId, FuncId>,
+    verif_only_pures: FxHashSet<PureId>,
 
     machines: Vec<CodeMachine>,
     funs: Vec<CodeFun>,
@@ -65,14 +70,19 @@ impl<'a> CodeBuilder<'a> {
             const_index: FxHashMap::default(),
             types: Vec::new(),
             type_index: FxHashMap::default(),
+            named_tuple_schemas: Vec::new(),
+            named_tuple_schema_index: FxHashMap::default(),
             enums: Vec::new(),
             events: Vec::new(),
             event_id_map: FxHashMap::default(),
+            hir_event_map: Vec::new(),
+            event_sets: Vec::new(),
             interfaces: Vec::new(),
             global_params: Vec::new(),
             global_param_slot: FxHashMap::default(),
             field_slot: FxHashMap::default(),
             pure_fn_map: FxHashMap::default(),
+            verif_only_pures: FxHashSet::default(),
             machines: Vec::new(),
             funs: Vec::new(),
             plans: Vec::new(),
@@ -95,10 +105,47 @@ impl<'a> CodeBuilder<'a> {
         idx
     }
 
+    fn intern_named_tuple_schema(&mut self, names: &[SmolStr]) -> u32 {
+        let key: Vec<StrId> = names.iter().map(|n| self.intern_str(n.as_str())).collect();
+        if let Some(&id) = self.named_tuple_schema_index.get(&key) {
+            return id;
+        }
+        let id = self.named_tuple_schemas.len() as u32;
+        self.named_tuple_schemas.push(key.clone());
+        self.named_tuple_schema_index.insert(key, id);
+        id
+    }
+
+    fn intern_nested_schemas(&mut self, ty: &PType) {
+        match ty {
+            PType::NamedTuple(fields) => {
+                let names: Vec<SmolStr> = fields.iter().map(|(n, _)| n.clone()).collect();
+                self.intern_named_tuple_schema(&names);
+                for (_, fty) in fields {
+                    self.intern_nested_schemas(fty);
+                }
+            }
+            PType::Tuple(elems) => {
+                for t in elems {
+                    self.intern_nested_schemas(t);
+                }
+            }
+            PType::Seq(inner) | PType::Set(inner) | PType::Option(inner) => {
+                self.intern_nested_schemas(inner);
+            }
+            PType::Map(k, v) => {
+                self.intern_nested_schemas(k);
+                self.intern_nested_schemas(v);
+            }
+            _ => {}
+        }
+    }
+
     fn intern_type(&mut self, ty: &PType) -> TypeIdx {
         if let Some(&idx) = self.type_index.get(ty) {
             return idx;
         }
+        self.intern_nested_schemas(ty);
         let idx = self.types.len() as TypeIdx;
         self.types.push(ty.clone());
         self.type_index.insert(ty.clone(), idx);
@@ -112,10 +159,12 @@ impl<'a> CodeBuilder<'a> {
     fn build(&mut self) -> Result<(), Vec<Diagnostic>> {
         self.build_enums();
         self.build_events();
+        self.build_event_sets();
         self.build_interfaces();
         self.build_global_params();
         self.build_machines_and_unhashed();
         self.build_pure_map();
+        self.build_verif_only_pures();
         self.compile_all_funs();
         self.compile_all_pures();
         self.mark_null_pollers();
@@ -170,11 +219,25 @@ impl<'a> CodeBuilder<'a> {
     fn build_enums(&mut self) {
         self.enums.reserve(self.core.enums.len());
         for e in &self.core.enums {
-            let elements: Vec<(SmolStr, i32)> = e
-                .elements
-                .iter()
-                .map(|(n, v)| (n.clone(), *v as i32))
-                .collect();
+            let mut elements = Vec::with_capacity(e.elements.len());
+            for (n, v) in &e.elements {
+                match i32::try_from(*v) {
+                    Ok(iv) => elements.push((n.clone(), iv)),
+                    Err(_) => {
+                        self.errors.push(
+                            Diagnostic::error(
+                                e.span,
+                                format!(
+                                    "enum '{}' element '{}' value {} overflows 32-bit signed integer",
+                                    e.name, n, v
+                                ),
+                            )
+                            .with_code(codes::E_IR_LOWERING),
+                        );
+                        elements.push((n.clone(), 0));
+                    }
+                }
+            }
             let default_value = elements.iter().map(|(_, v)| *v).min().unwrap_or(0);
             self.enums.push(CodeEnum {
                 id: e.id.0,
@@ -203,10 +266,12 @@ impl<'a> CodeBuilder<'a> {
             });
             self.event_id_map.insert(EVENT_NULL, CODE_EVENT_NULL);
             self.event_id_map.insert(EVENT_HALT, CODE_EVENT_HALT);
+            self.hir_event_map = vec![Some(CODE_EVENT_NULL), Some(CODE_EVENT_HALT)];
             return;
         }
 
         // Strip all `is_ghost` events while preserving dense IDs (`0 = null`, `1 = halt`, `2..`).
+        self.hir_event_map = vec![None; self.core.events.len()];
         for ev in &self.core.events {
             if ev.is_ghost {
                 continue;
@@ -214,12 +279,29 @@ impl<'a> CodeBuilder<'a> {
             let code_id = self.events.len() as u32;
             let payload_ty = self.intern_type(&ev.payload);
             self.event_id_map.insert(ev.id, code_id);
+            let slot = ev.id.0 as usize;
+            if slot >= self.hir_event_map.len() {
+                self.hir_event_map.resize(slot + 1, None);
+            }
+            self.hir_event_map[slot] = Some(code_id);
             self.events.push(CodeEvent {
                 id: code_id,
                 name: ev.name.clone(),
                 is_builtin: ev.is_builtin,
                 payload_ty,
             });
+        }
+    }
+
+    fn build_event_sets(&mut self) {
+        self.event_sets.reserve(self.core.event_sets.len());
+        for es in &self.core.event_sets {
+            let mapped = es
+                .events
+                .iter()
+                .filter_map(|&eid| self.map_event_id(eid))
+                .collect();
+            self.event_sets.push(mapped);
         }
     }
 
@@ -376,6 +458,30 @@ impl<'a> CodeBuilder<'a> {
         let base = self.core.funs.len() as FuncId;
         for (i, p) in self.core.pures.iter().enumerate() {
             self.pure_fn_map.insert(p.id, base + i as FuncId);
+        }
+    }
+
+    fn build_verif_only_pures(&mut self) {
+        // Compute transitive fixed point of verification-only `pure` functions BEFORE compiling
+        // executable functions so `assume verifPure(...)` is cleanly skipped.
+        loop {
+            let mut changed = false;
+            for p in &self.core.pures {
+                if self.verif_only_pures.contains(&p.id) {
+                    continue;
+                }
+                let is_verif = match &p.body {
+                    None => true,
+                    Some(body) => contains_verif_only_expr(body, &self.verif_only_pures),
+                };
+                if is_verif {
+                    self.verif_only_pures.insert(p.id);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -544,6 +650,21 @@ impl<'a> CodeBuilder<'a> {
         // Spec-only `pure` functions (used solely inside `invariant`/`axiom` blocks) may use
         // verification-only expressions (`forall`, `n.field`, `stateOf`, etc.). If lowering
         // `body` fails for that reason, emit a `is_foreign: true` stub without failing compilation.
+        if self.verif_only_pures.contains(&pure.id) {
+            return CodeFun {
+                id: fid,
+                name: pure.name.clone(),
+                owner: None,
+                role: FunRole::Global,
+                is_foreign: true,
+                num_params: pure.params.len() as u16,
+                num_regs: pure.params.len() as u16,
+                ret_ty,
+                instructions: Vec::new(),
+                spans: Vec::new(),
+                span: pure.span,
+            };
+        }
         let err_mark = self.errors.len();
         let mut fc = FnCompiler::new(self, pure.span);
         for &pvid in &pure.params {
@@ -626,6 +747,7 @@ impl<'a> CodeBuilder<'a> {
                 name: p.name.clone(),
                 base_test: p.base_test.clone(),
                 main: p.main.map(|m| m.0),
+                main_interface: p.main_interface.map(|i| i.0),
                 interface_def,
                 link_map,
                 monitor_map,
@@ -642,9 +764,12 @@ impl<'a> CodeBuilder<'a> {
             strings: self.strings.into_vec(),
             consts: self.consts,
             types: self.types,
+            named_tuple_schemas: self.named_tuple_schemas,
             foreign_types: self.core.foreign_types.clone(),
             enums: self.enums,
             events: self.events,
+            hir_event_map: self.hir_event_map,
+            event_sets: self.event_sets,
             interfaces: self.interfaces,
             global_params: self.global_params,
             machines: self.machines,
@@ -954,7 +1079,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             HirStmt::Assume { cond, msg, span } => {
                 // Skip deductive verification-only `assume` hints (e.g., `assume forall (m: M) :: ...`)
                 // while compiling all executable runtime `assume` statements normally.
-                if contains_verif_only_expr(cond) {
+                if contains_verif_only_expr(cond, &self.builder.verif_only_pures) {
                     return Ok(());
                 }
                 let c_reg = self.compile_expr(cond)?;
@@ -1386,6 +1511,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     });
                 }
 
+                if compiled_cases.is_empty() {
+                    // Ghost-only `receive` (every case arm matched only stripped ghost events):
+                    // drop the placeholder `Receive` instruction rather than emitting a deadlocking
+                    // empty receive.
+                    debug_assert_eq!(self.instructions.len(), recv_pc as usize + 1);
+                    self.instructions.truncate(recv_pc as usize);
+                    self.spans.truncate(recv_pc as usize);
+                    return Ok(());
+                }
+
                 let after_pc = self.current_pc();
                 for j in end_jumps {
                     self.patch_jump(j, after_pc);
@@ -1417,7 +1552,17 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             VarRole::Local | VarRole::Param
         );
         if eval_steps.is_empty() && is_local {
-            let target = self.var_regs[&root_vid];
+            let Some(&target) = self.var_regs.get(&root_vid) else {
+                let name = &self.builder.core.vars[root_vid.0 as usize].name;
+                self.builder.errors.push(
+                    Diagnostic::error(
+                        span,
+                        format!("internal error: unbound local variable '{name}'"),
+                    )
+                    .with_code(codes::E_IR_LOWERING),
+                );
+                return Err(());
+            };
             self.emit_container_mutation(target, mutation, span);
             return Ok(());
         }
@@ -1490,7 +1635,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         for a in args {
             regs.push(self.compile_expr(a)?);
         }
-        let contiguous = regs.windows(2).all(|w| w[1] == w[0].wrapping_add(1));
+        let contiguous = regs.windows(2).all(|w| w[0].checked_add(1) == Some(w[1]));
         if contiguous {
             return Ok((regs[0], regs.len() as u16));
         }
@@ -1566,8 +1711,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 }
             }
             HirExprKind::EnumElem(eid, elem_id) => {
-                let val =
-                    self.builder.core.enums[eid.0 as usize].elements[elem_id.0 as usize].1 as i32;
+                let raw_val =
+                    self.builder.core.enums[eid.0 as usize].elements[elem_id.0 as usize].1;
+                let Ok(val) = i32::try_from(raw_val) else {
+                    self.builder.errors.push(
+                        Diagnostic::error(
+                            span,
+                            format!("enum element value {raw_val} overflows 32-bit signed integer"),
+                        )
+                        .with_code(codes::E_IR_LOWERING),
+                    );
+                    return Err(());
+                };
                 let c = self.builder.intern_const(CodeConst::Enum(eid.0, val));
                 let dst = self.alloc_reg(span)?;
                 self.emit(Instr::LoadConst(dst, c), span);
@@ -1647,11 +1802,20 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Ok(dst)
             }
             HirExprKind::NamedTuple(fields) => {
-                // Named tuples compile directly to positional `Tuple` (field indices resolved by p-sema).
+                let names: Vec<SmolStr> = fields.iter().map(|(n, _)| n.clone()).collect();
+                let schema = self.builder.intern_named_tuple_schema(&names);
                 let exprs: Vec<HirExpr> = fields.iter().map(|(_, e)| e.clone()).collect();
                 let (base, count) = self.compile_args_contig(&exprs, span)?;
                 let dst = self.alloc_reg(span)?;
-                self.emit(Instr::MakeTuple(dst, base, count), span);
+                self.emit(
+                    Instr::MakeNamedTuple {
+                        dst,
+                        schema,
+                        base,
+                        count,
+                    },
+                    span,
+                );
                 Ok(dst)
             }
             HirExprKind::FieldAccess { base, index, .. }
@@ -1860,7 +2024,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
     }
 }
 
-fn contains_verif_only_expr(expr: &HirExpr) -> bool {
+fn contains_verif_only_expr(expr: &HirExpr, verif_only_pures: &FxHashSet<PureId>) -> bool {
     match &expr.kind {
         HirExprKind::SpecRef(_)
         | HirExprKind::MachineFieldAccess { .. }
@@ -1874,8 +2038,16 @@ fn contains_verif_only_expr(expr: &HirExpr) -> bool {
         | HirExprKind::StateOf(_)
         | HirExprKind::NewSends { .. }
         | HirExprKind::Quant { .. } => true,
+        HirExprKind::PureCall { pure, args } => {
+            verif_only_pures.contains(pure)
+                || args
+                    .iter()
+                    .any(|a| contains_verif_only_expr(a, verif_only_pures))
+        }
         HirExprKind::Binary { op, lhs, rhs } => {
-            *op == BinOp::Precedes || contains_verif_only_expr(lhs) || contains_verif_only_expr(rhs)
+            *op == BinOp::Precedes
+                || contains_verif_only_expr(lhs, verif_only_pures)
+                || contains_verif_only_expr(rhs, verif_only_pures)
         }
         HirExprKind::Unary { expr: inner, .. }
         | HirExprKind::FieldAccess { base: inner, .. }
@@ -1883,17 +2055,23 @@ fn contains_verif_only_expr(expr: &HirExpr) -> bool {
         | HirExprKind::Keys(inner)
         | HirExprKind::Values(inner)
         | HirExprKind::Sizeof(inner)
-        | HirExprKind::Cast { expr: inner, .. } => contains_verif_only_expr(inner),
+        | HirExprKind::Cast { expr: inner, .. } => {
+            contains_verif_only_expr(inner, verif_only_pures)
+        }
         HirExprKind::Index { base, index } => {
-            contains_verif_only_expr(base) || contains_verif_only_expr(index)
+            contains_verif_only_expr(base, verif_only_pures)
+                || contains_verif_only_expr(index, verif_only_pures)
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => es.iter().any(contains_verif_only_expr),
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| contains_verif_only_expr(e)),
-        HirExprKind::Choose(Some(e)) => contains_verif_only_expr(e),
+        | HirExprKind::Call { args: es, .. } => es
+            .iter()
+            .any(|e| contains_verif_only_expr(e, verif_only_pures)),
+        HirExprKind::NamedTuple(fs) => fs
+            .iter()
+            .any(|(_, e)| contains_verif_only_expr(e, verif_only_pures)),
+        HirExprKind::Choose(Some(e)) => contains_verif_only_expr(e, verif_only_pures),
         HirExprKind::Var(_)
         | HirExprKind::EnumElem(_, _)
         | HirExprKind::EventRef(_)

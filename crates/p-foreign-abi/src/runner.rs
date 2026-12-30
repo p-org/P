@@ -13,6 +13,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use p_checker::CheckReport;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,9 @@ use crate::{ForeignRunnerOptions, require_allow_foreign};
 
 /// Format tag hashed into every content key so runner template upgrades invalidate old binaries.
 const RUNNER_FORMAT_TAG: &str = "p4-foreign-runner-v2";
+
+/// Process-local monotonic counter preventing temp-file races across concurrent threads in the same PID.
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Request describing P inputs and external `.rs` foreign modules to compile and check.
 #[derive(Debug, Clone)]
@@ -198,29 +202,25 @@ impl ContentHasher128 {
     }
 }
 
-/// Computes the deterministic 128-bit hex content key over `(foreign_rs_sources, p_sources, crate_paths)`.
+/// Computes the deterministic 128-bit hex content key over foreign `.rs` sources (in exact input
+/// registration order), `p-foreign-abi` crate version, `crate_paths`, and any workspace `Cargo.lock`.
+///
+/// Note: `_p_sources` is intentionally NOT hashed because `.p` / `.pproj` inputs are compiled
+/// dynamically at runtime via `--pproj`/`--pfile`, preventing stale cache hits and avoiding
+/// unnecessary Cargo rebuilds when only `.p` models change.
 pub fn compute_content_hash(
     foreign_rs_sources: &[(String, String)],
-    p_sources: &[(String, String)],
+    _p_sources: &[(String, String)],
     crate_paths: &[String],
 ) -> String {
     let mut h = ContentHasher128::new();
     h.update_str(RUNNER_FORMAT_TAG);
+    h.update_str(env!("CARGO_PKG_VERSION"));
 
-    let mut rs_sorted = foreign_rs_sources.to_vec();
-    rs_sorted.sort();
+    // Preserve exact input order so overrides across `foreign_0`, `foreign_1`, ... produce distinct keys.
     h.update_str("foreign_rs");
-    h.update_u64(rs_sorted.len() as u64);
-    for (name, src) in &rs_sorted {
-        h.update_str(name);
-        h.update_str(src);
-    }
-
-    let mut p_sorted = p_sources.to_vec();
-    p_sorted.sort();
-    h.update_str("p_sources");
-    h.update_u64(p_sorted.len() as u64);
-    for (name, src) in &p_sorted {
+    h.update_u64(foreign_rs_sources.len() as u64);
+    for (name, src) in foreign_rs_sources {
         h.update_str(name);
         h.update_str(src);
     }
@@ -231,6 +231,12 @@ pub fn compute_content_hash(
     h.update_u64(crates_sorted.len() as u64);
     for path in &crates_sorted {
         h.update_str(path);
+        if let Some(lock_path) = find_workspace_cargo_lock(Path::new(path))
+            && let Ok(lock_bytes) = std::fs::read(&lock_path)
+        {
+            h.update_str("cargo_lock");
+            h.update_bytes(&lock_bytes);
+        }
     }
 
     h.finish_hex()
@@ -255,7 +261,7 @@ pub fn prepare_isolated_runner_crate(
         return Err("either `pproj` or at least one `.p` file must be specified".to_string());
     }
 
-    // Load & validate foreign `.rs` files.
+    // Load & validate foreign `.rs` files in exact registration order.
     let mut foreign_rs_sources: Vec<(String, String)> =
         Vec::with_capacity(req.foreign_rs_files.len());
     for path in &req.foreign_rs_files {
@@ -275,32 +281,12 @@ pub fn prepare_isolated_runner_crate(
         foreign_rs_sources.push((file_label, content));
     }
 
-    // Load P input sources for deterministic content hashing.
-    let mut p_sources: Vec<(String, String)> = Vec::new();
-    if let Some(ref pproj) = req.pproj {
-        let content = std::fs::read_to_string(pproj)
-            .map_err(|e| format!("failed to read .pproj '{}': {e}", pproj.display()))?;
-        let key = std::fs::canonicalize(pproj)
-            .unwrap_or_else(|_| pproj.clone())
-            .to_string_lossy()
-            .into_owned();
-        p_sources.push((key, content));
-    }
-    for pfile in &req.p_files {
-        let content = std::fs::read_to_string(pfile)
-            .map_err(|e| format!("failed to read P file '{}': {e}", pfile.display()))?;
-        let key = std::fs::canonicalize(pfile)
-            .unwrap_or_else(|_| pfile.clone())
-            .to_string_lossy()
-            .into_owned();
-        p_sources.push((key, content));
-    }
-
     let abi_crate_path = resolve_p_foreign_abi_path(req.p_foreign_abi_path.as_deref())?;
     let abi_crate_str = abi_crate_path.to_string_lossy().into_owned();
     let crate_paths = vec![abi_crate_str.clone()];
 
-    let content_hash = compute_content_hash(&foreign_rs_sources, &p_sources, &crate_paths);
+    // `.p` / `.pproj` paths are resolved dynamically at runtime (including directories in `p_files`).
+    let content_hash = compute_content_hash(&foreign_rs_sources, &[], &crate_paths);
     let short_hash = &content_hash[..16];
     let package_name = format!("p4_foreign_runner_{short_hash}");
 
@@ -337,11 +323,15 @@ pub fn prepare_isolated_runner_crate(
     write_if_changed(&manifest_path, &cargo_toml)?;
 
     // Copy workspace Cargo.lock into isolated crate directory if available so `--offline` resolves cleanly.
-    if let Some(workspace_root) = abi_crate_path.parent().and_then(Path::parent) {
-        let src_lock = workspace_root.join("Cargo.lock");
+    if let Some(src_lock) = find_workspace_cargo_lock(&abi_crate_path) {
         let dst_lock = crate_dir.join("Cargo.lock");
-        if src_lock.is_file() && !dst_lock.is_file() {
-            let _ = std::fs::copy(&src_lock, &dst_lock);
+        if let Ok(lock_bytes) = std::fs::read(&src_lock) {
+            let needs_write = std::fs::read(&dst_lock)
+                .map(|existing| existing != lock_bytes)
+                .unwrap_or(true);
+            if needs_write {
+                let _ = std::fs::write(&dst_lock, &lock_bytes);
+            }
         }
     }
 
@@ -377,6 +367,15 @@ pub fn prepare_isolated_runner_crate(
     })
 }
 
+/// RAII cleanup guard for temporary per-invocation files.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Compiles (with caching) and executes the isolated Rust foreign runner for `req`.
 ///
 /// Security: immediately fails with [`require_allow_foreign`] if `opts.allow_foreign == false`,
@@ -396,6 +395,14 @@ pub fn run_with_foreign_rs(
         false
     };
 
+    // Write structured CheckReport JSON to a dedicated temp file so user foreign `println!` on
+    // stdout can NEVER corrupt JSON parsing.
+    let report_seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let report_path = prepared
+        .crate_dir
+        .join(format!("report.{}.{report_seq}.json", std::process::id()));
+    let _report_guard = TempFileGuard(report_path.clone());
+
     // Execute the compiled isolated runner binary with CLI arguments.
     let mut cmd = Command::new(&prepared.binary_path);
     if let Some(ref pproj) = req.pproj {
@@ -413,6 +420,7 @@ pub fn run_with_foreign_rs(
     cmd.arg("--schedules").arg(req.schedules.to_string());
     cmd.arg("--max-steps").arg(req.max_steps.to_string());
     cmd.arg("--seed").arg(req.seed.to_string());
+    cmd.arg("--report-out").arg(&report_path);
 
     let output = cmd.output().map_err(|e| {
         format!(
@@ -424,16 +432,20 @@ pub fn run_with_foreign_rs(
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
-    if stdout.is_empty() {
+    let report_json = std::fs::read_to_string(&report_path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    if report_json.is_empty() {
         return Err(format!(
-            "isolated foreign runner exited with status {:?} and empty stdout; stderr:\n{stderr}",
+            "isolated foreign runner exited with status {:?} without writing report JSON; stdout:\n{stdout}\nstderr:\n{stderr}",
             output.status.code()
         ));
     }
 
-    let report: CheckReport = serde_json::from_str(&stdout).map_err(|e| {
+    let report: CheckReport = serde_json::from_str(&report_json).map_err(|e| {
         format!(
-            "failed to parse CheckReport JSON from isolated foreign runner: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            "failed to parse CheckReport JSON from isolated foreign runner: {e}\nreport:\n{report_json}\nstdout:\n{stdout}\nstderr:\n{stderr}"
         )
     })?;
 
@@ -443,7 +455,7 @@ pub fn run_with_foreign_rs(
         test_case: report.test_case,
         schedules_explored: report.schedules_explored,
         bugs_found: report.bugs_found,
-        report_json: stdout,
+        report_json,
         crate_dir: prepared.crate_dir,
         content_hash: prepared.content_hash,
         reused_cached_binary,
@@ -500,10 +512,13 @@ fn build_isolated_runner(prepared: &PreparedRunnerCrate) -> Result<(), String> {
         ));
     }
 
-    // Copy into the content-addressed crate directory so future runs hit the cache immediately.
-    let tmp_bin = prepared
-        .crate_dir
-        .join(format!("p4_foreign_runner.tmp.{}", std::process::id()));
+    // Copy into the content-addressed crate directory with a PID + monotonic sequence temp name
+    // so concurrent threads in the same process never clobber each other before atomic rename.
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_bin = prepared.crate_dir.join(format!(
+        "p4_foreign_runner.tmp.{}.{seq}",
+        std::process::id()
+    ));
     std::fs::copy(&built_bin, &tmp_bin).map_err(|e| {
         format!(
             "failed to stage foreign runner binary from '{}' to '{}': {e}",
@@ -520,6 +535,13 @@ fn build_isolated_runner(prepared: &PreparedRunnerCrate) -> Result<(), String> {
     })?;
 
     Ok(())
+}
+
+fn find_workspace_cargo_lock(start: &Path) -> Option<PathBuf> {
+    start.ancestors().find_map(|dir| {
+        let candidate = dir.join("Cargo.lock");
+        candidate.is_file().then_some(candidate)
+    })
 }
 
 fn resolve_p_foreign_abi_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -546,15 +568,246 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
 
-fn escape_toml_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+/// Escapes all TOML 1.0 basic-string special and control characters (`\b`, `\t`, `\n`, `\f`,
+/// `\r`, `\\`, `\"`, and any char `< 0x20` or `0x7F` as `\u00XX`).
+pub fn escape_toml_string(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7F => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
-fn has_register_foreign_fn(src: &str) -> bool {
-    src.lines().any(|line| {
-        let trimmed = line.trim();
-        !trimmed.starts_with("//") && trimmed.contains("fn register_foreign")
+/// Detects whether a Rust source file defines a public `pub fn register_foreign(` entry point,
+/// ignoring `//` line comments, nested `/* ... */` block comments, and string/char literals.
+pub fn has_register_foreign_fn(src: &str) -> bool {
+    let stripped = strip_rust_comments_and_strings(src);
+    let tokens = tokenize_rust_mini(&stripped);
+    tokens.windows(4).any(|w| {
+        matches!(
+            w,
+            [
+                MiniTok::Ident("pub"),
+                MiniTok::Ident("fn"),
+                MiniTok::Ident("register_foreign"),
+                MiniTok::LParen
+            ]
+        )
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiniTok<'a> {
+    Ident(&'a str),
+    LParen,
+    Other,
+}
+
+fn tokenize_rust_mini(src: &str) -> Vec<MiniTok<'_>> {
+    let bytes = src.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(MiniTok::Ident(&src[start..i]));
+        } else if b == b'(' {
+            tokens.push(MiniTok::LParen);
+            i += 1;
+        } else {
+            tokens.push(MiniTok::Other);
+            // Advance by one full UTF-8 char.
+            let ch = src[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+    tokens
+}
+
+fn strip_rust_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut prev_was_ident = false;
+
+    while i < bytes.len() {
+        // 1. Line comment `// ...`
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            prev_was_ident = false;
+            continue;
+        }
+
+        // 2. Nested block comment `/* ... */`
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            prev_was_ident = false;
+            continue;
+        }
+
+        // 3. Raw string literal `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        if !prev_was_ident && let Some(next_i) = try_consume_raw_string(bytes, i) {
+            i = next_i;
+            out.push_str("\"\"");
+            prev_was_ident = false;
+            continue;
+        }
+
+        // 4. Normal / byte / C string literal `"..."`, `b"..."`, `c"..."`
+        if bytes[i] == b'"'
+            || (!prev_was_ident
+                && matches!(bytes[i], b'b' | b'c')
+                && bytes.get(i + 1) == Some(&b'"'))
+        {
+            if bytes[i] != b'"' {
+                i += 1;
+            }
+            i += 1; // opening `"`
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str("\"\"");
+            prev_was_ident = false;
+            continue;
+        }
+
+        // 5. Char / byte literal `'a'`, `'\''`, `b'\''` (without clobbering lifetimes `'a`)
+        if let Some(next_i) = try_consume_char_literal(src, bytes, i, prev_was_ident) {
+            i = next_i;
+            out.push_str("\"\"");
+            prev_was_ident = false;
+            continue;
+        }
+
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        prev_was_ident = ch.is_ascii_alphanumeric() || ch == '_';
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn try_consume_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if matches!(bytes[i], b'b' | b'c') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1; // opening `"`
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+fn try_consume_char_literal(
+    src: &str,
+    bytes: &[u8],
+    start: usize,
+    prev_was_ident: bool,
+) -> Option<usize> {
+    let mut i = start;
+    if !prev_was_ident && bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'\'') {
+        return None;
+    }
+    let after_open = i + 1;
+    if after_open >= bytes.len() {
+        return None;
+    }
+    if bytes[after_open] == b'\\' {
+        // Escaped char literal: scan until closing `'` on same line.
+        let mut j = after_open + 1;
+        if j < bytes.len() {
+            j += 1;
+        }
+        while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' && bytes[j] != b'\r' {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'\'') {
+            return Some(j + 1);
+        }
+        return None;
+    }
+    let ch = src[after_open..].chars().next()?;
+    if ch == '\'' || ch == '\n' || ch == '\r' {
+        return None;
+    }
+    let close_idx = after_open + ch.len_utf8();
+    if bytes.get(close_idx) == Some(&b'\'') {
+        Some(close_idx + 1)
+    } else {
+        None
+    }
 }
 
 fn generate_runner_main_rs(mod_decls: &str, register_calls: &str) -> String {
@@ -567,6 +820,7 @@ fn generate_runner_main_rs(mod_decls: &str, register_calls: &str) -> String {
              let mut pproj: Option<String> = None;\n\
              let mut pfiles: Vec<String> = Vec::new();\n\
              let mut test_case: Option<String> = None;\n\
+             let mut report_out: Option<String> = None;\n\
              let mut schedules: usize = 100;\n\
              let mut max_steps: usize = 10_000;\n\
              let mut seed: u64 = 0;\n\n\
@@ -585,6 +839,10 @@ fn generate_runner_main_rs(mod_decls: &str, register_calls: &str) -> String {
                      }}\n\
                      \"--test-case\" => {{\n\
                          test_case = args.get(i + 1).cloned();\n\
+                         i += 2;\n\
+                     }}\n\
+                     \"--report-out\" => {{\n\
+                         report_out = args.get(i + 1).cloned();\n\
                          i += 2;\n\
                      }}\n\
                      \"--schedules\" => {{\n\
@@ -631,18 +889,64 @@ fn generate_runner_main_rs(mod_decls: &str, register_calls: &str) -> String {
                  max_steps,\n\
                  seed,\n\
                  ..p_foreign_abi::CheckConfig::default()\n\
-             }};\n\
-             let outcome = match harness.check_bugfinding(test_case.as_deref(), &config) {{\n\
-                 Ok(o) => o,\n\
-                 Err(e) => {{\n\
-                     eprintln!(\"{{e}}\");\n\
+             }};\n\n\
+             let report = if let Some(ref tc) = test_case {{\n\
+                 match harness.check_bugfinding(Some(tc.as_str()), &config) {{\n\
+                     Ok(o) => o.report,\n\
+                     Err(e) => {{\n\
+                         eprintln!(\"{{e}}\");\n\
+                         std::process::exit(2);\n\
+                     }}\n\
+                 }}\n\
+             }} else {{\n\
+                 let plan_names: Vec<String> = harness\n\
+                     .plan_names()\n\
+                     .into_iter()\n\
+                     .map(String::from)\n\
+                     .collect();\n\
+                 if plan_names.is_empty() {{\n\
+                     eprintln!(\"compiled P project contains no test plans\");\n\
                      std::process::exit(2);\n\
+                 }} else if plan_names.len() == 1 {{\n\
+                     match harness.check_bugfinding(None, &config) {{\n\
+                         Ok(o) => o.report,\n\
+                         Err(e) => {{\n\
+                             eprintln!(\"{{e}}\");\n\
+                             std::process::exit(2);\n\
+                         }}\n\
+                     }}\n\
+                 }} else {{\n\
+                     let outcomes = harness.check_all_bugfinding(&config);\n\
+                     let total_schedules: usize =\n\
+                         outcomes.iter().map(|o| o.report.schedules_explored).sum();\n\
+                     let total_bugs: usize =\n\
+                         outcomes.iter().map(|o| o.report.bugs_found).sum();\n\
+                     if let Some(failed) = outcomes.iter().find(|o| !o.report.ok) {{\n\
+                         let mut r = failed.report.clone();\n\
+                         r.schedules_explored = total_schedules;\n\
+                         r.bugs_found = total_bugs.max(1);\n\
+                         r\n\
+                     }} else {{\n\
+                         let mut r = outcomes.into_iter().next().unwrap().report;\n\
+                         r.ok = true;\n\
+                         r.test_case = plan_names.join(\", \");\n\
+                         r.schedules_explored = total_schedules;\n\
+                         r.bugs_found = 0;\n\
+                         r\n\
+                     }}\n\
                  }}\n\
              }};\n\n\
-             let json = p_foreign_abi::serde_json::to_string(&outcome.report)\n\
+             let json = p_foreign_abi::serde_json::to_string(&report)\n\
                  .expect(\"CheckReport serialization cannot fail\");\n\
-             println!(\"{{json}}\");\n\
-             if outcome.report.ok {{\n\
+             if let Some(ref out_path) = report_out {{\n\
+                 if let Err(e) = std::fs::write(out_path, &json) {{\n\
+                     eprintln!(\"failed to write report to '{{out_path}}': {{e}}\");\n\
+                     std::process::exit(2);\n\
+                 }}\n\
+             }} else {{\n\
+                 println!(\"{{json}}\");\n\
+             }}\n\
+             if report.ok {{\n\
                  std::process::exit(0);\n\
              }} else {{\n\
                  std::process::exit(1);\n\

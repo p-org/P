@@ -337,10 +337,13 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
             break;
         }
 
-        // Preserve leading indentation for counterexample lines (`      ...`) before stripping
-        // Lean log prefixes.
+        // Preserve leading indentation for counterexample lines (`      ...`) in both raw report
+        // files and Lean stdout/stderr fallback (`info: File.lean:line:col:       ...`).
+        let unprefixed = strip_lean_message_prefix(raw_line);
         if let Some(idx) = active_cex_ob
-            && let Some(cex_body) = raw_line.strip_prefix("      ")
+            && let Some(cex_body) = raw_line
+                .strip_prefix("      ")
+                .or_else(|| unprefixed.strip_prefix("      "))
         {
             let ob = &mut obligations[idx];
             match &mut ob.detail {
@@ -355,8 +358,7 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
             continue;
         }
 
-        let line = strip_lean_message_prefix(raw_line);
-        let trimmed = line.trim();
+        let trimmed = unprefixed.trim();
 
         if trimmed.starts_with("#pverify ") {
             found_report = true;
@@ -417,7 +419,6 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
         }
 
         if trimmed.starts_with("warning: no world satisfies ") {
-            found_report = true;
             vacuous = true;
             diagnostics.push(JsonDiagnostic {
                 severity: Severity::Warning,
@@ -430,8 +431,25 @@ pub fn parse_pverify_text(text: &str, spans: &SpanIndex) -> ParsedPVerifyOutput 
             continue;
         }
 
+        if trimmed.starts_with("`@[pverifyProof]` theorem ")
+            && trimmed.ends_with("is not an obligation")
+        {
+            diagnostics.push(JsonDiagnostic {
+                severity: Severity::Warning,
+                code: Some(codes::V_VERIFY_FAILED.to_string()),
+                message: trimmed.to_string(),
+                span: None,
+                labels: Vec::new(),
+                help: Some(
+                    "check manual @[pverifyProof] theorem names against Protocol.lean obligations"
+                        .to_string(),
+                ),
+            });
+            continue;
+        }
+
+        // Every other axiom is checked on the finished theorem (`runner::decide_verdict`).
         if let Some((_, assumes_part)) = trimmed.split_once(".safe assumes:") {
-            found_report = true;
             if assumes_part.contains("Crush.crushSorry") {
                 assumes_crush_sorry = true;
             }
@@ -697,6 +715,38 @@ fn parse_header_trusted_count(trimmed: &str) -> Option<usize> {
     before[open + 1..].trim().parse::<usize>().ok()
 }
 
+/// Splits `<file>:<line>:<col>: <rest>` into `(file, line, col, rest)`, preserving colons inside
+/// `<file>` (such as Windows drive letters `C:\...`).
+fn split_file_line_col_msg(s: &str) -> Option<(&str, u32, u32, &str)> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b':' {
+            continue;
+        }
+        let after_first = &s[i + 1..];
+        let Some((line_s, after_line)) = after_first.split_once(':') else {
+            break;
+        };
+        if line_s.is_empty() || !line_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some((col_s, msg)) = after_line.split_once(':') else {
+            continue;
+        };
+        if col_s.is_empty() || !col_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let file = s[..i].trim();
+        if file.is_empty() {
+            continue;
+        }
+        if let (Ok(line_no), Ok(col_no)) = (line_s.parse::<u32>(), col_s.parse::<u32>()) {
+            return Some((file, line_no, col_no, msg));
+        }
+    }
+    None
+}
+
 fn strip_lean_message_prefix(line: &str) -> &str {
     let rest = if let Some(r) = line.strip_prefix("info: ") {
         r
@@ -708,18 +758,7 @@ fn strip_lean_message_prefix(line: &str) -> &str {
         return line;
     };
 
-    // Match `<file>:<line>:<col>: <message>`.
-    let mut parts = rest.splitn(4, ':');
-    let (Some(_file), Some(line_s), Some(col_s), Some(msg)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return line;
-    };
-    if !line_s.is_empty()
-        && line_s.bytes().all(|b| b.is_ascii_digit())
-        && !col_s.is_empty()
-        && col_s.bytes().all(|b| b.is_ascii_digit())
-    {
+    if let Some((_, _, _, msg)) = split_file_line_col_msg(rest) {
         msg.strip_prefix(' ').unwrap_or(msg)
     } else {
         line
@@ -728,29 +767,17 @@ fn strip_lean_message_prefix(line: &str) -> &str {
 
 fn parse_lean_error_line(trimmed: &str) -> Option<(&str, u32, u32, &str)> {
     // Format 1 (Lake 5 / Lean 4.36): `error: Protocol.lean:12:4: message`
-    if let Some(rest) = trimmed.strip_prefix("error: ") {
-        let mut parts = rest.splitn(4, ':');
-        let (Some(file), Some(line_s), Some(col_s), Some(msg)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return None;
-        };
-        if let (Ok(line_no), Ok(col_no)) = (line_s.parse::<u32>(), col_s.parse::<u32>()) {
-            return Some((file.trim(), line_no, col_no, msg.trim()));
-        }
+    if let Some(rest) = trimmed.strip_prefix("error: ")
+        && let Some((file, line_no, col_no, msg)) = split_file_line_col_msg(rest)
+    {
+        return Some((file, line_no, col_no, msg.trim()));
     }
 
     // Format 2 (direct `lean`): `Protocol.lean:12:4: error: message`
-    let mut parts = trimmed.splitn(4, ':');
-    let (Some(file), Some(line_s), Some(col_s), Some(rest)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    if let (Ok(line_no), Ok(col_no)) = (line_s.parse::<u32>(), col_s.parse::<u32>())
+    if let Some((file, line_no, col_no, rest)) = split_file_line_col_msg(trimmed)
         && let Some(msg) = rest.trim_start().strip_prefix("error:")
     {
-        return Some((file.trim(), line_no, col_no, msg.trim()));
+        return Some((file, line_no, col_no, msg.trim()));
     }
 
     None

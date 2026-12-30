@@ -67,26 +67,73 @@ impl LspServer {
 
     /// Dispatches a single parsed JSON-RPC 2.0 request or notification.
     pub fn handle_message<W: Write>(&mut self, msg: Value, writer: &mut W) -> Result<(), String> {
-        let method = msg.get("method").and_then(Value::as_str).map(String::from);
-        let id = msg.get("id").cloned();
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-
-        let Some(method) = method else {
-            // Client response or malformed message without a method.
-            if let Some(req_id) = id {
-                write_message(
-                    writer,
-                    &RpcErrorResponse::new(
-                        req_id,
-                        error_codes::INVALID_REQUEST,
-                        "missing 'method' field in JSON-RPC message",
-                    ),
-                )?;
-            }
-            return Ok(());
+        let Some(obj) = msg.as_object() else {
+            return write_message(
+                writer,
+                &RpcErrorResponse::new(
+                    Value::Null,
+                    error_codes::INVALID_REQUEST,
+                    "JSON-RPC message must be a JSON object",
+                ),
+            );
         };
 
-        match id {
+        let raw_id = obj.get("id");
+        let valid_id = raw_id.filter(|v| is_valid_rpc_id(v)).cloned();
+
+        if obj.get("jsonrpc") != Some(&Value::String("2.0".to_string())) {
+            return write_message(
+                writer,
+                &RpcErrorResponse::new(
+                    valid_id.unwrap_or(Value::Null),
+                    error_codes::INVALID_REQUEST,
+                    "missing or invalid 'jsonrpc' field (expected \"2.0\")",
+                ),
+            );
+        }
+
+        if raw_id.is_some() && valid_id.is_none() {
+            return write_message(
+                writer,
+                &RpcErrorResponse::new(
+                    Value::Null,
+                    error_codes::INVALID_REQUEST,
+                    "invalid JSON-RPC 'id' (must be a string, number, or null)",
+                ),
+            );
+        }
+
+        let method = match obj.get("method") {
+            Some(Value::String(m)) => m.clone(),
+            Some(_) => {
+                return write_message(
+                    writer,
+                    &RpcErrorResponse::new(
+                        valid_id.unwrap_or(Value::Null),
+                        error_codes::INVALID_REQUEST,
+                        "'method' field must be a string",
+                    ),
+                );
+            }
+            None => {
+                // Per JSON-RPC 2.0 §5, silently ignore client responses (`result` or `error` without `method`).
+                if obj.contains_key("result") || obj.contains_key("error") {
+                    return Ok(());
+                }
+                return write_message(
+                    writer,
+                    &RpcErrorResponse::new(
+                        valid_id.unwrap_or(Value::Null),
+                        error_codes::INVALID_REQUEST,
+                        "missing 'method' field in JSON-RPC request",
+                    ),
+                );
+            }
+        };
+
+        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+
+        match valid_id {
             Some(req_id) => self.handle_request(req_id, &method, params, writer),
             None => self.handle_notification(&method, params, writer),
         }
@@ -383,13 +430,14 @@ impl LspServer {
             "textDocument/didChange" => {
                 if let Ok(p) = parse_params::<DidChangeTextDocumentParams>(params) {
                     let uri = p.text_document.uri;
-                    self.workspace.change_document(
+                    if self.workspace.change_document(
                         &uri,
                         p.text_document.version,
                         &p.content_changes,
-                    );
-                    self.workspace.analyze(Some(&uri));
-                    self.publish_all_diagnostics(writer)?;
+                    ) {
+                        self.workspace.analyze(Some(&uri));
+                        self.publish_all_diagnostics(writer)?;
+                    }
                 }
                 Ok(())
             }
@@ -462,6 +510,10 @@ impl LspServer {
         }
         self.workspace.set_workspace_roots(roots);
     }
+}
+
+fn is_valid_rpc_id(v: &Value) -> bool {
+    matches!(v, Value::String(_) | Value::Number(_) | Value::Null)
 }
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, String> {

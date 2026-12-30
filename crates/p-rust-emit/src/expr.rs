@@ -1,13 +1,13 @@
 //! Core P IR expression lowering to `#![forbid(unsafe_code)]` Rust expressions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::Diagnostic;
 use p_ir::p_sema::hir::{
-    EVENT_HALT, EventId, FunId, HirExpr, HirExprKind, MachineId, VarId, VarRole,
+    EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, MachineId, PureId, VarId, VarRole,
 };
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, UnaryOp};
+use p_ir::p_sema::{BinOp, CastKind, UnaryOp};
 use p_ir::{CoreProgram, IrFun};
 
 use crate::types::{NormType, RustTypeRegistry, normalize_type};
@@ -38,6 +38,8 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) ret_var: Option<VarId>,
     /// Expected return type of current function.
     pub(crate) ret_ty: PType,
+    /// Monotonic counter for hygienic `__p_tmp_*` codegen temporaries.
+    pub(crate) tmp_counter: usize,
     /// Accumulated non-fatal codegen warnings (e.g., `choose`, `receive`, foreign functions).
     pub(crate) warnings: &'a mut Vec<Diagnostic>,
 }
@@ -59,6 +61,10 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    pub(crate) fn next_tmp(&mut self, tag: &str) -> String {
+        alloc_tmp(&mut self.tmp_counter, tag)
+    }
+
     pub(crate) fn var_place(&self, vid: VarId) -> Option<String> {
         if let Some(local) = self.local_names.get(&vid) {
             return Some(local.clone());
@@ -73,15 +79,30 @@ impl<'a> EmitCtx<'a> {
     }
 }
 
+pub(crate) fn alloc_tmp(counter: &mut usize, tag: &str) -> String {
+    let id = *counter;
+    *counter += 1;
+    format!("__p_tmp_{tag}_{id}")
+}
+
 /// Returns `true` if a machine-local function can execute `goto` or `raise` and therefore
 /// returns `Result<<M>Flow<T>, StepError>`.
 pub(crate) fn fun_uses_flow(f: &IrFun) -> bool {
     f.owner.is_some() && (f.caps.can_change_state || f.caps.can_raise)
 }
 
-/// Returns `true` if an expression contains verification-only PLean constructs that cannot
-/// be lowered to executable Rust runtime code.
-pub(crate) fn expr_uses_verif_only(expr: &HirExpr) -> bool {
+/// Returns `true` if an expression references any ghost variable, ghost event, verification-only
+/// PLean construct, or verification-only `pure` function (directly or transitively).
+pub(crate) fn expr_uses_ghost_or_verif(core: &CoreProgram, expr: &HirExpr) -> bool {
+    let mut visited = BTreeSet::new();
+    expr_uses_ghost_or_verif_inner(core, expr, &mut visited)
+}
+
+fn expr_uses_ghost_or_verif_inner(
+    core: &CoreProgram,
+    expr: &HirExpr,
+    visited_pures: &mut BTreeSet<PureId>,
+) -> bool {
     match &expr.kind {
         HirExprKind::SpecRef(_)
         | HirExprKind::MachineFieldAccess { .. }
@@ -95,26 +116,183 @@ pub(crate) fn expr_uses_verif_only(expr: &HirExpr) -> bool {
         | HirExprKind::StateOf(_)
         | HirExprKind::NewSends { .. }
         | HirExprKind::Quant { .. } => true,
+        HirExprKind::Var(vid) => core.vars.get(vid.0 as usize).is_some_and(|v| v.is_ghost),
+        HirExprKind::EventRef(eid) => core.events.get(eid.0 as usize).is_some_and(|e| e.is_ghost),
+        HirExprKind::PureCall { pure, args } => {
+            if args
+                .iter()
+                .any(|a| expr_uses_ghost_or_verif_inner(core, a, visited_pures))
+            {
+                return true;
+            }
+            if let Some(pdef) = core.pures.get(pure.0 as usize)
+                && let Some(body) = &pdef.body
+                && visited_pures.insert(*pure)
+            {
+                let res = expr_uses_ghost_or_verif_inner(core, body, visited_pures);
+                visited_pures.remove(pure);
+                return res;
+            }
+            false
+        }
         HirExprKind::Unary { expr: e, .. }
         | HirExprKind::Cast { expr: e, .. }
         | HirExprKind::FieldAccess { base: e, .. }
         | HirExprKind::TupleAccess { base: e, .. }
         | HirExprKind::Keys(e)
         | HirExprKind::Values(e)
-        | HirExprKind::Sizeof(e) => expr_uses_verif_only(e),
+        | HirExprKind::Sizeof(e) => expr_uses_ghost_or_verif_inner(core, e, visited_pures),
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {
             base: lhs,
             index: rhs,
-        } => expr_uses_verif_only(lhs) || expr_uses_verif_only(rhs),
+        } => {
+            expr_uses_ghost_or_verif_inner(core, lhs, visited_pures)
+                || expr_uses_ghost_or_verif_inner(core, rhs, visited_pures)
+        }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_uses_verif_only),
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_uses_verif_only(e)),
-        HirExprKind::Choose(Some(e)) => expr_uses_verif_only(e),
+        | HirExprKind::Call { args: es, .. } => es
+            .iter()
+            .any(|e| expr_uses_ghost_or_verif_inner(core, e, visited_pures)),
+        HirExprKind::NamedTuple(fs) => fs
+            .iter()
+            .any(|(_, e)| expr_uses_ghost_or_verif_inner(core, e, visited_pures)),
+        HirExprKind::Choose(Some(e)) => expr_uses_ghost_or_verif_inner(core, e, visited_pures),
         _ => false,
+    }
+}
+
+/// Returns `true` if `src` is structurally assignable to `dst` under P's subtyping rules.
+pub(crate) fn is_type_assignable(dst: &PType, src: &PType) -> bool {
+    if matches!(dst, PType::Error) || matches!(src, PType::Error) {
+        return true;
+    }
+    if matches!(dst, PType::Any | PType::Data) {
+        return true;
+    }
+    if normalize_type(dst) == normalize_type(src) {
+        return true;
+    }
+    match (dst, src) {
+        (
+            PType::Option(_)
+            | PType::Machine
+            | PType::NamedMachine(_)
+            | PType::Interface(_)
+            | PType::EventSet(_)
+            | PType::Event
+            | PType::EventInstance(_)
+            | PType::Foreign(_),
+            PType::Null,
+        ) => true,
+        (PType::Option(d), PType::Option(s)) => is_type_assignable(d, s),
+        (PType::Option(d), s) => is_type_assignable(d, s),
+        (PType::Seq(d), PType::Seq(s)) => is_type_assignable(d, s),
+        (PType::Set(d), PType::Set(s)) => is_type_assignable(d, s),
+        (PType::Map(dk, dv), PType::Map(sk, sv)) => {
+            is_type_assignable(dk, sk) && is_type_assignable(dv, sv)
+        }
+        (PType::Tuple(ds), PType::Tuple(ss)) => {
+            ds.len() == ss.len()
+                && ds
+                    .iter()
+                    .zip(ss.iter())
+                    .all(|(d, s)| is_type_assignable(d, s))
+        }
+        (PType::NamedTuple(ds), PType::NamedTuple(ss)) => {
+            ds.len() == ss.len()
+                && ds
+                    .iter()
+                    .zip(ss.iter())
+                    .all(|((dn, dt), (sn, st))| dn == sn && is_type_assignable(dt, st))
+        }
+        _ => false,
+    }
+}
+
+/// Adapts an event payload expression of type `ev_payload_ptype` to a handler / transition / entry
+/// parameter of type `target_param_ptype`, supporting subtyping coercions and P 1-tuple unpacking.
+pub(crate) fn adapt_event_payload(
+    reg: &RustTypeRegistry,
+    qualify: bool,
+    payload_expr: &str,
+    ev_payload_ptype: &PType,
+    target_param_ptype: &PType,
+    tmp_counter: &mut usize,
+) -> Option<String> {
+    if is_type_assignable(target_param_ptype, ev_payload_ptype) {
+        return Some(coerce_expr_with_reg(
+            reg,
+            qualify,
+            payload_expr.to_string(),
+            ev_payload_ptype,
+            target_param_ptype,
+            tmp_counter,
+        ));
+    }
+    // 1-tuple unpacking: `(T,)` event payload passed to `T` handler parameter.
+    if let PType::Tuple(elems) = ev_payload_ptype
+        && elems.len() == 1
+        && is_type_assignable(target_param_ptype, &elems[0])
+    {
+        return Some(coerce_expr_with_reg(
+            reg,
+            qualify,
+            format!("({payload_expr}).0"),
+            &elems[0],
+            target_param_ptype,
+            tmp_counter,
+        ));
+    }
+    // 1-tuple packing: `T` event payload passed to `(T,)` handler parameter.
+    if let PType::Tuple(elems) = target_param_ptype
+        && elems.len() == 1
+        && is_type_assignable(&elems[0], ev_payload_ptype)
+    {
+        let inner = coerce_expr_with_reg(
+            reg,
+            qualify,
+            payload_expr.to_string(),
+            ev_payload_ptype,
+            &elems[0],
+            tmp_counter,
+        );
+        return Some(format!("({inner},)"));
+    }
+    None
+}
+
+fn ptype_contains_data(ty: &PType) -> bool {
+    match ty {
+        PType::Data => true,
+        PType::Option(a) | PType::Seq(a) | PType::Set(a) => ptype_contains_data(a),
+        PType::Map(k, v) => ptype_contains_data(k) || ptype_contains_data(v),
+        PType::Tuple(ts) => ts.iter().any(ptype_contains_data),
+        PType::NamedTuple(fs) => fs.iter().any(|(_, t)| ptype_contains_data(t)),
+        _ => false,
+    }
+}
+
+fn ptype_is_definitely_data(ty: &PType) -> bool {
+    match ty {
+        PType::Null | PType::Bool | PType::Int | PType::Float | PType::String | PType::Enum(_) => {
+            true
+        }
+        PType::Event | PType::EventInstance(_) => true,
+        PType::Data => true,
+        PType::Option(a) | PType::Seq(a) | PType::Set(a) => ptype_is_definitely_data(a),
+        PType::Map(k, v) => ptype_is_definitely_data(k) && ptype_is_definitely_data(v),
+        PType::Tuple(ts) => ts.iter().all(ptype_is_definitely_data),
+        PType::NamedTuple(fs) => fs.iter().all(|(_, t)| ptype_is_definitely_data(t)),
+        PType::Any
+        | PType::Machine
+        | PType::NamedMachine(_)
+        | PType::Interface(_)
+        | PType::EventSet(_)
+        | PType::Foreign(_)
+        | PType::Error => false,
     }
 }
 
@@ -125,49 +303,605 @@ pub(crate) fn emit_expr(
 ) -> String {
     let raw = emit_expr_inner(ctx, expr, expected_ty);
     if let Some(exp_ty) = expected_ty {
-        coerce_expr(ctx, raw, &expr.ty, exp_ty)
+        coerce_expr_with_reg(
+            ctx.reg,
+            ctx.qualify_types,
+            raw,
+            &expr.ty,
+            exp_ty,
+            &mut ctx.tmp_counter,
+        )
     } else {
         raw
     }
 }
 
-fn coerce_expr(ctx: &EmitCtx<'_>, code: String, src: &PType, dst: &PType) -> String {
+/// Boxes a typed Rust expression of normalized type `norm` into `PAny`.
+pub(crate) fn emit_box_norm_to_any(
+    reg: &RustTypeRegistry,
+    qualify: bool,
+    code: String,
+    norm: &NormType,
+    tmp_counter: &mut usize,
+) -> String {
+    let pfx = if qualify { "crate::types::" } else { "" };
+    match norm {
+        NormType::Any => code,
+        NormType::Unit => {
+            if code == "()" {
+                format!("{pfx}PAny::Null")
+            } else {
+                format!("{{ let _ = {code}; {pfx}PAny::Null }}")
+            }
+        }
+        NormType::Bool => format!("{pfx}PAny::Bool({code})"),
+        NormType::Int => format!("{pfx}PAny::Int({code})"),
+        NormType::Float => format!("{pfx}PAny::Float({code})"),
+        NormType::String => format!("{pfx}PAny::String({code})"),
+        NormType::MachineRef => format!("{pfx}PAny::Machine({code})"),
+        NormType::EventMsg => format!("{pfx}PAny::Event(Box::new({code}))"),
+        NormType::Enum(eid) => {
+            let orig = reg
+                .enum_metas
+                .get(eid.0 as usize)
+                .map(|e| e.orig_name.as_str())
+                .unwrap_or("");
+            format!("{pfx}PAny::Enum({orig:?}, ({code}).as_i64())")
+        }
+        NormType::Foreign(fid) => {
+            let orig = reg
+                .foreign_orig_names
+                .get(*fid as usize)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            format!("{pfx}PAny::Foreign({orig:?}, ({code}).0)")
+        }
+        NormType::Option(inner) => {
+            let v = alloc_tmp(tmp_counter, "opt");
+            let boxed = emit_box_norm_to_any(reg, qualify, v.clone(), inner, tmp_counter);
+            format!(
+                "match {code} {{ std::option::Option::None => {pfx}PAny::Null, std::option::Option::Some({v}) => {boxed} }}"
+            )
+        }
+        NormType::Seq(inner) => {
+            let out = alloc_tmp(tmp_counter, "seq");
+            let item = alloc_tmp(tmp_counter, "el");
+            let boxed = emit_box_norm_to_any(reg, qualify, item.clone(), inner, tmp_counter);
+            format!(
+                "{{ let mut {out} = std::vec::Vec::new(); for {item} in {code} {{ {out}.push({boxed}); }} {pfx}PAny::Seq({out}) }}"
+            )
+        }
+        NormType::Set(inner) => {
+            let out = alloc_tmp(tmp_counter, "set");
+            let item = alloc_tmp(tmp_counter, "el");
+            let boxed = emit_box_norm_to_any(reg, qualify, item.clone(), inner, tmp_counter);
+            format!(
+                "{{ let mut {out} = std::collections::BTreeSet::new(); for {item} in {code} {{ {out}.insert({boxed}); }} {pfx}PAny::Set({out}) }}"
+            )
+        }
+        NormType::Map(k, v) => {
+            let out = alloc_tmp(tmp_counter, "map");
+            let ki = alloc_tmp(tmp_counter, "mk");
+            let vi = alloc_tmp(tmp_counter, "mv");
+            let bk = emit_box_norm_to_any(reg, qualify, ki.clone(), k, tmp_counter);
+            let bv = emit_box_norm_to_any(reg, qualify, vi.clone(), v, tmp_counter);
+            format!(
+                "{{ let mut {out} = std::collections::BTreeMap::new(); for ({ki}, {vi}) in {code} {{ {out}.insert({bk}, {bv}); }} {pfx}PAny::Map({out}) }}"
+            )
+        }
+        NormType::Tuple(ts) => {
+            if ts.is_empty() {
+                return format!("{{ let _ = {code}; {pfx}PAny::Null }}");
+            }
+            let tup = alloc_tmp(tmp_counter, "tup");
+            let mut elems = Vec::with_capacity(ts.len());
+            for (i, t) in ts.iter().enumerate() {
+                let b = emit_box_norm_to_any(reg, qualify, format!("{tup}.{i}"), t, tmp_counter);
+                elems.push(b);
+            }
+            format!(
+                "{{ let {tup} = {code}; {pfx}PAny::Tuple(vec![{}]) }}",
+                elems.join(", ")
+            )
+        }
+        NormType::NamedTuple(fs) => {
+            let Some(def) = reg.named_tuple_def_norm(fs) else {
+                return format!("{{ let _ = {code}; {pfx}PAny::Null }}");
+            };
+            let rec = alloc_tmp(tmp_counter, "rec");
+            let mut entries = Vec::with_capacity(def.fields.len());
+            for (orig, rname, fty) in &def.fields {
+                let b =
+                    emit_box_norm_to_any(reg, qualify, format!("{rec}.{rname}"), fty, tmp_counter);
+                entries.push(format!("({:?}, {b})", orig.as_str()));
+            }
+            format!(
+                "{{ let {rec} = {code}; {pfx}PAny::NamedTuple(vec![{}]) }}",
+                entries.join(", ")
+            )
+        }
+    }
+}
+
+/// Checked downcast from `PAny` to `target_ty`, returning `Err(StepError::InvalidOperation(...))`
+/// on any dynamic type mismatch (and rejecting machine/foreign values for `PType::Data`).
+pub(crate) fn emit_checked_from_any(
+    reg: &RustTypeRegistry,
+    qualify: bool,
+    code: String,
+    target_ty: &PType,
+    tmp_counter: &mut usize,
+) -> String {
+    emit_checked_from_any_inner(reg, qualify, code, target_ty, tmp_counter, false)
+}
+
+/// Checked downcast from `PAny` used by `Event::with_payload`, additionally supporting
+/// 1-tuple unpacking/packing and positional-tuple-to-named-tuple payload adaptation.
+pub(crate) fn emit_checked_from_any_payload(
+    reg: &RustTypeRegistry,
+    qualify: bool,
+    code: String,
+    target_ty: &PType,
+    tmp_counter: &mut usize,
+) -> String {
+    let pfx = if qualify { "crate::types::" } else { "" };
+    if !matches!(
+        target_ty,
+        PType::Tuple(_) | PType::NamedTuple(_) | PType::Any | PType::Data
+    ) {
+        let unwrapped = alloc_tmp(tmp_counter, "unw");
+        let xs = alloc_tmp(tmp_counter, "t1");
+        let other = alloc_tmp(tmp_counter, "o");
+        let inner = emit_checked_from_any_inner(
+            reg,
+            qualify,
+            unwrapped.clone(),
+            target_ty,
+            tmp_counter,
+            false,
+        );
+        return format!(
+            "{{ let {unwrapped} = match {code} {{ {pfx}PAny::Tuple(mut {xs}) if {xs}.len() == 1 => {xs}.remove(0), {other} => {other} }}; {inner} }}"
+        );
+    }
+    emit_checked_from_any_inner(reg, qualify, code, target_ty, tmp_counter, true)
+}
+
+fn emit_checked_from_any_inner(
+    reg: &RustTypeRegistry,
+    qualify: bool,
+    code: String,
+    target_ty: &PType,
+    tmp_counter: &mut usize,
+    allow_payload_adapt: bool,
+) -> String {
+    let pfx = if qualify { "crate::types::" } else { "" };
+    let err = if qualify {
+        "crate::types::StepError"
+    } else {
+        "StepError"
+    };
+    match target_ty {
+        PType::Error | PType::Any => code,
+        PType::Data => {
+            let v = alloc_tmp(tmp_counter, "data");
+            format!(
+                "{{ let {v} = {code}; if {v}.contains_machine() {{ return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast: value contains machine or foreign handle\".to_string())); }} {v} }}"
+            )
+        }
+        PType::Null => {
+            format!(
+                "match {code} {{ {pfx}PAny::Null => (), _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to null\".to_string())) }}"
+            )
+        }
+        PType::Bool => {
+            let v = alloc_tmp(tmp_counter, "b");
+            format!(
+                "match {code} {{ {pfx}PAny::Bool({v}) => {v}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to bool\".to_string())) }}"
+            )
+        }
+        PType::Int => {
+            let v = alloc_tmp(tmp_counter, "i");
+            format!(
+                "match {code} {{ {pfx}PAny::Int({v}) => {v}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to int\".to_string())) }}"
+            )
+        }
+        PType::Float => {
+            let v = alloc_tmp(tmp_counter, "f");
+            format!(
+                "match {code} {{ {pfx}PAny::Float({v}) => {v}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to float\".to_string())) }}"
+            )
+        }
+        PType::String => {
+            let v = alloc_tmp(tmp_counter, "s");
+            format!(
+                "match {code} {{ {pfx}PAny::String({v}) => {v}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to string\".to_string())) }}"
+            )
+        }
+        PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
+            let v = alloc_tmp(tmp_counter, "m");
+            format!(
+                "match {code} {{ {pfx}PAny::Machine({v}) => {v}, {pfx}PAny::Null => {pfx}MachineId(0), _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to machine\".to_string())) }}"
+            )
+        }
+        PType::Event => {
+            let v = alloc_tmp(tmp_counter, "ev");
+            format!(
+                "match {code} {{ {pfx}PAny::Event({v}) => *{v}, {pfx}PAny::Null => {pfx}Event::Null, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to event\".to_string())) }}"
+            )
+        }
+        PType::EventInstance(eid) => {
+            let v = alloc_tmp(tmp_counter, "ev");
+            if *eid == EVENT_NULL {
+                return format!(
+                    "match {code} {{ {pfx}PAny::Null => {pfx}Event::Null, {pfx}PAny::Event({v}) if matches!(*{v}, {pfx}Event::Null) => *{v}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to null event\".to_string())) }}"
+                );
+            }
+            let pat = if *eid == EVENT_HALT {
+                format!("{pfx}Event::Halt")
+            } else if let Some(meta) = reg.event_meta(*eid) {
+                if meta.is_unit {
+                    format!("{pfx}Event::{}", meta.variant_name)
+                } else {
+                    format!("{pfx}Event::{}(_)", meta.variant_name)
+                }
+            } else {
+                format!("{pfx}Event::Null")
+            };
+            format!(
+                "match {code} {{ {pfx}PAny::Null => {pfx}Event::Null, {pfx}PAny::Event({v}) if matches!(*{v}, {pfx}Event::Null | {pat}) => *{v}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to event instance\".to_string())) }}"
+            )
+        }
+        PType::Enum(eid) => {
+            let Some(en) = reg.enum_metas.get(eid.0 as usize) else {
+                return format!(
+                    "return std::result::Result::Err({err}::InvalidOperation(\"unknown enum type in 'as' cast\".to_string()))"
+                );
+            };
+            let en_var = alloc_tmp(tmp_counter, "en");
+            let disc = alloc_tmp(tmp_counter, "disc");
+            let orig = en.orig_name.as_str();
+            let rname = &en.rust_name;
+            format!(
+                "match {code} {{ {pfx}PAny::Enum({en_var}, {disc}) if {en_var} == {orig:?} => {pfx}{rname}::from_i64({disc}).ok_or_else(|| {err}::InvalidOperation(format!(\"invalid enum discriminant {{{disc}}} for {orig}\")))?, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to enum {orig}\".to_string())) }}"
+            )
+        }
+        PType::Foreign(fid) => {
+            let orig = reg
+                .foreign_orig_names
+                .get(fid.0 as usize)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let rname = reg
+                .foreign_names
+                .get(fid.0 as usize)
+                .map(String::as_str)
+                .unwrap_or("String");
+            let fn_var = alloc_tmp(tmp_counter, "fn");
+            let s_var = alloc_tmp(tmp_counter, "fs");
+            format!(
+                "match {code} {{ {pfx}PAny::Null => <{pfx}{rname} as std::default::Default>::default(), {pfx}PAny::Foreign({fn_var}, {s_var}) if {fn_var} == {orig:?} => {pfx}{rname}({s_var}), _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to foreign type {orig}\".to_string())) }}"
+            )
+        }
+        PType::Option(inner) => {
+            let v = alloc_tmp(tmp_counter, "opt");
+            let conv =
+                emit_checked_from_any_inner(reg, qualify, v.clone(), inner, tmp_counter, false);
+            format!(
+                "match {code} {{ {pfx}PAny::Null => std::option::Option::None, {v} => std::option::Option::Some({conv}) }}"
+            )
+        }
+        PType::Seq(elem) => {
+            let xs = alloc_tmp(tmp_counter, "xs");
+            let out = alloc_tmp(tmp_counter, "seq");
+            let item = alloc_tmp(tmp_counter, "el");
+            let conv =
+                emit_checked_from_any_inner(reg, qualify, item.clone(), elem, tmp_counter, false);
+            format!(
+                "match {code} {{ {pfx}PAny::Seq({xs}) => {{ let mut {out} = std::vec::Vec::with_capacity({xs}.len()); for {item} in {xs} {{ {out}.push({conv}); }} {out} }}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to seq\".to_string())) }}"
+            )
+        }
+        PType::Set(elem) => {
+            let xs = alloc_tmp(tmp_counter, "xs");
+            let out = alloc_tmp(tmp_counter, "set");
+            let item = alloc_tmp(tmp_counter, "el");
+            let conv =
+                emit_checked_from_any_inner(reg, qualify, item.clone(), elem, tmp_counter, false);
+            format!(
+                "match {code} {{ {pfx}PAny::Set({xs}) => {{ let mut {out} = std::collections::BTreeSet::new(); for {item} in {xs} {{ {out}.insert({conv}); }} {out} }}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to set\".to_string())) }}"
+            )
+        }
+        PType::Map(k, v) => {
+            let m = alloc_tmp(tmp_counter, "mp");
+            let out = alloc_tmp(tmp_counter, "map");
+            let ki = alloc_tmp(tmp_counter, "mk");
+            let vi = alloc_tmp(tmp_counter, "mv");
+            let ck = emit_checked_from_any_inner(reg, qualify, ki.clone(), k, tmp_counter, false);
+            let cv = emit_checked_from_any_inner(reg, qualify, vi.clone(), v, tmp_counter, false);
+            format!(
+                "match {code} {{ {pfx}PAny::Map({m}) => {{ let mut {out} = std::collections::BTreeMap::new(); for ({ki}, {vi}) in {m} {{ {out}.insert({ck}, {cv}); }} {out} }}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to map\".to_string())) }}"
+            )
+        }
+        PType::Tuple(ts) => {
+            if ts.is_empty() {
+                let xs = alloc_tmp(tmp_counter, "xs");
+                return format!(
+                    "match {code} {{ {pfx}PAny::Null => (), {pfx}PAny::Tuple({xs}) if {xs}.is_empty() => (), _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to ()\".to_string())) }}"
+                );
+            }
+            let xs = alloc_tmp(tmp_counter, "xs");
+            let it = alloc_tmp(tmp_counter, "it");
+            let mut stmts = Vec::with_capacity(ts.len() + 1);
+            stmts.push(format!("let mut {it} = {xs}.into_iter();"));
+            let mut vars = Vec::with_capacity(ts.len());
+            for t in ts {
+                let ev = alloc_tmp(tmp_counter, "te");
+                let raw = format!("{it}.next().unwrap()");
+                let conv = emit_checked_from_any_inner(reg, qualify, raw, t, tmp_counter, false);
+                stmts.push(format!("let {ev} = {conv};"));
+                vars.push(ev);
+            }
+            let tup_expr = if vars.len() == 1 {
+                format!("({},)", vars[0])
+            } else {
+                format!("({})", vars.join(", "))
+            };
+            if allow_payload_adapt && ts.len() == 1 {
+                let other = alloc_tmp(tmp_counter, "o");
+                let conv_other = emit_checked_from_any_inner(
+                    reg,
+                    qualify,
+                    other.clone(),
+                    &ts[0],
+                    tmp_counter,
+                    false,
+                );
+                format!(
+                    "match {code} {{ {pfx}PAny::Tuple({xs}) if {xs}.len() == 1 => {{ {} {tup_expr} }}, {other} => ({conv_other},) }}",
+                    stmts.join(" ")
+                )
+            } else {
+                format!(
+                    "match {code} {{ {pfx}PAny::Tuple({xs}) if {xs}.len() == {} => {{ {} {tup_expr} }}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to tuple\".to_string())) }}",
+                    ts.len(),
+                    stmts.join(" ")
+                )
+            }
+        }
+        PType::NamedTuple(fs) => {
+            let Some(def) = reg.named_tuple_def(target_ty) else {
+                return format!(
+                    "match {code} {{ {pfx}PAny::Null => (), _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to named tuple\".to_string())) }}"
+                );
+            };
+            let n = fs.len();
+            let fxs = alloc_tmp(tmp_counter, "fs");
+            let fit = alloc_tmp(tmp_counter, "fit");
+            let mut stmts = Vec::new();
+            let mut inits = Vec::with_capacity(n);
+            if n > 0 {
+                stmts.push(format!("let mut {fit} = {fxs}.into_iter();"));
+            }
+            for ((orig, fty), (_, rname, _)) in fs.iter().zip(def.fields.iter()) {
+                let kn = alloc_tmp(tmp_counter, "fk");
+                let vn = alloc_tmp(tmp_counter, "fv");
+                let fn_var = alloc_tmp(tmp_counter, "fval");
+                let conv =
+                    emit_checked_from_any_inner(reg, qualify, vn.clone(), fty, tmp_counter, false);
+                stmts.push(format!("let ({kn}, {vn}) = {fit}.next().unwrap();"));
+                stmts.push(format!(
+                    "if {kn} != {:?} {{ return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast: named tuple field mismatch\".to_string())); }}",
+                    orig.as_str()
+                ));
+                stmts.push(format!("let {fn_var} = {conv};"));
+                inits.push(format!("{rname}: {fn_var}"));
+            }
+            let named_arm = format!(
+                "{pfx}PAny::NamedTuple({fxs}) if {fxs}.len() == {n} => {{ {} {pfx}{} {{ {} }} }}",
+                stmts.join(" "),
+                def.name,
+                inits.join(", ")
+            );
+            if allow_payload_adapt {
+                let txs = alloc_tmp(tmp_counter, "txs");
+                let tit = alloc_tmp(tmp_counter, "tit");
+                let mut tstmts = Vec::new();
+                let mut tinits = Vec::with_capacity(n);
+                if n > 0 {
+                    tstmts.push(format!("let mut {tit} = {txs}.into_iter();"));
+                }
+                for ((_, fty), (_, rname, _)) in fs.iter().zip(def.fields.iter()) {
+                    let fn_var = alloc_tmp(tmp_counter, "tfval");
+                    let conv = emit_checked_from_any_inner(
+                        reg,
+                        qualify,
+                        format!("{tit}.next().unwrap()"),
+                        fty,
+                        tmp_counter,
+                        false,
+                    );
+                    tstmts.push(format!("let {fn_var} = {conv};"));
+                    tinits.push(format!("{rname}: {fn_var}"));
+                }
+                let pos_arm = format!(
+                    "{pfx}PAny::Tuple({txs}) if {txs}.len() == {n} => {{ {} {pfx}{} {{ {} }} }}",
+                    tstmts.join(" "),
+                    def.name,
+                    tinits.join(", ")
+                );
+                format!(
+                    "match {code} {{ {named_arm}, {pos_arm}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid payload for named tuple\".to_string())) }}"
+                )
+            } else {
+                format!(
+                    "match {code} {{ {named_arm}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to named tuple\".to_string())) }}"
+                )
+            }
+        }
+    }
+}
+
+/// Coerces an emitted expression of type `src` to expected type `dst` (handling `PAny`, `PType::Data`,
+/// `Option`, `Null`, and covariant `Seq`/`Set`/`Map`/`Tuple`/`NamedTuple` subtyping).
+pub(crate) fn coerce_expr_with_reg(
+    reg: &RustTypeRegistry,
+    qualify: bool,
+    code: String,
+    src: &PType,
+    dst: &PType,
+    tmp_counter: &mut usize,
+) -> String {
     if matches!(dst, PType::Error) || matches!(src, PType::Error) {
         return code;
     }
+    let pfx = if qualify { "crate::types::" } else { "" };
+    let err = if qualify {
+        "crate::types::StepError"
+    } else {
+        "StepError"
+    };
+
+    if matches!(dst, PType::Any) {
+        return emit_box_norm_to_any(reg, qualify, code, &normalize_type(src), tmp_counter);
+    }
+    if matches!(dst, PType::Data) {
+        let boxed = emit_box_norm_to_any(reg, qualify, code, &normalize_type(src), tmp_counter);
+        if ptype_is_definitely_data(src) {
+            return boxed;
+        }
+        let v = alloc_tmp(tmp_counter, "data");
+        return format!(
+            "{{ let {v} = {boxed}; if {v}.contains_machine() {{ return std::result::Result::Err({err}::InvalidOperation(\"value containing machine or foreign handle cannot be assigned to 'data'\".to_string())); }} {v} }}"
+        );
+    }
+
     let sn = normalize_type(src);
     let dn = normalize_type(dst);
-    if sn == dn {
+    if sn == dn && !ptype_contains_data(dst) {
         return code;
     }
-    let pfx = ctx.types_prefix();
-    match (&sn, &dn) {
-        // `null` already handled in `HirExprKind::Null`, but handle general Unit -> Option/Machine/Any
-        (NormType::Unit, NormType::Option(_)) => "None".to_string(),
-        (NormType::Unit, NormType::MachineRef) => format!("{pfx}MachineId(0)"),
-        (NormType::Unit, NormType::EventMsg) => format!("{pfx}Event::Halt"),
-        (NormType::Unit, NormType::Any) => format!("{pfx}PAny::Null"),
-        (_, NormType::Option(inner)) if &sn == inner.as_ref() => format!("Some({code})"),
-        (NormType::Bool, NormType::Any) => format!("{pfx}PAny::Bool({code})"),
-        (NormType::Int, NormType::Any) => format!("{pfx}PAny::Int({code})"),
-        (NormType::Float, NormType::Any) => format!("{pfx}PAny::Float({code})"),
-        (NormType::String, NormType::Any) => format!("{pfx}PAny::String({code})"),
-        (NormType::MachineRef, NormType::Any) => format!("{pfx}PAny::Machine({code})"),
-        (_, NormType::Any) => format!("{pfx}PAny::String(format!(\"{{:?}}\", {code}))"),
-        (NormType::Any, NormType::Bool) => {
-            format!("match {code} {{ {pfx}PAny::Bool(_v) => _v, _ => false }}")
+
+    if matches!(src, PType::Any | PType::Data) {
+        return emit_checked_from_any(reg, qualify, code, dst, tmp_counter);
+    }
+
+    match (src, dst) {
+        (PType::Null, PType::Option(_)) => {
+            if code == "()" || code == "std::option::Option::None" {
+                "std::option::Option::None".to_string()
+            } else {
+                format!("{{ let _ = {code}; std::option::Option::None }}")
+            }
         }
-        (NormType::Any, NormType::Int) => {
-            format!("match {code} {{ {pfx}PAny::Int(_v) => _v, _ => 0i64 }}")
+        (
+            PType::Null,
+            PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_),
+        ) => {
+            if code == "()" || code == format!("{pfx}MachineId(0)") {
+                format!("{pfx}MachineId(0)")
+            } else {
+                format!("{{ let _ = {code}; {pfx}MachineId(0) }}")
+            }
         }
-        (NormType::Any, NormType::Float) => {
-            format!("match {code} {{ {pfx}PAny::Float(_v) => _v, _ => 0.0f64 }}")
+        (PType::Null, PType::Event | PType::EventInstance(_)) => {
+            if code == "()" || code == format!("{pfx}Event::Null") {
+                format!("{pfx}Event::Null")
+            } else {
+                format!("{{ let _ = {code}; {pfx}Event::Null }}")
+            }
         }
-        (NormType::Any, NormType::String) => {
-            format!("match {code} {{ {pfx}PAny::String(_v) => _v, _o => _o.to_string() }}")
+        (PType::Null, PType::Foreign(fid)) => {
+            let rname = reg
+                .foreign_names
+                .get(fid.0 as usize)
+                .map(String::as_str)
+                .unwrap_or("String");
+            format!("<{pfx}{rname} as std::default::Default>::default()")
         }
-        (NormType::Any, NormType::MachineRef) => {
-            format!("match {code} {{ {pfx}PAny::Machine(_v) => _v, _ => {pfx}MachineId(0) }}")
+        (PType::Option(s), PType::Option(d)) => {
+            let v = alloc_tmp(tmp_counter, "opt");
+            let inner = coerce_expr_with_reg(reg, qualify, v.clone(), s, d, tmp_counter);
+            format!(
+                "match {code} {{ std::option::Option::None => std::option::Option::None, std::option::Option::Some({v}) => std::option::Option::Some({inner}) }}"
+            )
+        }
+        (_, PType::Option(d)) => {
+            let inner = coerce_expr_with_reg(reg, qualify, code, src, d, tmp_counter);
+            format!("std::option::Option::Some({inner})")
+        }
+        (PType::Seq(s), PType::Seq(d)) => {
+            let out = alloc_tmp(tmp_counter, "seq");
+            let item = alloc_tmp(tmp_counter, "el");
+            let inner = coerce_expr_with_reg(reg, qualify, item.clone(), s, d, tmp_counter);
+            format!(
+                "{{ let mut {out} = std::vec::Vec::new(); for {item} in {code} {{ {out}.push({inner}); }} {out} }}"
+            )
+        }
+        (PType::Set(s), PType::Set(d)) => {
+            let out = alloc_tmp(tmp_counter, "set");
+            let item = alloc_tmp(tmp_counter, "el");
+            let inner = coerce_expr_with_reg(reg, qualify, item.clone(), s, d, tmp_counter);
+            format!(
+                "{{ let mut {out} = std::collections::BTreeSet::new(); for {item} in {code} {{ {out}.insert({inner}); }} {out} }}"
+            )
+        }
+        (PType::Map(sk, sv), PType::Map(dk, dv)) => {
+            let out = alloc_tmp(tmp_counter, "map");
+            let ki = alloc_tmp(tmp_counter, "mk");
+            let vi = alloc_tmp(tmp_counter, "mv");
+            let ck = coerce_expr_with_reg(reg, qualify, ki.clone(), sk, dk, tmp_counter);
+            let cv = coerce_expr_with_reg(reg, qualify, vi.clone(), sv, dv, tmp_counter);
+            format!(
+                "{{ let mut {out} = std::collections::BTreeMap::new(); for ({ki}, {vi}) in {code} {{ {out}.insert({ck}, {cv}); }} {out} }}"
+            )
+        }
+        (PType::Tuple(ss), PType::Tuple(ds)) if ss.len() == ds.len() => {
+            let tup = alloc_tmp(tmp_counter, "tup");
+            let mut parts = Vec::with_capacity(ss.len());
+            for (i, (s, d)) in ss.iter().zip(ds.iter()).enumerate() {
+                parts.push(coerce_expr_with_reg(
+                    reg,
+                    qualify,
+                    format!("{tup}.{i}"),
+                    s,
+                    d,
+                    tmp_counter,
+                ));
+            }
+            if parts.len() == 1 {
+                format!("{{ let {tup} = {code}; ({},) }}", parts[0])
+            } else {
+                format!("{{ let {tup} = {code}; ({}) }}", parts.join(", "))
+            }
+        }
+        (PType::NamedTuple(ss), PType::NamedTuple(ds)) if ss.len() == ds.len() => {
+            let (Some(sdef), Some(ddef)) = (reg.named_tuple_def(src), reg.named_tuple_def(dst))
+            else {
+                return code;
+            };
+            let rec = alloc_tmp(tmp_counter, "rec");
+            let mut inits = Vec::with_capacity(ds.len());
+            for (((_, s_rname, _), (_, sty)), ((_, d_rname, _), (_, dty))) in sdef
+                .fields
+                .iter()
+                .zip(ss.iter())
+                .zip(ddef.fields.iter().zip(ds.iter()))
+            {
+                let val = coerce_expr_with_reg(
+                    reg,
+                    qualify,
+                    format!("{rec}.{s_rname}"),
+                    sty,
+                    dty,
+                    tmp_counter,
+                );
+                inits.push(format!("{d_rname}: {val}"));
+            }
+            format!(
+                "{{ let {rec} = {code}; {pfx}{} {{ {} }} }}",
+                ddef.name,
+                inits.join(", ")
+            )
         }
         _ => code,
     }
@@ -207,6 +941,9 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
             "0i64".to_string()
         }
         HirExprKind::EventRef(eid) => {
+            if *eid == EVENT_NULL {
+                return format!("{pfx}Event::Null");
+            }
             if *eid == EVENT_HALT {
                 return format!("{pfx}Event::Halt");
             }
@@ -221,7 +958,7 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
                     return format!("{pfx}Event::{}({def})", ev.variant_name);
                 }
             }
-            format!("{pfx}Event::Halt")
+            format!("{pfx}Event::Null")
         }
         HirExprKind::Bool(b) => {
             if *b {
@@ -237,19 +974,19 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
                 format!("{i}i64")
             }
         }
-        HirExprKind::Float(f) => format_float_lit(*f),
+        HirExprKind::Float(f) => format!("{pfx}PFloat::new({})", format_float_lit(*f)),
         HirExprKind::Null => {
             let ty = match expected_ty {
                 Some(t) if !matches!(t, PType::Null | PType::Error) => t,
                 _ => &expr.ty,
             };
             match ty {
-                PType::Option(_) => "None".to_string(),
+                PType::Option(_) => "std::option::Option::None".to_string(),
                 PType::Machine
                 | PType::NamedMachine(_)
                 | PType::Interface(_)
                 | PType::EventSet(_) => format!("{pfx}MachineId(0)"),
-                PType::Event | PType::EventInstance(_) => format!("{pfx}Event::Halt"),
+                PType::Event | PType::EventInstance(_) => format!("{pfx}Event::Null"),
                 PType::Any | PType::Data => format!("{pfx}PAny::Null"),
                 _ => ctx.reg.default_expr(ty, ctx.qualify_types),
             }
@@ -344,26 +1081,42 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
         }
         HirExprKind::Index { base, index } => {
             let bcode = emit_expr(ctx, base, None);
-            let icode = emit_expr(ctx, index, None);
             match &base.ty {
-                PType::Map(_, _) => format!(
-                    "{{ let _m = {bcode}; let _k = {icode}; _m.get(&_k).cloned().ok_or_else(|| {err}::InvalidOperation(format!(\"map key {{:?}} not found\", _k)))? }}"
-                ),
-                PType::Set(_) => format!(
-                    "{{ let _s = {bcode}; let _i = {icode}; if _i < 0 {{ return Err({err}::InvalidOperation(format!(\"negative set index {{_i}}\"))); }} _s.iter().nth(_i as usize).cloned().ok_or_else(|| {err}::InvalidOperation(format!(\"set index {{_i}} out of bounds (len {{}})\", _s.len())))? }}"
-                ),
-                _ => format!(
-                    "{{ let _s = {bcode}; let _i = {icode}; if _i < 0 {{ return Err({err}::InvalidOperation(format!(\"negative sequence index {{_i}}\"))); }} _s.get(_i as usize).cloned().ok_or_else(|| {err}::InvalidOperation(format!(\"sequence index {{_i}} out of bounds (len {{}})\", _s.len())))? }}"
-                ),
+                PType::Map(k, _) => {
+                    let icode = emit_expr(ctx, index, Some(k.as_ref()));
+                    let m = ctx.next_tmp("m");
+                    let kv = ctx.next_tmp("k");
+                    format!(
+                        "{{ let {m} = {bcode}; let {kv} = {icode}; {m}.get(&{kv}).cloned().ok_or_else(|| {err}::InvalidOperation(format!(\"map key {{{kv}:?}} not found\")))? }}"
+                    )
+                }
+                PType::Set(_) => {
+                    let icode = emit_expr(ctx, index, Some(&PType::Int));
+                    let s = ctx.next_tmp("s");
+                    let iv = ctx.next_tmp("i");
+                    let uv = ctx.next_tmp("u");
+                    format!(
+                        "{{ let {s} = {bcode}; let {iv} = {icode}; let {uv} = usize::try_from({iv}).map_err(|_| {err}::InvalidOperation(format!(\"negative or out-of-range set index {{{iv}}}\")))?; {s}.iter().nth({uv}).cloned().ok_or_else(|| {err}::InvalidOperation(format!(\"set index {{{iv}}} out of bounds (len {{}})\", {s}.len())))? }}"
+                    )
+                }
+                _ => {
+                    let icode = emit_expr(ctx, index, Some(&PType::Int));
+                    let s = ctx.next_tmp("s");
+                    let iv = ctx.next_tmp("i");
+                    let uv = ctx.next_tmp("u");
+                    format!(
+                        "{{ let {s} = {bcode}; let {iv} = {icode}; let {uv} = usize::try_from({iv}).map_err(|_| {err}::InvalidOperation(format!(\"negative or out-of-range sequence index {{{iv}}}\")))?; {s}.get({uv}).cloned().ok_or_else(|| {err}::InvalidOperation(format!(\"sequence index {{{iv}}} out of bounds (len {{}})\", {s}.len())))? }}"
+                    )
+                }
             }
         }
         HirExprKind::Keys(inner) => {
             let code = emit_expr(ctx, inner, None);
-            format!("({code}).keys().cloned().collect::<Vec<_>>()")
+            format!("({code}).keys().cloned().collect::<std::vec::Vec<_>>()")
         }
         HirExprKind::Values(inner) => {
             let code = emit_expr(ctx, inner, None);
-            format!("({code}).values().cloned().collect::<Vec<_>>()")
+            format!("({code}).values().cloned().collect::<std::vec::Vec<_>>()")
         }
         HirExprKind::Sizeof(inner) => {
             let code = emit_expr(ctx, inner, None);
@@ -378,17 +1131,26 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
                 .map(|i| i.name.as_str())
                 .unwrap_or("Unknown");
             let payload_opt = if args.is_empty() {
-                "None".to_string()
+                "std::option::Option::None".to_string()
             } else {
                 let p = emit_payload_expr(ctx, args, None);
-                format!("Some(format!(\"{{:?}}\", {p}))")
+                format!("std::option::Option::Some(format!(\"{{:?}}\", {p}))")
             };
             if ctx.has_effects {
+                let cid = ctx.next_tmp("cid");
+                let eff = ctx.next_tmp("eff");
+                let id_alloc = if ctx.current_machine.is_some() && !ctx.is_monitor {
+                    "self.alloc_child_id()".to_string()
+                } else {
+                    format!(
+                        "{pfx}MachineId(((effects.len() as u64).wrapping_add(1)) | (1u64 << 63))"
+                    )
+                };
                 format!(
-                    "{{ let _eff = {pfx}Effect::Create {{ machine_type: {iface_name:?}, payload: {payload_opt} }}; effects.push(_eff); {pfx}MachineId(0) }}"
+                    "{{ let {cid} = {id_alloc}; let {eff} = {pfx}Effect::Create {{ id: {cid}, machine_type: {iface_name:?}, payload: {payload_opt} }}; effects.push({eff}); {cid} }}"
                 )
             } else {
-                format!("{pfx}MachineId(0)")
+                format!("{pfx}MachineId(1)")
             }
         }
         HirExprKind::Call { fun, args } => emit_fun_call_expr(ctx, *fun, args),
@@ -397,7 +1159,7 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
                 return ctx.reg.default_expr(&expr.ty, ctx.qualify_types);
             };
             if let Some(body) = &pdef.body
-                && expr_uses_verif_only(body)
+                && expr_uses_ghost_or_verif(ctx.core, body)
             {
                 return ctx.reg.default_expr(&expr.ty, ctx.qualify_types);
             }
@@ -424,7 +1186,13 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
         HirExprKind::Unary { op, expr: inner } => {
             let e = emit_expr(ctx, inner, None);
             match op {
-                UnaryOp::Neg => format!("-({e})"),
+                UnaryOp::Neg => {
+                    if matches!(inner.ty, PType::Int) {
+                        format!("({e}).wrapping_neg()")
+                    } else {
+                        format!("-({e})")
+                    }
+                }
                 UnaryOp::Not => format!("!({e})"),
             }
         }
@@ -432,8 +1200,8 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
         HirExprKind::Cast {
             expr: inner,
             target,
-            ..
-        } => emit_cast(ctx, inner, target),
+            kind,
+        } => emit_cast(ctx, inner, target, *kind),
         HirExprKind::Choose(arg) => {
             ctx.warnings.push(Diagnostic::warning(
                 expr.span,
@@ -444,18 +1212,30 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
                 Some(inner) => {
                     let icode = emit_expr(ctx, inner, None);
                     match &inner.ty {
-                        PType::Int => format!(
-                            "{{ let _n = {icode}; if _n <= 0 {{ return Err({err}::InvalidOperation(\"choose(n) requires n > 0\".to_string())); }} 0i64 }}"
-                        ),
-                        PType::Seq(_) => format!(
-                            "{{ let _s = {icode}; _s.first().cloned().ok_or_else(|| {err}::InvalidOperation(\"choose(seq) on empty sequence\".to_string()))? }}"
-                        ),
-                        PType::Set(_) => format!(
-                            "{{ let _s = {icode}; _s.iter().next().cloned().ok_or_else(|| {err}::InvalidOperation(\"choose(set) on empty set\".to_string()))? }}"
-                        ),
-                        PType::Map(_, _) => format!(
-                            "{{ let _m = {icode}; _m.keys().next().cloned().ok_or_else(|| {err}::InvalidOperation(\"choose(map) on empty map\".to_string()))? }}"
-                        ),
+                        PType::Int => {
+                            let n = ctx.next_tmp("n");
+                            format!(
+                                "{{ let {n} = {icode}; if {n} < 0 {{ return std::result::Result::Err({err}::InvalidOperation(\"choose(n) requires n >= 0\".to_string())); }} 0i64 }}"
+                            )
+                        }
+                        PType::Seq(_) => {
+                            let s = ctx.next_tmp("s");
+                            format!(
+                                "{{ let {s} = {icode}; {s}.first().cloned().ok_or_else(|| {err}::InvalidOperation(\"choose(seq) on empty sequence\".to_string()))? }}"
+                            )
+                        }
+                        PType::Set(_) => {
+                            let s = ctx.next_tmp("s");
+                            format!(
+                                "{{ let {s} = {icode}; {s}.iter().next().cloned().ok_or_else(|| {err}::InvalidOperation(\"choose(set) on empty set\".to_string()))? }}"
+                            )
+                        }
+                        PType::Map(_, _) => {
+                            let m = ctx.next_tmp("m");
+                            format!(
+                                "{{ let {m} = {icode}; {m}.keys().next().cloned().ok_or_else(|| {err}::InvalidOperation(\"choose(map) on empty map\".to_string()))? }}"
+                            )
+                        }
                         _ => ctx.reg.default_expr(&expr.ty, ctx.qualify_types),
                     }
                 }
@@ -501,6 +1281,50 @@ fn emit_format_arg(ctx: &mut EmitCtx<'_>, arg: &HirExpr) -> String {
 
 fn emit_binary(ctx: &mut EmitCtx<'_>, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -> String {
     let err = ctx.step_err();
+    if matches!(op, BinOp::In) {
+        let elem_ty = match &rhs.ty {
+            PType::Map(k, _) => Some(k.as_ref()),
+            PType::Set(t) | PType::Seq(t) => Some(t.as_ref()),
+            _ => None,
+        };
+        if let Some(et) = elem_ty {
+            if is_type_assignable(et, &lhs.ty) {
+                let l = emit_expr(ctx, lhs, Some(et));
+                let r = emit_expr(ctx, rhs, None);
+                return match &rhs.ty {
+                    PType::Map(_, _) => format!("({r}).contains_key(&({l}))"),
+                    PType::Set(_) | PType::Seq(_) => format!("({r}).contains(&({l}))"),
+                    _ => "false".to_string(),
+                };
+            }
+            // Dynamic lookup (e.g., `any` needle in concrete `set[int]` / `map[int, V]`):
+            // compare in `PAny` domain so type mismatch returns `false` without throwing.
+            let l = emit_expr(ctx, lhs, Some(&PType::Any));
+            let r = emit_expr(ctx, rhs, None);
+            let lv = ctx.next_tmp("in_l");
+            let rv = ctx.next_tmp("in_r");
+            let el = ctx.next_tmp("in_el");
+            let found = ctx.next_tmp("in_found");
+            let el_boxed = emit_box_norm_to_any(
+                ctx.reg,
+                ctx.qualify_types,
+                el.clone(),
+                &normalize_type(et),
+                &mut ctx.tmp_counter,
+            );
+            return match &rhs.ty {
+                PType::Map(_, _) => format!(
+                    "{{ let {lv} = {l}; let {rv} = {r}; let mut {found} = false; for {el} in {rv}.into_keys() {{ if {el_boxed} == {lv} {{ {found} = true; break; }} }} {found} }}"
+                ),
+                PType::Set(_) | PType::Seq(_) => format!(
+                    "{{ let {lv} = {l}; let {rv} = {r}; let mut {found} = false; for {el} in {rv} {{ if {el_boxed} == {lv} {{ {found} = true; break; }} }} {found} }}"
+                ),
+                _ => "false".to_string(),
+            };
+        }
+        return "false".to_string();
+    }
+
     let (lhs_exp, rhs_exp) = match op {
         BinOp::Eq | BinOp::Ne => {
             if matches!(lhs.kind, HirExprKind::Null) && !matches!(rhs.kind, HirExprKind::Null) {
@@ -509,88 +1333,348 @@ fn emit_binary(ctx: &mut EmitCtx<'_>, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -
                 && !matches!(lhs.kind, HirExprKind::Null)
             {
                 (None, Some(&lhs.ty))
-            } else {
+            } else if normalize_type(&lhs.ty) == normalize_type(&rhs.ty) {
                 (None, None)
+            } else if is_type_assignable(&lhs.ty, &rhs.ty) {
+                (None, Some(&lhs.ty))
+            } else if is_type_assignable(&rhs.ty, &lhs.ty) {
+                (Some(&rhs.ty), None)
+            } else {
+                (Some(&PType::Any), Some(&PType::Any))
             }
         }
         _ => (None, None),
     };
     let l = emit_expr(ctx, lhs, lhs_exp);
     let r = emit_expr(ctx, rhs, rhs_exp);
+    let is_int = matches!(lhs.ty, PType::Int);
+    let is_float = matches!(lhs.ty, PType::Float) || matches!(rhs.ty, PType::Float);
     match op {
         BinOp::Add => {
             if matches!(lhs.ty, PType::String) || matches!(rhs.ty, PType::String) {
                 format!("format!(\"{{}}{{}}\", {l}, {r})")
+            } else if is_int {
+                format!("({l}).wrapping_add({r})")
             } else {
                 format!("(({l}) + ({r}))")
             }
         }
-        BinOp::Sub => format!("(({l}) - ({r}))"),
-        BinOp::Mul => format!("(({l}) * ({r}))"),
+        BinOp::Sub => {
+            if is_int {
+                format!("({l}).wrapping_sub({r})")
+            } else {
+                format!("(({l}) - ({r}))")
+            }
+        }
+        BinOp::Mul => {
+            if is_int {
+                format!("({l}).wrapping_mul({r})")
+            } else {
+                format!("(({l}) * ({r}))")
+            }
+        }
         BinOp::Div => {
-            if matches!(lhs.ty, PType::Int) {
+            if is_int {
+                let lv = ctx.next_tmp("l");
+                let rv = ctx.next_tmp("r");
                 format!(
-                    "{{ let _l = {l}; let _r = {r}; if _r == 0 {{ return Err({err}::InvalidOperation(\"division by zero\".to_string())); }} _l / _r }}"
+                    "{{ let {lv} = {l}; let {rv} = {r}; if {rv} == 0 {{ return std::result::Result::Err({err}::InvalidOperation(\"division by zero\".to_string())); }} {lv}.wrapping_div({rv}) }}"
                 )
             } else {
                 format!("(({l}) / ({r}))")
             }
         }
         BinOp::Mod => {
-            if matches!(lhs.ty, PType::Int) {
+            if is_int {
+                let lv = ctx.next_tmp("l");
+                let rv = ctx.next_tmp("r");
                 format!(
-                    "{{ let _l = {l}; let _r = {r}; if _r == 0 {{ return Err({err}::InvalidOperation(\"modulo by zero\".to_string())); }} _l % _r }}"
+                    "{{ let {lv} = {l}; let {rv} = {r}; if {rv} == 0 {{ return std::result::Result::Err({err}::InvalidOperation(\"modulo by zero\".to_string())); }} {lv}.wrapping_rem({rv}) }}"
                 )
             } else {
                 format!("(({l}) % ({r}))")
             }
         }
-        BinOp::Lt | BinOp::Precedes => format!("(({l}) < ({r}))"),
-        BinOp::Gt => format!("(({l}) > ({r}))"),
-        BinOp::Le => format!("(({l}) <= ({r}))"),
-        BinOp::Ge => format!("(({l}) >= ({r}))"),
+        BinOp::Lt | BinOp::Precedes => {
+            if is_float {
+                format!("({l}).ieee_lt({r})")
+            } else {
+                format!("(({l}) < ({r}))")
+            }
+        }
+        BinOp::Gt => {
+            if is_float {
+                format!("({l}).ieee_gt({r})")
+            } else {
+                format!("(({l}) > ({r}))")
+            }
+        }
+        BinOp::Le => {
+            if is_float {
+                format!("({l}).ieee_le({r})")
+            } else {
+                format!("(({l}) <= ({r}))")
+            }
+        }
+        BinOp::Ge => {
+            if is_float {
+                format!("({l}).ieee_ge({r})")
+            } else {
+                format!("(({l}) >= ({r}))")
+            }
+        }
         BinOp::Eq | BinOp::Iff => format!("(({l}) == ({r}))"),
         BinOp::Ne => format!("(({l}) != ({r}))"),
         BinOp::And => format!("(({l}) && ({r}))"),
         BinOp::Or => format!("(({l}) || ({r}))"),
         BinOp::Implies => format!("(!({l}) || ({r}))"),
-        BinOp::In => match &rhs.ty {
-            PType::Map(_, _) => format!("({r}).contains_key(&({l}))"),
-            PType::Set(_) | PType::Seq(_) => format!("({r}).contains(&({l}))"),
-            _ => "false".to_string(),
-        },
+        BinOp::In => unreachable!(),
     }
 }
 
-fn emit_cast(ctx: &mut EmitCtx<'_>, inner: &HirExpr, target: &PType) -> String {
-    let err = ctx.step_err();
-    let src_norm = normalize_type(&inner.ty);
-    let dst_norm = normalize_type(target);
+fn emit_cast(ctx: &mut EmitCtx<'_>, inner: &HirExpr, target: &PType, kind: CastKind) -> String {
     let code = emit_expr(ctx, inner, None);
-    if src_norm == dst_norm {
-        return code;
-    }
-    match (&src_norm, &dst_norm) {
-        (NormType::Int, NormType::Float) => format!("(({code}) as f64)"),
-        (NormType::Float, NormType::Int) => format!("(({code}) as i64)"),
-        (NormType::Enum(_), NormType::Int) => format!("({code}).as_i64()"),
-        (NormType::Int, NormType::Enum(eid)) => {
-            let ename = ctx
-                .reg
-                .enum_metas
-                .get(eid.0 as usize)
-                .map(|e| e.rust_name.as_str())
-                .unwrap_or("i64");
-            let pfx = ctx.types_prefix();
-            format!(
-                "{pfx}{ename}::from_i64({code}).ok_or_else(|| {err}::InvalidOperation(\"invalid enum cast\".to_string()))?"
-            )
+    emit_cast_value(
+        ctx.reg,
+        ctx.qualify_types,
+        code,
+        &inner.ty,
+        target,
+        kind,
+        &mut ctx.tmp_counter,
+    )
+}
+
+fn emit_cast_value(
+    reg: &RustTypeRegistry,
+    qualify: bool,
+    code: String,
+    src: &PType,
+    dst: &PType,
+    kind: CastKind,
+    tmp_counter: &mut usize,
+) -> String {
+    let pfx = if qualify { "crate::types::" } else { "" };
+    let err = if qualify {
+        "crate::types::StepError"
+    } else {
+        "StepError"
+    };
+    let src_norm = normalize_type(src);
+    let dst_norm = normalize_type(dst);
+
+    match kind {
+        CastKind::To => {
+            if src_norm == dst_norm && !ptype_contains_data(dst) {
+                return code;
+            }
+            match (&src_norm, &dst_norm) {
+                (NormType::Int, NormType::Float) => format!("{pfx}PFloat::new(({code}) as f64)"),
+                (NormType::Float, NormType::Int) => format!("(({code}).0 as i64)"),
+                (NormType::Enum(_), NormType::Int) => format!("({code}).as_i64()"),
+                (NormType::Int, NormType::Enum(eid)) => {
+                    let ename = reg
+                        .enum_metas
+                        .get(eid.0 as usize)
+                        .map(|e| e.rust_name.as_str())
+                        .unwrap_or("i64");
+                    format!(
+                        "{pfx}{ename}::from_i64({code}).ok_or_else(|| {err}::InvalidOperation(\"invalid enum cast\".to_string()))?"
+                    )
+                }
+                (NormType::Option(a), b) if a.as_ref() == b => format!(
+                    "({code}).ok_or_else(|| {err}::InvalidOperation(\"null option unwrap\".to_string()))?"
+                ),
+                (a, NormType::Option(b)) if a == b.as_ref() => {
+                    format!("std::option::Option::Some({code})")
+                }
+                _ => coerce_expr_with_reg(reg, qualify, code, src, dst, tmp_counter),
+            }
         }
-        (NormType::Option(a), b) if a.as_ref() == b => format!(
-            "({code}).ok_or_else(|| {err}::InvalidOperation(\"null option unwrap\".to_string()))?"
-        ),
-        (a, NormType::Option(b)) if a == b.as_ref() => format!("Some({code})"),
-        _ => coerce_expr(ctx, code, &inner.ty, target),
+        CastKind::As => {
+            if matches!(dst, PType::Error) || matches!(src, PType::Error) {
+                return code;
+            }
+            if matches!(dst, PType::Any) {
+                return emit_box_norm_to_any(reg, qualify, code, &src_norm, tmp_counter);
+            }
+            if matches!(dst, PType::Data) {
+                let boxed = emit_box_norm_to_any(reg, qualify, code, &src_norm, tmp_counter);
+                if ptype_is_definitely_data(src) {
+                    return boxed;
+                }
+                let v = alloc_tmp(tmp_counter, "data");
+                return format!(
+                    "{{ let {v} = {boxed}; if {v}.contains_machine() {{ return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast: value contains machine or foreign handle\".to_string())); }} {v} }}"
+                );
+            }
+            if matches!(src, PType::Any | PType::Data) {
+                return emit_checked_from_any(reg, qualify, code, dst, tmp_counter);
+            }
+            if let PType::EventInstance(eid) = dst
+                && matches!(src, PType::Event | PType::EventInstance(_))
+                && src != dst
+            {
+                let ev = alloc_tmp(tmp_counter, "ev");
+                let pat = if *eid == EVENT_NULL {
+                    format!("{pfx}Event::Null")
+                } else if *eid == EVENT_HALT {
+                    format!("{pfx}Event::Halt")
+                } else if let Some(meta) = reg.event_meta(*eid) {
+                    if meta.is_unit {
+                        format!("{pfx}Event::{}", meta.variant_name)
+                    } else {
+                        format!("{pfx}Event::{}(_)", meta.variant_name)
+                    }
+                } else {
+                    format!("{pfx}Event::Null")
+                };
+                return format!(
+                    "{{ let {ev} = {code}; if matches!({ev}, {pfx}Event::Null | {pat}) {{ {ev} }} else {{ return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to event instance\".to_string())); }} }}"
+                );
+            }
+            if src_norm == dst_norm && !ptype_contains_data(dst) {
+                return code;
+            }
+            match (src, dst) {
+                (PType::Option(s), PType::Option(d)) => {
+                    let v = alloc_tmp(tmp_counter, "opt");
+                    let inner =
+                        emit_cast_value(reg, qualify, v.clone(), s, d, CastKind::As, tmp_counter);
+                    format!(
+                        "match {code} {{ std::option::Option::None => std::option::Option::None, std::option::Option::Some({v}) => std::option::Option::Some({inner}) }}"
+                    )
+                }
+                (PType::Option(s), d) => {
+                    let v = alloc_tmp(tmp_counter, "opt");
+                    let inner =
+                        emit_cast_value(reg, qualify, v.clone(), s, d, CastKind::As, tmp_counter);
+                    format!(
+                        "match {code} {{ std::option::Option::Some({v}) => {inner}, std::option::Option::None => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast: null option\".to_string())) }}"
+                    )
+                }
+                (PType::Null, PType::Option(_)) => "std::option::Option::None".to_string(),
+                (s, PType::Option(d)) => {
+                    let inner =
+                        emit_cast_value(reg, qualify, code, s, d, CastKind::As, tmp_counter);
+                    format!("std::option::Option::Some({inner})")
+                }
+                (PType::Seq(s), PType::Seq(d)) => {
+                    let out = alloc_tmp(tmp_counter, "seq");
+                    let item = alloc_tmp(tmp_counter, "el");
+                    let inner = emit_cast_value(
+                        reg,
+                        qualify,
+                        item.clone(),
+                        s,
+                        d,
+                        CastKind::As,
+                        tmp_counter,
+                    );
+                    format!(
+                        "{{ let mut {out} = std::vec::Vec::new(); for {item} in {code} {{ {out}.push({inner}); }} {out} }}"
+                    )
+                }
+                (PType::Set(s), PType::Set(d)) => {
+                    let out = alloc_tmp(tmp_counter, "set");
+                    let item = alloc_tmp(tmp_counter, "el");
+                    let inner = emit_cast_value(
+                        reg,
+                        qualify,
+                        item.clone(),
+                        s,
+                        d,
+                        CastKind::As,
+                        tmp_counter,
+                    );
+                    format!(
+                        "{{ let mut {out} = std::collections::BTreeSet::new(); for {item} in {code} {{ {out}.insert({inner}); }} {out} }}"
+                    )
+                }
+                (PType::Map(sk, sv), PType::Map(dk, dv)) => {
+                    let out = alloc_tmp(tmp_counter, "map");
+                    let ki = alloc_tmp(tmp_counter, "mk");
+                    let vi = alloc_tmp(tmp_counter, "mv");
+                    let ck = emit_cast_value(
+                        reg,
+                        qualify,
+                        ki.clone(),
+                        sk,
+                        dk,
+                        CastKind::As,
+                        tmp_counter,
+                    );
+                    let cv = emit_cast_value(
+                        reg,
+                        qualify,
+                        vi.clone(),
+                        sv,
+                        dv,
+                        CastKind::As,
+                        tmp_counter,
+                    );
+                    format!(
+                        "{{ let mut {out} = std::collections::BTreeMap::new(); for ({ki}, {vi}) in {code} {{ {out}.insert({ck}, {cv}); }} {out} }}"
+                    )
+                }
+                (PType::Tuple(ss), PType::Tuple(ds)) if ss.len() == ds.len() => {
+                    let tup = alloc_tmp(tmp_counter, "tup");
+                    let mut parts = Vec::with_capacity(ss.len());
+                    for (i, (s, d)) in ss.iter().zip(ds.iter()).enumerate() {
+                        parts.push(emit_cast_value(
+                            reg,
+                            qualify,
+                            format!("{tup}.{i}"),
+                            s,
+                            d,
+                            CastKind::As,
+                            tmp_counter,
+                        ));
+                    }
+                    if parts.len() == 1 {
+                        format!("{{ let {tup} = {code}; ({},) }}", parts[0])
+                    } else {
+                        format!("{{ let {tup} = {code}; ({}) }}", parts.join(", "))
+                    }
+                }
+                (PType::NamedTuple(ss), PType::NamedTuple(ds)) if ss.len() == ds.len() => {
+                    let (Some(sdef), Some(ddef)) =
+                        (reg.named_tuple_def(src), reg.named_tuple_def(dst))
+                    else {
+                        return code;
+                    };
+                    let rec = alloc_tmp(tmp_counter, "rec");
+                    let mut inits = Vec::with_capacity(ds.len());
+                    for (((_, s_rname, _), (_, sty)), ((_, d_rname, _), (_, dty))) in sdef
+                        .fields
+                        .iter()
+                        .zip(ss.iter())
+                        .zip(ddef.fields.iter().zip(ds.iter()))
+                    {
+                        let val = emit_cast_value(
+                            reg,
+                            qualify,
+                            format!("{rec}.{s_rname}"),
+                            sty,
+                            dty,
+                            CastKind::As,
+                            tmp_counter,
+                        );
+                        inits.push(format!("{d_rname}: {val}"));
+                    }
+                    format!(
+                        "{{ let {rec} = {code}; {pfx}{} {{ {} }} }}",
+                        ddef.name,
+                        inits.join(", ")
+                    )
+                }
+                _ => {
+                    // Fallback: box to `PAny` and perform a checked downcast.
+                    let boxed = emit_box_norm_to_any(reg, qualify, code, &src_norm, tmp_counter);
+                    emit_checked_from_any(reg, qualify, boxed, dst, tmp_counter)
+                }
+            }
+        }
     }
 }
 
@@ -611,12 +1695,13 @@ pub(crate) fn emit_fun_call_expr(ctx: &mut EmitCtx<'_>, fun: FunId, args: &[HirE
         })
         .collect();
 
-    let arg_bindings: Vec<String> = arg_strs
-        .iter()
-        .enumerate()
-        .map(|(i, s)| format!("let _arg{i} = {s};"))
-        .collect();
-    let arg_names: Vec<String> = (0..arg_strs.len()).map(|i| format!("_arg{i}")).collect();
+    let mut arg_names = Vec::with_capacity(arg_strs.len());
+    let mut arg_bindings = Vec::with_capacity(arg_strs.len());
+    for s in arg_strs {
+        let aname = ctx.next_tmp("arg");
+        arg_bindings.push(format!("let {aname} = {s};"));
+        arg_names.push(aname);
+    }
 
     if callee.owner.is_some() {
         let mname = ctx
@@ -630,14 +1715,17 @@ pub(crate) fn emit_fun_call_expr(ctx: &mut EmitCtx<'_>, fun: FunId, args: &[HirE
         }
         let call = format!("self.{mname}({})?", call_args.join(", "));
         let body = if fun_uses_flow(callee) {
-            if let Some(flow) = &ctx.flow_enum {
+            if let Some(flow) = ctx.flow_enum.clone() {
+                let vv = ctx.next_tmp("v");
+                let gv = ctx.next_tmp("g");
+                let ev = ctx.next_tmp("e");
                 format!(
-                    "match {call} {{ {flow}::Done(_v) => _v, {flow}::Goto(_g) => return Ok({flow}::Goto(_g)), {flow}::Enter(_g) => return Ok({flow}::Enter(_g)), {flow}::Raise(_e) => return Ok({flow}::Raise(_e)) }}"
+                    "match {call} {{ {flow}::Done({vv}) => {vv}, {flow}::Goto({gv}) => return std::result::Result::Ok({flow}::Goto({gv})), {flow}::Enter({gv}) => return std::result::Result::Ok({flow}::Enter({gv})), {flow}::Raise({ev}) => return std::result::Result::Ok({flow}::Raise({ev})), {flow}::Dispatch({ev}) => return std::result::Result::Ok({flow}::Dispatch({ev})) }}"
                 )
             } else {
                 let err = ctx.step_err();
                 format!(
-                    "match {call} {{ _v => return Err({err}::InvalidOperation(\"unexpected control flow\".to_string())) }}"
+                    "match {call} {{ _ => return std::result::Result::Err({err}::InvalidOperation(\"unexpected control flow\".to_string())) }}"
                 )
             }
         } else {
@@ -660,7 +1748,7 @@ pub(crate) fn emit_fun_call_expr(ctx: &mut EmitCtx<'_>, fun: FunId, args: &[HirE
         if ctx.has_effects {
             call_args.push("effects".to_string());
         } else {
-            call_args.push("&mut Vec::new()".to_string());
+            call_args.push("&mut std::vec::Vec::new()".to_string());
         }
         let call = format!("{pfx}{gname}({})?", call_args.join(", "));
         if arg_bindings.is_empty() {
@@ -718,16 +1806,43 @@ pub(crate) fn emit_event_construction(
     if let HirExprKind::EventRef(eid) = event_expr.kind {
         return emit_event_by_id(ctx, eid, args);
     }
-    emit_expr(ctx, event_expr, Some(&PType::Event))
+    let ev_code = emit_expr(ctx, event_expr, Some(&PType::Event));
+    if args.is_empty() {
+        return ev_code;
+    }
+    let pany_code = if args.len() == 1 {
+        let raw = emit_expr(ctx, &args[0], None);
+        emit_box_norm_to_any(
+            ctx.reg,
+            ctx.qualify_types,
+            raw,
+            &normalize_type(&args[0].ty),
+            &mut ctx.tmp_counter,
+        )
+    } else {
+        let raw = emit_payload_expr(ctx, args, None);
+        let tup_norm = NormType::Tuple(args.iter().map(|a| normalize_type(&a.ty)).collect());
+        emit_box_norm_to_any(
+            ctx.reg,
+            ctx.qualify_types,
+            raw,
+            &tup_norm,
+            &mut ctx.tmp_counter,
+        )
+    };
+    format!("({ev_code}).with_payload({pany_code})?")
 }
 
 pub(crate) fn emit_event_by_id(ctx: &mut EmitCtx<'_>, eid: EventId, args: &[HirExpr]) -> String {
     let pfx = ctx.types_prefix();
+    if eid == EVENT_NULL {
+        return format!("{pfx}Event::Null");
+    }
     if eid == EVENT_HALT {
         return format!("{pfx}Event::Halt");
     }
     let Some(meta) = ctx.reg.event_meta(eid).cloned() else {
-        return format!("{pfx}Event::Halt");
+        return format!("{pfx}Event::Null");
     };
     if meta.is_unit {
         format!("{pfx}Event::{}", meta.variant_name)

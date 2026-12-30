@@ -117,6 +117,7 @@ pub struct MultiActorDiffResult {
     pub baseline_states: usize,
     pub dpor_states: usize,
     pub scalarset_states: usize,
+    pub bag_verified: bool,
 }
 
 /// Result of verifying one generated deterministic protocol via Oracle A (+ Oracle B for monitors).
@@ -140,6 +141,15 @@ pub const ALL_EXPLICIT_ENGINES: [EngineKind; 8] = [
     EngineKind::PexExact,
 ];
 
+/// Bag-compatible safety-only explicit `PEx` engine configurations.
+pub const BAG_EXPLICIT_ENGINES: [EngineKind; 5] = [
+    EngineKind::Pex,
+    EngineKind::PexSymmetry,
+    EngineKind::PexScalarset,
+    EngineKind::PexBfs,
+    EngineKind::PexExact,
+];
+
 /// Synthesizes a well-typed, bounded multi-actor P protocol from `seed`.
 ///
 /// Roughly 35% of generated protocols contain a reachable single-category bug (`AssertionFailure`,
@@ -155,6 +165,7 @@ pub fn generate_multi_actor_protocol(seed: u64) -> GeneratedMultiActorProtocol {
 
 fn gen_symmetric_worker_pool(seed: u64, rng: &mut SplitMix64) -> GeneratedMultiActorProtocol {
     let has_spec = rng.gen_bool(45, 100);
+    let use_hot_spec = has_spec && rng.gen_bool(50, 100);
     let choose_mode = rng.gen_range(4); // 0=none, 1=choose(2), 2=choose(3), 3=dead choose(2)
     let use_defer = rng.gen_bool(50, 100);
     let use_ignore = rng.gen_bool(50, 100);
@@ -162,8 +173,8 @@ fn gen_symmetric_worker_pool(seed: u64, rng: &mut SplitMix64) -> GeneratedMultiA
     let bug_variant = if inject_bug { rng.gen_range(3) } else { 99 };
     let base_weight = 1 + rng.gen_range(3) as i64;
     // Use 3 symmetric workers when no live multi-way choose multiplies the DPOR tree,
-    // and 2 workers when live choose(2)/choose(3) is active so all 7 engines finish fast.
-    let num_workers = if choose_mode == 1 || choose_mode == 2 {
+    // and 2 workers when live choose(2)/choose(3) or defer is active so all 7 engines finish fast.
+    let num_workers = if choose_mode == 1 || choose_mode == 2 || use_defer {
         2
     } else {
         2 + rng.gen_range(2)
@@ -175,6 +186,9 @@ fn gen_symmetric_worker_pool(seed: u64, rng: &mut SplitMix64) -> GeneratedMultiA
     s.push_str("event eAck: int;\n");
     s.push_str("event eDone: int;\n");
     s.push_str("event eNoop;\n");
+    if use_defer {
+        s.push_str("event ePrime;\n");
+    }
     if bug_variant == 2 {
         s.push_str("event eUnexpected;\n");
     }
@@ -204,7 +218,11 @@ fn gen_symmetric_worker_pool(seed: u64, rng: &mut SplitMix64) -> GeneratedMultiA
         s.push_str("        }\n");
         s.push_str("        ignore eDone;\n");
         s.push_str("    }\n");
-        s.push_str("    state Active {\n");
+        if use_hot_spec {
+            s.push_str("    hot state Active {\n");
+        } else {
+            s.push_str("    state Active {\n");
+        }
         s.push_str("        on eWork do (w: Worker) {\n");
         s.push_str("            started = started + 1;\n");
         if bug_variant == 1 {
@@ -280,9 +298,6 @@ fn gen_symmetric_worker_pool(seed: u64, rng: &mut SplitMix64) -> GeneratedMultiA
     s.push_str("    var token: int;\n");
     s.push_str("    var active: bool;\n");
     s.push_str("    start state Init {\n");
-    if use_defer {
-        s.push_str("        defer eAck;\n");
-    }
     s.push_str("        entry (c: Coordinator) {\n");
     s.push_str("            var pick: int;\n");
     s.push_str("            coord = c;\n");
@@ -310,11 +325,24 @@ fn gen_symmetric_worker_pool(seed: u64, rng: &mut SplitMix64) -> GeneratedMultiA
     }
     if use_ignore {
         s.push_str("            send this, eNoop;\n");
+        s.push_str("            send coord, eNoop;\n");
     }
     s.push_str("            send coord, eWork, this;\n");
-    s.push_str("            goto WaitingAck;\n");
+    if use_defer {
+        s.push_str("            send this, ePrime;\n");
+        s.push_str("            goto Priming;\n");
+    } else {
+        s.push_str("            goto WaitingAck;\n");
+    }
     s.push_str("        }\n");
     s.push_str("    }\n");
+    if use_defer {
+        s.push_str("    state Priming {\n");
+        s.push_str("        defer eAck;\n");
+        s.push_str("        ignore eNoop;\n");
+        s.push_str("        on ePrime goto WaitingAck;\n");
+        s.push_str("    }\n");
+    }
     s.push_str("    state WaitingAck {\n");
     s.push_str("        ignore eNoop;\n");
     s.push_str("        on eAck do (reply: int) {\n");
@@ -635,35 +663,74 @@ pub fn generate_deterministic_monitor(seed: u64) -> GeneratedDeterministicMonito
     s.push_str("event eClose: int;\n");
     s.push_str("event eHeartbeat;\n\n");
 
-    s.push_str("spec SessionMonitor observes eOpen, eOp, eClose {\n");
-    s.push_str("    var sessionId: int;\n");
-    s.push_str("    var ops: int;\n");
-    s.push_str("    var okFlag: bool;\n");
-    s.push_str("    start state Closed {\n");
-    s.push_str("        on eOpen goto Open with (sid: int) {\n");
-    s.push_str("            sessionId = sid;\n");
-    s.push_str("            ops = 0;\n");
-    s.push_str("            okFlag = true;\n");
-    s.push_str("        }\n");
-    s.push_str("    }\n");
-    s.push_str("    state Open {\n");
-    s.push_str("        on eOp do (val: int) {\n");
-    s.push_str("            ops = ops + 1;\n");
-    let _ = writeln!(
-        s,
-        "            assert ops <= {max_ops}, \"too many ops in session\";"
-    );
-    s.push_str("            if (val < 0) {\n");
-    s.push_str("                okFlag = false;\n");
-    s.push_str("                assert okFlag, \"negative op payload\";\n");
-    s.push_str("            }\n");
-    s.push_str("        }\n");
-    s.push_str("        on eClose do (sid: int) {\n");
-    s.push_str("            assert sid == sessionId, \"close sessionId mismatch\";\n");
-    s.push_str("            goto Closed;\n");
-    s.push_str("        }\n");
-    s.push_str("    }\n");
-    s.push_str("}\n");
+    if (seed / 2).is_multiple_of(3) {
+        s.push_str("scenario SessionMonitor observes eOpen, eOp, eClose {\n");
+        s.push_str("    var sessionId: int;\n");
+        s.push_str("    var ops: int;\n");
+        s.push_str("    var okFlag: bool;\n");
+        s.push_str("    start hot state Closed {\n");
+        s.push_str("        on eOpen goto Open with (sid: int) {\n");
+        s.push_str("            sessionId = sid;\n");
+        s.push_str("            ops = 0;\n");
+        s.push_str("            okFlag = true;\n");
+        s.push_str("        }\n");
+        s.push_str("    }\n");
+        s.push_str("    hot state Open {\n");
+        s.push_str("        on eOp do (val: int) {\n");
+        s.push_str("            ops = ops + 1;\n");
+        let _ = writeln!(
+            s,
+            "            assert ops <= {max_ops}, \"too many ops in session\";"
+        );
+        s.push_str("            if (val < 0) {\n");
+        s.push_str("                okFlag = false;\n");
+        s.push_str("                assert okFlag, \"negative op payload\";\n");
+        s.push_str("            }\n");
+        s.push_str("        }\n");
+        s.push_str("        on eClose do (sid: int) {\n");
+        s.push_str("            assert sid == sessionId, \"close sessionId mismatch\";\n");
+        s.push_str("            goto Satisfied;\n");
+        s.push_str("        }\n");
+        s.push_str("    }\n");
+        s.push_str("    cold state Satisfied {\n");
+        s.push_str("        on eOpen goto Open with (sid: int) {\n");
+        s.push_str("            sessionId = sid;\n");
+        s.push_str("            ops = 0;\n");
+        s.push_str("            okFlag = true;\n");
+        s.push_str("        }\n");
+        s.push_str("    }\n");
+        s.push_str("}\n");
+    } else {
+        s.push_str("spec SessionMonitor observes eOpen, eOp, eClose {\n");
+        s.push_str("    var sessionId: int;\n");
+        s.push_str("    var ops: int;\n");
+        s.push_str("    var okFlag: bool;\n");
+        s.push_str("    start state Closed {\n");
+        s.push_str("        on eOpen goto Open with (sid: int) {\n");
+        s.push_str("            sessionId = sid;\n");
+        s.push_str("            ops = 0;\n");
+        s.push_str("            okFlag = true;\n");
+        s.push_str("        }\n");
+        s.push_str("    }\n");
+        s.push_str("    state Open {\n");
+        s.push_str("        on eOp do (val: int) {\n");
+        s.push_str("            ops = ops + 1;\n");
+        let _ = writeln!(
+            s,
+            "            assert ops <= {max_ops}, \"too many ops in session\";"
+        );
+        s.push_str("            if (val < 0) {\n");
+        s.push_str("                okFlag = false;\n");
+        s.push_str("                assert okFlag, \"negative op payload\";\n");
+        s.push_str("            }\n");
+        s.push_str("        }\n");
+        s.push_str("        on eClose do (sid: int) {\n");
+        s.push_str("            assert sid == sessionId, \"close sessionId mismatch\";\n");
+        s.push_str("            goto Closed;\n");
+        s.push_str("        }\n");
+        s.push_str("    }\n");
+        s.push_str("}\n");
+    }
 
     // Build single-stream lockstep events.
     let mut lockstep_events = Vec::new();
@@ -737,6 +804,7 @@ pub fn generate_deterministic_monitor(seed: u64) -> GeneratedDeterministicMonito
 /// - `p-vm` `hash_incremental == hash_full` + canonical codec round-trip
 /// - All 8 explicit `PEx` configurations (`pex`, `pex+dpor`, `pex+ample`, `pex+symmetry`, `pex+scalarset`,
 ///   `pex+bfs`, `pex+iddfs`, `pex+exact`) assert 100% identical `(ok, Option<BugCategory>)`!
+/// - Selected bounded protocols additionally verify 5-way `TransportMode::UnorderedBag` agreement.
 pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResult, String> {
     let proto = generate_multi_actor_protocol(seed);
     let label = format!("gen_multi_{seed}");
@@ -795,6 +863,40 @@ pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResu
         }
     }
 
+    // Exercise `TransportMode::UnorderedBag` cross-engine differential verification on compact
+    // protocols (`baseline_states <= 600`) so bag semantics & reductions stay fast and tested.
+    let mut bag_verified = false;
+    if baseline_states <= 600 && seed.is_multiple_of(3) {
+        let mut bag_verdicts: Vec<(EngineKind, bool, Option<BugCategory>)> =
+            Vec::with_capacity(BAG_EXPLICIT_ENGINES.len());
+        for eng in BAG_EXPLICIT_ENGINES {
+            let out = run_explicit_engine(
+                &core,
+                Arc::clone(&code),
+                0,
+                eng,
+                TransportMode::UnorderedBag,
+                200,
+                false,
+            );
+            let cat = out.check.report.bug.as_ref().map(|b| b.category);
+            bag_verdicts.push((eng, out.check.report.ok, cat));
+        }
+        let (b0_eng, b0_ok, b0_cat) = bag_verdicts[0];
+        for &(eng, ok, cat) in &bag_verdicts[1..] {
+            if ok != b0_ok || cat != b0_cat {
+                return Err(format!(
+                    "STRUCTURED DIFFERENTIAL UnorderedBag DIVERGENCE on seed={seed} ({}):\n  {} -> ok={b0_ok}, bug={b0_cat:?}\n  {} -> ok={ok}, bug={cat:?}\n--- SOURCE ---\n{}",
+                    proto.family,
+                    b0_eng.as_str(),
+                    eng.as_str(),
+                    proto.source
+                ));
+            }
+        }
+        bag_verified = true;
+    }
+
     Ok(MultiActorDiffResult {
         seed,
         family: proto.family,
@@ -803,6 +905,7 @@ pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResu
         baseline_states,
         dpor_states,
         scalarset_states,
+        bag_verified,
     })
 }
 

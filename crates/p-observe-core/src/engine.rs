@@ -113,6 +113,17 @@ pub fn shard_for_key(key: &str, workers: usize) -> usize {
     (hasher.finish() as usize) % workers
 }
 
+/// Deterministic shard assignment for an optional partition key (`None` vs `Some("")` are distinct).
+#[inline]
+fn shard_for_opt_key(key: Option<&str>, workers: usize) -> usize {
+    if workers <= 1 {
+        return 0;
+    }
+    let mut hasher = FxHasher::default();
+    key.hash(&mut hasher);
+    (hasher.finish() as usize) % workers
+}
+
 struct MonitorSlot {
     monitor: Box<dyn Monitor>,
     faulted: bool,
@@ -135,7 +146,7 @@ struct ShardWorker<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> {
     factory: &'a F,
     config: &'a ObserveEngineConfig,
     stop: &'a AtomicBool,
-    partitions: FxHashMap<String, PartitionState>,
+    partitions: FxHashMap<Option<String>, PartitionState>,
     events_processed: usize,
     monitor_names: Vec<String>,
     errors: Vec<MonitorError>,
@@ -157,12 +168,12 @@ impl<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> ShardWorker<'a, F> {
     }
 
     fn ingest(&mut self, event_index: usize, record: EventRecord) {
-        if self.config.fail_fast && self.stop.load(Ordering::Relaxed) {
+        if self.config.fail_fast && self.stop.load(Ordering::Acquire) {
             return;
         }
 
-        let key = record.key.as_deref().unwrap_or("");
-        if !self.partitions.contains_key(key) {
+        let key = record.key.clone();
+        if !self.partitions.contains_key(&key) {
             let mons = (self.factory)();
             if self.monitor_names.is_empty() {
                 self.monitor_names = mons.iter().map(|m| m.name().to_string()).collect();
@@ -170,12 +181,12 @@ impl<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> ShardWorker<'a, F> {
             let mut slots = Vec::with_capacity(mons.len());
             for mut monitor in mons {
                 if let Some(mut err) = monitor.take_init_error() {
-                    if err.partition.is_none() && !key.is_empty() {
-                        err.partition = Some(key.to_string());
+                    if err.partition.is_none() {
+                        err.partition = key.clone();
                     }
                     self.errors.push(*err);
                     if self.config.fail_fast {
-                        self.stop.store(true, Ordering::Relaxed);
+                        self.stop.store(true, Ordering::Release);
                     }
                     slots.push(MonitorSlot {
                         monitor,
@@ -189,26 +200,25 @@ impl<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> ShardWorker<'a, F> {
                 }
             }
             self.partitions.insert(
-                key.to_string(),
+                key.clone(),
                 PartitionState {
                     monitors: slots,
                     sequencer: self.config.make_sequencer(),
                 },
             );
-            if self.config.fail_fast && self.stop.load(Ordering::Relaxed) {
+            if self.config.fail_fast && self.stop.load(Ordering::Acquire) {
                 return;
             }
         }
 
-        let pstate = self.partitions.get_mut(key).unwrap();
+        let pstate = self.partitions.get_mut(&key).unwrap();
         if let Some(seq) = pstate.sequencer.as_mut() {
             self.ready_buf.clear();
             seq.push_indexed_into(event_index, record, &mut self.ready_buf);
             for idx in 0..self.ready_buf.len() {
                 let (ev_idx, rec) = &self.ready_buf[idx];
-                let rec_key = rec.key.as_deref().unwrap_or("");
                 Self::dispatch_to_partition(
-                    rec_key,
+                    rec.key.as_deref(),
                     &mut pstate.monitors,
                     rec,
                     *ev_idx,
@@ -217,13 +227,13 @@ impl<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> ShardWorker<'a, F> {
                     &mut self.events_processed,
                     &mut self.errors,
                 );
-                if self.config.fail_fast && self.stop.load(Ordering::Relaxed) {
+                if self.config.fail_fast && self.stop.load(Ordering::Acquire) {
                     return;
                 }
             }
         } else {
             Self::dispatch_to_partition(
-                key,
+                key.as_deref(),
                 &mut pstate.monitors,
                 &record,
                 event_index,
@@ -237,7 +247,7 @@ impl<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> ShardWorker<'a, F> {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_to_partition(
-        key: &str,
+        key: Option<&str>,
         monitors: &mut [MonitorSlot],
         record: &EventRecord,
         event_index: usize,
@@ -255,13 +265,13 @@ impl<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> ShardWorker<'a, F> {
                 continue;
             }
             if let Err(mut err) = slot.monitor.on_event(record, event_index) {
-                if err.partition.is_none() && !key.is_empty() {
-                    err.partition = Some(key.to_string());
+                if err.partition.is_none() {
+                    err.partition = key.map(str::to_string);
                 }
                 slot.faulted = true;
                 errors.push(*err);
                 if fail_fast {
-                    stop.store(true, Ordering::Relaxed);
+                    stop.store(true, Ordering::Release);
                     return;
                 }
             }
@@ -269,18 +279,18 @@ impl<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> ShardWorker<'a, F> {
     }
 
     fn finish(mut self) -> WorkerResult {
-        let mut keys: Vec<String> = self.partitions.keys().cloned().collect();
+        let mut keys: Vec<Option<String>> = self.partitions.keys().cloned().collect();
         keys.sort();
 
         // Flush any remaining buffered sequenced events per partition in deterministic key order.
-        if !(self.config.fail_fast && self.stop.load(Ordering::Relaxed)) {
+        if !(self.config.fail_fast && self.stop.load(Ordering::Acquire)) {
             for key in &keys {
                 let pstate = self.partitions.get_mut(key).unwrap();
                 if let Some(seq) = pstate.sequencer.as_mut() {
                     let drained = seq.finish_indexed();
                     for (ev_idx, rec) in &drained {
                         Self::dispatch_to_partition(
-                            key,
+                            key.as_deref(),
                             &mut pstate.monitors,
                             rec,
                             *ev_idx,
@@ -289,31 +299,31 @@ impl<'a, F: Fn() -> Vec<Box<dyn Monitor>> + Send + Sync> ShardWorker<'a, F> {
                             &mut self.events_processed,
                             &mut self.errors,
                         );
-                        if self.config.fail_fast && self.stop.load(Ordering::Relaxed) {
+                        if self.config.fail_fast && self.stop.load(Ordering::Acquire) {
                             break;
                         }
                     }
                 }
-                if self.config.fail_fast && self.stop.load(Ordering::Relaxed) {
+                if self.config.fail_fast && self.stop.load(Ordering::Acquire) {
                     break;
                 }
             }
         }
 
         // Collect end-of-stream liveness/scenario verdicts from non-faulted monitors.
+        // When `fail_fast` halted observation early, healthy partitions were truncated mid-stream,
+        // so skip EOF liveness/scenario verdicts to prevent spurious false-positive `HotAtEnd`.
         let mut verdicts = Vec::new();
-        for key in &keys {
-            let pstate = &self.partitions[key];
-            let part_opt = if key.is_empty() {
-                None
-            } else {
-                Some(key.as_str())
-            };
-            for slot in &pstate.monitors {
-                if slot.faulted {
-                    continue;
+        if !(self.config.fail_fast && self.stop.load(Ordering::Acquire)) {
+            for key in &keys {
+                let pstate = &self.partitions[key];
+                let part_opt = key.as_deref();
+                for slot in &pstate.monitors {
+                    if slot.faulted {
+                        continue;
+                    }
+                    verdicts.extend(slot.monitor.finish(part_opt));
                 }
-                verdicts.extend(slot.monitor.finish(part_opt));
             }
         }
 
@@ -353,7 +363,7 @@ impl ShardDispatcher {
     /// Returns `true` if `fail_fast` was triggered by any worker.
     #[inline]
     pub fn should_stop(&self) -> bool {
-        self.fail_fast && self.stop.load(Ordering::Relaxed)
+        self.fail_fast && self.stop.load(Ordering::Acquire)
     }
 
     /// Pushes a single event immediately (prefer [`Self::local_buffer`] for high throughput).
@@ -362,8 +372,7 @@ impl ShardDispatcher {
             return;
         }
         let idx = self.next_index.fetch_add(1, Ordering::Relaxed);
-        let key = record.key.as_deref().unwrap_or("");
-        let shard = shard_for_key(key, self.senders.len());
+        let shard = shard_for_opt_key(record.key.as_deref(), self.senders.len());
         let _ = self.senders[shard].send(vec![(idx, record)]);
     }
 }
@@ -387,8 +396,7 @@ impl LocalShardBuffer {
             return;
         }
         let idx = self.dispatcher.next_index.fetch_add(1, Ordering::Relaxed);
-        let key = record.key.as_deref().unwrap_or("");
-        let shard = shard_for_key(key, self.batches.len());
+        let shard = shard_for_opt_key(record.key.as_deref(), self.batches.len());
         let batch = &mut self.batches[shard];
         batch.push((idx, record));
         if batch.len() >= self.dispatcher.batch_size {
@@ -448,7 +456,7 @@ where
             let stop = AtomicBool::new(false);
             let mut worker = ShardWorker::new(&self.factory, &self.config, &stop);
             for (idx, record) in events.into_iter().enumerate() {
-                if self.config.fail_fast && stop.load(Ordering::Relaxed) {
+                if self.config.fail_fast && stop.load(Ordering::Acquire) {
                     break;
                 }
                 worker.ingest(idx, record);
@@ -545,11 +553,15 @@ where
             verdicts.extend(r.verdicts);
         }
 
+        // On 0-event streams, still instantiate each monitor to check start-state `entry` errors
+        // AND evaluate end-of-stream `HotAtEnd` / `ScenarioUnsatisfied` verdicts.
         if monitors.is_empty() {
             for mut m in (self.factory)() {
                 monitors.push(m.name().to_string());
                 if let Some(err) = m.take_init_error() {
                     errors.push(*err);
+                } else {
+                    verdicts.extend(m.finish(None));
                 }
             }
         }

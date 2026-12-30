@@ -352,9 +352,6 @@ impl Scheduler {
     /// Selects the next [`StepAction`] from a non-empty `enabled` slice.
     pub fn pick_action(&mut self, step: usize, enabled: &[StepAction]) -> StepAction {
         debug_assert!(!enabled.is_empty());
-        if enabled.len() == 1 {
-            return enabled[0];
-        }
 
         distinct_actors(enabled, &mut self.actor_scratch);
 
@@ -466,11 +463,11 @@ impl Scheduler {
                 current_actor,
             } => {
                 let keep_current = current_actor.is_some_and(|a| self.actor_scratch.contains(&a));
-                let chosen = if keep_current
-                    && (self.actor_scratch.len() == 1 || self.rng.next_f64() >= *delay_prob)
-                {
+                let chosen = if self.actor_scratch.len() == 1 {
+                    self.actor_scratch[0]
+                } else if keep_current && self.rng.next_f64() >= *delay_prob {
                     current_actor.unwrap()
-                } else if keep_current && self.actor_scratch.len() > 1 {
+                } else if keep_current {
                     let prev = current_actor.unwrap();
                     let mut pick_idx = self.rng.gen_range(self.actor_scratch.len() - 1);
                     let mut chosen = self.actor_scratch[0];
@@ -618,6 +615,70 @@ mod tests {
         // Not 1000: another machine must still be able to run at every pause.
         for seed in [4, 5, 6, 7, 12] {
             assert!((900..990).contains(&times_a_goes_on(seed)));
+        }
+    }
+
+    #[test]
+    fn m3_bookkeeping_runs_when_single_action_enabled() {
+        let a = MachineInstanceId(1);
+        let b = MachineInstanceId(2);
+        let act_a = StepAction::RunActor(a);
+        let act_b = StepAction::RunActor(b);
+
+        // 1. FairPct: `wait_steps` must reset for `a` when `a` executes as the sole enabled actor,
+        //    and its priority must be initialized.
+        let mut fair = Scheduler::new(
+            &Strategy::FairPct {
+                max_priority_switch_points: 2,
+            },
+            42,
+            64,
+        );
+        if let SchedulerKind::Pct {
+            ref mut wait_steps, ..
+        } = fair.kind
+        {
+            wait_steps.insert(a, 15);
+        }
+        assert_eq!(fair.pick_action(0, &[act_a]), act_a);
+        if let SchedulerKind::Pct {
+            ref priorities,
+            ref wait_steps,
+            ..
+        } = fair.kind
+        {
+            assert!(
+                priorities.contains_key(&a),
+                "FairPct must initialize priority even when enabled.len() == 1"
+            );
+            assert_eq!(
+                wait_steps.get(&a).copied(),
+                Some(0),
+                "FairPct must reset wait_steps for actor executing as sole enabled action"
+            );
+        }
+
+        // 2. Probabilistic: `current_actor` must update to `a` when `a` executes alone so a
+        //    subsequent multi-actor step with `delay_prob == 0.0` sticks with `a`.
+        let mut prob = Scheduler::new(&Strategy::Probabilistic { delay_prob: 0.0 }, 7, 64);
+        assert_eq!(prob.pick_action(0, &[act_a]), act_a);
+        if let SchedulerKind::Probabilistic { current_actor, .. } = prob.kind {
+            assert_eq!(
+                current_actor,
+                Some(a),
+                "Probabilistic must update current_actor even when enabled.len() == 1"
+            );
+        }
+        assert_eq!(prob.pick_action(1, &[act_b, act_a]), act_a);
+
+        // 3. POS: priority must be initialized even when enabled.len() == 1.
+        let mut pos = Scheduler::new(&Strategy::Pos, 99, 64);
+        assert_eq!(pos.pick_action(0, &[act_a]), act_a);
+        if let SchedulerKind::Pos { ref priorities } = pos.kind {
+            assert!(
+                priorities.contains_key(&a),
+                "POS must initialize priority even when enabled.len() == 1"
+            );
         }
     }
 }

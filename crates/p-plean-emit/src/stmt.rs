@@ -3,13 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, codes};
-use p_ir::p_sema::hir::{HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction, HirStmt};
+use p_ir::p_sema::hir::{
+    HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction, HirStmt, VarRole,
+};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{EVENT_HALT, EventId, MachineKind, StateId, Temperature, VarId};
 use p_ir::{CoreProgram, IrFun, IrMachine, IrState};
 
-use crate::checks::can_fail;
-use crate::expr::{HandlerExprCtx, PureMeta, SpecExprCtx, resolve_interface_machine_name};
+use crate::checks::{can_fail, children};
+use crate::expr::{
+    HandlerExprCtx, PureMeta, SpecExprCtx, resolve_interface_machine_name,
+    resolve_interface_payload_type,
+};
 use crate::types::{TypeRegistry, sanitize_ident};
 use crate::writer::LeanWriter;
 
@@ -156,7 +161,7 @@ fn emit_state(
                 // The event's payload goes to the entry code of the target state, if that wants one.
                 let payload_ty = (core.events.get(eid.0 as usize))
                     .map(|e| &e.payload)
-                    .filter(|_| state_entry_takes_payload(core, machine, *target));
+                    .filter(|_| entry_param_type(core, machine, *target).is_some());
                 match transition_fn.and_then(|fid| core.funs.get(fid.0 as usize)) {
                     None => match payload_ty {
                         None => w.writeln(&format!("on {ev_name} goto {tgt_name}")),
@@ -181,7 +186,12 @@ fn emit_state(
                         write_header(w, &format!("on {ev_name}"), param.as_ref(), "{");
                         w.indent();
                         emitter.on_return = Some(match (&param, payload_ty) {
-                            (Some((p, _)), Some(_)) => format!("goto {tgt_name}, {p}"),
+                            (Some((p, _)), Some(_)) => {
+                                // The transition code may assign to its parameter.
+                                let sent = emitter.unused_name("payload");
+                                w.writeln(&format!("let {sent} := {p}"));
+                                format!("goto {tgt_name}, {sent}")
+                            }
                             _ => format!("goto {tgt_name}"),
                         });
                         emitter.emit_fun_body(w, tf);
@@ -208,6 +218,16 @@ fn emit_state(
                 }
             }
         }
+    }
+
+    // P does not deliver `ghost` messages, so a machine need not handle them.
+    if machine.kind == MachineKind::Machine {
+        ignored.extend(
+            (core.events.iter())
+                .filter(|ev| ev.is_ghost && !ev.is_builtin)
+                .filter(|ev| !state.handlers.iter().any(|(eid, _)| *eid == ev.id))
+                .map(|ev| sanitize_ident(&ev.name)),
+        );
     }
 
     if !deferred.is_empty() {
@@ -255,11 +275,21 @@ fn write_header(w: &mut LeanWriter<'_>, head: &str, param: Option<&(String, Stri
     }
 }
 
-fn state_entry_takes_payload(core: &CoreProgram, machine: &IrMachine, state: StateId) -> bool {
-    (machine.states.get(state.0 as usize))
-        .and_then(|s| s.entry)
-        .and_then(|f| core.funs.get(f.0 as usize))
-        .is_some_and(|f| !f.params.is_empty())
+fn entry_param_type<'a>(
+    core: &'a CoreProgram,
+    machine: &IrMachine,
+    state: StateId,
+) -> Option<&'a PType> {
+    let entry = machine.states.get(state.0 as usize)?.entry?;
+    let param = core.funs.get(entry.0 as usize)?.params.first()?;
+    core.vars.get(param.0 as usize).map(|v| &v.ty)
+}
+
+fn event_payload_type<'a>(core: &'a CoreProgram, event: &HirExpr) -> Option<&'a PType> {
+    let HirExprKind::EventRef(id) = event.kind else {
+        return None;
+    };
+    core.events.get(id.0 as usize).map(|ev| &ev.payload)
 }
 
 /// Names that Lean or PLean gives a meaning inside a handler.
@@ -280,8 +310,8 @@ struct StmtEmitter<'a> {
     used_names: BTreeSet<String>,
     /// How the handler ends, if not by plain `return`.
     on_return: Option<String>,
-    foreach_shadowed: BTreeSet<VarId>,
-    active_foreach: Vec<VarId>,
+    /// Locals of the handler that a `foreach` assigns and that are used in another way too.
+    kept_items: BTreeSet<VarId>,
     tmp_counter: usize,
     loop_inv_counter: usize,
 }
@@ -310,8 +340,7 @@ impl<'a> StmtEmitter<'a> {
             var_renames: BTreeMap::new(),
             used_names,
             on_return: None,
-            active_foreach: Vec::new(),
-            foreach_shadowed: BTreeSet::new(),
+            kept_items: BTreeSet::new(),
             tmp_counter: 0,
             loop_inv_counter: 0,
         }
@@ -367,22 +396,20 @@ impl<'a> StmtEmitter<'a> {
     }
 
     fn emit_locals_and_body(&mut self, w: &mut LeanWriter<'_>, fun: &IrFun) -> bool {
-        let mut foreach_items = BTreeSet::new();
-        let mut outside_uses = BTreeSet::new();
+        let mut items = ForeachItems::new(self.core);
         for s in &fun.body {
-            collect_foreach_vars_stmt(s, None, &mut foreach_items, &mut outside_uses);
+            items.stmt(s);
             report_unsupported_expr_calls_stmt(s, self.core, self.diags);
         }
 
         let mut emitted = false;
         for &vid in &fun.locals {
-            if foreach_items.contains(&vid) && !outside_uses.contains(&vid) {
-                // `foreach (x in c)` binds `x` itself in PLean; omit redundant `var x : T`
-                // so Lean 4 does not reject shadowing a `let mut` local.
-                continue;
-            }
-            if foreach_items.contains(&vid) && outside_uses.contains(&vid) {
-                self.foreach_shadowed.insert(vid);
+            if items.all.contains(&vid) {
+                if !items.kept.contains(&vid) {
+                    // The loop itself declares its variable in PLean.
+                    continue;
+                }
+                self.kept_items.insert(vid);
             }
             if let Some(v) = self.core.vars.get(vid.0 as usize) {
                 let vname = self.bind(vid);
@@ -399,6 +426,16 @@ impl<'a> StmtEmitter<'a> {
         }
 
         emitted
+    }
+
+    fn make_ec(&mut self) -> HandlerExprCtx<'_> {
+        HandlerExprCtx::new(
+            self.core,
+            self.types,
+            self.pures,
+            &self.var_renames,
+            &mut self.tmp_counter,
+        )
     }
 
     fn flush_hoisted(w: &mut LeanWriter<'_>, hoisted: Vec<String>) -> bool {
@@ -456,13 +493,7 @@ impl<'a> StmtEmitter<'a> {
             }
             HirStmt::Empty(_) | HirStmt::Error(_) => false,
             HirStmt::Assert { cond, .. } => {
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
+                let mut ec = self.make_ec();
                 let prop = ec.emit_prop(cond);
                 Self::flush_hoisted(w, ec.hoisted);
                 w.writeln(&format!("assert ({prop})"));
@@ -483,13 +514,7 @@ impl<'a> StmtEmitter<'a> {
                 false
             }
             HirStmt::Print { msg, .. } => {
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
+                let mut ec = self.make_ec();
                 let args = match &msg.kind {
                     HirExprKind::Format { args, .. } => args.as_slice(),
                     _ => std::slice::from_ref(msg),
@@ -507,13 +532,7 @@ impl<'a> StmtEmitter<'a> {
             }
             HirStmt::Return { value, .. } => {
                 if let Some(v) = value {
-                    let mut ec = HandlerExprCtx::new(
-                        self.core,
-                        self.types,
-                        self.pures,
-                        &self.var_renames,
-                        &mut self.tmp_counter,
-                    );
+                    let mut ec = self.make_ec();
                     let val = ec.emit_val(v);
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("return {val}"));
@@ -531,60 +550,48 @@ impl<'a> StmtEmitter<'a> {
                 true
             }
             HirStmt::Assign { lhs, rhs, .. } => {
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
+                let mut ec = self.make_ec();
                 let r = if matches!(lhs.ty, PType::Bool) {
                     ec.emit_bool(rhs)
                 } else {
-                    ec.emit_val(rhs)
+                    ec.emit_val_expected(rhs, Some(&lhs.ty))
                 };
-                let assign_line = format_lvalue_assign(&mut ec, lhs, &r, self.diags);
+                let assign_line = format_lvalue_assign(&mut ec, lhs, &r);
                 Self::flush_hoisted(w, ec.hoisted);
                 w.writeln(&assign_line);
                 true
             }
             HirStmt::Add { lhs, value, .. } => {
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
-                let v = ec.emit_val(value);
-                let target = format_lvalue_target(&mut ec, lhs);
+                let mut ec = self.make_ec();
+                let v = ec.emit_val_expected(value, key_type(&lhs.ty));
+                let line = add_to_container(&mut ec, lhs, &v);
                 Self::flush_hoisted(w, ec.hoisted);
-                w.writeln(&format!("{target} += ({v})"));
+                w.writeln(&line);
                 true
             }
             HirStmt::Insert {
                 lhs, index, value, ..
             } => {
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
-                let idx = ec.emit_val(index);
-                let val = ec.emit_val(value);
+                let mut ec = self.make_ec();
                 let line = match &lhs.ty {
-                    PType::Seq(_) => {
-                        let target = format_lvalue_target(&mut ec, lhs);
+                    PType::Seq(elem) => {
+                        let i = emit_index(&mut ec, index);
+                        let val = ec.emit_val_expected(value, Some(elem));
+                        let seq = bind_seq(&mut ec, lhs);
                         ec.hoisted.push(format!(
-                            "assert (0 ≤ ({idx} : Int) ∧ ({idx} : Int) ≤ Int.ofNat ({target}).length)"
+                            "assert (0 ≤ ({i} : Int) ∧ ({i} : Int) ≤ Int.ofNat ({seq}).length)"
                         ));
-                        format!("{target} = ({target}).insertIdx ({idx} : Int).toNat {val}")
+                        let updated = format!("(({seq}).insertIdx ({i} : Int).toNat ({val}))");
+                        format_lvalue_assign(&mut ec, lhs, &updated)
                     }
-                    _ => {
-                        let target = format_lvalue_target(&mut ec, lhs);
-                        format!("{target} += (({idx}, {val}))")
+                    ty => {
+                        let val_ty = match ty {
+                            PType::Map(_, v) => Some(v.as_ref()),
+                            _ => None,
+                        };
+                        let key = ec.emit_val_expected(index, key_type(ty));
+                        let val = ec.emit_val_expected(value, val_ty);
+                        add_to_container(&mut ec, lhs, &format!("({key}, {val})"))
                     }
                 };
                 Self::flush_hoisted(w, ec.hoisted);
@@ -592,17 +599,25 @@ impl<'a> StmtEmitter<'a> {
                 true
             }
             HirStmt::Remove { lhs, key, .. } => {
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
-                let k = ec.emit_val(key);
-                let target = format_lvalue_target(&mut ec, lhs);
+                let mut ec = self.make_ec();
+                let line = if matches!(lhs.ty, PType::Seq(_)) {
+                    let i = emit_index(&mut ec, key);
+                    let seq = bind_seq(&mut ec, lhs);
+                    require_index(&mut ec, &i, &seq);
+                    let updated = format!("(({seq}).eraseIdx ({i} : Int).toNat)");
+                    format_lvalue_assign(&mut ec, lhs, &updated)
+                } else {
+                    let k = ec.emit_val_expected(key, key_type(&lhs.ty));
+                    let target = format_lvalue_target(&mut ec, lhs);
+                    if has_update_syntax(lhs) {
+                        format!("{target} -= ({k})")
+                    } else {
+                        let updated = format!("(PLean.PContainerErase.erase ({target}) ({k}))");
+                        format_lvalue_assign(&mut ec, lhs, &updated)
+                    }
+                };
                 Self::flush_hoisted(w, ec.hoisted);
-                w.writeln(&format!("{target} -= ({k})"));
+                w.writeln(&line);
                 true
             }
             HirStmt::If {
@@ -615,13 +630,7 @@ impl<'a> StmtEmitter<'a> {
                     HirExprKind::Nondet => "if ($) then do".to_string(),
                     HirExprKind::FairNondet => "if ($$) then do".to_string(),
                     _ => {
-                        let mut ec = HandlerExprCtx::new(
-                            self.core,
-                            self.types,
-                            self.pures,
-                            &self.var_renames,
-                            &mut self.tmp_counter,
-                        );
+                        let mut ec = self.make_ec();
                         let c = ec.emit_bool(cond);
                         Self::flush_hoisted(w, ec.hoisted);
                         format!("if ({c}) then do")
@@ -651,15 +660,10 @@ impl<'a> StmtEmitter<'a> {
                 body,
                 ..
             } => {
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
+                let mut ec = self.make_ec();
                 let cond_prop = ec.emit_prop(cond);
-                if !ec.hoisted.is_empty() {
+                let hoisted = ec.hoisted;
+                if !hoisted.is_empty() {
                     self.diags.push(
                         Diagnostic::error(
                             cond.span,
@@ -669,7 +673,7 @@ impl<'a> StmtEmitter<'a> {
                         .with_code(codes::V_UNSUPPORTED_PLEAN),
                     );
                 }
-                Self::flush_hoisted(w, ec.hoisted);
+                Self::flush_hoisted(w, hoisted);
                 w.writeln(&format!("while ({cond_prop})"));
                 w.indent();
                 self.emit_loop_invariants(w, invariants);
@@ -706,31 +710,24 @@ impl<'a> StmtEmitter<'a> {
                 collection,
                 invariants,
                 body,
-                span,
+                ..
             } => {
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
-                let coll = ec.emit_val(collection);
+                let mut ec = self.make_ec();
+                let coll = match &collection.kind {
+                    HirExprKind::Keys(m) => format!("({}).keySet", ec.emit_val(m)),
+                    _ => ec.emit_val(collection),
+                };
                 Self::flush_hoisted(w, ec.hoisted);
 
-                if self.active_foreach.contains(item) {
-                    self.diags.push(
-                        Diagnostic::error(
-                            *span,
-                            "PLean cannot model nested 'foreach' loops over the same variable",
-                        )
-                        .with_code(codes::V_UNSUPPORTED_PLEAN),
-                    );
-                }
-                self.active_foreach.push(*item);
-                // P's loop variable keeps its last value after the loop. Lean's ends with it.
-                let outer = (self.foreach_shadowed.contains(item)).then(|| self.bind(*item));
-                let item_name = match &outer {
+                // P's loop variable is an ordinary one: it keeps its last value after the loop, and
+                // the body can change it. Lean's is constant and ends with the loop.
+                let role = self.core.vars.get(item.0 as usize).map(|v| v.role);
+                let is_kept = role != Some(VarRole::Local) || self.kept_items.contains(item);
+                let kept = is_kept.then(|| match role {
+                    Some(VarRole::Field) => self.make_ec().var_name(*item),
+                    _ => self.bind(*item),
+                });
+                let item_name = match &kept {
                     Some(name) => self.unused_name(&format!("__iter_{name}")),
                     None => self.bind(*item),
                 };
@@ -739,40 +736,29 @@ impl<'a> StmtEmitter<'a> {
                 w.indent();
                 self.emit_loop_invariants(w, invariants);
                 w.dedent();
-                self.var_renames.insert(*item, item_name.clone());
                 w.writeln("{");
                 w.indent();
-                if let Some(name) = &outer {
+                if let Some(name) = &kept {
                     w.writeln(&format!("{name} = {item_name}"));
                 }
-                if !self.emit_stmt(w, body) && outer.is_none() {
+                if !self.emit_stmt(w, body) && kept.is_none() {
                     w.writeln("pure ()");
                 }
                 w.dedent();
                 w.writeln("}");
-
-                self.active_foreach.pop();
-                if let Some(name) = outer {
-                    self.var_renames.insert(*item, name);
-                }
                 true
             }
             HirStmt::Ctor {
                 interface, args, ..
             } => {
                 let m_name = resolve_interface_machine_name(self.core, *interface);
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
+                let mut ec = self.make_ec();
                 if args.is_empty() {
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("pnew {m_name}"));
                 } else {
-                    let arg_str = ec.emit_payload_arg(args);
+                    let ty = resolve_interface_payload_type(ec.core, *interface);
+                    let arg_str = ec.emit_payload_arg_expected(args, ty.as_ref());
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("pnew {m_name}, {arg_str}"));
                 }
@@ -794,13 +780,7 @@ impl<'a> StmtEmitter<'a> {
                         .with_code(codes::V_UNSUPPORTED_PLEAN),
                     );
                 }
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
+                let mut ec = self.make_ec();
                 let call = ec.emit_foreign_call(*fun, args);
                 Self::flush_hoisted(w, ec.hoisted);
                 w.writeln(&format!("let _ := {call}"));
@@ -814,20 +794,15 @@ impl<'a> StmtEmitter<'a> {
                 args,
                 ..
             } => {
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
+                let mut ec = self.make_ec();
                 let tgt = ec.emit_val(target);
                 let ev = ec.emit_val(event);
+                let payload_ty = event_payload_type(ec.core, event);
                 if args.is_empty() {
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("send {tgt}, {ev}"));
                 } else {
-                    let payload = ec.emit_send_payload(args);
+                    let payload = ec.emit_send_payload(args, payload_ty);
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("send {tgt}, {ev}, {payload}"));
                 }
@@ -840,19 +815,14 @@ impl<'a> StmtEmitter<'a> {
                 args,
                 ..
             } => {
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
+                let mut ec = self.make_ec();
                 let ev = ec.emit_val(event);
+                let payload_ty = event_payload_type(ec.core, event);
                 if args.is_empty() {
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("announce {ev}"));
                 } else {
-                    let payload = ec.emit_payload_arg(args);
+                    let payload = ec.emit_payload_arg_expected(args, payload_ty);
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("announce {ev}, {payload}"));
                 }
@@ -868,14 +838,9 @@ impl<'a> StmtEmitter<'a> {
                 if args.is_empty() {
                     w.writeln(&format!("goto {tgt_name}"));
                 } else {
-                    let mut ec = HandlerExprCtx::new(
-                        self.core,
-                        self.types,
-                        self.pures,
-                        &self.var_renames,
-                        &mut self.tmp_counter,
-                    );
-                    let arg_str = ec.emit_payload_arg(args);
+                    let ty = entry_param_type(self.core, self.machine, *target);
+                    let mut ec = self.make_ec();
+                    let arg_str = ec.emit_payload_arg_expected(args, ty);
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("goto {tgt_name}, {arg_str}"));
                 }
@@ -886,19 +851,14 @@ impl<'a> StmtEmitter<'a> {
                     w.writeln("raise halt");
                     return true;
                 }
-                let mut ec = HandlerExprCtx::new(
-                    self.core,
-                    self.types,
-                    self.pures,
-                    &self.var_renames,
-                    &mut self.tmp_counter,
-                );
+                let mut ec = self.make_ec();
                 let ev = ec.emit_val(event);
+                let payload_ty = event_payload_type(ec.core, event);
                 if args.is_empty() {
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("raise {ev}"));
                 } else {
-                    let payload = ec.emit_payload_arg(args);
+                    let payload = ec.emit_payload_arg_expected(args, payload_ty);
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("raise {ev}, {payload}"));
                 }
@@ -924,6 +884,7 @@ impl<'a> StmtEmitter<'a> {
                         );
                         sub.var_renames = self.var_renames.clone();
                         sub.used_names = self.used_names.clone();
+                        sub.kept_items = self.kept_items.clone();
                         sub.tmp_counter = self.tmp_counter;
                         let param = fun.and_then(|f| sub.bind_param(f));
                         write_header(w, &format!("case {ev_name}"), param.as_ref(), "=> {");
@@ -955,7 +916,7 @@ fn format_lvalue_target(ec: &mut HandlerExprCtx<'_>, lv: &HirLValue) -> String {
         }),
         HirLValueKind::Index(base, idx) => {
             let b = format_lvalue_target(ec, base);
-            let i = ec.emit_val(idx);
+            let i = ec.emit_val_expected(idx, key_type(&base.ty));
             format!("{b}[{i}]")
         }
         HirLValueKind::NamedField(base, field, _) => {
@@ -977,61 +938,81 @@ fn require_index(ec: &mut HandlerExprCtx<'_>, index: &str, seq: &str) {
     ));
 }
 
-fn format_lvalue_assign(
-    ec: &mut HandlerExprCtx<'_>,
-    lv: &HirLValue,
-    rhs: &str,
-    diags: &mut Vec<Diagnostic>,
-) -> String {
+/// The element type of a set and the key type of a map.
+fn key_type(ty: &PType) -> Option<&PType> {
+    match ty {
+        PType::Set(t) | PType::Map(t, _) => Some(t),
+        _ => None,
+    }
+}
+
+fn emit_index(ec: &mut HandlerExprCtx<'_>, index: &HirExpr) -> String {
+    let i = ec.emit_val(index);
+    ec.bind_if_complex(index, i, "idx", Some("Int"))
+}
+
+/// The sequence in `lv`, read once.
+fn bind_seq(ec: &mut HandlerExprCtx<'_>, lv: &HirLValue) -> String {
+    let seq = format_lvalue_target(ec, lv);
+    if matches!(lv.kind, HirLValueKind::Var(_)) {
+        return seq;
+    }
+    let tmp = ec.fresh_tmp("seq");
+    ec.hoisted.push(format!("let {tmp} := ({seq})"));
+    tmp
+}
+
+/// Whether PLean has `lv += (x)` and `lv -= (x)`: for `v` and for `v[k]`, where `v` is a map.
+fn has_update_syntax(lv: &HirLValue) -> bool {
+    match &lv.kind {
+        HirLValueKind::Var(_) => true,
+        HirLValueKind::Index(base, _) => {
+            matches!(base.kind, HirLValueKind::Var(_)) && matches!(base.ty, PType::Map(_, _))
+        }
+        _ => false,
+    }
+}
+
+fn add_to_container(ec: &mut HandlerExprCtx<'_>, lv: &HirLValue, item: &str) -> String {
+    let target = format_lvalue_target(ec, lv);
+    if has_update_syntax(lv) {
+        return format!("{target} += ({item})");
+    }
+    let tmp = ec.fresh_tmp("added");
+    ec.hoisted
+        .push(format!("let {tmp} ← PLean.cadd ({target}) ({item})"));
+    format_lvalue_assign(ec, lv, &tmp)
+}
+
+fn format_lvalue_assign(ec: &mut HandlerExprCtx<'_>, lv: &HirLValue, rhs: &str) -> String {
     match &lv.kind {
         HirLValueKind::Var(_) => {
             let v = format_lvalue_target(ec, lv);
             format!("{v} = {rhs}")
         }
+        HirLValueKind::Index(base, idx) if matches!(base.ty, PType::Seq(_)) => {
+            let i = emit_index(ec, idx);
+            let seq = bind_seq(ec, base);
+            require_index(ec, &i, &seq);
+            let updated = format!("(({seq}).set ({i} : Int).toNat ({rhs}))");
+            format_lvalue_assign(ec, base, &updated)
+        }
         HirLValueKind::Index(base, idx) => {
-            let i = ec.emit_val(idx);
-            match (&base.kind, &base.ty) {
-                (HirLValueKind::Var(_), PType::Seq(_)) => {
-                    let b = format_lvalue_target(ec, base);
-                    require_index(ec, &i, &b);
-                    format!("{b} = ({b}).set ({i} : Int).toNat {rhs}")
-                }
-                (HirLValueKind::Var(_), _) => {
-                    let b = format_lvalue_target(ec, base);
-                    format!("{b}[{i}] = {rhs}")
-                }
-                (_, PType::Seq(_)) => {
-                    let b_expr = format_lvalue_target(ec, base);
-                    require_index(ec, &i, &b_expr);
-                    let updated = format!("(({b_expr}).set ({i} : Int).toNat {rhs})");
-                    format_lvalue_assign(ec, base, &updated, diags)
-                }
-                _ => {
-                    let b_expr = format_lvalue_target(ec, base);
-                    let updated = format!("(PLean.PMap.put {b_expr} {i} {rhs})");
-                    format_lvalue_assign(ec, base, &updated, diags)
-                }
+            let k = ec.emit_val_expected(idx, key_type(&base.ty));
+            let map = format_lvalue_target(ec, base);
+            if matches!(base.kind, HirLValueKind::Var(_)) {
+                return format!("{map}[{k}] = {rhs}");
             }
+            let updated = format!("(PLean.PMap.put ({map}) ({k}) ({rhs}))");
+            format_lvalue_assign(ec, base, &updated)
         }
         HirLValueKind::NamedField(base, field, _) => {
             let b_expr = format_lvalue_target(ec, base);
             let updated = format!("{{ {b_expr} with {} := {rhs} }}", sanitize_ident(field));
-            format_lvalue_assign(ec, base, &updated, diags)
+            format_lvalue_assign(ec, base, &updated)
         }
-        HirLValueKind::TupleIndex(base, idx) => {
-            let b = format_lvalue_target(ec, base);
-            diags.push(
-                Diagnostic::error(
-                    lv.span,
-                    format!(
-                        "positional tuple element assignment '{b}.{idx}' is not supported by PLean deductive verification"
-                    ),
-                )
-                .with_code(codes::V_UNSUPPORTED_PLEAN),
-            );
-            format!("let _ := {rhs}")
-        }
-        HirLValueKind::Error => format!("let _ := {rhs}"),
+        // `checks` reports the assignment to an element of a tuple.
+        HirLValueKind::TupleIndex(..) | HirLValueKind::Error => format!("let _ := {rhs}"),
     }
 }
 
@@ -1238,201 +1219,140 @@ fn event_name(core: &CoreProgram, eid: EventId) -> String {
         .unwrap_or_else(|| format!("e_{}", eid.0))
 }
 
-fn collect_foreach_vars_stmt(
-    stmt: &HirStmt,
-    active_foreach_var: Option<VarId>,
-    foreach_items: &mut BTreeSet<VarId>,
-    outside_uses: &mut BTreeSet<VarId>,
-) {
-    match stmt {
-        HirStmt::Block(ss, _) => {
-            for s in ss {
-                collect_foreach_vars_stmt(s, active_foreach_var, foreach_items, outside_uses);
-            }
-        }
-        HirStmt::Foreach {
-            item,
-            collection,
-            invariants,
-            body,
-            ..
-        } => {
-            collect_var_uses_expr(collection, active_foreach_var, outside_uses);
-            foreach_items.insert(*item);
-            // The invariant holds between iterations, where the item is the previous one.
-            for inv in invariants {
-                collect_var_uses_expr(&inv.body, None, outside_uses);
-            }
-            collect_foreach_vars_stmt(body, Some(*item), foreach_items, outside_uses);
-        }
-        HirStmt::While {
-            cond,
-            invariants,
-            done_with,
-            decreasing,
-            body,
-            ..
-        } => {
-            collect_var_uses_expr(cond, active_foreach_var, outside_uses);
-            for inv in invariants {
-                collect_var_uses_expr(&inv.body, active_foreach_var, outside_uses);
-            }
-            if let Some(d) = done_with {
-                collect_var_uses_expr(d, active_foreach_var, outside_uses);
-            }
-            if let Some(d) = decreasing {
-                collect_var_uses_expr(d, active_foreach_var, outside_uses);
-            }
-            collect_foreach_vars_stmt(body, active_foreach_var, foreach_items, outside_uses);
-        }
-        HirStmt::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_var_uses_expr(cond, active_foreach_var, outside_uses);
-            collect_foreach_vars_stmt(then_branch, active_foreach_var, foreach_items, outside_uses);
-            if let Some(eb) = else_branch {
-                collect_foreach_vars_stmt(eb, active_foreach_var, foreach_items, outside_uses);
-            }
-        }
-        HirStmt::Assign { lhs, rhs, .. } => {
-            collect_var_uses_lv(lhs, active_foreach_var, outside_uses);
-            collect_var_uses_expr(rhs, active_foreach_var, outside_uses);
-        }
-        HirStmt::Insert {
-            lhs, index, value, ..
-        } => {
-            collect_var_uses_lv(lhs, active_foreach_var, outside_uses);
-            collect_var_uses_expr(index, active_foreach_var, outside_uses);
-            collect_var_uses_expr(value, active_foreach_var, outside_uses);
-        }
-        HirStmt::Add { lhs, value, .. } => {
-            collect_var_uses_lv(lhs, active_foreach_var, outside_uses);
-            collect_var_uses_expr(value, active_foreach_var, outside_uses);
-        }
-        HirStmt::Remove { lhs, key, .. } => {
-            collect_var_uses_lv(lhs, active_foreach_var, outside_uses);
-            collect_var_uses_expr(key, active_foreach_var, outside_uses);
-        }
-        HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
-            collect_var_uses_expr(cond, active_foreach_var, outside_uses);
-            if let Some(m) = msg {
-                collect_var_uses_expr(m, active_foreach_var, outside_uses);
-            }
-        }
-        HirStmt::Print { msg, .. } => collect_var_uses_expr(msg, active_foreach_var, outside_uses),
-        HirStmt::Return { value: Some(v), .. } => {
-            collect_var_uses_expr(v, active_foreach_var, outside_uses);
-        }
-        HirStmt::Send {
-            target,
-            event,
-            args,
-            ..
-        } => {
-            collect_var_uses_expr(target, active_foreach_var, outside_uses);
-            collect_var_uses_expr(event, active_foreach_var, outside_uses);
-            for a in args {
-                collect_var_uses_expr(a, active_foreach_var, outside_uses);
-            }
-        }
-        HirStmt::Announce { event, args, .. } | HirStmt::Raise { event, args, .. } => {
-            collect_var_uses_expr(event, active_foreach_var, outside_uses);
-            for a in args {
-                collect_var_uses_expr(a, active_foreach_var, outside_uses);
-            }
-        }
-        HirStmt::Ctor { args, .. } | HirStmt::FunCall { args, .. } | HirStmt::Goto { args, .. } => {
-            for a in args {
-                collect_var_uses_expr(a, active_foreach_var, outside_uses);
-            }
-        }
-        _ => {}
-    }
+/// The loop variables of a handler.
+struct ForeachItems<'a> {
+    core: &'a CoreProgram,
+    /// The variables of the loops around the current statement.
+    active: Vec<VarId>,
+    all: BTreeSet<VarId>,
+    /// Those used outside their loop or assigned in it.
+    kept: BTreeSet<VarId>,
 }
 
-fn collect_var_uses_lv(
-    lv: &HirLValue,
-    active_foreach_var: Option<VarId>,
-    outside_uses: &mut BTreeSet<VarId>,
-) {
-    match &lv.kind {
-        HirLValueKind::Var(vid) => {
-            if active_foreach_var != Some(*vid) {
-                outside_uses.insert(*vid);
-            }
+impl<'a> ForeachItems<'a> {
+    fn new(core: &'a CoreProgram) -> Self {
+        Self {
+            core,
+            active: Vec::new(),
+            all: BTreeSet::new(),
+            kept: BTreeSet::new(),
         }
-        HirLValueKind::Index(base, idx) => {
-            collect_var_uses_lv(base, active_foreach_var, outside_uses);
-            collect_var_uses_expr(idx, active_foreach_var, outside_uses);
-        }
-        HirLValueKind::NamedField(base, _, _) | HirLValueKind::TupleIndex(base, _) => {
-            collect_var_uses_lv(base, active_foreach_var, outside_uses);
-        }
-        HirLValueKind::Error => {}
     }
-}
 
-fn collect_var_uses_expr(
-    e: &HirExpr,
-    active_foreach_var: Option<VarId>,
-    outside_uses: &mut BTreeSet<VarId>,
-) {
-    match &e.kind {
-        HirExprKind::Var(vid) => {
-            if active_foreach_var != Some(*vid) {
-                outside_uses.insert(*vid);
+    fn stmt(&mut self, stmt: &HirStmt) {
+        match stmt {
+            HirStmt::Block(ss, _) => ss.iter().for_each(|s| self.stmt(s)),
+            HirStmt::Foreach {
+                item,
+                collection,
+                invariants,
+                body,
+                ..
+            } => {
+                self.expr(collection);
+                self.all.insert(*item);
+                if self.active.contains(item) {
+                    self.kept.insert(*item);
+                }
+                // The invariant holds between iterations, where the item is the previous one.
+                invariants.iter().for_each(|i| self.expr(&i.body));
+                self.active.push(*item);
+                self.stmt(body);
+                self.active.pop();
             }
-        }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. } => {
-            collect_var_uses_expr(expr, active_foreach_var, outside_uses);
-        }
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => {
-            collect_var_uses_expr(lhs, active_foreach_var, outside_uses);
-            collect_var_uses_expr(rhs, active_foreach_var, outside_uses);
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => {
-            for a in es {
-                collect_var_uses_expr(a, active_foreach_var, outside_uses);
+            HirStmt::While {
+                cond,
+                invariants,
+                done_with,
+                decreasing,
+                body,
+                ..
+            } => {
+                self.expr(cond);
+                invariants.iter().for_each(|i| self.expr(&i.body));
+                done_with.iter().for_each(|d| self.expr(d));
+                decreasing.iter().for_each(|d| self.expr(d));
+                self.stmt(body);
             }
-        }
-        HirExprKind::NamedTuple(fs) => {
-            for (_, v) in fs {
-                collect_var_uses_expr(v, active_foreach_var, outside_uses);
+            HirStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.expr(cond);
+                self.stmt(then_branch);
+                else_branch.iter().for_each(|s| self.stmt(s));
             }
+            HirStmt::Assign { lhs, rhs, .. } => {
+                self.assigned(lhs);
+                self.expr(rhs);
+            }
+            HirStmt::Insert {
+                lhs, index, value, ..
+            } => {
+                self.assigned(lhs);
+                self.expr(index);
+                self.expr(value);
+            }
+            HirStmt::Add { lhs, value: x, .. } | HirStmt::Remove { lhs, key: x, .. } => {
+                self.assigned(lhs);
+                self.expr(x);
+            }
+            HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
+                self.expr(cond);
+                msg.iter().for_each(|m| self.expr(m));
+            }
+            HirStmt::Print { msg, .. } => self.expr(msg),
+            HirStmt::Return { value, .. } => value.iter().for_each(|v| self.expr(v)),
+            HirStmt::Send {
+                target,
+                event,
+                args,
+                ..
+            } => {
+                self.expr(target);
+                self.expr(event);
+                args.iter().for_each(|a| self.expr(a));
+            }
+            HirStmt::Announce { event, args, .. } | HirStmt::Raise { event, args, .. } => {
+                self.expr(event);
+                args.iter().for_each(|a| self.expr(a));
+            }
+            HirStmt::Ctor { args, .. }
+            | HirStmt::FunCall { args, .. }
+            | HirStmt::Goto { args, .. } => args.iter().for_each(|a| self.expr(a)),
+            HirStmt::Receive { cases, .. } => {
+                for f in (cases.iter()).filter_map(|c| self.core.funs.get(c.handler.0 as usize)) {
+                    f.body.iter().for_each(|s| self.stmt(s));
+                }
+            }
+            HirStmt::Break(_) | HirStmt::Continue(_) | HirStmt::Empty(_) | HirStmt::Error(_) => {}
         }
-        HirExprKind::Choose(Some(x)) => collect_var_uses_expr(x, active_foreach_var, outside_uses),
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            collect_var_uses_expr(body, active_foreach_var, outside_uses);
+    }
+
+    fn assigned(&mut self, lv: &HirLValue) {
+        match &lv.kind {
+            HirLValueKind::Var(vid) => {
+                self.kept.insert(*vid);
+            }
+            HirLValueKind::Index(base, idx) => {
+                self.assigned(base);
+                self.expr(idx);
+            }
+            HirLValueKind::NamedField(base, _, _) | HirLValueKind::TupleIndex(base, _) => {
+                self.assigned(base);
+            }
+            HirLValueKind::Error => {}
         }
-        _ => {}
+    }
+
+    fn expr(&mut self, e: &HirExpr) {
+        if let HirExprKind::Var(vid) = &e.kind
+            && !self.active.contains(vid)
+        {
+            self.kept.insert(*vid);
+        }
+        children(e).into_iter().for_each(|x| self.expr(x));
     }
 }

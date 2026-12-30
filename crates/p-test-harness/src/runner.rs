@@ -19,12 +19,12 @@ use p_checker::{
     BugCategory, BugFindingEngine, CheckConfig, CheckOutcome, ExplicitConfig, ExplicitMode,
     ExplicitOutcome, StateKeyMode, Strategy, TransportMode, Verdict,
 };
-use p_diag::{Diagnostic, Severity};
+use p_diag::{Diagnostic, LabelStyle, Severity};
 use p_driver::{CompileOptions, MemHost, compile};
 use p_ir::CoreProgram;
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{MachineKind, Temperature};
-use p_lsp::protocol::{LspDiagnostic, diagnostic_severity, read_message};
+use p_lsp::protocol::{LspDiagnostic, diagnostic_severity, read_message, span_to_range};
 use p_lsp::run_stdio_server;
 use p_observe_core::EventRecord;
 use p_span::{FileId, SourceMap};
@@ -40,8 +40,8 @@ use serde_json::{Value, json};
 
 use crate::diff_observe::verify_observe_records_differential;
 use crate::diff_rust::{
-    LockstepEvent, LockstepVal, TempDirGuard, emit_and_compile_rust_lib, sanitize_crate_name,
-    verify_machine_lockstep, verify_monitor_lockstep,
+    LockstepEvent, LockstepVal, sanitize_crate_name, verify_machine_lockstep,
+    verify_monitor_lockstep,
 };
 use crate::directives::{
     DiagExpectKind, DiagExpectation, EngineKind, ExpectVerdict, ExpectedBug, TestDirectives,
@@ -277,10 +277,16 @@ fn run_static_mode(
         let matched_lsp = lsp_help_by_line
             .get(&hexp.line)
             .is_some_and(|hs| hs.iter().any(|h| contains_ci(h, needle)));
-        if !matched_compiler && !matched_lsp {
+        let ok_help = if dirs.verify_lsp {
+            matched_compiler && matched_lsp
+        } else {
+            matched_compiler
+        };
+        if !ok_help {
             return Err(format!(
-                "unmatched `//~ HELP {needle}` on line {}.\nActual diagnostics on line {}:\n{}\nLSP help on line {}: {:?}",
+                "unmatched `//~ HELP {needle}` on line {} (compiler={matched_compiler}, lsp={matched_lsp}, verify_lsp={}).\nActual diagnostics on line {}:\n{}\nLSP help on line {}: {:?}",
                 hexp.line,
+                dirs.verify_lsp,
                 hexp.line,
                 format_actual_diags(
                     &all_actual
@@ -624,7 +630,8 @@ pub fn verify_lsp_parity(
         format!("verify-lsp failed for '{name}': missing textDocument/publishDiagnostics for {uri}")
     })?;
 
-    // Compute ground-truth `p compile` (collecting) + `p-lint` diagnostic signatures.
+    // Compute ground-truth `p compile` (collecting) + `p-lint` full diagnostic signatures:
+    // (start_line, start_utf16_col, end_line, end_utf16_col, Some(severity), code, first_line_msg, related_count).
     let compiled = compile_in_mem(name, src, false, ignore_foreign_files);
     let lints = compiled
         .core_ir
@@ -632,31 +639,73 @@ pub fn verify_lsp_parity(
         .map(p_lint::lint_program)
         .unwrap_or_default();
 
-    let mut expected_sigs: Vec<(u32, u32, Option<String>)> = compiled
+    type LspParitySig = (
+        u32,
+        u32,
+        u32,
+        u32,
+        Option<u32>,
+        Option<String>,
+        String,
+        usize,
+    );
+
+    let mut expected_sigs: Vec<LspParitySig> = compiled
         .diagnostics
         .iter()
         .chain(lints.iter())
         .map(|d| {
-            let line = d
+            let (sl, sc, el, ec) = d
                 .primary_span()
-                .and_then(|sp| compiled.source_map.location(sp))
-                .map_or(1, |loc| loc.line);
-            let sev = match d.severity {
+                .and_then(|sp| span_to_range(&compiled.source_map, sp))
+                .map_or((0, 0, 0, 0), |r| {
+                    (r.start.line, r.start.character, r.end.line, r.end.character)
+                });
+            let sev = Some(match d.severity {
                 Severity::Error => diagnostic_severity::ERROR,
                 Severity::Warning => diagnostic_severity::WARNING,
                 Severity::Note => diagnostic_severity::INFORMATION,
-            };
-            (line, sev, d.code.map(str::to_string))
+            });
+            let first_line = d.message.lines().next().unwrap_or("").to_string();
+            let related_count = d
+                .labels
+                .iter()
+                .filter(|l| {
+                    !l.span.is_dummy()
+                        && (l.style == LabelStyle::Secondary || l.message.is_some())
+                        && l.message.is_some()
+                        && span_to_range(&compiled.source_map, l.span).is_some()
+                })
+                .count();
+            (
+                sl,
+                sc,
+                el,
+                ec,
+                sev,
+                d.code.map(str::to_string),
+                first_line,
+                related_count,
+            )
         })
         .collect();
     expected_sigs.sort();
 
-    let mut lsp_sigs: Vec<(u32, u32, Option<String>)> = lsp_diags
+    let mut lsp_sigs: Vec<LspParitySig> = lsp_diags
         .iter()
         .map(|d| {
-            let line = d.range.start.line + 1;
-            let sev = d.severity.unwrap_or(diagnostic_severity::ERROR);
-            (line, sev, d.code.clone())
+            let first_line = d.message.lines().next().unwrap_or("").to_string();
+            let related_count = d.related_information.as_ref().map_or(0, Vec::len);
+            (
+                d.range.start.line,
+                d.range.start.character,
+                d.range.end.line,
+                d.range.end.character,
+                d.severity,
+                d.code.clone(),
+                first_line,
+                related_count,
+            )
         })
         .collect();
     lsp_sigs.sort();
@@ -708,11 +757,6 @@ fn run_check_or_conformance_mode(
             dirs.mode.as_str()
         ));
     }
-    let plan_idx = 0usize;
-
-    // Verify `hash_incremental == hash_full` and `decode(encode(s)) == s` codec round-trip.
-    verify_vm_invariants(&code, plan_idx)?;
-    report.vm_invariants_verified = true;
 
     // Build `(TransportMode, ExpectVerdict)` test matrix.
     let mut transport_matrix: Vec<(TransportMode, ExpectVerdict)> = Vec::new();
@@ -733,133 +777,145 @@ fn run_check_or_conformance_mode(
     let default_fifo_engines = vec![EngineKind::BugFinding, EngineKind::Pex];
     let default_bag_engines = vec![EngineKind::Pex];
 
-    let mut ran_rust_emit = false;
-    let mut ran_observe = false;
+    for plan_idx in 0..code.plans.len() {
+        // Verify `hash_incremental == hash_full` and `decode(encode(s)) == s` codec round-trip.
+        verify_vm_invariants(&code, plan_idx)?;
+        report.vm_invariants_verified = true;
 
-    for (transport, expected_verdict) in transport_matrix {
-        let engines: Vec<EngineKind> = if dirs.engines.is_empty() {
-            match transport {
-                TransportMode::ReceiverFifo => default_fifo_engines.clone(),
-                TransportMode::UnorderedBag => default_bag_engines.clone(),
-            }
-        } else {
-            dirs.engines.clone()
-        };
+        let mut ran_rust_emit = false;
+        let mut ran_observe = false;
 
-        let mut explicit_verdicts: Vec<(EngineKind, bool, Option<BugCategory>)> = Vec::new();
-        let mut winning_bf_seed: Option<(Strategy, u64)> = None;
+        for &(transport, expected_verdict) in &transport_matrix {
+            let engines: Vec<EngineKind> = if dirs.engines.is_empty() {
+                match transport {
+                    TransportMode::ReceiverFifo => default_fifo_engines.clone(),
+                    TransportMode::UnorderedBag => default_bag_engines.clone(),
+                }
+            } else {
+                dirs.engines.clone()
+            };
 
-        for engine in engines {
-            match engine {
-                EngineKind::RustEmit => {
-                    if transport == TransportMode::ReceiverFifo && !ran_rust_emit {
-                        run_conformance_rust_emit(name, src, core, &code, plan_idx)?;
-                        report.engines_run.push("rust-emit".to_string());
-                        ran_rust_emit = true;
-                    }
-                }
-                EngineKind::Observe => {
-                    if transport == TransportMode::ReceiverFifo && !ran_observe {
-                        run_conformance_observe(name, src, core, &code, plan_idx)?;
-                        report.engines_run.push("observe".to_string());
-                        ran_observe = true;
-                    }
-                }
-                EngineKind::BugFinding => {
-                    if transport == TransportMode::UnorderedBag {
-                        // BugFindingEngine runs ReceiverFifo; skip under bag transport.
-                        continue;
-                    }
-                    let strategy = Strategy::Random;
-                    let bf_cfg = CheckConfig {
-                        schedules: dirs.schedules.max(20),
-                        max_steps: dirs.max_steps,
-                        seed: 0x5034_5445_5354,
-                        strategy: strategy.clone(),
-                        workers: 1,
-                        run_lints: false,
-                        shrink_bug_trace: dirs.verify_shrink,
-                        ..CheckConfig::default()
-                    };
-                    let outcome = BugFindingEngine::check_with_context(
-                        Arc::clone(&code),
-                        plan_idx,
-                        Arc::new(ForeignRegistry::new()),
-                        Some(core),
-                        Some(&compiled.source_map),
-                        &bf_cfg,
-                        None,
-                    );
-                    verify_outcome_matches(
-                        name,
-                        "bugfinding",
-                        transport,
-                        expected_verdict,
-                        dirs,
-                        &outcome,
-                    )?;
-                    if let Some(seed) = outcome.winning_seed {
-                        winning_bf_seed = Some((strategy, seed));
-                    }
-                    report.engines_run.push("bugfinding".to_string());
-                }
-                eng if eng.is_explicit() => {
-                    let limits = ExplicitConfig {
-                        max_states: dirs.max_states,
-                        max_depth: dirs.max_depth.unwrap_or(dirs.max_steps.min(1000)),
-                        max_queue_size: dirs.max_queue_size,
-                        transport_mode: transport,
-                        check_liveness: dirs.liveness,
-                        shrink_bug_trace: dirs.verify_shrink,
-                        ..ExplicitConfig::default()
-                    };
-                    let exp_out =
-                        run_explicit_engine_with(core, Arc::clone(&code), plan_idx, eng, limits);
-                    let eng_label = format!("{}({:?})", eng.as_str(), transport);
-                    verify_outcome_matches(
-                        name,
-                        &eng_label,
-                        transport,
-                        expected_verdict,
-                        dirs,
-                        &exp_out.check,
-                    )?;
-                    let cat = exp_out.check.report.bug.as_ref().map(|b| b.category);
-                    explicit_verdicts.push((eng, exp_out.check.report.ok, cat));
-                    report.engines_run.push(eng_label);
-                }
-                _ => {}
-            }
-        }
+            let mut explicit_verdicts: Vec<(EngineKind, bool, Option<BugCategory>)> = Vec::new();
+            let mut winning_bf_seed: Option<(Strategy, u64)> = None;
 
-        // Assert 100% verdict equivalence across all explicit `PEx` configurations!
-        if explicit_verdicts.len() >= 2 {
-            let (base_eng, base_ok, base_cat) = explicit_verdicts[0];
-            for &(other_eng, other_ok, other_cat) in &explicit_verdicts[1..] {
-                if base_ok != other_ok || base_cat != other_cat {
-                    return Err(format!(
-                        "EXPLICIT PEx VERDICT DIVERGENCE in '{name}' ({transport:?}):\n  {} -> ok={base_ok}, bug={base_cat:?}\n  {} -> ok={other_ok}, bug={other_cat:?}",
-                        base_eng.as_str(),
-                        other_eng.as_str()
-                    ));
+            for engine in engines {
+                match engine {
+                    EngineKind::RustEmit => {
+                        if transport == TransportMode::ReceiverFifo && !ran_rust_emit {
+                            run_conformance_rust_emit(name, src, core, &code, plan_idx)?;
+                            report.engines_run.push("rust-emit".to_string());
+                            ran_rust_emit = true;
+                        }
+                    }
+                    EngineKind::Observe => {
+                        if transport == TransportMode::ReceiverFifo && !ran_observe {
+                            run_conformance_observe(name, src, core, &code, plan_idx)?;
+                            report.engines_run.push("observe".to_string());
+                            ran_observe = true;
+                        }
+                    }
+                    EngineKind::BugFinding => {
+                        if transport == TransportMode::UnorderedBag {
+                            // BugFindingEngine runs ReceiverFifo; skip under bag transport.
+                            continue;
+                        }
+                        let strategy = Strategy::Random;
+                        let bf_cfg = CheckConfig {
+                            schedules: dirs.schedules.max(20),
+                            max_steps: dirs.max_steps,
+                            seed: 0x5034_5445_5354,
+                            strategy: strategy.clone(),
+                            workers: 1,
+                            run_lints: false,
+                            shrink_bug_trace: dirs.verify_shrink,
+                            ..CheckConfig::default()
+                        };
+                        let outcome = BugFindingEngine::check_with_context(
+                            Arc::clone(&code),
+                            plan_idx,
+                            Arc::new(ForeignRegistry::new()),
+                            Some(core),
+                            Some(&compiled.source_map),
+                            &bf_cfg,
+                            None,
+                        );
+                        verify_outcome_matches(
+                            name,
+                            "bugfinding",
+                            transport,
+                            expected_verdict,
+                            dirs,
+                            &outcome,
+                        )?;
+                        if let Some(seed) = outcome.winning_seed {
+                            winning_bf_seed = Some((strategy, seed));
+                        }
+                        report.engines_run.push("bugfinding".to_string());
+                    }
+                    eng if eng.is_explicit() => {
+                        let limits = ExplicitConfig {
+                            max_states: dirs.max_states,
+                            max_depth: dirs.max_depth.unwrap_or(dirs.max_steps.min(1000)),
+                            max_queue_size: dirs.max_queue_size,
+                            transport_mode: transport,
+                            check_liveness: dirs.liveness,
+                            shrink_bug_trace: dirs.verify_shrink,
+                            ..ExplicitConfig::default()
+                        };
+                        let exp_out = run_explicit_engine_with(
+                            core,
+                            Arc::clone(&code),
+                            plan_idx,
+                            eng,
+                            limits,
+                        );
+                        let eng_label = format!("{}({:?})", eng.as_str(), transport);
+                        verify_outcome_matches(
+                            name,
+                            &eng_label,
+                            transport,
+                            expected_verdict,
+                            dirs,
+                            &exp_out.check,
+                        )?;
+                        let cat = exp_out.check.report.bug.as_ref().map(|b| b.category);
+                        explicit_verdicts.push((eng, exp_out.check.report.ok, cat));
+                        report.engines_run.push(eng_label);
+                    }
+                    _ => {}
                 }
             }
-        }
 
-        // Replay & shrink verification for buggy FIFO tests.
-        if transport == TransportMode::ReceiverFifo
-            && let ExpectVerdict::Bug(expected_bug) = expected_verdict
-            && (dirs.verify_replay || dirs.verify_shrink)
-        {
-            verify_bug_replay_and_shrink(
-                name,
-                &code,
-                plan_idx,
-                expected_bug,
-                dirs,
-                winning_bf_seed.as_ref(),
-                report,
-            )?;
+            // Assert 100% verdict equivalence across all explicit `PEx` configurations!
+            if explicit_verdicts.len() >= 2 {
+                let (base_eng, base_ok, base_cat) = explicit_verdicts[0];
+                for &(other_eng, other_ok, other_cat) in &explicit_verdicts[1..] {
+                    if base_ok != other_ok || base_cat != other_cat {
+                        return Err(format!(
+                            "EXPLICIT PEx VERDICT DIVERGENCE in '{name}' (plan {}, {transport:?}):\n  {} -> ok={base_ok}, bug={base_cat:?}\n  {} -> ok={other_ok}, bug={other_cat:?}",
+                            code.plans[plan_idx].name,
+                            base_eng.as_str(),
+                            other_eng.as_str()
+                        ));
+                    }
+                }
+            }
+
+            // Replay & shrink verification for buggy FIFO tests.
+            if transport == TransportMode::ReceiverFifo
+                && let ExpectVerdict::Bug(expected_bug) = expected_verdict
+                && (dirs.verify_replay || dirs.verify_shrink)
+            {
+                verify_bug_replay_and_shrink(
+                    name,
+                    &code,
+                    plan_idx,
+                    expected_bug,
+                    dirs,
+                    winning_bf_seed.as_ref(),
+                    report,
+                )?;
+            }
         }
     }
 
@@ -1239,10 +1295,11 @@ fn verify_bug_replay_and_shrink(
                 let mut liveness = LivenessTracker::new(&rt);
                 let mut hot_for_too_long = false;
                 for &act in &captured.actions {
-                    rt.step(act)
+                    let meta = rt
+                        .step(act)
                         .map_err(|e| format!("verify-replay step failed: {e:?}"))?;
                     hot_for_too_long |= liveness
-                        .observe(&rt)
+                        .observe(&rt, &meta)
                         .is_some_and(|(_, n)| n > liveness_threshold);
                 }
                 match target_cat {
@@ -1313,8 +1370,8 @@ fn verify_bug_replay_and_shrink(
                 ));
             }
             match rt.step(act) {
-                Ok(_) => {
-                    let hot_for = liveness.observe(&rt).map_or(0, |(_, n)| n);
+                Ok(meta) => {
+                    let hot_for = liveness.observe(&rt, &meta).map_or(0, |(_, n)| n);
                     if target_cat == BugCategory::LivenessViolation && hot_for > liveness_threshold
                     {
                         reproduced = true;
@@ -1458,7 +1515,7 @@ fn run_scheduled_capture(
         match rt.step(act) {
             Ok(meta) => {
                 sched.on_step(&enabled, &meta, rt.is_mid_handler(meta.actor));
-                let hot_for = liveness.observe(&rt).map_or(0, |(_, n)| n);
+                let hot_for = liveness.observe(&rt, &meta).map_or(0, |(_, n)| n);
                 if target_cat == BugCategory::LivenessViolation && hot_for > liveness_threshold {
                     return Some(CapturedBugTrace {
                         actions,
@@ -1583,11 +1640,11 @@ fn run_conformance_rust_emit(
         }
     }
 
-    // 3. Even if no specific machine/monitor trace was extracted, ensure `p-rust-emit` compiles
-    //    cleanly under `rustc --edition 2024 --crate-type lib -D warnings`.
+    // 3. Fail loudly if zero machines or monitors actually executed lockstep verification (FA6-15).
     if !verified_any {
-        let tmp = TempDirGuard::new(&format!("emit_{tag}"))?;
-        let _ = emit_and_compile_rust_lib(core, &format!("emit_{tag}"), &tmp.path)?;
+        return Err(format!(
+            "conformance rust-emit engine requested for '{name}', but execution produced 0 machine or monitor events to verify in lockstep"
+        ));
     }
 
     Ok(())

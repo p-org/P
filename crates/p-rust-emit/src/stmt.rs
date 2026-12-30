@@ -8,8 +8,8 @@ use p_ir::p_sema::ty::PType;
 use p_ir::{CoreProgram, IrFun, IrPure};
 
 use crate::expr::{
-    EmitCtx, emit_event_construction, emit_expr, emit_fun_call_expr, emit_payload_expr,
-    fun_uses_flow,
+    EmitCtx, coerce_expr_with_reg, emit_event_construction, emit_expr, emit_fun_call_expr,
+    emit_payload_expr, expr_uses_ghost_or_verif, fun_uses_flow,
 };
 use crate::types::{
     RustTypeRegistry, claim_unique, event_expr_is_ghost, lvalue_is_ghost, sanitize_ident,
@@ -24,10 +24,7 @@ pub(crate) fn build_local_names(
     locals: &[VarId],
 ) -> BTreeMap<VarId, String> {
     let mut used = BTreeSet::new();
-    for reserved in [
-        "self", "effects", "_event", "_payload", "_rhs", "_idx", "_val", "_key", "_item",
-        "_lv_ref", "_target",
-    ] {
+    for reserved in ["self", "effects"] {
         used.insert(reserved.to_string());
     }
     let mut map = BTreeMap::new();
@@ -78,7 +75,7 @@ pub(crate) fn emit_pure_fun(
 
     w.block(
         &format!(
-            "pub fn {fname}({}) -> Result<{ret_ty_str}, StepError>",
+            "pub fn {fname}({}) -> std::result::Result<{ret_ty_str}, StepError>",
             param_list.join(", ")
         ),
         |w| {
@@ -97,10 +94,11 @@ pub(crate) fn emit_pure_fun(
                     local_names,
                     ret_var: None,
                     ret_ty: p.ret.clone(),
+                    tmp_counter: 0,
                     warnings,
                 };
                 let expr_code = emit_expr(&mut ctx, body, Some(&p.ret));
-                w.writeln(&format!("Ok({expr_code})"));
+                w.writeln(&format!("std::result::Result::Ok({expr_code})"));
             } else {
                 warnings.push(Diagnostic::warning(
                     p.span,
@@ -109,7 +107,10 @@ pub(crate) fn emit_pure_fun(
                         p.name
                     ),
                 ));
-                w.writeln(&format!("Ok({})", reg.default_expr(&p.ret, false)));
+                w.writeln(&format!(
+                    "std::result::Result::Ok({})",
+                    reg.default_expr(&p.ret, false)
+                ));
             }
         },
     );
@@ -141,12 +142,12 @@ pub(crate) fn emit_global_fun(
             Some(format!("mut {pname}: {}", reg.format_ptype(&v.ty, false)))
         })
         .collect();
-    param_list.push("effects: &mut Vec<Effect>".to_string());
+    param_list.push("effects: &mut std::vec::Vec<Effect>".to_string());
     let ret_ty_str = reg.format_ptype(&f.ret, false);
 
     w.block(
         &format!(
-            "pub fn {fname}({}) -> Result<{ret_ty_str}, StepError>",
+            "pub fn {fname}({}) -> std::result::Result<{ret_ty_str}, StepError>",
             param_list.join(", ")
         ),
         |w| {
@@ -158,7 +159,10 @@ pub(crate) fn emit_global_fun(
                         f.name
                     ),
                 ));
-                w.writeln(&format!("Ok({})", reg.default_expr(&f.ret, false)));
+                w.writeln(&format!(
+                    "std::result::Result::Ok({})",
+                    reg.default_expr(&f.ret, false)
+                ));
                 return;
             }
             let mut ctx = EmitCtx {
@@ -175,6 +179,7 @@ pub(crate) fn emit_global_fun(
                 local_names,
                 ret_var: f.ret_var,
                 ret_ty: f.ret.clone(),
+                tmp_counter: 0,
                 warnings,
             };
             emit_fun_body(w, &mut ctx, f);
@@ -216,9 +221,11 @@ pub(crate) fn emit_fun_body(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, f: &IrFun
     // 4. Fall-through return value.
     let fallthrough = fallthrough_value_expr(ctx);
     if let Some(flow) = &ctx.flow_enum {
-        w.writeln(&format!("Ok({flow}::Done({fallthrough}))"));
+        w.writeln(&format!(
+            "std::result::Result::Ok({flow}::Done({fallthrough}))"
+        ));
     } else {
-        w.writeln(&format!("Ok({fallthrough})"));
+        w.writeln(&format!("std::result::Result::Ok({fallthrough})"));
     }
 }
 
@@ -247,13 +254,20 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
             });
         }
         HirStmt::Assert { cond, msg, .. } => {
+            if expr_uses_ghost_or_verif(ctx.core, cond) {
+                return;
+            }
             let c = emit_expr(ctx, cond, Some(&PType::Bool));
             let m = match msg {
-                Some(mexpr) => emit_expr(ctx, mexpr, Some(&PType::String)),
-                None => "\"assertion failed\".to_string()".to_string(),
+                Some(mexpr) if !expr_uses_ghost_or_verif(ctx.core, mexpr) => {
+                    emit_expr(ctx, mexpr, Some(&PType::String))
+                }
+                _ => "\"assertion failed\".to_string()".to_string(),
             };
             w.block(&format!("if !({c})"), |w| {
-                w.writeln(&format!("return Err({err}::AssertionFailed({m}));"));
+                w.writeln(&format!(
+                    "return std::result::Result::Err({err}::AssertionFailed({m}));"
+                ));
             });
         }
         HirStmt::Assume { .. } => {
@@ -262,8 +276,9 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
         HirStmt::Print { msg, .. } => {
             let m = emit_expr(ctx, msg, Some(&PType::String));
             if ctx.has_effects {
+                let eff = ctx.next_tmp("eff");
                 w.writeln(&format!(
-                    "{{ let _eff = {pfx}Effect::Print({m}); effects.push(_eff); }}"
+                    "{{ let {eff} = {pfx}Effect::Print({m}); effects.push({eff}); }}"
                 ));
             } else {
                 w.writeln(&format!("let _ = {m};"));
@@ -275,9 +290,11 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
                 None => fallthrough_value_expr(ctx),
             };
             if let Some(flow) = &ctx.flow_enum {
-                w.writeln(&format!("return Ok({flow}::Done({val_expr}));"));
+                w.writeln(&format!(
+                    "return std::result::Result::Ok({flow}::Done({val_expr}));"
+                ));
             } else {
-                w.writeln(&format!("return Ok({val_expr});"));
+                w.writeln(&format!("return std::result::Result::Ok({val_expr});"));
             }
         }
         HirStmt::Break(_) => {
@@ -324,24 +341,43 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
             body,
             ..
         } => {
-            if ctx
-                .core
-                .vars
-                .get(item.0 as usize)
-                .is_some_and(|v| v.is_ghost)
-            {
+            let Some(item_var) = ctx.core.vars.get(item.0 as usize) else {
+                return;
+            };
+            if item_var.is_ghost {
                 return;
             }
+            let item_ty = item_var.ty.clone();
             let Some(item_place) = ctx.var_place(*item) else {
                 return;
             };
             let coll_code = emit_expr(ctx, collection, None);
-            let iter_expr = match &collection.ty {
-                PType::Map(_, _) => format!("({coll_code}).keys().cloned().collect::<Vec<_>>()"),
-                _ => format!("({coll_code}).into_iter().collect::<Vec<_>>()"),
+            let elem_ty = match &collection.ty {
+                PType::Map(k, _) => Some(k.as_ref()),
+                PType::Seq(t) | PType::Set(t) => Some(t.as_ref()),
+                _ => None,
             };
-            w.block(&format!("for _item in {iter_expr}"), |w| {
-                w.writeln(&format!("{item_place} = _item;"));
+            let iter_expr = match &collection.ty {
+                PType::Map(_, _) => {
+                    format!("({coll_code}).keys().cloned().collect::<std::vec::Vec<_>>()")
+                }
+                _ => format!("({coll_code}).into_iter().collect::<std::vec::Vec<_>>()"),
+            };
+            let item_tmp = ctx.next_tmp("item");
+            let assigned_val = if let Some(et) = elem_ty {
+                coerce_expr_with_reg(
+                    ctx.reg,
+                    ctx.qualify_types,
+                    item_tmp.clone(),
+                    et,
+                    &item_ty,
+                    &mut ctx.tmp_counter,
+                )
+            } else {
+                item_tmp.clone()
+            };
+            w.block(&format!("for {item_tmp} in {iter_expr}"), |w| {
+                w.writeln(&format!("{item_place} = {assigned_val};"));
                 emit_stmt(w, ctx, body);
             });
         }
@@ -371,32 +407,51 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
                 .map(|i| i.name.as_str())
                 .unwrap_or("Unknown");
             let payload_opt = if args.is_empty() {
-                "None".to_string()
+                "std::option::Option::None".to_string()
             } else {
                 let p = emit_payload_expr(ctx, args, None);
-                format!("Some(format!(\"{{:?}}\", {p}))")
+                format!("std::option::Option::Some(format!(\"{{:?}}\", {p}))")
             };
             if ctx.has_effects {
+                let cid = ctx.next_tmp("cid");
+                let eff = ctx.next_tmp("eff");
+                let id_alloc = if ctx.current_machine.is_some() && !ctx.is_monitor {
+                    "self.alloc_child_id()".to_string()
+                } else {
+                    format!(
+                        "{pfx}MachineId(((effects.len() as u64).wrapping_add(1)) | (1u64 << 63))"
+                    )
+                };
                 w.writeln(&format!(
-                    "{{ let _eff = {pfx}Effect::Create {{ machine_type: {iface_name:?}, payload: {payload_opt} }}; effects.push(_eff); }}"
+                    "{{ let {cid} = {id_alloc}; let {eff} = {pfx}Effect::Create {{ id: {cid}, machine_type: {iface_name:?}, payload: {payload_opt} }}; effects.push({eff}); }}"
                 ));
             }
         }
         HirStmt::FunCall { fun, args, .. } => {
             let call = emit_fun_call_expr(ctx, *fun, args);
-            // If callee returns `Flow`, `emit_fun_call_expr` already propagates Goto/Raise and evaluates to `_v`.
             let _ = fun_uses_flow;
             w.writeln(&format!("let _ = {call};"));
         }
         HirStmt::Raise { event, args, .. } => {
             let ev = emit_event_construction(ctx, event, args);
-            if let Some(flow) = &ctx.flow_enum {
-                w.writeln(&format!("return Ok({flow}::Raise({ev}));"));
-            } else {
-                w.writeln(&format!(
-                    "return Err({err}::InvalidOperation(format!(\"cannot raise {{:?}} outside state handler\", {ev})));"
-                ));
-            }
+            let ev_tmp = ctx.next_tmp("ev");
+            w.block("", |w| {
+                w.writeln(&format!("let {ev_tmp} = {ev};"));
+                w.block(&format!("if matches!({ev_tmp}, {pfx}Event::Null)"), |w| {
+                    w.writeln(&format!(
+                        "return std::result::Result::Err({err}::InvalidOperation(\"cannot raise null event\".to_string()));"
+                    ));
+                });
+                if let Some(flow) = &ctx.flow_enum {
+                    w.writeln(&format!(
+                        "return std::result::Result::Ok({flow}::Raise({ev_tmp}));"
+                    ));
+                } else {
+                    w.writeln(&format!(
+                        "return std::result::Result::Err({err}::InvalidOperation(format!(\"cannot raise {{{ev_tmp}:?}} outside state handler\")));"
+                    ));
+                }
+            });
         }
         HirStmt::Send {
             is_ghost,
@@ -410,11 +465,24 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
             }
             let t = emit_expr(ctx, target, Some(&PType::Machine));
             let ev = emit_event_construction(ctx, event, args);
-            if ctx.has_effects {
-                w.writeln(&format!(
-                    "{{ let _eff = {pfx}Effect::Send {{ target: {t}, event: {ev} }}; effects.push(_eff); }}"
-                ));
-            }
+            let t_tmp = ctx.next_tmp("target");
+            let ev_tmp = ctx.next_tmp("ev");
+            let eff_tmp = ctx.next_tmp("eff");
+            w.block("", |w| {
+                w.writeln(&format!("let {t_tmp} = {t};"));
+                w.writeln(&format!("let {ev_tmp} = {ev};"));
+                w.block(&format!("if matches!({ev_tmp}, {pfx}Event::Null)"), |w| {
+                    w.writeln(&format!(
+                        "return std::result::Result::Err({err}::InvalidOperation(\"cannot send null event\".to_string()));"
+                    ));
+                });
+                if ctx.has_effects {
+                    w.writeln(&format!(
+                        "let {eff_tmp} = {pfx}Effect::Send {{ target: {t_tmp}, event: {ev_tmp} }};"
+                    ));
+                    w.writeln(&format!("effects.push({eff_tmp});"));
+                }
+            });
         }
         HirStmt::Announce {
             is_ghost,
@@ -426,11 +494,22 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
                 return;
             }
             let ev = emit_event_construction(ctx, event, args);
-            if ctx.has_effects {
-                w.writeln(&format!(
-                    "{{ let _eff = {pfx}Effect::Announce {{ event: {ev} }}; effects.push(_eff); }}"
-                ));
-            }
+            let ev_tmp = ctx.next_tmp("ev");
+            let eff_tmp = ctx.next_tmp("eff");
+            w.block("", |w| {
+                w.writeln(&format!("let {ev_tmp} = {ev};"));
+                w.block(&format!("if matches!({ev_tmp}, {pfx}Event::Null)"), |w| {
+                    w.writeln(&format!(
+                        "return std::result::Result::Err({err}::InvalidOperation(\"cannot announce null event\".to_string()));"
+                    ));
+                });
+                if ctx.has_effects {
+                    w.writeln(&format!(
+                        "let {eff_tmp} = {pfx}Effect::Announce {{ event: {ev_tmp} }};"
+                    ));
+                    w.writeln(&format!("effects.push({eff_tmp});"));
+                }
+            });
         }
         HirStmt::Goto { target, args, .. } => {
             emit_goto_stmt(w, ctx, *target, args);
@@ -441,7 +520,7 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
                 "blocking `receive` statement is not supported in synchronous Sans-I/O step; lowered to runtime InvalidOperation",
             ));
             w.writeln(&format!(
-                "return Err({err}::InvalidOperation(\"blocking receive is not supported in synchronous Sans-I/O step\".to_string()));"
+                "return std::result::Result::Err({err}::InvalidOperation(\"blocking receive is not supported in synchronous Sans-I/O step\".to_string()));"
             ));
         }
         HirStmt::Empty(_) | HirStmt::Error(_) => {}
@@ -456,7 +535,7 @@ fn emit_goto_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, target: StateId, ar
         ctx.goto_enum.clone(),
     ) else {
         w.writeln(&format!(
-            "return Err({err}::InvalidOperation(\"goto outside state machine\".to_string()));"
+            "return std::result::Result::Err({err}::InvalidOperation(\"goto outside state machine\".to_string()));"
         ));
         return;
     };
@@ -467,15 +546,26 @@ fn emit_goto_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, target: StateId, ar
     if let Some(pty) = entry_param_ty {
         let payload = if args.is_empty() {
             ctx.reg.default_expr(&pty, ctx.qualify_types)
+        } else if args.len() == 1 && !crate::expr::is_type_assignable(&pty, &args[0].ty) {
+            let raw = emit_expr(ctx, &args[0], None);
+            crate::expr::adapt_event_payload(
+                ctx.reg,
+                ctx.qualify_types,
+                &raw,
+                &args[0].ty,
+                &pty,
+                &mut ctx.tmp_counter,
+            )
+            .unwrap_or_else(|| emit_payload_expr(ctx, args, Some(&pty)))
         } else {
             emit_payload_expr(ctx, args, Some(&pty))
         };
         w.writeln(&format!(
-            "return Ok({flow}::Goto({goto_enum}::{state_name}({payload})));"
+            "return std::result::Result::Ok({flow}::Goto({goto_enum}::{state_name}({payload})));"
         ));
     } else {
         w.writeln(&format!(
-            "return Ok({flow}::Goto({goto_enum}::{state_name}));"
+            "return std::result::Result::Ok({flow}::Goto({goto_enum}::{state_name}));"
         ));
     }
 }
@@ -547,20 +637,23 @@ fn flatten_lvalue<'a>(
     }
 }
 
-/// Emits pre-evaluated index temps (`_lv_i0`, `_lv_i1`, ...) and returns the index temp name for each step.
+/// Emits pre-evaluated index temps (`__p_tmp_lvi_*`) and returns the index temp name for each step.
 fn emit_pre_eval_indices(
     w: &mut RustWriter,
     ctx: &mut EmitCtx<'_>,
     steps: &[LvStep<'_>],
 ) -> Vec<Option<String>> {
     let mut names = Vec::with_capacity(steps.len());
-    let mut counter = 0usize;
     for step in steps {
         match step {
-            LvStep::Index { idx_expr, .. } => {
-                let code = emit_expr(ctx, idx_expr, None);
-                let tmp = format!("_lv_i{counter}");
-                counter += 1;
+            LvStep::Index { base_ty, idx_expr } => {
+                let exp = match base_ty {
+                    PType::Map(k, _) => Some(k.as_ref()),
+                    PType::Seq(_) | PType::Set(_) => Some(&PType::Int),
+                    _ => None,
+                };
+                let code = emit_expr(ctx, idx_expr, exp);
+                let tmp = ctx.next_tmp("lvi");
                 w.writeln(&format!("let {tmp} = {code};"));
                 names.push(Some(tmp));
             }
@@ -572,41 +665,44 @@ fn emit_pre_eval_indices(
 
 fn emit_walk_lvalue_ref(
     w: &mut RustWriter,
-    ctx: &EmitCtx<'_>,
+    ctx: &mut EmitCtx<'_>,
     root_place: &str,
     steps: &[LvStep<'_>],
     idx_temps: &[Option<String>],
-) {
+) -> String {
     let err = ctx.step_err();
-    w.writeln(&format!("let _lv_ref = &mut {root_place};"));
+    let lv_ref = ctx.next_tmp("lv_ref");
+    w.writeln(&format!("let {lv_ref} = &mut {root_place};"));
     for (step, idx_tmp) in steps.iter().zip(idx_temps.iter()) {
         match step {
             LvStep::Field(fname) => {
-                w.writeln(&format!("let _lv_ref = &mut _lv_ref.{fname};"));
+                w.writeln(&format!("let {lv_ref} = &mut {lv_ref}.{fname};"));
             }
             LvStep::TupleIdx(idx) => {
-                w.writeln(&format!("let _lv_ref = &mut _lv_ref.{idx};"));
+                w.writeln(&format!("let {lv_ref} = &mut {lv_ref}.{idx};"));
             }
             LvStep::Index { base_ty, .. } => {
                 let tmp = idx_tmp.as_deref().unwrap_or("0");
                 match base_ty {
                     PType::Map(_, _) => {
                         w.writeln(&format!(
-                            "let _lv_ref = _lv_ref.get_mut(&{tmp}).ok_or_else(|| {err}::InvalidOperation(format!(\"map key {{:?}} not found\", {tmp})))?;"
+                            "let {lv_ref} = {lv_ref}.get_mut(&{tmp}).ok_or_else(|| {err}::InvalidOperation(format!(\"map key {{{tmp}:?}} not found\")))?;"
                         ));
                     }
                     _ => {
+                        let u_tmp = ctx.next_tmp("lvu");
                         w.writeln(&format!(
-                            "if {tmp} < 0 {{ return Err({err}::InvalidOperation(format!(\"negative index {{{tmp}}}\"))); }}"
+                            "let {u_tmp} = usize::try_from({tmp}).map_err(|_| {err}::InvalidOperation(format!(\"negative or out-of-range index {{{tmp}}}\")))?;"
                         ));
                         w.writeln(&format!(
-                            "let _lv_ref = _lv_ref.get_mut({tmp} as usize).ok_or_else(|| {err}::InvalidOperation(format!(\"index {{{tmp}}} out of bounds\")))?;"
+                            "let {lv_ref} = {lv_ref}.get_mut({u_tmp}).ok_or_else(|| {err}::InvalidOperation(format!(\"index {{{tmp}}} out of bounds\")))?;"
                         ));
                     }
                 }
             }
         }
     }
+    lv_ref
 }
 
 fn emit_lvalue_assign(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue, rhs: &HirExpr) {
@@ -626,12 +722,13 @@ fn emit_lvalue_assign(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue
 
     w.block("", |w| {
         let rhs_code = emit_expr(ctx, rhs, Some(&lhs.ty));
-        w.writeln(&format!("let _rhs = {rhs_code};"));
+        let rhs_tmp = ctx.next_tmp("rhs");
+        w.writeln(&format!("let {rhs_tmp} = {rhs_code};"));
         let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
 
         if let Some(LvStep::Index { base_ty, .. }) = steps.last() {
             let last_idx = idx_temps.last().and_then(|o| o.as_deref()).unwrap_or("0");
-            emit_walk_lvalue_ref(
+            let lv_ref = emit_walk_lvalue_ref(
                 w,
                 ctx,
                 &root_place,
@@ -640,18 +737,22 @@ fn emit_lvalue_assign(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue
             );
             match base_ty {
                 PType::Map(_, _) => {
-                    w.writeln(&format!("_lv_ref.insert({last_idx}, _rhs);"));
+                    w.writeln(&format!("{lv_ref}.insert({last_idx}, {rhs_tmp});"));
                 }
                 _ => {
+                    let u_tmp = ctx.next_tmp("u");
                     w.writeln(&format!(
-                        "if {last_idx} < 0 || ({last_idx} as usize) >= _lv_ref.len() {{ return Err({err}::InvalidOperation(format!(\"sequence index {{{last_idx}}} out of bounds\"))); }}"
+                        "let {u_tmp} = usize::try_from({last_idx}).map_err(|_| {err}::InvalidOperation(format!(\"sequence index {{{last_idx}}} out of bounds\")))?;"
                     ));
-                    w.writeln(&format!("_lv_ref[{last_idx} as usize] = _rhs;"));
+                    w.writeln(&format!(
+                        "if {u_tmp} >= {lv_ref}.len() {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"sequence index {{{last_idx}}} out of bounds\"))); }}"
+                    ));
+                    w.writeln(&format!("{lv_ref}[{u_tmp}] = {rhs_tmp};"));
                 }
             }
         } else {
-            emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
-            w.writeln("*_lv_ref = _rhs;");
+            let lv_ref = emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
+            w.writeln(&format!("*{lv_ref} = {rhs_tmp};"));
         }
     });
 }
@@ -680,22 +781,28 @@ fn emit_lvalue_insert(
     w.block("", |w| {
         let idx_code = emit_expr(ctx, index, idx_exp);
         let val_code = emit_expr(ctx, value, val_exp);
-        w.writeln(&format!("let _idx = {idx_code};"));
-        w.writeln(&format!("let _val = {val_code};"));
+        let idx_tmp = ctx.next_tmp("idx");
+        let val_tmp = ctx.next_tmp("val");
+        w.writeln(&format!("let {idx_tmp} = {idx_code};"));
+        w.writeln(&format!("let {val_tmp} = {val_code};"));
         let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
-        emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
+        let lv_ref = emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
         match &lhs.ty {
             PType::Map(_, _) => {
                 w.writeln(&format!(
-                    "if _lv_ref.contains_key(&_idx) {{ return Err({err}::InvalidOperation(format!(\"duplicate key {{_idx:?}} inserted into map\"))); }}"
+                    "if {lv_ref}.contains_key(&{idx_tmp}) {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"duplicate key {{{idx_tmp}:?}} inserted into map\"))); }}"
                 ));
-                w.writeln("_lv_ref.insert(_idx, _val);");
+                w.writeln(&format!("{lv_ref}.insert({idx_tmp}, {val_tmp});"));
             }
             _ => {
+                let u_tmp = ctx.next_tmp("u");
                 w.writeln(&format!(
-                    "if _idx < 0 || (_idx as usize) > _lv_ref.len() {{ return Err({err}::InvalidOperation(format!(\"seq insert index {{_idx}} out of bounds\"))); }}"
+                    "let {u_tmp} = usize::try_from({idx_tmp}).map_err(|_| {err}::InvalidOperation(format!(\"seq insert index {{{idx_tmp}}} out of bounds\")))?;"
                 ));
-                w.writeln("_lv_ref.insert(_idx as usize, _val);");
+                w.writeln(&format!(
+                    "if {u_tmp} > {lv_ref}.len() {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"seq insert index {{{idx_tmp}}} out of bounds\"))); }}"
+                ));
+                w.writeln(&format!("{lv_ref}.insert({u_tmp}, {val_tmp});"));
             }
         }
     });
@@ -716,12 +823,13 @@ fn emit_lvalue_add(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue, v
 
     w.block("", |w| {
         let val_code = emit_expr(ctx, value, val_exp);
-        w.writeln(&format!("let _val = {val_code};"));
+        let val_tmp = ctx.next_tmp("val");
+        w.writeln(&format!("let {val_tmp} = {val_code};"));
         let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
-        emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
+        let lv_ref = emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
         match &lhs.ty {
-            PType::Set(_) => w.writeln("_lv_ref.insert(_val);"),
-            _ => w.writeln("_lv_ref.push(_val);"),
+            PType::Set(_) => w.writeln(&format!("{lv_ref}.insert({val_tmp});")),
+            _ => w.writeln(&format!("{lv_ref}.push({val_tmp});")),
         }
     });
 }
@@ -744,23 +852,24 @@ fn emit_lvalue_remove(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue
 
     w.block("", |w| {
         let key_code = emit_expr(ctx, key, key_exp);
-        w.writeln(&format!("let _key = {key_code};"));
+        let key_tmp = ctx.next_tmp("key");
+        w.writeln(&format!("let {key_tmp} = {key_code};"));
         let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
-        emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
+        let lv_ref = emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
         match &lhs.ty {
-            PType::Map(_, _) => {
-                w.writeln(&format!(
-                    "if _lv_ref.remove(&_key).is_none() {{ return Err({err}::InvalidOperation(format!(\"key {{_key:?}} not found in map\"))); }}"
-                ));
-            }
-            PType::Set(_) => {
-                w.writeln("_lv_ref.remove(&_key);");
+            PType::Map(_, _) | PType::Set(_) => {
+                // Silent no-op on missing key (matches `p-vm`, `VmMonitor`, and legacy P `PMap.cs`).
+                w.writeln(&format!("{lv_ref}.remove(&{key_tmp});"));
             }
             _ => {
+                let u_tmp = ctx.next_tmp("u");
                 w.writeln(&format!(
-                    "if _key < 0 || (_key as usize) >= _lv_ref.len() {{ return Err({err}::InvalidOperation(format!(\"seq remove index {{_key}} out of bounds\"))); }}"
+                    "let {u_tmp} = usize::try_from({key_tmp}).map_err(|_| {err}::InvalidOperation(format!(\"seq remove index {{{key_tmp}}} out of bounds\")))?;"
                 ));
-                w.writeln("_lv_ref.remove(_key as usize);");
+                w.writeln(&format!(
+                    "if {u_tmp} >= {lv_ref}.len() {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"seq remove index {{{key_tmp}}} out of bounds\"))); }}"
+                ));
+                w.writeln(&format!("{lv_ref}.remove({u_tmp});"));
             }
         }
     });

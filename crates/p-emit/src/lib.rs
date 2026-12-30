@@ -110,7 +110,9 @@ pub fn to_jsonl_line<P: Serialize>(record: &EmitRecord<P>) -> Result<String, ser
 pub struct JsonlEmitter<W: Write> {
     writer: W,
     next_seq: u64,
+    emitted_count: u64,
     default_source: Option<String>,
+    scratch: Vec<u8>,
 }
 
 /// Convenience alias for an in-memory buffer-backed [`JsonlEmitter`].
@@ -139,7 +141,9 @@ impl<W: Write> JsonlEmitter<W> {
         Self {
             writer,
             next_seq: 0,
+            emitted_count: 0,
             default_source: None,
+            scratch: Vec::with_capacity(256),
         }
     }
 
@@ -148,13 +152,21 @@ impl<W: Write> JsonlEmitter<W> {
         Self {
             writer,
             next_seq: 0,
+            emitted_count: 0,
             default_source: Some(source.into()),
+            scratch: Vec::with_capacity(256),
         }
     }
 
-    /// Number of records emitted so far (equal to the next auto-assigned `seq`).
+    /// Number of records successfully emitted so far.
     #[inline]
     pub fn emitted_count(&self) -> u64 {
+        self.emitted_count
+    }
+
+    /// Next sequence number that will be auto-assigned when a record omits `seq`.
+    #[inline]
+    pub fn next_seq(&self) -> u64 {
         self.next_seq
     }
 
@@ -164,17 +176,20 @@ impl<W: Write> JsonlEmitter<W> {
         event: impl Into<String>,
         payload: P,
     ) -> Result<(), EmitError> {
+        let event_str = event.into();
         let seq = self.next_seq;
-        self.next_seq += 1;
-        let rec = EmitRecord {
+        let borrowed = BorrowedRecord {
             timestamp_ns: None,
             seq: Some(seq),
             key: None,
-            event: event.into(),
-            payload,
-            source: self.default_source.clone(),
+            event: &event_str,
+            payload: &payload,
+            source: self.default_source.as_deref(),
         };
-        self.write_record(&rec)
+        write_borrowed_line(&mut self.scratch, &mut self.writer, &borrowed)?;
+        self.next_seq = self.next_seq.max(seq.saturating_add(1));
+        self.emitted_count += 1;
+        Ok(())
     }
 
     /// Emits a key-partitioned event with optional `timestamp_ns` and monotonic `seq`.
@@ -185,44 +200,37 @@ impl<W: Write> JsonlEmitter<W> {
         payload: P,
         timestamp_ns: Option<u64>,
     ) -> Result<(), EmitError> {
+        let key_str = key.into();
+        let event_str = event.into();
         let seq = self.next_seq;
-        self.next_seq += 1;
-        let rec = EmitRecord {
+        let borrowed = BorrowedRecord {
             timestamp_ns,
             seq: Some(seq),
-            key: Some(key.into()),
-            event: event.into(),
-            payload,
-            source: self.default_source.clone(),
+            key: Some(&key_str),
+            event: &event_str,
+            payload: &payload,
+            source: self.default_source.as_deref(),
         };
-        self.write_record(&rec)
+        write_borrowed_line(&mut self.scratch, &mut self.writer, &borrowed)?;
+        self.next_seq = self.next_seq.max(seq.saturating_add(1));
+        self.emitted_count += 1;
+        Ok(())
     }
 
-    /// Emits a fully customized [`EmitRecord`], filling in `seq` if omitted.
+    /// Emits a fully customized [`EmitRecord`], filling in `seq` and `default_source` if omitted.
     pub fn emit_record<P: Serialize>(&mut self, record: &EmitRecord<P>) -> Result<(), EmitError> {
-        if record.seq.is_some() {
-            self.next_seq += 1;
-            self.write_record(record)
-        } else {
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            let borrowed = BorrowedRecord {
-                timestamp_ns: record.timestamp_ns,
-                seq: Some(seq),
-                key: record.key.as_deref(),
-                event: &record.event,
-                payload: &record.payload,
-                source: record.source.as_deref().or(self.default_source.as_deref()),
-            };
-            serde_json::to_writer(&mut self.writer, &borrowed)?;
-            self.writer.write_all(b"\n")?;
-            Ok(())
-        }
-    }
-
-    fn write_record<P: Serialize>(&mut self, record: &EmitRecord<P>) -> Result<(), EmitError> {
-        serde_json::to_writer(&mut self.writer, record)?;
-        self.writer.write_all(b"\n")?;
+        let seq = record.seq.unwrap_or(self.next_seq);
+        let borrowed = BorrowedRecord {
+            timestamp_ns: record.timestamp_ns,
+            seq: Some(seq),
+            key: record.key.as_deref(),
+            event: &record.event,
+            payload: &record.payload,
+            source: record.source.as_deref().or(self.default_source.as_deref()),
+        };
+        write_borrowed_line(&mut self.scratch, &mut self.writer, &borrowed)?;
+        self.next_seq = self.next_seq.max(seq.saturating_add(1));
+        self.emitted_count += 1;
         Ok(())
     }
 
@@ -262,6 +270,18 @@ struct BorrowedRecord<'a, P: Serialize> {
     source: Option<&'a str>,
 }
 
+fn write_borrowed_line<W: Write, P: Serialize>(
+    scratch: &mut Vec<u8>,
+    writer: &mut W,
+    borrowed: &BorrowedRecord<'_, P>,
+) -> Result<(), EmitError> {
+    scratch.clear();
+    serde_json::to_writer(&mut *scratch, borrowed)?;
+    scratch.push(b'\n');
+    writer.write_all(scratch)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +315,79 @@ mod tests {
         assert_eq!(r1.seq, Some(1));
         assert_eq!(r1.key.as_deref(), Some("acct-7"));
         assert_eq!(r1.timestamp_ns, Some(999));
+    }
+
+    #[test]
+    fn emit_record_preserves_default_source_and_monotonic_seq() {
+        let mut emitter = JsonlEmitter::with_source(Vec::new(), "svc-default");
+        let explicit = EmitRecord::new("eA", serde_json::json!(1)).with_seq(10);
+        emitter.emit_record(&explicit).unwrap();
+        // Next auto-assigned seq must be > 10 (strictly monotonic: 11).
+        emitter.emit("eB", serde_json::json!(2)).unwrap();
+        // Explicit lower seq must not regress next_seq below 12.
+        let lower = EmitRecord::new("eC", serde_json::json!(3))
+            .with_seq(5)
+            .with_source("svc-override");
+        emitter.emit_record(&lower).unwrap();
+        emitter.emit("eD", serde_json::json!(4)).unwrap();
+
+        assert_eq!(emitter.emitted_count(), 4);
+        assert_eq!(emitter.next_seq(), 13);
+
+        let text = String::from_utf8(emitter.into_inner()).unwrap();
+        let recs: Vec<EmitRecord> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(recs[0].seq, Some(10));
+        assert_eq!(recs[0].source.as_deref(), Some("svc-default"));
+        assert_eq!(recs[1].seq, Some(11));
+        assert_eq!(recs[1].source.as_deref(), Some("svc-default"));
+        assert_eq!(recs[2].seq, Some(5));
+        assert_eq!(recs[2].source.as_deref(), Some("svc-override"));
+        assert_eq!(recs[3].seq, Some(12));
+        assert_eq!(recs[3].source.as_deref(), Some("svc-default"));
+    }
+
+    #[test]
+    fn atomic_line_write_does_not_advance_seq_on_io_error() {
+        struct CountingWriter {
+            writes: Vec<Vec<u8>>,
+            fail_next: bool,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated failure",
+                    ));
+                }
+                self.writes.push(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut emitter = JsonlEmitter::new(CountingWriter {
+            writes: Vec::new(),
+            fail_next: true,
+        });
+        assert!(emitter.emit("eFail", serde_json::json!(1)).is_err());
+        assert_eq!(emitter.emitted_count(), 0);
+        assert_eq!(emitter.next_seq(), 0);
+
+        emitter.emit("eOk", serde_json::json!(2)).unwrap();
+        assert_eq!(emitter.emitted_count(), 1);
+        assert_eq!(emitter.next_seq(), 1);
+        // Single atomic write containing complete JSON + trailing newline.
+        assert_eq!(emitter.get_ref().writes.len(), 1);
+        assert!(emitter.get_ref().writes[0].ends_with(b"\n"));
+        let r: EmitRecord = serde_json::from_slice(&emitter.get_ref().writes[0]).unwrap();
+        assert_eq!(r.seq, Some(0));
+        assert_eq!(r.event, "eOk");
     }
 }

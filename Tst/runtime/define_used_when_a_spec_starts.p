@@ -25,7 +25,7 @@ spec S observes eGo {
             raise eFirst;
         }
         on eFirst do {
-            limit = top;
+            limit = top; //~ BUG
         }
         ignore eGo;
     }

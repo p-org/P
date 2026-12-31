@@ -365,38 +365,27 @@ impl ReplayDriver {
             .map(|p| p.name.to_string())
             .unwrap_or_else(|| format!("plan_{plan_idx}"));
 
-        let mut rt = match Runtime::new_with_observers(
+        let begun = Runtime::begin(
             code,
             plan_idx,
             registry,
             config,
             Some(TraceRecorder::new(plan_name.clone())),
             Some(CoverageTracker::new()),
-        ) {
-            Ok(rt) => rt,
-            Err(err) => {
-                let mut trace = RecordedTrace {
-                    plan_name,
-                    events: Vec::new(),
-                };
-                trace.events.push(TraceEvent {
-                    step: 0,
-                    kind: TraceEventKind::Error {
-                        error: err.clone(),
-                        machine: None,
-                    },
-                    span: None,
-                });
-                return (trace, CoverageSnapshot::default(), Err(err));
-            }
+        );
+        let (mut rt, mut outcome) = match begun {
+            Ok(rt) => (rt, Ok(())),
+            Err(failed) => match failed.run {
+                Some(rt) => (rt, Err(failed.error)),
+                None => {
+                    let events = Vec::new();
+                    let trace = RecordedTrace { plan_name, events };
+                    return (trace, CoverageSnapshot::default(), Err(failed.error));
+                }
+            },
         };
-
-        let mut outcome = Ok(());
-        for &action in actions {
-            if let Err(err) = rt.step(action) {
-                outcome = Err(err);
-                break;
-            }
+        if outcome.is_ok() {
+            outcome = actions.iter().try_for_each(|&a| rt.step(a).map(|_| ()));
         }
 
         let trace = rt

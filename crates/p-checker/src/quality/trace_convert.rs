@@ -7,7 +7,7 @@ use p_ir::p_sema::Temperature;
 use p_span::{SourceMap, Span};
 use p_vm::code::Code;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker, TraceEvent, TraceEventKind, TraceRecorder};
-use p_vm::runtime::{MachineStage, Runtime, RuntimeConfig};
+use p_vm::runtime::{FailedStart, MachineStage, Runtime, RuntimeConfig};
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmError, VmStepper};
 
 use crate::quality::shrink::{LivenessTracker, classify_vm_error};
@@ -33,55 +33,67 @@ pub fn replay_for_bug_report(
     fallback_message: &str,
     sm: Option<&SourceMap>,
 ) -> (ExecutionTrace, BugSummary, CoverageSnapshot) {
-    let mut rt = match Runtime::new_with_observers(
+    let begun = Runtime::begin(
         Arc::clone(&code),
         plan_idx,
         Arc::clone(&registry),
         runtime_config.for_replay(actions.len()),
         Some(TraceRecorder::new(test_case)),
         Some(CoverageTracker::new()),
-    ) {
-        Ok(rt) => rt,
-        Err(err) => {
-            let category = classify_vm_error(&err).bug().unwrap_or(expected_category);
-            let message = format_vm_error(&code, None, &err);
-            let step = TraceStep {
-                step: 0,
-                kind: "error".to_string(),
-                machine: "Runtime".to_string(),
-                state: None,
-                event: None,
-                target: None,
-                payload: None,
-                detail: Some(message.clone()),
-            };
-            let trace = ExecutionTrace {
-                test_case: test_case.to_string(),
-                seed,
-                steps: vec![step.clone()],
-            };
-            let summary = BugSummary {
-                category,
-                message,
-                failing_machine: None,
-                state: None,
-                event: None,
-                sender: None,
-                span: None,
-                shrunk_steps: 0,
-                original_steps,
-                shrunk_trace_summary: vec![step],
-                full_trace_path: None,
-                property: None,
-            };
-            return (trace, summary, CoverageSnapshot::default());
-        }
+    );
+    let (mut rt, mut triggered_err) = match begun {
+        Ok(rt) => (rt, None),
+        Err(failed) => match *failed {
+            FailedStart {
+                error,
+                run: Some(rt),
+            } => (rt, Some(error)),
+            FailedStart { error, run: None } => {
+                let category = classify_vm_error(&error).bug().unwrap_or(expected_category);
+                let message = format_vm_error(&code, None, &error);
+                let step = TraceStep {
+                    step: 0,
+                    kind: "error".to_string(),
+                    machine: "Runtime".to_string(),
+                    state: None,
+                    event: None,
+                    target: None,
+                    payload: None,
+                    detail: Some(message.clone()),
+                };
+                let trace = ExecutionTrace {
+                    test_case: test_case.to_string(),
+                    seed,
+                    steps: vec![step.clone()],
+                };
+                let summary = BugSummary {
+                    category,
+                    message,
+                    failing_machine: None,
+                    state: None,
+                    event: None,
+                    sender: None,
+                    span: None,
+                    shrunk_steps: 0,
+                    original_steps,
+                    shrunk_trace_summary: vec![step],
+                    full_trace_path: None,
+                    property: None,
+                };
+                return (trace, summary, CoverageSnapshot::default());
+            }
+        },
     };
 
     let mut liveness = LivenessTracker::new(&rt);
     let mut stuck: Option<(MachineInstanceId, usize)> = None;
-    let mut triggered_err: Option<VmError> = None;
     let mut executed_steps = 0usize;
+    // Nothing follows a failed start.
+    let actions = if triggered_err.is_some() {
+        &[]
+    } else {
+        actions
+    };
 
     for &action in actions {
         match rt.step(action) {
@@ -233,6 +245,9 @@ pub(crate) fn limit_detail(
     err: &VmError,
 ) -> String {
     let what = format_vm_error(code, rt, err);
+    // Before there is a machine, the last spec is starting.
+    let spec = || rt.filter(|rt| rt.machines().is_empty())?.monitors().last();
+    let running = running.or_else(|| Some(spec()?.id));
     match (rt, failing_machine(err), running) {
         (Some(rt), None, Some(id)) => match instance_state_and_span(code, rt, id).0 {
             Some(state) => {

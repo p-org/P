@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use p_span::SourceMap;
 use p_vm::code::Code;
-use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
+use p_vm::runtime::{
+    DEFAULT_MAX_INSTRUCTIONS_PER_STEP, FailedStart, Runtime, RuntimeConfig, SpecEventLog,
+};
 use p_vm::{BufferKind, ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
 use rustc_hash::FxHashMap;
 
@@ -539,24 +541,29 @@ impl FeedbackPctEngine {
             schedule_choices.clear();
             schedule_actions.clear();
 
-            let mut rt = match Runtime::new_with_config(
+            let begun = Runtime::begin(
                 Arc::clone(&code),
                 plan_idx,
                 Arc::clone(&registry),
                 runtime_config.clone(),
-            ) {
+                None,
+                None,
+            );
+            let mut rt = match begun {
                 Ok(rt) => rt,
-                Err(err) => {
+                Err(failed) => {
+                    let FailedStart { error, run } = *failed;
+                    let run = run.as_ref();
                     schedules_explored += 1;
-                    match classify_vm_error(&err) {
+                    match classify_vm_error(&error) {
                         RunEnd::Discarded => discarded += 1,
                         RunEnd::Limit(kind) => {
-                            limits.hit_at(kind, || limit_detail(&code, None, None, &err));
+                            limits.hit_at(kind, || limit_detail(&code, run, None, &error));
                         }
                         RunEnd::Bug(cat) => {
                             bugs_found += 1;
                             if first_bug_message.is_none() {
-                                first_bug_message = Some(format_vm_error(&code, None, &err));
+                                first_bug_message = Some(format_vm_error(&code, run, &error));
                                 first_bug_category = Some(cat);
                                 first_bug_actions = Some(Vec::new());
                                 first_bug_seed = Some(sched_seed);

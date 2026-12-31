@@ -292,20 +292,37 @@ fn replay_signature(
     candidate: &[StepAction],
 ) -> Option<(BugSignature, usize)> {
     let runtime_config = runtime_config.for_replay(candidate.len());
-    let mut rt =
-        match Runtime::new_with_config(Arc::clone(&code), plan_idx, registry, runtime_config) {
-            Ok(rt) => rt,
-            Err(err) => {
-                let category = classify_vm_error(&err).bug()?;
-                let sig = BugSignature {
-                    category,
-                    message: format_vm_error(&code, None, &err),
-                    state: None,
-                    span: None,
-                };
-                return Some((sig, 0));
-            }
-        };
+    // Tracing a step costs little and gives the source position of a failure.
+    let failed = |rt: &mut Runtime, err: &VmError| {
+        let span = rt
+            .take_trace()
+            .and_then(|t| t.into_trace().events.last().and_then(|e| e.span));
+        Some(BugSignature {
+            category: classify_vm_error(err).bug()?,
+            message: match err {
+                // A shorter run may show it with other values.
+                VmError::PropertyViolated(v) => {
+                    let failed = v.failure.is_some();
+                    format!("{} {}, failed: {failed}", v.kind.keyword(), v.name)
+                }
+                _ => format_vm_error(&code, Some(rt), err),
+            },
+            state: failing_machine(err).and_then(|id| instance_state_and_span(&code, rt, id).0),
+            span,
+        })
+    };
+    let begun = Runtime::begin(
+        Arc::clone(&code),
+        plan_idx,
+        registry,
+        runtime_config,
+        Some(TraceRecorder::new("")),
+        None,
+    );
+    let mut rt = match begun {
+        Ok(rt) => rt,
+        Err(mut start) => return Some((failed(start.run.as_mut()?, &start.error)?, 0)),
+    };
 
     let mut liveness = LivenessTracker::new(&rt);
 
@@ -313,7 +330,6 @@ fn replay_signature(
         if !rt.enabled_actions().contains(&action) {
             return None;
         }
-        // Tracing the step costs little and gives the source position of a failure.
         rt.attach_trace(TraceRecorder::new(""));
         match rt.step(action) {
             Ok(meta) => {
@@ -330,31 +346,7 @@ fn replay_signature(
                     return Some((sig, i + 1));
                 }
             }
-            Err(err) => {
-                let category = classify_vm_error(&err).bug()?;
-                let span = rt
-                    .take_trace()
-                    .and_then(|t| t.into_trace().events.last().and_then(|e| e.span));
-                let sig = BugSignature {
-                    category,
-                    message: match &err {
-                        // A shorter run may show it with other values.
-                        VmError::PropertyViolated(v) => {
-                            format!(
-                                "{} {}, failed: {}",
-                                v.kind.keyword(),
-                                v.name,
-                                v.failure.is_some()
-                            )
-                        }
-                        _ => format_vm_error(&code, Some(&rt), &err),
-                    },
-                    state: failing_machine(&err)
-                        .and_then(|id| instance_state_and_span(&code, &rt, id).0),
-                    span,
-                };
-                return Some((sig, i + 1));
-            }
+            Err(err) => return Some((failed(&mut rt, &err)?, i + 1)),
         }
     }
 

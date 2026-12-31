@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_span::Span;
 use p_syntax::ast::{
-    BinOp, CastKind, InvariantGroupKind, MachineKind, QuantKind, TWise, Temperature, UnaryOp,
+    BinOp, BufferKind, CastKind, InvariantGroupKind, MachineKind, QuantKind, TWise, Temperature,
+    UnaryOp,
 };
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
@@ -196,6 +197,8 @@ pub struct HirMachine {
     pub id: MachineId,
     pub kind: MachineKind,
     pub name: SmolStr,
+    /// The declared buffer kind; without one, the run decides.
+    pub buffer: Option<BufferKind>,
     pub implicit_interface: Option<InterfaceId>,
     pub payload: PType,
     pub receives: BTreeSet<EventId>,

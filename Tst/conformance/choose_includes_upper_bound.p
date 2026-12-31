@@ -1,5 +1,5 @@
 //@ mode: conformance
-//@ transport: fifo=bug(AssertionFailure), bag=bug(AssertionFailure)
+//@ buffer: queue=bug(AssertionFailure), perSender=bug(AssertionFailure), bag=bug(AssertionFailure)
 //@ engines: bugfinding, pex, pex+dpor, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact
 //@ expect-machine: Main
 //@ expect-message: chose the upper bound

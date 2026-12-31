@@ -2,7 +2,7 @@
 //@ expect: bug(AssertionFailure)
 //@ expect-machine: Collector
 //@ expect-message: another sender came between two sends
-//@ transport: fifo=bug(AssertionFailure), bag=bug(AssertionFailure)
+//@ buffer: queue=bug(AssertionFailure), perSender=bug(AssertionFailure), bag=bug(AssertionFailure)
 //@ verify-replay: true
 //@ verify-shrink: true
 //@ engines: bugfinding, pex, pex+bfs, pex+iddfs, pex+exact, pex+dpor, pex+symmetry, pex+scalarset

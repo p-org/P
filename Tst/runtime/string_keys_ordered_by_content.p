@@ -1,6 +1,6 @@
 //@ mode: check
 //@ expect: pass
-//@ transport: fifo=pass, bag=pass
+//@ buffer: queue=pass, perSender=pass, bag=pass
 //@ engines: bugfinding, pex, pex+bfs, pex+dpor
 
 // Sets and maps with string keys are ordered by the strings, not by which was used first.

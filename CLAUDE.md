@@ -37,7 +37,7 @@ cargo run -p p-cli -- compile --json --pproj Tutorial/1_ClientServer/ClientServe
 cargo run -p p-cli -- compile -pf Tst/ui/<file>.p      # a loose .p file, no .pproj needed
 cargo run -p p-cli -- check --pproj Tutorial/1_ClientServer/ClientServer.pproj --list-tests
 cargo run -p p-cli -- check --pproj Tutorial/1_ClientServer/ClientServer.pproj -tc tcSingleClient -s 100
-cargo run -p p-cli -- check --help                     # strategies, --mode pex, --dpor, --transport bag, ...
+cargo run -p p-cli -- check --help                     # strategies, --mode pex, --dpor, --default-buffer bag, ...
 cargo run -p p-cli -- fmt --check Tst/ui/contextual_forall_exists.p
 ```
 
@@ -78,7 +78,7 @@ Stages are gated: semantic analysis runs only if there are no syntax errors, and
 
 Backends all consume `CoreProgram`:
 
-- **`p-vm`**: compiles IR to register bytecode and executes it without threads; owns the transport model (receiver FIFO, opt-in unordered bag), incremental state hashing, canonical state codec and replay.
+- **`p-vm`**: compiles IR to register bytecode and executes it without threads; owns the three buffer kinds (`queue`, `perSender`, `bag`; `buffer.rs`), declared per machine with `[buffer = bag]`, incremental state hashing, canonical state codec and replay.
 - **`p-checker`**: every checking mode drives `p-vm`. `bugfinding/` is randomized scheduling (random, PCT, POS, ...), `explicit/` is exhaustive PEx search (DFS/BFS/IDDFS, DPOR, symmetry, liveness), `fest/` is scenario coverage, `quality/` is mutation testing and trace shrinking.
 - **`p-observe-core`** (pure engine) and **`p-observe-io`** (JSONL/OTel/stdin/TCP ingestion): runtime log monitoring by running spec monitors on `p-vm`. The verdict is `pass` only if every line was understood and the log fixes the order of the events that each spec observes; otherwise it is `inconclusive` (exit code 3). Compiled monitors must decode and judge logs alike (`observe_vm_vs_compiled` in `p-test-harness`). `p-emit` is the small standalone crate services use to emit those logs.
 - **`p-rust-emit`**: pure text emitter producing runtime-free Rust state machines and compiled monitors (`p export --rust`). Rust is the only codegen target; C, C# and Java codegen and foreign code are permanently dropped.

@@ -16,8 +16,8 @@ use p_checker::quality::shrink::{
     DEFAULT_MAX_SHRINK_REPLAYS, LivenessTracker, classify_vm_error, shrink_bug_trace,
 };
 use p_checker::{
-    BugCategory, BugFindingEngine, CheckConfig, CheckOutcome, ExplicitConfig, ExplicitMode,
-    ExplicitOutcome, StateKeyMode, Strategy, TransportMode, Verdict,
+    BufferKind, BugCategory, BugFindingEngine, CheckConfig, CheckOutcome, ExplicitConfig,
+    ExplicitMode, ExplicitOutcome, StateKeyMode, Strategy, Verdict,
 };
 use p_diag::{Diagnostic, LabelStyle, Severity};
 use p_driver::{CompileOptions, MemHost, compile};
@@ -758,21 +758,14 @@ fn run_check_or_conformance_mode(
         ));
     }
 
-    // Build `(TransportMode, ExpectVerdict)` test matrix.
-    let mut transport_matrix: Vec<(TransportMode, ExpectVerdict)> = Vec::new();
-    if !dirs.transport.is_empty() {
-        if let Some(v) = dirs.transport.fifo {
-            transport_matrix.push((TransportMode::ReceiverFifo, v));
-        }
-        if let Some(v) = dirs.transport.bag {
-            transport_matrix.push((TransportMode::UnorderedBag, v));
-        }
-    } else {
-        transport_matrix.push((
-            TransportMode::ReceiverFifo,
+    let verdicts = if dirs.buffers.is_empty() {
+        vec![(
+            BufferKind::Queue,
             dirs.expect.unwrap_or(ExpectVerdict::Pass),
-        ));
-    }
+        )]
+    } else {
+        dirs.buffers.clone()
+    };
 
     let default_engines = vec![EngineKind::BugFinding, EngineKind::Pex];
 
@@ -784,7 +777,7 @@ fn run_check_or_conformance_mode(
         let mut ran_rust_emit = false;
         let mut ran_observe = false;
 
-        for &(transport, expected_verdict) in &transport_matrix {
+        for &(buffer, expected_verdict) in &verdicts {
             let engines: Vec<EngineKind> = if dirs.engines.is_empty() {
                 default_engines.clone()
             } else {
@@ -797,14 +790,14 @@ fn run_check_or_conformance_mode(
             for engine in engines {
                 match engine {
                     EngineKind::RustEmit => {
-                        if transport == TransportMode::ReceiverFifo && !ran_rust_emit {
+                        if buffer == BufferKind::Queue && !ran_rust_emit {
                             run_conformance_rust_emit(name, src, core, &code, plan_idx)?;
                             report.engines_run.push("rust-emit".to_string());
                             ran_rust_emit = true;
                         }
                     }
                     EngineKind::Observe => {
-                        if transport == TransportMode::ReceiverFifo && !ran_observe {
+                        if buffer == BufferKind::Queue && !ran_observe {
                             run_conformance_observe(name, src, core, &code, plan_idx)?;
                             report.engines_run.push("observe".to_string());
                             ran_observe = true;
@@ -816,7 +809,7 @@ fn run_check_or_conformance_mode(
                             max_steps: dirs.max_steps,
                             seed: 0x5034_5445_5354,
                             workers: 1,
-                            transport,
+                            default_buffer: buffer,
                             run_lints: false,
                             shrink_bug_trace: dirs.verify_shrink,
                             ..CheckConfig::default()
@@ -833,7 +826,7 @@ fn run_check_or_conformance_mode(
                         verify_outcome_matches(
                             name,
                             "bugfinding",
-                            transport,
+                            buffer,
                             expected_verdict,
                             dirs,
                             &outcome,
@@ -850,7 +843,7 @@ fn run_check_or_conformance_mode(
                             max_states: dirs.max_states,
                             max_depth: dirs.max_depth.unwrap_or(dirs.max_steps.min(1000)),
                             max_queue_size: dirs.max_queue_size,
-                            transport_mode: transport,
+                            default_buffer: buffer,
                             check_liveness: dirs.liveness,
                             shrink_bug_trace: dirs.verify_shrink,
                             ..ExplicitConfig::default()
@@ -862,11 +855,11 @@ fn run_check_or_conformance_mode(
                             eng,
                             limits,
                         );
-                        let eng_label = format!("{}({:?})", eng.as_str(), transport);
+                        let eng_label = format!("{}({:?})", eng.as_str(), buffer);
                         verify_outcome_matches(
                             name,
                             &eng_label,
-                            transport,
+                            buffer,
                             expected_verdict,
                             dirs,
                             &exp_out.check,
@@ -885,7 +878,7 @@ fn run_check_or_conformance_mode(
                 for &(other_eng, other_ok, other_cat) in &explicit_verdicts[1..] {
                     if base_ok != other_ok || base_cat != other_cat {
                         return Err(format!(
-                            "EXPLICIT PEx VERDICT DIVERGENCE in '{name}' (plan {}, {transport:?}):\n  {} -> ok={base_ok}, bug={base_cat:?}\n  {} -> ok={other_ok}, bug={other_cat:?}",
+                            "EXPLICIT PEx VERDICT DIVERGENCE in '{name}' (plan {}, {buffer:?}):\n  {} -> ok={base_ok}, bug={base_cat:?}\n  {} -> ok={other_ok}, bug={other_cat:?}",
                             code.plans[plan_idx].name,
                             base_eng.as_str(),
                             other_eng.as_str()
@@ -904,7 +897,7 @@ fn run_check_or_conformance_mode(
                     plan_idx,
                     expected_bug,
                     dirs,
-                    transport,
+                    buffer,
                     winning_bf_seed.as_ref(),
                     report,
                 )?;
@@ -916,27 +909,27 @@ fn run_check_or_conformance_mode(
 }
 
 /// Runs a single explicit `PEx` engine variant (`Pex`, `PexDpor`, `PexAmple`, `PexSymmetry`, `PexScalarset`,
-/// `PexBfs`, `PexIddfs`, `PexExact`) under `transport`.
+/// `PexBfs`, `PexIddfs`, `PexExact`) under `buffer`.
 pub fn run_explicit_engine(
     core: &CoreProgram,
     code: Arc<Code>,
     plan_idx: usize,
     engine: EngineKind,
-    transport: TransportMode,
+    buffer: BufferKind,
     max_depth: usize,
     shrink: bool,
 ) -> ExplicitOutcome {
     let limits = ExplicitConfig {
         max_states: 100_000,
         max_depth,
-        transport_mode: transport,
+        default_buffer: buffer,
         shrink_bug_trace: shrink,
         ..ExplicitConfig::default()
     };
     run_explicit_engine_with(core, code, plan_idx, engine, limits)
 }
 
-/// Runs a single explicit `PEx` engine variant. `limits` gives the bounds and the transport; its
+/// Runs a single explicit `PEx` engine variant. `limits` gives the bounds and the default buffer; its
 /// `check_liveness` can only turn the cycle check off.
 pub fn run_explicit_engine_with(
     core: &CoreProgram,
@@ -945,12 +938,13 @@ pub fn run_explicit_engine_with(
     engine: EngineKind,
     limits: ExplicitConfig,
 ) -> ExplicitOutcome {
-    let transport = limits.transport_mode;
+    let only_queues = code
+        .unordered_machines(plan_idx, limits.default_buffer)
+        .is_empty();
     let has_hot_spec = code.machines.iter().any(|m| {
         m.kind == MachineKind::Spec && m.states.iter().any(|s| s.temperature == Temperature::Hot)
     });
     let check_liveness = limits.check_liveness
-        && transport == TransportMode::ReceiverFifo
         && has_hot_spec
         && matches!(
             engine,
@@ -992,7 +986,7 @@ pub fn run_explicit_engine_with(
         }
         EngineKind::PexDpor | EngineKind::PexAmple => {
             cfg.enable_dpor = true;
-            if transport == TransportMode::UnorderedBag {
+            if !only_queues {
                 ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
             } else if !cfg.check_liveness && engine == EngineKind::PexDpor {
                 run_source_set_dpor(core, code, plan_idx, reg, &cfg)
@@ -1004,12 +998,8 @@ pub fn run_explicit_engine_with(
         }
         EngineKind::PexSymmetry => {
             cfg.enable_symmetry = true;
-            if transport == TransportMode::UnorderedBag {
-                ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
-            } else {
-                let mut red = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx);
-                ExplicitEngine::run_with_reduction(core, code, plan_idx, reg, &cfg, &mut red)
-            }
+            let mut red = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx);
+            ExplicitEngine::run_with_reduction(core, code, plan_idx, reg, &cfg, &mut red)
         }
         other => panic!("run_explicit_engine called with non-explicit engine {other:?}"),
     }
@@ -1018,7 +1008,7 @@ pub fn run_explicit_engine_with(
 fn verify_outcome_matches(
     name: &str,
     engine_label: &str,
-    transport: TransportMode,
+    buffer: BufferKind,
     expected: ExpectVerdict,
     dirs: &TestDirectives,
     outcome: &CheckOutcome,
@@ -1028,7 +1018,7 @@ fn verify_outcome_matches(
         let notes = report.notes();
         if !notes.iter().any(|n| contains_ci(n, note)) {
             return Err(format!(
-                "'{name}' [{engine_label}, {transport:?}] expected a note containing '{note}', got {notes:#?}"
+                "'{name}' [{engine_label}, {buffer:?}] expected a note containing '{note}', got {notes:#?}"
             ));
         }
     }
@@ -1043,7 +1033,7 @@ fn verify_outcome_matches(
             };
             if !as_expected || report.ok {
                 return Err(format!(
-                    "'{name}' [{engine_label}, {transport:?}] expected {expected:?}, got {:?} (limits {:?}, bug {:#?})",
+                    "'{name}' [{engine_label}, {buffer:?}] expected {expected:?}, got {:?} (limits {:?}, bug {:#?})",
                     report.verdict, report.limits, report.bug
                 ));
             }
@@ -1052,14 +1042,14 @@ fn verify_outcome_matches(
         ExpectVerdict::Pass => {
             if !report.ok && report.bug.is_none() {
                 return Err(format!(
-                    "'{name}' [{engine_label}, {transport:?}] expected PASS, got {:?}: {:?}",
+                    "'{name}' [{engine_label}, {buffer:?}] expected PASS, got {:?}: {:?}",
                     report.verdict,
                     report.notes()
                 ));
             }
             if !outcome.report.ok || outcome.report.bug.is_some() {
                 return Err(format!(
-                    "'{name}' [{engine_label}, {transport:?}] expected PASS, but found bug: {:#?}",
+                    "'{name}' [{engine_label}, {buffer:?}] expected PASS, but found bug: {:#?}",
                     outcome.report.bug
                 ));
             }
@@ -1068,7 +1058,7 @@ fn verify_outcome_matches(
         ExpectVerdict::Bug(exp_bug) => {
             let Some(ref bug) = outcome.report.bug else {
                 return Err(format!(
-                    "'{name}' [{engine_label}, {transport:?}] expected {exp_bug:?}, but PASSED (ok={})",
+                    "'{name}' [{engine_label}, {buffer:?}] expected {exp_bug:?}, but PASSED (ok={})",
                     outcome.report.ok
                 ));
             };
@@ -1079,7 +1069,7 @@ fn verify_outcome_matches(
             }
             if !exp_bug.matches(bug.category) {
                 return Err(format!(
-                    "'{name}' [{engine_label}, {transport:?}] expected bug {exp_bug:?}, got {:?} ('{}')",
+                    "'{name}' [{engine_label}, {buffer:?}] expected bug {exp_bug:?}, got {:?} ('{}')",
                     bug.category, bug.message
                 ));
             }
@@ -1226,12 +1216,12 @@ fn verify_bug_replay_and_shrink(
     plan_idx: usize,
     expected_bug: ExpectedBug,
     dirs: &TestDirectives,
-    transport: TransportMode,
+    buffer: BufferKind,
     winning_bf_seed: Option<&(Strategy, u64)>,
     report: &mut TestRunReport,
 ) -> Result<(), String> {
     let runtime_config = RuntimeConfig {
-        transport,
+        default_buffer: buffer,
         ..RuntimeConfig::default()
     };
     let reg = Arc::new(ForeignRegistry::new());

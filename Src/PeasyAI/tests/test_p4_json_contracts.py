@@ -114,6 +114,9 @@ class TestFrozenFixtures:
         assert not report.inconclusive
         assert report.test_case == "tcSingleClient"
         assert report.mode == "bugfinding"
+        assert report.default_buffer == "queue"
+        with_bags = {**json.loads(raw)["reports"][0], "default_buffer": "bag"}
+        assert parse_check_report(with_bags).to_dict()["default_buffer"] == "bag"
         assert report.schedules_explored == 100
         assert report.bugs_found == 0
         assert report.bug is None

@@ -26,4 +26,4 @@ pub use crate::report::{
     EXIT_INCONCLUSIVE, ExecutionTrace, Exploration, InfiniteRunCheck, LivenessSummary,
     NotEvaluated, ReductionWithoutEffect, TraceStep, Verdict, exit_code_for,
 };
-pub use p_vm::TransportMode;
+pub use p_vm::BufferKind;

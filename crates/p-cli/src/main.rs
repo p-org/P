@@ -519,7 +519,7 @@ fn is_check_single_value_flag(flag: &str) -> bool {
             | "--parallel"
             | "--strategy"
             | "--mode"
-            | "--transport"
+            | "--default-buffer"
             | "--max-states"
             | "--max-depth"
             | "--timeline"

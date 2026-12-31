@@ -1,7 +1,7 @@
 //! Canonical `Send`-safe `Box<[u8]>` state encoder & decoder (Wave 2B `W2B-2`).
 //!
 //! Snapshots the complete semantic execution state of a [`Runtime`] (including
-//! active `WaitingReceive` / `WaitingChoose` continuations, FIFO queues, interned
+//! active `WaitingReceive` / `WaitingChoose` continuations, buffers, interned
 //! dynamic strings, monitors, and foreign values) into a compact, deterministic
 //! byte slice safe to transfer across worker threads.
 
@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::buffer::BufferKind;
 use crate::code::{Code, RecvCaseCode};
 use crate::foreign::{ForeignRegistry, ForeignType};
 use crate::meta::MachineInstanceId;
@@ -16,7 +17,6 @@ use crate::runtime::{
     CallFrame, ChooseDomain, MachineInstance, MachineStage, MonitorInstance, QueuedEvent, Runtime,
     RuntimeConfig, TransitionCont,
 };
-use crate::transport_bag::TransportMode;
 use crate::value::{CANONICAL_NAN_BITS, ForeignBox, StrId, StringInterner, Value};
 
 const CODEC_MAGIC: [u8; 4] = *b"PVM1";
@@ -564,6 +564,18 @@ impl<'a> Decoder<'a> {
     }
 }
 
+impl Runtime {
+    /// The sender, event and payload of a message in the buffer of `actor`. Strings are encoded by
+    /// their text, so equal messages have equal bytes in every state.
+    pub fn encode_message(&self, actor: MachineInstanceId, index: usize) -> Option<Box<[u8]>> {
+        let machine = self.machines.iter().find(|m| m.id == actor)?;
+        let message = machine.queue.get(index)?;
+        let mut buf = Vec::new();
+        sk_encode_message(&mut buf, message, &self.strings);
+        Some(buf.into_boxed_slice())
+    }
+}
+
 /// Encodes the complete [`Runtime`] execution state into a canonical, `Send`-safe `Box<[u8]>`.
 pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
     let mut enc = Encoder::new();
@@ -572,10 +584,7 @@ pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
     enc.write_var_u64(rt.step_count);
     enc.write_opt_usize(rt.config.max_queue_size);
     enc.write_opt_usize(rt.config.max_instructions_per_step);
-    enc.write_u8(match rt.config.transport {
-        TransportMode::ReceiverFifo => 0,
-        TransportMode::UnorderedBag => 1,
-    });
+    enc.write_u8(rt.config.default_buffer as u8);
 
     // Encode dynamic strings appended after the compile-time interner seed.
     let base_len = if rt.code.strings.is_empty() {
@@ -727,7 +736,7 @@ pub fn encode_state_key(rt: &Runtime, respect_unhashed: bool) -> Box<[u8]> {
         }
     }
 
-    // Machines (FIFO queue order preserved)
+    // Machines
     sk_write_var_u64(&mut buf, rt.machines.len() as u64);
     for m in &rt.machines {
         sk_write_var_u64(&mut buf, m.id.0 as u64);
@@ -758,15 +767,7 @@ pub fn encode_state_key(rt: &Runtime, respect_unhashed: bool) -> Box<[u8]> {
 
         sk_write_var_u64(&mut buf, m.queue.len() as u64);
         for qe in &m.queue {
-            sk_write_var_u64(&mut buf, qe.event_id as u64);
-            match qe.sender {
-                None => buf.push(0),
-                Some(s) => {
-                    buf.push(1);
-                    sk_write_var_u64(&mut buf, s.0 as u64);
-                }
-            }
-            sk_encode_value(&mut buf, &qe.payload, strings);
+            sk_encode_message(&mut buf, qe, strings);
         }
 
         match &m.stage {
@@ -843,6 +844,18 @@ fn sk_write_var_u64(buf: &mut Vec<u8>, mut v: u64) {
 fn sk_write_bytes_lp(buf: &mut Vec<u8>, bytes: &[u8]) {
     sk_write_var_u64(buf, bytes.len() as u64);
     buf.extend_from_slice(bytes);
+}
+
+fn sk_encode_message(buf: &mut Vec<u8>, message: &QueuedEvent, strings: &StringInterner) {
+    sk_write_var_u64(buf, message.event_id as u64);
+    match message.sender {
+        None => buf.push(0),
+        Some(s) => {
+            buf.push(1);
+            sk_write_var_u64(buf, s.0 as u64);
+        }
+    }
+    sk_encode_value(buf, &message.payload, strings);
 }
 
 fn sk_encode_value(buf: &mut Vec<u8>, val: &Value, strings: &crate::value::StringInterner) {
@@ -1036,15 +1049,15 @@ pub fn decode_canonical_with(
     let step_count = dec.read_var_u64()?;
     let max_queue_size = dec.read_opt_usize()?;
     let max_instructions_per_step = dec.read_opt_usize()?;
-    let transport = match dec.read_u8()? {
-        0 => TransportMode::ReceiverFifo,
-        1 => TransportMode::UnorderedBag,
-        t => return Err(format!("invalid TransportMode tag {t}")),
-    };
+    let tag = dec.read_u8()?;
+    let default_buffer = BufferKind::ALL
+        .into_iter()
+        .find(|kind| *kind as u8 == tag)
+        .ok_or_else(|| format!("invalid buffer kind {tag}"))?;
     let config = RuntimeConfig {
         max_queue_size,
         max_instructions_per_step,
-        transport,
+        default_buffer,
         spec_events: None,
     };
 

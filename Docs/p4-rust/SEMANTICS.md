@@ -48,6 +48,8 @@ If a segment fails, a checker that skips switches may report that failure instea
 - **3.2 What can be taken.** Only a ready or waiting machine takes messages. Skip messages the machine cannot take now: deferred ones or, in `receive`, those that match no case and are not `halt`. Then `bag` offers any message, `perSender` the oldest from each sender, and `queue` the oldest. "Oldest" follows the order of entering the buffer. `halt` is a message like any other, so in a `bag` it can overtake messages sent before it. **[D]**
 - **3.3** Taking a message with no handler is an error, except `halt`.
 - **3.4 Each kind allows more than the one before:** `queue`, then `perSender`, then `bag`. This covers machine states, messages, errors, deadlocks and what specs see. **Tested.** For liveness: with any of the three, a message that can be taken again and again is taken (8.3), so a fair run with `queue` or `perSender` is also a fair run with a `bag`. A liveness property that holds with a `bag` therefore holds with all three. This is argued, not proved or tested.
+- **3.4a A model says which kind a machine has** with `[buffer = queue]` after its name. **[D]** Until all models are converted, `p check` uses `queue` for machines without it; `--default-buffer <kind>` changes that for one run. A spec has no buffer.
+- **3.4b Equal messages** (same sender, event and payload) in one buffer cannot be told apart, so it makes no difference which one is taken.
 - **3.5 `on idle`** and `case idle` start only if no message can be taken. A message may arrive after it starts, before its first visible operation.
 
 ## 4. Actions
@@ -88,7 +90,7 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 
 - **8.1 When a step counts as available.** For taking messages, `on idle`, `case idle` and `fair action`, look only at moments when the machine is ready or waiting, and only if there are infinitely many. Finishing a segment and entry code are judged at every moment. Otherwise a machine that pauses in a handler would switch off its own actions for an instant, and a `fair action` might never have to fire.
 - **8.2 Weak fairness:** a step that is available at almost all of those moments is eventually taken. **Strong fairness:** a step that is available infinitely often is eventually taken.
-- **8.3 Weak:** finishing a segment, entry code, `on idle`, `case idle`, and each `fair action` counted separately. **Strong:** taking each message, counted one by one and not per kind of event, unless a property names something weaker. **[D]** **None:** plain actions.
+- **8.3 Weak:** finishing a segment, entry code, `on idle`, `case idle`, and each `fair action` counted separately. **Strong:** taking each message, counted one by one and not per kind of event, unless a property names something weaker. **[D]** **None:** plain actions. The exhaustive search checks this for all three buffer kinds: with `queue` it follows from weak fairness of the machine, and for the other two it looks at each message. **Tested** against the definition on random state graphs.
 - **8.4** `$` and `choose` promise nothing: the same result may come up forever. `$$` is a coin: each toss is independent of everything before it. A liveness property must hold with probability 1, whatever the scheduler does. It would not be enough to say that each result comes up infinitely often. Then a run in which `$$` loses every message to one server and none to the other would count, although the coin never does that.
 - **8.5 A liveness bug** is a fair infinite run in which a spec is hot infinitely often and cold only finitely often, or a run that ends with a hot spec. **[P3]** Random testing may report the first kind only under a fair scheduler. By default `p check` takes `random`, `pos` and `pct:3` in turn, one per schedule; only the `random` schedules are fair, so only they report it.
 
@@ -141,7 +143,7 @@ PLean must reach the same states, errors and spec event orders as sections 2 to 
 
 ## 13. Emitted Rust
 
-A handler returns all its effects at once, in order. A service that must survive a crash stores the machine's state, its still-deferred messages and the effects not yet released together, before it releases any effect. After a restart it releases the rest. If a handler fails, it returns the effects so far along with the error.
+A handler returns all its effects at once, in order. The host delivers the messages. `BUFFER` of each generated machine says which order the model declares, and the host must keep at least that order. A service that must survive a crash stores the machine's state, its still-deferred messages and the effects not yet released together, before it releases any effect. After a restart it releases the rest. If a handler fails, it returns the effects so far along with the error.
 
 The host gives out the ids of new machines. Code that generated Rust cannot run is refused when it is exported: `$`, `choose` and `receive`, among others. Entry code that can lead back to its own state (2.5b) runs all its rounds in one call, so a loop that never ends never returns. `p export --rust` warns about such code.
 

@@ -723,6 +723,18 @@ impl<'a> Formatter<'a> {
         let rbrace_start = d.span.end.saturating_sub(1);
 
         let mut header_end = d.name.span.end;
+        if let Some(kind) = d.buffer
+            && let Some(close) = self
+                .find_token_in_range(TokenKind::RBrack, d.name.span.end, lbrace_start)
+                .map(|t| t.span)
+        {
+            self.flush_inline_comments(close.end, Some(header_end), false, false);
+            self.push_space_unless_line_indent();
+            self.out.push_str("[buffer = ");
+            self.out.push_str(kind.name());
+            self.out.push(']');
+            header_end = close.end;
+        }
 
         match d.kind {
             MachineKind::Machine => {

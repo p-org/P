@@ -67,9 +67,8 @@ pub enum StepAction {
         actor: MachineInstanceId,
         choice: usize,
     },
-    /// Takes the message at `queue_index` out of the actor's buffer. Only
-    /// [`TransportMode::UnorderedBag`](crate::TransportMode::UnorderedBag) has this action; a FIFO
-    /// queue leaves no choice, so there [`StepAction::RunActor`] takes the oldest message.
+    /// Takes the message at `queue_index` out of the actor's buffer. A `queue` leaves no choice,
+    /// so there [`StepAction::RunActor`] takes the oldest message.
     Deliver {
         actor: MachineInstanceId,
         queue_index: usize,

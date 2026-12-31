@@ -268,6 +268,7 @@ pub fn collect_declarations(
                         id: mid,
                         kind: m.kind,
                         name: m.name.name.clone(),
+                        buffer: m.buffer,
                         implicit_interface: implicit_iface,
                         payload: PType::Null,
                         receives: BTreeSet::new(),

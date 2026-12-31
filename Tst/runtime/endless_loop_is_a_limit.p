@@ -1,5 +1,5 @@
 //@ mode: check
-//@ transport: fifo=incomplete(instructions), bag=incomplete(instructions)
+//@ buffer: queue=incomplete(instructions), perSender=incomplete(instructions), bag=incomplete(instructions)
 //@ engines: bugfinding, pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact
 //@ schedules: 2
 

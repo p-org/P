@@ -1648,7 +1648,7 @@ fn h3_depth_bounded_dfs_transposition_does_not_miss_shallower_path() {
             "unordered-bag-dfs",
             ExplicitConfig {
                 mode: ExplicitMode::Dfs,
-                transport_mode: p_checker::TransportMode::UnorderedBag,
+                default_buffer: p_checker::BufferKind::Bag,
                 workers: 1,
                 max_depth: 4,
                 check_liveness: false,

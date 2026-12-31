@@ -1,5 +1,5 @@
 //@ mode: check
-//@ transport: fifo=incomplete(states), bag=incomplete(states)
+//@ buffer: queue=incomplete(states), perSender=incomplete(states), bag=incomplete(states)
 //@ engines: pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact
 //@ max-states: 10
 //@ expect-note: not a pass

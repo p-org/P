@@ -21,9 +21,6 @@ use p_vm::codec::{decode_canonical, encode_canonical, encode_state_key};
 use p_vm::hash::hash_full_with_unhashed;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
 use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
-use p_vm::transport_bag::{
-    TransportMode, bag_canonical_bytes_with_unhashed, bag_state_hash_with_unhashed,
-};
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -107,8 +104,8 @@ pub(crate) fn storage_limit(states: usize, config: &ExplicitConfig) -> LimitKind
 }
 
 /// State-key canonicalizer supporting zero-overhead standard hashing as well as opt-in
-/// scalarset machine-ID symmetry quotienting (both FIFO and `UnorderedBag`), consistently
-/// respecting `ExplicitConfig::enable_unhashed`.
+/// scalarset machine-ID symmetry quotienting, consistently respecting
+/// `ExplicitConfig::enable_unhashed`.
 pub(crate) struct StateKeyer {
     scalarset: Option<ScalarsetSymmetry>,
     respect_unhashed: bool,
@@ -142,7 +139,7 @@ impl StateKeyer {
         let respect_unhashed = config.enable_unhashed;
         let scalarset = if config.enable_scalarset {
             let sc_cfg = ScalarsetConfig {
-                bag_mode: config.transport_mode == TransportMode::UnorderedBag,
+                default_buffer: config.default_buffer,
                 respect_unhashed,
                 ..ScalarsetConfig::default()
             };
@@ -181,7 +178,7 @@ impl StateKeyer {
     #[inline]
     pub(crate) fn state_hash(&self, rt: &mut Runtime) -> u128 {
         if let Some(ref sym) = self.scalarset {
-            sym.canonical_state_hash_with_bag(rt, false)
+            sym.canonical_state_hash(rt)
         } else {
             self.plain_hash(rt)
         }
@@ -202,46 +199,14 @@ impl StateKeyer {
                 )
             }
             (Some(sym), StateKeyMode::Hash128) => {
-                let h = sym.canonical_state_hash_with_bag(rt, false);
+                let h = sym.canonical_state_hash(rt);
                 self.merges.record(h, || self.plain_hash(rt));
                 (h, StateKey::Hash128(h))
             }
             (Some(sym), StateKeyMode::ExactBytes) => {
-                let bytes = sym.canonical_state_bytes_with_bag(rt, false);
+                let bytes = sym.canonical_state_bytes(rt);
                 let h = hash128_bytes(&bytes);
                 self.merges.record(h, || self.plain_hash(rt));
-                (h, StateKey::ExactBytes(bytes))
-            }
-        }
-    }
-
-    #[inline]
-    fn bag_state_key(&self, mode: StateKeyMode, rt: &Runtime) -> (u128, StateKey) {
-        let plain_hash = || bag_state_hash_with_unhashed(rt, self.respect_unhashed);
-        match (&self.scalarset, mode) {
-            (None, StateKeyMode::Hash128) => {
-                let h = plain_hash();
-                (h, StateKey::Hash128(h))
-            }
-            (None, StateKeyMode::ExactBytes) => {
-                let h = plain_hash();
-                (
-                    h,
-                    StateKey::ExactBytes(bag_canonical_bytes_with_unhashed(
-                        rt,
-                        self.respect_unhashed,
-                    )),
-                )
-            }
-            (Some(sym), StateKeyMode::Hash128) => {
-                let h = sym.canonical_state_hash_with_bag(rt, true);
-                self.merges.record(h, plain_hash);
-                (h, StateKey::Hash128(h))
-            }
-            (Some(sym), StateKeyMode::ExactBytes) => {
-                let bytes = sym.canonical_state_bytes_with_bag(rt, true);
-                let h = hash128_bytes(&bytes);
-                self.merges.record(h, plain_hash);
                 (h, StateKey::ExactBytes(bytes))
             }
         }
@@ -270,7 +235,8 @@ pub(crate) fn check_blocking_lints_early(
         .get(plan_idx)
         .map(|p| p.name.to_string())
         .unwrap_or_else(|| format!("plan_{plan_idx}"));
-    let report = CheckReport::not_run(test_case, mode_name, lint_out.json_diagnostics);
+    let report = CheckReport::not_run(test_case, mode_name, lint_out.json_diagnostics)
+        .with_default_buffer(config.default_buffer);
     Some(ExplicitOutcome {
         check: CheckOutcome {
             report,
@@ -292,17 +258,10 @@ pub struct ExplicitEngine;
 
 impl ExplicitEngine {
     /// Runs explicit-state exploration honoring `config.enable_dpor`, `config.enable_symmetry`,
-    /// `config.enable_scalarset`, `config.transport_mode`, and `config.workers`.
+    /// `config.enable_scalarset`, `config.default_buffer`, and `config.workers`.
     ///
-    /// When `config.transport_mode == TransportMode::UnorderedBag`, exploration runs in
-    /// **safety-only unordered bag mode** (matching `PLean .bag`): receiver-FIFO DPOR assumptions
-    /// and FIFO weak-fairness liveness checks are automatically disabled.
-    ///
-    /// When `config.workers > 1`, `config.transport_mode == TransportMode::ReceiverFifo`,
-    /// `config.state_key_mode == StateKeyMode::Hash128`, `code.foreign_types.is_empty()`, and
-    /// neither DPOR nor choose-symmetry reductions are active, uses multi-core parallel frontier
-    /// expansion with a 16-shard `Mutex<FxHashSet<u128>>` cache for BFS and safety-only DFS,
-    /// falling back deterministically to single-threaded exploration otherwise.
+    /// Partial-order reduction is left out if a machine of the test has a buffer other than a
+    /// `queue`, because its rules assume that messages are taken in order of arrival.
     pub fn run(
         core: &CoreProgram,
         code: Arc<Code>,
@@ -338,53 +297,15 @@ impl ExplicitEngine {
         sm: Option<&SourceMap>,
         config: &ExplicitConfig,
     ) -> ExplicitOutcome {
-        if config.transport_mode == TransportMode::UnorderedBag && config.mode != ExplicitMode::Auto
-        {
-            let start_time = Instant::now();
-            let mode_name = bag_mode_label(config.mode);
-            if let Some(early) =
-                check_blocking_lints_early(core, &code, plan_idx, sm, config, mode_name, start_time)
-            {
-                return early;
-            }
-            let deadline = config
-                .timeout_ms
-                .map(|ms| start_time + Duration::from_millis(ms));
-            let runtime_config = runtime_config_for(&code, config);
-            let keyer = StateKeyer::for_config(&code, plan_idx, config);
-            let mut run_res = run_bag_explicit(
-                Arc::clone(&code),
-                plan_idx,
-                Arc::clone(&registry),
-                &runtime_config,
-                config,
-                &keyer,
-                deadline,
-            );
-            run_res.stats.scalarset_merged = keyer.scalarset_merged();
-            return finalize_outcome(
-                core,
-                code,
-                plan_idx,
-                registry,
-                sm,
-                runtime_config,
-                config,
-                mode_name,
-                start_time,
-                run_res,
-            );
-        }
-
         if config.mode == ExplicitMode::Auto {
             return crate::explicit::auto::run_auto_with_context(
                 core, code, plan_idx, registry, sm, config,
             );
         }
 
-        // Wire `enable_dpor` and `enable_symmetry` directly in `ReceiverFifo` mode.
+        let enable_dpor = config.enable_dpor && only_queues(&code, plan_idx, config);
         let has_queue_bound = config.max_queue_size.is_some();
-        match (config.enable_dpor, config.enable_symmetry) {
+        match (enable_dpor, config.enable_symmetry) {
             (true, false) if config.mode == ExplicitMode::Dfs && !config.check_liveness => {
                 return run_source_set_dpor_with_context(
                     core, code, plan_idx, registry, sm, config,
@@ -495,11 +416,8 @@ impl ExplicitEngine {
     /// Runs explicit-state exploration with a caller-supplied [`Reduction`] (e.g., DPOR,
     /// symmetry reduction, or composite reduction provided by `W3-A2`).
     ///
-    /// **Safety-only `UnorderedBag` invariant**: when
-    /// `config.transport_mode == TransportMode::UnorderedBag`, receiver-FIFO DPOR pruning and
-    /// weak-fairness FIFO liveness checking are automatically disabled because receiver-FIFO
-    /// independence does not hold under unordered bag message delivery; transport-independent
-    /// `choose(n)` symmetry (`config.enable_symmetry`) remains supported.
+    /// The caller must make sure that `reduction` is correct for the buffers in this test: the
+    /// partial-order reductions of this crate need [`only_queues`].
     pub fn run_with_reduction<R: Reduction>(
         core: &CoreProgram,
         code: Arc<Code>,
@@ -524,46 +442,6 @@ impl ExplicitEngine {
         config: &ExplicitConfig,
         reduction: &mut R,
     ) -> ExplicitOutcome {
-        if config.transport_mode == TransportMode::UnorderedBag && config.mode != ExplicitMode::Auto
-        {
-            let start_time = Instant::now();
-            let mode_name = bag_mode_label(config.mode);
-            if let Some(early) =
-                check_blocking_lints_early(core, &code, plan_idx, sm, config, mode_name, start_time)
-            {
-                return early;
-            }
-            let deadline = config
-                .timeout_ms
-                .map(|ms| start_time + Duration::from_millis(ms));
-            let runtime_config = runtime_config_for(&code, config);
-            let keyer = StateKeyer::for_config(&code, plan_idx, config);
-            // Safety-only invariant: ignore FIFO `reduction` / DPOR under `UnorderedBag`
-            // (transport-independent `enable_symmetry` is applied directly inside `run_bag_explicit`).
-            let mut run_res = run_bag_explicit(
-                Arc::clone(&code),
-                plan_idx,
-                Arc::clone(&registry),
-                &runtime_config,
-                config,
-                &keyer,
-                deadline,
-            );
-            run_res.stats.scalarset_merged = keyer.scalarset_merged();
-            return finalize_outcome(
-                core,
-                code,
-                plan_idx,
-                registry,
-                sm,
-                runtime_config,
-                config,
-                mode_name,
-                start_time,
-                run_res,
-            );
-        }
-
         if config.mode == ExplicitMode::Auto {
             return crate::explicit::auto::run_auto_with_reduction_and_context(
                 core, code, plan_idx, registry, sm, config, reduction,
@@ -662,13 +540,17 @@ fn reductions_without_effect(
     let stats = &out.stats;
     // A bug ends the search early, so a reduction that did nothing until then is no news.
     let searched = !matches!(out.check.report.verdict, Verdict::Bug | Verdict::NotRun);
-    let bag = config.transport_mode == TransportMode::UnorderedBag;
+    let unordered = code.unordered_machines(plan_idx, config.default_buffer);
     let source_sets =
         config.mode == ExplicitMode::Dfs && !config.check_liveness && !config.enable_symmetry;
-    if config.enable_dpor && bag {
+    if config.enable_dpor && !unordered.is_empty() {
         add(
             "dpor",
-            "it relies on messages that arrive in order, which a bag does not give".into(),
+            format!(
+                "it needs `[buffer = queue]` on every machine, which {} {} not have",
+                list_names(&unordered),
+                if unordered.len() == 1 { "does" } else { "do" }
+            ),
         );
     } else if config.enable_dpor && searched && stats.dpor_pruned_actions == 0 {
         add(
@@ -704,7 +586,7 @@ fn reductions_without_effect(
                 "no two states differed only in which machine is which. A place in a `seq` or a \
                  number of its own is enough to tell a machine from the others",
             );
-            if config.enable_dpor && source_sets && !bag {
+            if config.enable_dpor && source_sets && unordered.is_empty() {
                 reason.push_str(". It also leaves `--dpor` hardly any step to skip");
             }
         }
@@ -713,11 +595,25 @@ fn reductions_without_effect(
     found
 }
 
+fn list_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!("`{one}`"),
+        [init @ .., last] => format!("`{}` and `{last}`", init.join("`, `")),
+    }
+}
+
+/// Whether every machine of the test has a `queue`, which partial-order reduction needs.
+pub(crate) fn only_queues(code: &Code, plan_idx: usize, config: &ExplicitConfig) -> bool {
+    code.unordered_machines(plan_idx, config.default_buffer)
+        .is_empty()
+}
+
 pub(crate) fn runtime_config_for(code: &Code, config: &ExplicitConfig) -> RuntimeConfig {
     RuntimeConfig {
         spec_events: Some(SpecEventLog::new(code)),
         max_queue_size: config.max_queue_size,
-        transport: config.transport_mode,
+        default_buffer: config.default_buffer,
         ..RuntimeConfig::default()
     }
 }
@@ -728,17 +624,6 @@ fn mode_label(mode: ExplicitMode) -> &'static str {
         ExplicitMode::Bfs => "explicit-bfs",
         ExplicitMode::Iddfs => "explicit-iddfs",
         ExplicitMode::Auto => "auto",
-    }
-}
-
-fn bag_mode_label(mode: ExplicitMode) -> &'static str {
-    match mode {
-        ExplicitMode::Dfs => "explicit-dfs-bag",
-        ExplicitMode::Bfs => "explicit-bfs-bag",
-        ExplicitMode::Iddfs => "explicit-iddfs-bag",
-        ExplicitMode::Auto => {
-            unreachable!("auto mode searches depth-first and then tests at random")
-        }
     }
 }
 
@@ -1038,10 +923,7 @@ fn has_infinite_run(
     ) else {
         return Some(false);
     };
-    let key_of = |rt: &mut Runtime| match config.transport_mode {
-        TransportMode::UnorderedBag => keyer.bag_state_key(config.state_key_mode, rt).1,
-        TransportMode::ReceiverFifo => keyer.state_key(config.state_key_mode, rt).1,
-    };
+    let key_of = |rt: &mut Runtime| keyer.state_key(config.state_key_mode, rt).1;
 
     let root_key = key_of(&mut root);
     let root_actions = root.enabled_actions();
@@ -1239,6 +1121,7 @@ fn run_dfs<R: Reduction>(
         let child_depth = frame.depth + 1;
 
         let (actor, is_fair_choose, chosen_branch) = classify_action(&frame.rt, action);
+        let delivered = graph.as_mut().and_then(|g| g.message_of(&frame.rt, action));
         let mut child_rt = frame.rt.clone();
 
         match stats.step(&mut child_rt, action) {
@@ -1284,6 +1167,7 @@ fn run_dfs<R: Reduction>(
                                 is_fair_choose,
                                 chosen_branch,
                                 visited_cold_monitors: meta.cold_visited_monitors.clone(),
+                                delivered,
                             },
                         );
                     }
@@ -1335,6 +1219,7 @@ fn run_dfs<R: Reduction>(
                             is_fair_choose,
                             chosen_branch,
                             visited_cold_monitors: meta.cold_visited_monitors.clone(),
+                            delivered,
                         },
                     );
                 }
@@ -2392,283 +2277,6 @@ fn run_iddfs<R: Reduction>(
     SearchRunResult { found_bug, stats }
 }
 
-/// Safety-only explicit explorer for [`TransportMode::UnorderedBag`].
-///
-/// Enforces the safety-only invariant:
-/// - Receiver-FIFO DPOR assumptions are never applied.
-/// - Weak-fairness FIFO liveness checks are disabled.
-/// - Uses arrival-order-independent canonical bag multiset keys (composing cleanly with
-///   `enable_scalarset` when both are enabled).
-fn run_bag_explicit(
-    code: Arc<Code>,
-    plan_idx: usize,
-    registry: Arc<ForeignRegistry>,
-    runtime_config: &RuntimeConfig,
-    config: &ExplicitConfig,
-    keyer: &StateKeyer,
-    deadline: Option<Instant>,
-) -> SearchRunResult {
-    let (root, mut stats) = match init_root_runtime(&code, plan_idx, &registry, runtime_config) {
-        Ok(root) => root,
-        Err(early) => return *early,
-    };
-
-    if let Some(limit) = zero_budget(config) {
-        stats.limits.hit(limit);
-        return SearchRunResult::without_bug(stats);
-    }
-
-    let mut visited = VisitedMap::new(config.state_key_mode);
-    let (_, root_key) = keyer.bag_state_key(config.state_key_mode, &root);
-    let root_id = visited.insert(root_key);
-    stats.states_visited = 1;
-
-    let mut choose_sym = config
-        .enable_symmetry
-        .then(|| ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx));
-
-    let root_enabled = root.enabled_actions();
-    if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root, &[]) {
-            return SearchRunResult {
-                found_bug: Some(bug),
-                stats,
-            };
-        }
-        stats.final_states = 1;
-        return SearchRunResult::without_bug(stats);
-    }
-
-    if config.max_depth == 0 {
-        stats.limits.hit(LimitKind::Depth);
-        return SearchRunResult::without_bug(stats);
-    }
-
-    let mut found_bug: Option<FoundExplicitBug> = None;
-
-    if config.mode == ExplicitMode::Bfs {
-        let mut parents: Vec<Option<(usize, StepAction)>> = vec![None];
-        let mut queue: VecDeque<(usize, Runtime, usize)> = VecDeque::new();
-        queue.push_back((root_id, root, 0));
-
-        'bag_bfs: while let Some((node_id, node_rt, depth)) = queue.pop_front() {
-            if stats.transitions_explored & 0xFF == 0
-                && let Some(dl) = deadline
-                && Instant::now() >= dl
-            {
-                stats.limits.hit(LimitKind::Time);
-                break;
-            }
-            if depth >= config.max_depth {
-                stats.limits.hit(LimitKind::Depth);
-                continue;
-            }
-
-            let raw_actions = node_rt.enabled_actions();
-            let actions = if let Some(ref mut sym) = choose_sym {
-                sym.select_actions(0, &raw_actions)
-            } else {
-                raw_actions
-            };
-            let child_depth = depth + 1;
-            for action in actions {
-                let mut child = node_rt.clone();
-                match stats.step(&mut child, action) {
-                    Err(err) => {
-                        match stats.end_run(&code, Some(&child), Some(action.actor()), &err) {
-                            None => continue,
-                            Some(category) => {
-                                let path = reconstruct_bfs_path(&parents, node_id, action);
-                                found_bug = Some(FoundExplicitBug {
-                                    category,
-                                    message: format_vm_error(&code, Some(&child), &err),
-                                    actions: path,
-                                    is_liveness_cycle: false,
-                                    liveness_ce: None,
-                                });
-                                break 'bag_bfs;
-                            }
-                        }
-                    }
-                    Ok(_) => {
-                        let (_, child_key) = keyer.bag_state_key(config.state_key_mode, &child);
-                        if visited.get(&child_key).is_some() {
-                            if keyer.is_scalarset() {
-                                stats.symmetry_pruned_actions += 1;
-                            }
-                            continue;
-                        }
-
-                        let child_enabled = child.enabled_actions();
-                        if child_enabled.is_empty() {
-                            let path = reconstruct_bfs_path(&parents, node_id, action);
-                            if let Some(bug) = check_quiescence_bug(&code, &child, &path) {
-                                found_bug = Some(bug);
-                                break 'bag_bfs;
-                            }
-                        }
-
-                        let parent_mem =
-                            parents.len() * std::mem::size_of::<Option<(usize, StepAction)>>();
-                        if visited.len() >= config.max_states
-                            || visited.memory_bytes().saturating_add(parent_mem)
-                                >= config.max_memory_bytes
-                        {
-                            stats.limits.hit(storage_limit(visited.len(), config));
-                            break 'bag_bfs;
-                        }
-
-                        let child_id = visited.insert(child_key);
-                        parents.push(Some((node_id, action)));
-                        stats.states_visited = visited.len();
-                        if child_depth > stats.max_depth_reached {
-                            stats.max_depth_reached = child_depth;
-                        }
-                        if child_enabled.is_empty() {
-                            stats.final_states += 1;
-                        } else {
-                            if child_depth >= config.max_depth {
-                                stats.limits.hit(LimitKind::Depth);
-                            } else {
-                                queue.push_back((child_id, child, child_depth));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        struct BagFrame {
-            rt: Runtime,
-            actions: Vec<StepAction>,
-            next_idx: usize,
-            depth: usize,
-        }
-
-        let root_actions = if let Some(ref mut sym) = choose_sym {
-            sym.select_actions(0, &root_enabled)
-        } else {
-            root_enabled
-        };
-        let mut stack = vec![BagFrame {
-            rt: root,
-            actions: root_actions,
-            next_idx: 0,
-            depth: 0,
-        }];
-        let mut path: Vec<StepAction> = Vec::new();
-
-        while let Some(frame) = stack.last_mut() {
-            if stats.transitions_explored & 0xFF == 0
-                && let Some(dl) = deadline
-                && Instant::now() >= dl
-            {
-                stats.limits.hit(LimitKind::Time);
-                break;
-            }
-
-            if frame.next_idx >= frame.actions.len() {
-                stack.pop();
-                path.pop();
-                continue;
-            }
-
-            let action = frame.actions[frame.next_idx];
-            frame.next_idx += 1;
-            let child_depth = frame.depth + 1;
-            let mut child = frame.rt.clone();
-
-            match stats.step(&mut child, action) {
-                Err(err) => match stats.end_run(&code, Some(&child), Some(action.actor()), &err) {
-                    None => continue,
-                    Some(category) => {
-                        let mut bug_path = path.clone();
-                        bug_path.push(action);
-                        found_bug = Some(FoundExplicitBug {
-                            category,
-                            message: format_vm_error(&code, Some(&child), &err),
-                            actions: bug_path,
-                            is_liveness_cycle: false,
-                            liveness_ce: None,
-                        });
-                        break;
-                    }
-                },
-                Ok(_) => {
-                    let (_, child_key) = keyer.bag_state_key(config.state_key_mode, &child);
-                    if visited.get(&child_key).is_some() {
-                        if keyer.is_scalarset() {
-                            stats.symmetry_pruned_actions += 1;
-                        }
-                        continue;
-                    }
-
-                    let child_enabled = child.enabled_actions();
-                    if child_enabled.is_empty() {
-                        let mut bug_path = path.clone();
-                        bug_path.push(action);
-                        if let Some(bug) = check_quiescence_bug(&code, &child, &bug_path) {
-                            found_bug = Some(bug);
-                            break;
-                        }
-                    }
-
-                    // Do NOT insert unexpanded depth-cutoff states into `visited` so a shallower
-                    // path reaching the same state later can still expand it!
-                    if !child_enabled.is_empty() && child_depth >= config.max_depth {
-                        if child_depth > stats.max_depth_reached {
-                            stats.max_depth_reached = child_depth;
-                        }
-                        stats.limits.hit(LimitKind::Depth);
-                        continue;
-                    }
-
-                    if visited.len() >= config.max_states
-                        || visited.memory_bytes() >= config.max_memory_bytes
-                    {
-                        stats.limits.hit(storage_limit(visited.len(), config));
-                        break;
-                    }
-
-                    visited.insert(child_key);
-                    stats.states_visited = visited.len();
-                    if child_depth > stats.max_depth_reached {
-                        stats.max_depth_reached = child_depth;
-                    }
-
-                    if child_enabled.is_empty() {
-                        stats.final_states += 1;
-                        continue;
-                    }
-
-                    let child_actions = if let Some(ref mut sym) = choose_sym {
-                        sym.select_actions(0, &child_enabled)
-                    } else {
-                        child_enabled
-                    };
-                    path.push(action);
-                    stack.push(BagFrame {
-                        rt: child,
-                        actions: child_actions,
-                        next_idx: 0,
-                        depth: child_depth,
-                    });
-                }
-            }
-        }
-    }
-
-    if let Some(sym) = choose_sym {
-        stats.choices_skipped = sym.pruned_count();
-        stats.symmetry_pruned_actions = stats
-            .symmetry_pruned_actions
-            .saturating_add(sym.pruned_count());
-    }
-    stats.exhaustive_completed = stats.limits.is_empty() && found_bug.is_none();
-
-    SearchRunResult { found_bug, stats }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_outcome(
     core: &CoreProgram,
@@ -2787,7 +2395,7 @@ pub(crate) fn finalize_outcome(
         lints: lint_json,
         bug: bug_summary,
         coverage: Some(cov_agg.to_summary(&code)),
-        ..CheckReport::new(test_case, mode_name)
+        ..CheckReport::new(test_case, mode_name).with_default_buffer(config.default_buffer)
     }
     .settle(all_discarded);
 
@@ -2812,8 +2420,6 @@ pub(crate) fn finalize_outcome(
 fn why_cycles_were_skipped(config: &ExplicitConfig) -> &'static str {
     if !config.check_liveness {
         "the cycle check is turned off (--no-liveness)"
-    } else if config.transport_mode == TransportMode::UnorderedBag {
-        "the cycle check does not support the bag transport"
     } else if config.mode == ExplicitMode::Bfs || config.mode == ExplicitMode::Iddfs {
         "only depth-first search records the state graph that the cycle check needs"
     } else if config.enable_scalarset {

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
-use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, TransportMode, VmStepper};
+use p_vm::{BufferKind, ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
 use rustc_hash::FxHashMap;
 
 use crate::bugfinding::prng::{Xoshiro256StarStar, mix64};
@@ -30,7 +30,7 @@ use crate::quality::trace_convert::{
 };
 use crate::report::{
     BugCategory, BugSummary, CheckReport, CoverageSummary, ExecutionTrace, Exploration,
-    LivenessSummary, mode_with_transport,
+    LivenessSummary,
 };
 
 /// Exponential moving average smoothing factor for actor/choice rewards.
@@ -52,8 +52,8 @@ pub struct FeedbackPctConfig {
     pub timeline_repr: TimelineRepr,
     pub steering_weight: f64,
     pub max_queue_size: Option<usize>,
-    /// How machine buffers deliver messages. With a bag, the schedule also picks the message.
-    pub transport: TransportMode,
+    /// The buffer of machines that do not declare one.
+    pub default_buffer: BufferKind,
 }
 
 impl Default for FeedbackPctConfig {
@@ -67,7 +67,7 @@ impl Default for FeedbackPctConfig {
             timeline_repr: TimelineRepr::default(),
             steering_weight: 2.0,
             max_queue_size: None,
-            transport: TransportMode::default(),
+            default_buffer: BufferKind::Queue,
         }
     }
 }
@@ -101,7 +101,7 @@ pub struct FeedbackRunOutcome {
     /// Schedules that were still running at `step_bound`.
     pub cut_at_step_bound: usize,
     pub step_bound: usize,
-    pub transport: TransportMode,
+    pub default_buffer: BufferKind,
     /// Limits other than the step bound that cut schedules short.
     pub limits: Vec<LimitHit>,
     pub liveness: Option<LivenessSummary>,
@@ -152,10 +152,8 @@ impl FeedbackRunOutcome {
             bug,
             coverage: self.first_bug_coverage.clone(),
             scenarios: Some(serde_json::to_value(&self.scenario_report)?),
-            ..CheckReport::new(
-                self.scenario_report.test_case.clone(),
-                mode_with_transport("feedbackpct", self.transport),
-            )
+            ..CheckReport::new(self.scenario_report.test_case.clone(), "feedbackpct")
+                .with_default_buffer(self.default_buffer)
         }
         .settle(self.schedules_explored > 0 && self.discarded == self.schedules_explored))
     }
@@ -503,7 +501,7 @@ impl FeedbackPctEngine {
         let liveness_threshold = config.effective_liveness_threshold();
         let runtime_config = RuntimeConfig {
             max_queue_size: config.max_queue_size,
-            transport: config.transport,
+            default_buffer: config.default_buffer,
             spec_events: Some(SpecEventLog::new(&code)),
             ..RuntimeConfig::default()
         };
@@ -786,7 +784,7 @@ impl FeedbackPctEngine {
             discarded,
             cut_at_step_bound,
             step_bound,
-            transport: config.transport,
+            default_buffer: config.default_buffer,
             limits: limits.to_hits(|kind| match kind {
                 LimitKind::Queue => config.max_queue_size.map(|n| n as u64),
                 LimitKind::Instructions => Some(DEFAULT_MAX_INSTRUCTIONS_PER_STEP as u64),

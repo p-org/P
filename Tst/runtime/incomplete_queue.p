@@ -1,5 +1,5 @@
 //@ mode: check
-//@ transport: fifo=incomplete(queue), bag=incomplete(queue)
+//@ buffer: queue=incomplete(queue), perSender=incomplete(queue), bag=incomplete(queue)
 //@ engines: pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact
 //@ max-queue-size: 2
 

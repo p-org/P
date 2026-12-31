@@ -1,5 +1,5 @@
 //@ mode: check
-//@ transport: fifo=bug(LivenessViolation), bag=bug(LivenessViolation)
+//@ buffer: queue=bug(LivenessViolation), perSender=bug(LivenessViolation), bag=bug(LivenessViolation)
 //@ engines: bugfinding, pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact
 //@ liveness: false
 //@ expect-machine: Reply

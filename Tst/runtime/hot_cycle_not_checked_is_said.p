@@ -1,5 +1,5 @@
 //@ mode: check
-//@ transport: fifo=pass, bag=pass
+//@ buffer: queue=pass, perSender=pass, bag=pass
 //@ engines: pex+scalarset, pex+bfs, pex+iddfs
 //@ expect-note: not for specs that stay hot forever
 

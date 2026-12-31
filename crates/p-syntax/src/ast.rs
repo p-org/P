@@ -128,10 +128,40 @@ pub enum MachineKind {
     Scenario,
 }
 
+/// Which message a machine can take next (SEMANTICS 3.2). Each kind allows more than the one before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BufferKind {
+    /// The oldest message.
+    Queue,
+    /// The oldest message of any one sender.
+    PerSender,
+    /// Any message.
+    Bag,
+}
+
+impl BufferKind {
+    pub const ALL: [Self; 3] = [Self::Queue, Self::PerSender, Self::Bag];
+
+    /// The word for this kind in models, options and reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::PerSender => "perSender",
+            Self::Bag => "bag",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MachineDecl {
     pub kind: MachineKind,
     pub name: Ident,
+    /// `[buffer = queue]` after the name.
+    pub buffer: Option<BufferKind>,
     pub receives: Vec<Vec<EventRef>>,
     pub sends: Vec<Vec<EventRef>>,
     pub observes: Vec<EventRef>,

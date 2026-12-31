@@ -9,7 +9,7 @@ use p_sema::hir::{
     HirStmt, MachineId, Program, PureId, VarId, VarRole,
 };
 use p_sema::ty::{PType, format_type};
-use p_sema::{InvariantGroupKind, MachineKind, SymbolRef, Temperature};
+use p_sema::{BufferKind, InvariantGroupKind, MachineKind, SymbolRef, Temperature};
 use p_span::{FileId, SourceFile, Span};
 use p_syntax::ast::{
     EventRef, FunBody, HandlerRef, MachineDecl, ProgramFile, RecvCase, StateItem, Stmt, TopDecl,
@@ -191,6 +191,9 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
             if m.is_monitor() && !m.observes.is_empty() {
                 let evs = format_event_list(prog, m.observes.iter().copied());
                 header.push_str(&format!(" observes {evs}"));
+            }
+            if let Some(kind) = m.buffer {
+                header.push_str(&format!(" [buffer = {}]", kind.name()));
             }
             let mut extra = Vec::new();
             if m.payload != PType::Null && !m.payload.is_error() {
@@ -2921,7 +2924,41 @@ const P_KEYWORDS: &[&str] = &[
     "while",
 ];
 
+/// The words that fit at `offset`, if it is inside the annotation of a machine:
+/// `machine M [buffer = queue]`.
+fn buffer_annotation_words(sf: &SourceFile, offset: u32) -> Option<Vec<&'static str>> {
+    let mut before: Vec<_> = (lex(sf.id, &sf.text).tokens.into_iter())
+        .take_while(|t| t.span.end <= offset)
+        .filter(|t| t.kind != TokenKind::Eof)
+        .collect();
+    // The word that is being typed.
+    if (before.last()).is_some_and(|t| t.kind == TokenKind::Ident && t.span.end == offset) {
+        before.pop();
+    }
+    let kinds: Vec<TokenKind> = before.iter().map(|t| t.kind).collect();
+    use TokenKind::{Eq, Ident, LBrack, Machine};
+    if kinds.ends_with(&[Machine, Ident, LBrack]) {
+        Some(vec!["buffer"])
+    } else if kinds.ends_with(&[Machine, Ident, LBrack, Ident, Eq]) {
+        Some(BufferKind::ALL.iter().map(|kind| kind.name()).collect())
+    } else {
+        None
+    }
+}
+
 pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<CompletionItem> {
+    let file = (snap.file_id_for_uri(uri)).and_then(|fid| snap.source_map.get(fid));
+    if let Some(words) =
+        file.and_then(|sf| buffer_annotation_words(sf, position_to_offset(sf, pos)))
+    {
+        let item = |word: &str| CompletionItem {
+            label: word.to_string(),
+            kind: Some(completion_item_kind::KEYWORD),
+            detail: Some("message buffer".to_string()),
+        };
+        return words.into_iter().map(item).collect();
+    }
+
     let mut items: Vec<CompletionItem> = Vec::new();
     let mut seen: BTreeSet<(String, u32)> = BTreeSet::new();
 

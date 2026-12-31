@@ -4,7 +4,7 @@
 
 use p_diag::{JsonDiagnostic, JsonSpan};
 use p_ir::CoreProgram;
-use p_vm::TransportMode;
+use p_vm::BufferKind;
 use serde::{Deserialize, Serialize};
 
 use crate::limits::LimitHit;
@@ -13,7 +13,8 @@ use crate::limits::LimitHit;
 ///
 /// Version 3 put the reports of all selected tests into one [`CheckRunReport`]. The report of one
 /// test, which is also what an NDJSON result line holds, got the verdict `no_tests` and the
-/// optional fields `not_evaluated`, `specs_without_events` and `reductions_without_effect`.
+/// optional fields `not_evaluated`, `specs_without_events` and `reductions_without_effect`. Later
+/// it got `default_buffer`, and `mode` no longer ends in `-bag`.
 ///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
@@ -325,12 +326,8 @@ impl LivenessSummary {
     }
 }
 
-/// The name of `mode` in reports: with a bag transport, `-bag` is added.
-pub(crate) fn mode_with_transport(mode: &str, transport: TransportMode) -> String {
-    match transport {
-        TransportMode::ReceiverFifo => mode.to_string(),
-        TransportMode::UnorderedBag => format!("{mode}-bag"),
-    }
+fn queue() -> String {
+    BufferKind::Queue.name().to_string()
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // signature required by serde
@@ -345,8 +342,11 @@ pub struct CheckReport {
     pub ok: bool,
     pub verdict: Verdict,
     pub test_case: String,
-    /// The engine that ran; a mode that ends in `-bag` took messages from bags, not queues.
+    /// The engine that ran.
     pub mode: String,
+    /// The buffer of machines that do not declare one: `queue`, `perSender` or `bag`.
+    #[serde(default = "queue")]
+    pub default_buffer: String,
     /// Random schedules run; 0 (and absent from JSON) if the mode has no schedules.
     #[serde(skip_serializing_if = "is_zero", default)]
     pub schedules_explored: usize,
@@ -370,7 +370,7 @@ pub struct CheckReport {
     pub lints: Vec<JsonDiagnostic>,
     pub bug: Option<BugSummary>,
     /// Value for `--strategy` that runs the failing schedule again, given the same limits and the
-    /// same `--transport`.
+    /// same `--default-buffer`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub replay: Option<String>,
     /// `None` if this engine did not measure coverage.
@@ -379,6 +379,12 @@ pub struct CheckReport {
 }
 
 impl CheckReport {
+    /// The same report, for a run in which machines without a declared buffer have `kind`.
+    pub fn with_default_buffer(mut self, kind: BufferKind) -> Self {
+        self.default_buffer = kind.name().to_string();
+        self
+    }
+
     /// A report without findings; [`Self::settle`] decides the verdict once the rest is filled in.
     pub fn new(test_case: impl Into<String>, mode: impl Into<String>) -> Self {
         Self {
@@ -387,6 +393,7 @@ impl CheckReport {
             verdict: Verdict::Pass,
             test_case: test_case.into(),
             mode: mode.into(),
+            default_buffer: queue(),
             schedules_explored: 0,
             limits: Vec::new(),
             exploration: Exploration::default(),

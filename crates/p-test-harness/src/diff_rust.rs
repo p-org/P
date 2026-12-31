@@ -770,7 +770,7 @@ fn compare_monitor(
     })
 }
 
-pub(crate) fn compile_p_to_core(name: &str, src: &str) -> Result<CoreProgram, String> {
+pub fn compile_p_to_core(name: &str, src: &str) -> Result<CoreProgram, String> {
     let mut sm = SourceMap::new();
     let fid = sm.add_file(name, src);
     let parsed = p_syntax::parse(fid, src);

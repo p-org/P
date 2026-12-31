@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use p_ir::BufferKind;
 use p_ir::p_sema::hir::{EventId, FunRole};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{MachineKind, Temperature};
@@ -310,6 +311,10 @@ pub struct CodeMachine {
     pub id: u32,
     pub kind: MachineKind,
     pub name: SmolStr,
+    /// The declared buffer kind; without one, [`RuntimeConfig::default_buffer`] applies.
+    ///
+    /// [`RuntimeConfig::default_buffer`]: crate::runtime::RuntimeConfig::default_buffer
+    pub buffer: Option<BufferKind>,
     pub implicit_interface: Option<u32>,
     pub payload_ty: TypeIdx,
     /// Non-ghost fields in declaration order (`is_ghost == true` completely stripped).

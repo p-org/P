@@ -50,14 +50,14 @@ fn structured_random_multi_actor_seven_way_pex_differential() {
     );
 
     // Ensure the generator produces a healthy mix of both passing and bug-triggering protocols,
-    // exercises UnorderedBag differential checking, and achieves genuine state-space reduction.
+    // exercises searches with a bag, and achieves genuine state-space reduction.
     assert!(
         passed_count > 0 && buggy_count > 0,
         "expected both passing and buggy generated protocols, got pass={passed_count}, bug={buggy_count}"
     );
     assert!(
         bag_cases_verified > 0,
-        "expected at least one UnorderedBag cross-engine differential verification"
+        "expected at least one model checked with a bag in both engines"
     );
     assert!(
         total_dpor_states < total_baseline_states,

@@ -51,7 +51,7 @@ fn cli_fmt_stdin_formats_and_checks() {
 }
 
 #[test]
-fn cli_check_transport_bag_vs_fifo_and_scalarset() {
+fn cli_check_default_buffer_and_scalarset() {
     let mut host = MemHost::new();
     host.add_file(
         "/work/Reorder.p",
@@ -87,31 +87,31 @@ machine Main {
 "#,
     );
 
-    // FIFO passes.
+    // A queue passes.
     let rc_fifo = run_cli(
         args(&[
             "check",
             "--mode",
             "pex",
-            "--transport",
-            "fifo",
+            "--default-buffer",
+            "queue",
             "-pf",
             "/work/Reorder.p",
         ]),
         &mut host,
     );
-    assert_eq!(rc_fifo, 0, "FIFO should pass; stdout={}", host.stdout);
+    assert_eq!(rc_fifo, 0, "a queue should pass; stdout={}", host.stdout);
 
-    // UnorderedBag catches the reordering bug.
+    // A bag has the reordering bug.
     host.stdout.clear();
     host.stderr.clear();
     let rc_bag = run_cli(
-        args(&["check", "--transport", "bag", "-pf", "/work/Reorder.p"]),
+        args(&["check", "--default-buffer", "bag", "-pf", "/work/Reorder.p"]),
         &mut host,
     );
     assert_eq!(
         rc_bag, 1,
-        "UnorderedBag should catch reordering bug; stdout={}",
+        "a bag should have the bug; stdout={}",
         host.stdout
     );
 

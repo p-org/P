@@ -551,21 +551,21 @@ pub fn collect_declarations(
         resolve_typedef(tid, files, &ast_index, prog, &mut td_state, diag)?;
     }
 
-    // ---- Pass 1C: Resolve event payloads, eventsets, interfaces, global params, global funs, pures ----
+    // ---- Pass 1C: Resolve event payloads, which a handler with `(x)` for its payload reads ----
+    for decl in files.iter().flat_map(|file| &file.decls) {
+        if let TopDecl::Event(ev) = decl
+            && let Some(ty) = &ev.payload
+            && let Some(&eid) = prog.event_by_name.get(&ev.name.name)
+            && prog.events[eid.0 as usize].span == ev.name.span
+        {
+            prog.events[eid.0 as usize].payload = resolve_type_expr(ty, prog, diag)?;
+        }
+    }
+
+    // ---- Pass 1D: Resolve eventsets, interfaces, global params, global funs, pures, machines ----
     for (file_idx, file) in files.iter().enumerate() {
         for (decl_idx, decl) in file.decls.iter().enumerate() {
             match decl {
-                TopDecl::Event(ev) => {
-                    if let Some(&eid) = prog.event_by_name.get(&ev.name.name)
-                        && prog.events[eid.0 as usize].span == ev.name.span
-                    {
-                        let ty = match &ev.payload {
-                            Some(t) => resolve_type_expr(t, prog, diag)?,
-                            None => PType::Null,
-                        };
-                        prog.events[eid.0 as usize].payload = ty;
-                    }
-                }
                 TopDecl::EventSet(es) => {
                     if let Some(&esid) = prog.event_set_by_name.get(&es.name.name)
                         && prog.event_sets[esid.0 as usize].span == es.name.span

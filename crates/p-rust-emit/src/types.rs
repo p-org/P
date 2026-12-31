@@ -1501,6 +1501,8 @@ fn emit_pany(w: &mut RustWriter) {
     w.blank();
 }
 
+/// Emits the decoders of logged events. They accept exactly what the decoder in
+/// `p-observe-core/src/vm_monitor.rs` accepts, so that both kinds of monitors give one verdict.
 fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
     w.writeln("#[cfg(feature = \"p-observe\")]");
     w.block("pub mod p_observe_decode", |w| {
@@ -1517,23 +1519,31 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
             );
         });
         w.blank();
-        w.block("fn hash_machine_str(s: &str) -> u64", |w| {
-            w.block("if let std::result::Result::Ok(u) = s.trim().parse::<u64>()", |w| {
-                w.writeln("return u;");
-            });
+        w.writeln("// Numbers in the log keep their value and stay below the high bit, names are hashed");
+        w.writeln("// above it, and 0 is the null machine. So neither can be mistaken for the other.");
+        w.block("fn machine_from_name(s: &str) -> MachineId", |w| {
             w.writeln("let mut h: u64 = 0xcbf29ce484222325;");
             w.block("for b in s.as_bytes()", |w| {
                 w.writeln("h ^= *b as u64;");
                 w.writeln("h = h.wrapping_mul(0x100000001b3);");
             });
-            w.writeln("if h == 0 { 1 } else { h }");
+            w.writeln("MachineId(h | (1u64 << 63))");
+        });
+        w.block("fn machine_from_number(n: u64) -> MachineId", |w| {
+            w.writeln("if n == 0 || n >= 1u64 << 63 { machine_from_name(&n.to_string()) } else { MachineId(n) }");
+        });
+        w.block("fn machine_from_str(s: &str) -> MachineId", |w| {
+            w.block("match s.parse::<u64>()", |w| {
+                w.writeln("std::result::Result::Ok(n) if n.to_string() == s => machine_from_number(n),");
+                w.writeln("_ => machine_from_name(s),");
+            });
         });
         w.blank();
         w.block("impl FromJsonVal for ()", |w| {
             w.block(
-                "fn from_json_val(_v: &serde_json::Value) -> std::result::Result<Self, String>",
+                "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
                 |w| {
-                    w.writeln("std::result::Result::Ok(())");
+                    w.writeln("if v.is_null() { std::result::Result::Ok(()) } else { std::result::Result::Err(format!(\"expected no payload, found {v}\")) }");
                 },
             );
         });
@@ -1614,7 +1624,6 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                 |w| {
                     w.block("match v", |w| {
                         w.writeln("serde_json::Value::String(s) => std::result::Result::Ok(s.clone()),");
-                        w.writeln("serde_json::Value::Null => std::result::Result::Ok(String::new()),");
                         w.writeln("_ => std::result::Result::Err(format!(\"expected JSON string, got {v}\")),");
                     });
                 },
@@ -1635,13 +1644,10 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                         w.writeln("return std::result::Result::Ok(MachineId(0));");
                     });
                     w.block("if let std::option::Option::Some(u) = v.as_u64()", |w| {
-                        w.writeln("return std::result::Result::Ok(MachineId(u));");
-                    });
-                    w.block("if let std::option::Option::Some(i) = v.as_i64() && i >= 0", |w| {
-                        w.writeln("return std::result::Result::Ok(MachineId(i as u64));");
+                        w.writeln("return std::result::Result::Ok(machine_from_number(u));");
                     });
                     w.block("if let std::option::Option::Some(s) = v.as_str()", |w| {
-                        w.writeln("return std::result::Result::Ok(MachineId(hash_machine_str(s)));");
+                        w.writeln("return std::result::Result::Ok(machine_from_str(s));");
                     });
                     w.writeln("std::result::Result::Err(format!(\"expected MachineId, got {v}\"))");
                 },
@@ -1649,7 +1655,7 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
             w.block(
                 "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
                 |w| {
-                    w.writeln("std::result::Result::Ok(MachineId(hash_machine_str(k)))");
+                    w.writeln("std::result::Result::Ok(machine_from_str(k))");
                 },
             );
         });
@@ -1739,19 +1745,26 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                     "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
                     |w| {
                         w.writeln("let mut out = BTreeMap::new();");
+                        w.block("let mut add = |k: K, val: V|", |w| {
+                            w.block("match out.insert(k, val)", |w| {
+                                w.writeln("std::option::Option::None => std::result::Result::Ok(()),");
+                                w.writeln("std::option::Option::Some(_) => std::result::Result::Err(\"the same map key appears twice\".to_string()),");
+                            });
+                        });
+                        w.writeln(";");
                         w.block("if let std::option::Option::Some(obj) = v.as_object()", |w| {
                             w.block("for (k, val) in obj", |w| {
-                                w.writeln("out.insert(K::from_map_key_str(k)?, V::from_json_val(val)?);");
+                                w.writeln("add(K::from_map_key_str(k)?, V::from_json_val(val)?)?;");
                             });
                             w.writeln("return std::result::Result::Ok(out);");
                         });
                         w.block("if let std::option::Option::Some(arr) = v.as_array()", |w| {
                             w.block("for entry in arr", |w| {
                                 w.block("if let std::option::Option::Some(pair) = entry.as_array() && pair.len() == 2", |w| {
-                                    w.writeln("out.insert(K::from_json_val(&pair[0])?, V::from_json_val(&pair[1])?);");
+                                    w.writeln("add(K::from_json_val(&pair[0])?, V::from_json_val(&pair[1])?)?;");
                                 });
                                 w.block("else if let std::option::Option::Some(obj) = entry.as_object() && obj.contains_key(\"key\") && obj.contains_key(\"value\")", |w| {
-                                    w.writeln("out.insert(K::from_json_val(&obj[\"key\"])?, V::from_json_val(&obj[\"value\"])?);");
+                                    w.writeln("add(K::from_json_val(&obj[\"key\"])?, V::from_json_val(&obj[\"value\"])?)?;");
                                 });
                                 w.block("else", |w| {
                                     w.writeln("return std::result::Result::Err(format!(\"expected [k, v] pair or {{\\\"key\\\", \\\"value\\\"}} object, got {entry}\"));");
@@ -1809,14 +1822,11 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                 w.block(
                     "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
                     |w| {
-                        w.block("if v.is_null()", |w| {
-                            w.writeln(&format!(
-                                "return std::result::Result::Ok(<{ft} as std::default::Default>::default());"
-                            ));
+                        w.block("match v", |w| {
+                            w.writeln("serde_json::Value::Null => std::result::Result::Err(\"expected a value of a foreign type, found null\".to_string()),");
+                            w.writeln(&format!("serde_json::Value::String(s) => std::result::Result::Ok({ft}(s.clone())),"));
+                            w.writeln(&format!("other => std::result::Result::Ok({ft}(other.to_string())),"));
                         });
-                        w.writeln(&format!(
-                            "std::result::Result::Ok({ft}(String::from_json_val(v)?))"
-                        ));
                     },
                 );
                 w.block(
@@ -1829,7 +1839,7 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
             w.blank();
         }
 
-        // Enums (accept `null` -> default; match exact `orig_name` BEFORE sanitized `rust_name`)
+        // Enums, by their P name or their value
         for en in &reg.enum_metas {
             if en.variants.is_empty() {
                 continue;
@@ -1838,12 +1848,6 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                 w.block(
                     "fn from_json_val(v: &serde_json::Value) -> std::result::Result<Self, String>",
                     |w| {
-                        w.block("if v.is_null()", |w| {
-                            w.writeln(&format!(
-                                "return std::result::Result::Ok(<{} as std::default::Default>::default());",
-                                en.rust_name
-                            ));
-                        });
                         w.block("if let std::option::Option::Some(i) = v.as_i64()", |w| {
                             w.writeln(&format!(
                                 "return {}::from_i64(i).ok_or_else(|| format!(\"invalid {} discriminant {{i}}\"));",
@@ -1851,7 +1855,6 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                             ));
                         });
                         w.block("if let std::option::Option::Some(s) = v.as_str()", |w| {
-                            // Pass 1: exact original P variant names (prevents `foo`/`Foo` shadowing).
                             w.block("match s", |w| {
                                 for var in &en.variants {
                                     w.writeln(&format!(
@@ -1863,28 +1866,7 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                                 }
                                 w.writeln("_ => {}");
                             });
-                            // Pass 2: sanitized Rust variant names that differ from all exact P names.
-                            let exact_set: BTreeSet<&str> =
-                                en.variants.iter().map(|v| v.orig_name.as_str()).collect();
-                            let fallback_vars: Vec<&EnumVariantMeta> = en
-                                .variants
-                                .iter()
-                                .filter(|v| !exact_set.contains(v.rust_name.as_str()))
-                                .collect();
-                            if !fallback_vars.is_empty() {
-                                w.block("match s", |w| {
-                                    for var in fallback_vars {
-                                        w.writeln(&format!(
-                                            "{:?} => return std::result::Result::Ok({}::{}),",
-                                            var.rust_name.as_str(),
-                                            en.rust_name,
-                                            var.rust_name
-                                        ));
-                                    }
-                                    w.writeln("_ => {}");
-                                });
-                            }
-                            w.block("if let std::result::Result::Ok(i) = s.trim().parse::<i64>()", |w| {
+                            w.block("if let std::result::Result::Ok(i) = s.parse::<i32>().map(i64::from)", |w| {
                                 w.block(&format!("if let std::option::Option::Some(ev) = {}::from_i64(i)", en.rust_name), |w| {
                                     w.writeln("return std::result::Result::Ok(ev);");
                                 });
@@ -1906,7 +1888,7 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
             w.blank();
         }
 
-        // Named tuples (default missing object fields + accept positional array form)
+        // Named tuples (every field must be there; accept positional array form)
         for nt in &reg.named_tuples {
             w.block(&format!("impl FromJsonVal for {}", nt.name), |w| {
                 w.block(
@@ -1917,9 +1899,8 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                             w.indent();
                             for (orig, rname, fty) in &nt.fields {
                                 let ty_str = reg.format_norm_type(fty, false);
-                                let def = reg.default_expr_norm(fty, false);
                                 w.writeln(&format!(
-                                    "{rname}: match obj.get({:?}) {{ std::option::Option::Some(__p_tmp_fv) => <{ty_str} as FromJsonVal>::from_json_val(__p_tmp_fv)?, std::option::Option::None => {def} }},",
+                                    "{rname}: <{ty_str} as FromJsonVal>::from_json_val(obj.get({:?}).ok_or(\"missing field '{orig}'\")?)?,",
                                     orig.as_str(),
                                 ));
                             }
@@ -1960,20 +1941,15 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
                         w.writeln("return std::result::Result::Ok(Event::Null);");
                     });
                     w.block("if let std::option::Option::Some(name) = v.as_str()", |w| {
-                        w.writeln("return Event::from_json_record(name, &serde_json::Value::Null);");
+                        w.writeln("return Event::from_name(name).ok_or_else(|| format!(\"unknown P event '{name}'\"));");
                     });
-                    w.block("if let std::option::Option::Some(obj) = v.as_object()", |w| {
-                        w.writeln("let name = obj.get(\"event\").and_then(|e| e.as_str()).ok_or_else(|| format!(\"expected 'event' string field in {v}\"))?;");
-                        w.writeln("let payload = obj.get(\"payload\").unwrap_or(&serde_json::Value::Null);");
-                        w.writeln("return Event::from_json_record(name, payload);");
-                    });
-                    w.writeln("std::result::Result::Err(format!(\"expected Event JSON string, object, or null, got {v}\"))");
+                    w.writeln("std::result::Result::Err(format!(\"expected event name or null, got {v}\"))");
                 },
             );
             w.block(
                 "fn from_map_key_str(k: &str) -> std::result::Result<Self, String>",
                 |w| {
-                    w.writeln("Event::from_json_record(k, &serde_json::Value::Null)");
+                    w.writeln("Event::from_name(k).ok_or_else(|| format!(\"unknown P event '{k}'\"))");
                 },
             );
         });
@@ -1981,43 +1957,64 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
     w.blank();
     w.writeln("#[cfg(feature = \"p-observe\")]");
     w.block("impl Event", |w| {
+        let events = || reg.event_metas.iter().flatten().filter(|ev| !ev.is_halt);
+        w.writeln("/// Decodes a logged event, whose payload must have the declared type.");
         w.block(
             "pub fn from_json_record(event_name: &str, payload: &serde_json::Value) -> std::result::Result<Self, String>",
             |w| {
                 w.writeln("use p_observe_decode::FromJsonVal;");
                 w.block("match event_name", |w| {
-                    w.writeln("\"null\" => std::result::Result::Ok(Self::Null),");
-                    w.writeln("\"halt\" => std::result::Result::Ok(Self::Halt),");
-                    for ev in reg.event_metas.iter().flatten() {
-                        if ev.is_halt {
-                            continue;
-                        }
+                    w.writeln("\"null\" => <()>::from_json_val(payload).map(|()| Self::Null),");
+                    w.writeln("\"halt\" => <()>::from_json_val(payload).map(|()| Self::Halt),");
+                    for ev in events() {
+                        let name = ev.orig_name.as_str();
+                        let variant = &ev.variant_name;
                         if ev.is_unit {
                             w.writeln(&format!(
-                                "{:?} => std::result::Result::Ok(Self::{}),",
-                                ev.orig_name.as_str(),
-                                ev.variant_name
+                                "{name:?} => <()>::from_json_val(payload).map(|()| Self::{variant}),"
                             ));
-                        } else if ev.is_boxed {
-                            let ty_str = reg.format_norm_type(&ev.payload, false);
-                            w.writeln(&format!(
-                                "{:?} => std::result::Result::Ok(Self::{}(Box::new(<{ty_str} as FromJsonVal>::from_json_val(payload)?))),",
-                                ev.orig_name.as_str(),
-                                ev.variant_name
-                            ));
-                        } else {
-                            let ty_str = reg.format_norm_type(&ev.payload, false);
-                            w.writeln(&format!(
-                                "{:?} => std::result::Result::Ok(Self::{}(<{ty_str} as FromJsonVal>::from_json_val(payload)?)),",
-                                ev.orig_name.as_str(),
-                                ev.variant_name
-                            ));
+                            continue;
                         }
+                        let ty_str = reg.format_norm_type(&ev.payload, false);
+                        let decoded = format!("<{ty_str} as FromJsonVal>::from_json_val(payload)?");
+                        let value = if ev.is_boxed {
+                            format!("Box::new({decoded})")
+                        } else {
+                            decoded
+                        };
+                        w.writeln(&format!(
+                            "{name:?} => std::result::Result::Ok(Self::{variant}({value})),"
+                        ));
                     }
                     w.writeln("other => std::result::Result::Err(format!(\"unknown P event '{other}'\")),");
                 });
             },
         );
+        w.blank();
+        w.writeln("/// The event as a value, which has no payload of its own.");
+        w.block("pub fn from_name(name: &str) -> std::option::Option<Self>", |w| {
+            w.block("std::option::Option::Some(match name", |w| {
+                w.writeln("\"null\" => Self::Null,");
+                w.writeln("\"halt\" => Self::Halt,");
+                for ev in events() {
+                    let name = ev.orig_name.as_str();
+                    let variant = &ev.variant_name;
+                    let value = if ev.is_unit {
+                        String::new()
+                    } else {
+                        let default = reg.default_expr_norm(&ev.payload, false);
+                        if ev.is_boxed {
+                            format!("(Box::new({default}))")
+                        } else {
+                            format!("({default})")
+                        }
+                    };
+                    w.writeln(&format!("{name:?} => Self::{variant}{value},"));
+                }
+                w.writeln("_ => return std::option::Option::None,");
+            });
+            w.writeln(")");
+        });
     });
 }
 

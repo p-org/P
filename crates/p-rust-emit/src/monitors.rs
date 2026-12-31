@@ -689,6 +689,16 @@ fn emit_monitor(
             });
             w.blank();
             w.block(
+                "fn check_record(&mut self, record: &p_observe_core::EventRecord) -> std::result::Result<(), p_observe_core::RecordError>",
+                |w| {
+                    w.block("if matches!(crate::types::Event::from_name(&record.event), std::option::Option::None | std::option::Option::Some(crate::types::Event::Null))", |w| {
+                        w.writeln("return std::result::Result::Err(p_observe_core::RecordError::UnknownEvent);");
+                    });
+                    w.writeln("crate::types::Event::from_json_record(&record.event, &record.payload).map(|_| ()).map_err(p_observe_core::RecordError::BadPayload)");
+                },
+            );
+            w.blank();
+            w.block(
                 "fn take_init_error(&mut self) -> std::option::Option<Box<p_observe_core::MonitorError>>",
                 |w| {
                     w.writeln("self.init_error.take().map(|__p_tmp_err| {");

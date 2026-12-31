@@ -2025,6 +2025,13 @@ impl Runtime {
                             .index_get(&frame.regs[idx as usize], &self.strings)?;
                         frame.regs[dst as usize] = v;
                     }
+                    Instr::OptionValue(dst, src) => {
+                        let value = frame.regs[src as usize].clone();
+                        if value == Value::Null {
+                            return Err(VmError::InvalidOperation("the option is empty".into()));
+                        }
+                        frame.regs[dst as usize] = value;
+                    }
                     Instr::IndexSet(coll, idx, val) => {
                         let k = frame.regs[idx as usize].clone();
                         let v = frame.regs[val as usize].clone();

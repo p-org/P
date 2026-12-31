@@ -152,6 +152,8 @@ pub enum Instr {
     TupleSet(Reg, u16, Reg),
     /// `regs[dst] = regs[coll][regs[idx]]` (`Seq`, `Set`, or `Map`)
     IndexGet(Reg, Reg, Reg),
+    /// `dst = the value in option src`, which fails if there is none
+    OptionValue(Reg, Reg),
     /// CoW in-place `regs[coll][regs[idx]] = regs[val]` (`Seq` set or `Map` insert/update)
     IndexSet(Reg, Reg, Reg),
     /// CoW in-place `regs[seq].seq_insert(regs[idx], regs[val])` (`seq += (idx, val)`)

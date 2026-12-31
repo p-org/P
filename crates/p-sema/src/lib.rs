@@ -13,6 +13,7 @@ pub mod index;
 pub mod literals;
 mod methods;
 pub mod module_algebra;
+mod options;
 pub mod param;
 mod send;
 mod switch;

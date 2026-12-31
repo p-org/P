@@ -600,6 +600,25 @@ fn emit_cast(core: &CoreProgram, cast: &Cast, value: String) -> String {
     }
 }
 
+/// The option that holds `value`, which is `e`. One that holds `null` is empty.
+fn some(e: &HirExpr, value: String) -> String {
+    match e.kind {
+        HirExprKind::This(_) | HirExprKind::New { .. } => format!("(some {value})"),
+        _ if is_machine_like_type(&e.ty) => {
+            format!("(if {value} = PLean.MachineRef.null then none else some {value})")
+        }
+        _ => format!("(some {value})"),
+    }
+}
+
+/// `lookup` of a key in a map with values of type `ty`, as an option.
+fn found(ty: &PType, lookup: String) -> String {
+    match is_machine_like_type(ty) {
+        true => format!("(if {lookup} = some PLean.MachineRef.null then none else {lookup})"),
+        false => lookup,
+    }
+}
+
 /// The condition for `Cast::IntToEnum`.
 pub(crate) fn is_enum_value(core: &CoreProgram, e: EnumId, n: &str) -> String {
     let any: Vec<String> = (enum_values(core, e).iter())
@@ -1442,12 +1461,28 @@ impl<'a> SpecExprCtx<'a> {
                 .collect();
             return literal(self.core, self.types, ty, parts);
         }
+        if let (CollectionOp::Some, PType::Option(t)) = (op, ty) {
+            let value = self.emit_ref_expected(&args[0], Some(t));
+            return some(&args[0], value);
+        }
         let all = self.emit_val(&args[0]);
         let key_ty = match &args[0].ty {
             PType::Map(t, _) | PType::Set(t) | PType::Seq(t) => Some(t.as_ref()),
             _ => None,
         };
         match (op, &args[0].ty) {
+            (CollectionOp::Find, PType::Map(_, v)) => {
+                let key = self.emit_ref_expected(&args[1], key_ty);
+                found(v, format!("(({all}).get {key})"))
+            }
+            (CollectionOp::ValueOr, _) => {
+                let other = self.emit_ref_expected(&args[1], Some(ty));
+                format!("(({all}).getD {other})")
+            }
+            (CollectionOp::Value, _) => {
+                let default = self.types.default_expr(self.core, ty);
+                format!("(({all}).getD {default})")
+            }
             (CollectionOp::Get, PType::Map(_, v)) => {
                 let key = self.emit_ref_expected(&args[1], key_ty);
                 let other = self.emit_ref_expected(&args[2], Some(v));
@@ -2110,12 +2145,29 @@ impl<'a> HandlerExprCtx<'a> {
             }
             return literal(self.core, self.types, ty, parts);
         }
+        if let (CollectionOp::Some, PType::Option(t)) = (op, ty) {
+            let value = self.emit_val_expected(&args[0], Some(t));
+            return some(&args[0], value);
+        }
         let all = self.emit_val(&args[0]);
         let key_ty = match &args[0].ty {
             PType::Map(t, _) | PType::Set(t) | PType::Seq(t) => Some(t.as_ref()),
             _ => None,
         };
         match (op, &args[0].ty) {
+            (CollectionOp::Find, PType::Map(_, v)) => {
+                let key = self.emit_val_expected(&args[1], key_ty);
+                found(v, format!("(({all}).get {key})"))
+            }
+            (CollectionOp::ValueOr, _) => {
+                let other = self.emit_val_expected(&args[1], Some(ty));
+                format!("(({all}).getD {other})")
+            }
+            (CollectionOp::Value, _) => {
+                self.hoisted.push(format!("assert (({all}) ≠ none)"));
+                let default = self.types.default_expr(self.core, ty);
+                format!("(({all}).getD {default})")
+            }
             (CollectionOp::Get, PType::Map(_, v)) => {
                 let key = self.emit_val_expected(&args[1], key_ty);
                 let other = self.emit_val_expected(&args[2], Some(v));

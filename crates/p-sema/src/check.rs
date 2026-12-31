@@ -16,8 +16,8 @@ use crate::env::{
 };
 use crate::hir::{
     EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,
-    HirLValueKind, HirRecvCase, HirStateAction, HirStmt, InterfaceId, MachineId, Program, StateId,
-    VarId, VarRole,
+    HirLValueKind, HirRecvCase, HirStateAction, HirStmt, InterfaceId, MachineId, Program, ReadOnly,
+    StateId, VarId, VarRole,
 };
 use crate::index::SymbolRef;
 use crate::literals::has_literal;
@@ -646,14 +646,15 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
-    fn check_not_loop_var(&mut self, vid: VarId, span: Span) -> Result<(), StrictAbort> {
+    fn check_not_read_only(&mut self, vid: VarId, span: Span) -> Result<(), StrictAbort> {
         let var = &self.prog.vars[vid.0 as usize];
-        if !var.is_loop_var {
-            return Ok(());
-        }
+        let what = match var.read_only {
+            None => return Ok(()),
+            Some(ReadOnly::Loop) => "the variable of a 'for' loop",
+            Some(ReadOnly::InsideOption) => "a copy of the value in the option",
+        };
         let text = format!(
-            "'{0}' is the variable of a 'for' loop and cannot be changed; copy it first, with \
-             'var copy = {0};'",
+            "'{0}' is {what} and cannot be changed; copy it first, with 'var copy = {0};'",
             var.name
         );
         self.diag
@@ -674,13 +675,14 @@ impl<'a> BodyChecker<'a> {
         }
         let exp_s = format_type(expected, self.prog);
         let act_s = format_type(actual, self.prog);
-        self.diag.report(
-            Diagnostic::error(
-                span,
-                format!("type mismatch: expected '{exp_s}', found '{act_s}'"),
-            )
-            .with_code(codes::E_TYPE_MISMATCH),
-        )?;
+        let text = format!("type mismatch: expected '{exp_s}', found '{act_s}'");
+        let error = Diagnostic::error(span, text).with_code(codes::E_TYPE_MISMATCH);
+        self.diag.report(match actual {
+            PType::Option(t) if is_assignable_from(expected, t, self.prog) => {
+                error.with_help("`if (var x = ..) { .. }` gives the value inside an option")
+            }
+            _ => error,
+        })?;
         Ok(false)
     }
 
@@ -1494,7 +1496,7 @@ impl<'a> BodyChecker<'a> {
             } => {
                 let item_vid = match self.lookup_var(item) {
                     Some(vid) => {
-                        self.check_not_loop_var(vid, item.span)?;
+                        self.check_not_read_only(vid, item.span)?;
                         if self.prog.vars[vid.0 as usize].role == VarRole::GlobalParam {
                             self.diag.report(
                                 Diagnostic::error(
@@ -1606,6 +1608,13 @@ impl<'a> BodyChecker<'a> {
                     span: *span,
                 })
             }
+            Stmt::IfVar {
+                name,
+                value,
+                then_branch,
+                else_branch,
+                span,
+            } => self.check_if_var(name, value, then_branch, else_branch.as_deref(), *span),
             Stmt::Switch {
                 value,
                 cases,
@@ -1874,7 +1883,7 @@ impl<'a> BodyChecker<'a> {
                     for er in &c.events {
                         if let Some(eid) = resolve_event_ref(er, self.prog, true, self.diag)? {
                             if !seen_events.insert(eid) {
-                                let ev_name = self.prog.events[eid.0 as usize].name.clone();
+                                let ev_name = self.prog.handled_name(eid).to_string();
                                 self.diag.report(
                                     Diagnostic::error(
                                         er.span(),
@@ -2025,7 +2034,7 @@ impl<'a> BodyChecker<'a> {
         match lv {
             LValue::Var(ident) => match self.lookup_var(ident) {
                 Some(vid) => {
-                    self.check_not_loop_var(vid, ident.span)?;
+                    self.check_not_read_only(vid, ident.span)?;
                     let var = &self.prog.vars[vid.0 as usize];
                     let ty = var.ty.clone();
                     if var.role == VarRole::GlobalParam {
@@ -2258,9 +2267,9 @@ impl<'a> BodyChecker<'a> {
         expr: &Expr,
         expected: Option<&PType>,
     ) -> Result<HirExpr, StrictAbort> {
-        let res = self.check_expr_inner(expr, expected)?;
+        let res = self.check_expr_inner(expr, self.expected_inside(expr, expected))?;
         self.record_expr_type(res.span, &res.ty);
-        Ok(res)
+        Ok(self.as_option(res, expected))
     }
 
     fn check_expr_inner(
@@ -2298,6 +2307,9 @@ impl<'a> BodyChecker<'a> {
                         ty: PType::Event,
                         span: ident.span,
                     });
+                }
+                if self.is_none(expr) {
+                    return self.none_value(ident.span, expected);
                 }
                 if self.verif_mode
                     && let Some(&mid) = self.prog.machine_by_name.get(&ident.name)
@@ -3011,17 +3023,16 @@ impl<'a> BodyChecker<'a> {
             Expr::Binary { op, lhs, rhs, span } => {
                 let (hl, hr) = match op {
                     // '[] == log'
-                    BinOp::Eq | BinOp::Ne if self.needs_type(lhs) && !self.needs_type(rhs) => {
+                    BinOp::Eq | BinOp::Ne if self.type_comes_from(rhs, lhs) => {
                         let hr = self.check_expr(rhs)?;
-                        (self.check_expr_with(lhs, Some(&hr.ty))?, hr)
+                        let wanted = self.compared_with(&hr.ty, lhs);
+                        let hl = self.check_expr_with(lhs, Some(&wanted))?;
+                        let hr = self.as_option(hr, Some(&hl.ty));
+                        (hl, hr)
                     }
-                    BinOp::In if self.is_shared_enum_value(lhs) => {
+                    BinOp::In if self.type_comes_from(rhs, lhs) => {
                         let hr = self.check_expr(rhs)?;
-                        let element = match &hr.ty {
-                            PType::Seq(t) | PType::Set(t) | PType::Map(t, _) => Some(&**t),
-                            _ => None,
-                        };
-                        (self.check_expr_with(lhs, element)?, hr)
+                        (self.check_expr_with(lhs, element_of(&hr.ty))?, hr)
                     }
                     BinOp::In if has_literal(rhs) => {
                         let hl = self.check_expr(lhs)?;
@@ -3032,8 +3043,14 @@ impl<'a> BodyChecker<'a> {
                     }
                     BinOp::Eq | BinOp::Ne => {
                         let hl = self.check_expr(lhs)?;
-                        let hr = self.check_expr_with(rhs, Some(&hl.ty))?;
-                        (hl, hr)
+                        let wanted = self.compared_with(&hl.ty, rhs);
+                        let hr = self.check_expr_with(rhs, Some(&wanted))?;
+                        (self.as_option(hl, Some(&hr.ty)), hr)
+                    }
+                    BinOp::In => {
+                        let hl = self.check_expr(lhs)?;
+                        let hr = self.check_expr(rhs)?;
+                        (self.as_option(hl, element_of(&hr.ty)), hr)
                     }
                     _ => (self.check_expr(lhs)?, self.check_expr(rhs)?),
                 };
@@ -4087,6 +4104,14 @@ fn key_and_element(collection: &PType) -> (Option<&PType>, Option<&PType>) {
         PType::Set(t) => (Some(t), Some(t)),
         PType::Map(k, v) => (Some(k), Some(v)),
         _ => (None, None),
+    }
+}
+
+/// What `x in c` compares `x` with.
+fn element_of(c: &PType) -> Option<&PType> {
+    match c {
+        PType::Seq(t) | PType::Set(t) | PType::Map(t, _) => Some(t),
+        _ => None,
     }
 }
 

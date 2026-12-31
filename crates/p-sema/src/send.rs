@@ -8,7 +8,8 @@ use crate::check::{BodyChecker, is_null_event_expr};
 use crate::desugar::{binary, block};
 use crate::env::alloc_var;
 use crate::hir::{
-    EVENT_HALT, EventId, HirExpr, HirExprKind, HirLoopInvariant, HirStmt, IsTarget, VarId, VarRole,
+    EVENT_HALT, EventId, HirExpr, HirExprKind, HirLoopInvariant, HirStmt, IsTarget, ReadOnly,
+    VarId, VarRole,
 };
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from};
 
@@ -205,7 +206,7 @@ impl BodyChecker<'_> {
             self.owner,
             Span::DUMMY,
         );
-        self.prog.vars[target.0 as usize].is_loop_var = true;
+        self.prog.vars[target.0 as usize].read_only = Some(ReadOnly::Loop);
         self.prog.funs[self.fid.0 as usize].locals.push(target);
         let invariants = match event.kind {
             HirExprKind::EventRef(eid) => self.sent_so_far(eid, &targets, &args, span),

@@ -817,7 +817,10 @@ fn analyze_const_events(code: &Code, fun_idx: usize) -> Vec<Vec<EventProv>> {
                 };
                 set_reg(&mut out, dst, kind);
             }
-            Instr::Move(dst, src) | Instr::CastAs(dst, src, _) | Instr::CoerceTo(dst, src, _) => {
+            Instr::Move(dst, src)
+            | Instr::OptionValue(dst, src)
+            | Instr::CastAs(dst, src, _)
+            | Instr::CoerceTo(dst, src, _) => {
                 let next = match out.get(src as usize).copied().unwrap_or(EventProv::Unknown) {
                     EventProv::Const(ev) => EventProv::Const(ev),
                     EventProv::Unwritten | EventProv::Unknown => EventProv::Unknown,
@@ -1257,6 +1260,7 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                             }
                         }
                         Instr::Move(dst, src)
+                        | Instr::OptionValue(dst, src)
                         | Instr::CastAs(dst, src, _)
                         | Instr::CoerceTo(dst, src, _) => {
                             let src_t = regs.get(src as usize).cloned().unwrap_or_default();
@@ -1639,6 +1643,7 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::Ne(d, _, _)
         | Instr::In(d, _, _)
         | Instr::CastAs(d, _, _)
+        | Instr::OptionValue(d, _)
         | Instr::CoerceTo(d, _, _)
         | Instr::MakeTuple(d, _, _)
         | Instr::MakeNamedTuple { dst: d, .. }
@@ -1691,6 +1696,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
         | Instr::Neg(_, s)
         | Instr::Not(_, s)
         | Instr::CastAs(_, s, _)
+        | Instr::OptionValue(_, s)
         | Instr::CoerceTo(_, s, _)
         | Instr::TupleGet(_, s, _)
         | Instr::Keys(_, s)

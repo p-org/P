@@ -232,6 +232,7 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::Ne(d, _, _)
         | Instr::In(d, _, _)
         | Instr::CastAs(d, _, _)
+        | Instr::OptionValue(d, _)
         | Instr::CoerceTo(d, _, _)
         | Instr::MakeTuple(d, _, _)
         | Instr::MakeNamedTuple { dst: d, .. }
@@ -285,6 +286,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
         | Instr::Neg(_, s)
         | Instr::Not(_, s)
         | Instr::CastAs(_, s, _)
+        | Instr::OptionValue(_, s)
         | Instr::CoerceTo(_, s, _)
         | Instr::TupleGet(_, s, _)
         | Instr::Keys(_, s)

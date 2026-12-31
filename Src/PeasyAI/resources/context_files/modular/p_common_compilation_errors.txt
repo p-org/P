@@ -21,9 +21,12 @@ This context file provides guidance for fixing common P language compilation err
    CORRECT: goto StateName;
    CORRECT: goto StateName, payload;
 
-4. Null Handling:
-   A machine reference that was never assigned is null.
-   CORRECT: if (server != null) { send server, ePing; }
+4. A Machine That May Be Missing:
+   A variable of a machine type that was never assigned is null, and a send to it fails. Declare it as an option if it can be missing.
+   CORRECT: var server: option[machine];
+   CORRECT: if (var s = server) { send s, ePing; }
+   WRONG: send server, ePing;
+   The error message says: "expected 'machine', found 'option[machine]'"
 
 5. Named Tuple with One Field:
    It is written like any other named tuple. Every field needs its name.

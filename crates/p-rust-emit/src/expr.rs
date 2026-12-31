@@ -1274,12 +1274,19 @@ fn emit_collection(
         _ => None,
     };
     let is_map = matches!(args.first().map(|a| &a.ty), Some(PType::Map(..)));
+    let inside = match ty {
+        PType::Option(t) => Some(&**t),
+        _ => None,
+    };
+    let not_null = inside.map_or("", |t| without_null(ctx, t));
     let mut lets = String::new();
     let mut names = Vec::with_capacity(args.len());
     for (i, arg) in args.iter().enumerate() {
-        let expected = match i {
-            0 => None,
-            1 => key_ty.as_ref(),
+        let expected = match (op, i) {
+            (CollectionOp::Some, _) => inside,
+            (_, 0) => None,
+            (CollectionOp::ValueOr, _) => Some(ty),
+            (_, 1) => key_ty.as_ref(),
             _ => Some(ty),
         };
         let code = emit_expr(ctx, arg, expected);
@@ -1289,6 +1296,12 @@ fn emit_collection(
     }
     let value = match (op, names.as_slice()) {
         (CollectionOp::Get, [m, k, d]) => format!("{m}.get(&{k}).cloned().unwrap_or({d})"),
+        (CollectionOp::Find, [m, k]) => format!("{m}.get(&{k}).cloned(){not_null}"),
+        (CollectionOp::Some, [v]) => format!("std::option::Option::Some({v}){not_null}"),
+        (CollectionOp::ValueOr, [x, d]) => format!("{x}.unwrap_or({d})"),
+        (CollectionOp::Value, [x]) => format!(
+            "{x}.ok_or_else(|| {err}::InvalidOperation(\"the option is empty\".to_string()))?"
+        ),
         (CollectionOp::Contains, [m, k]) if is_map => format!("{m}.contains_key(&{k})"),
         (CollectionOp::Contains, [c, x]) => format!("{c}.contains(&{x})"),
         (CollectionOp::Last, [s]) => format!(
@@ -1300,6 +1313,17 @@ fn emit_collection(
         _ => unreachable!("semantic analysis checks the number of arguments"),
     };
     format!("{{ {lets}{value} }}")
+}
+
+/// What to add to an option with a `ty` in it, as one that holds `null` is empty.
+fn without_null(ctx: &EmitCtx<'_>, ty: &PType) -> &'static str {
+    match (normalize_type(ty), ctx.qualify_types) {
+        (NormType::MachineRef, true) => ".filter(|m| *m != crate::types::MachineId(0))",
+        (NormType::MachineRef, false) => ".filter(|m| *m != MachineId(0))",
+        (NormType::EventMsg, true) => ".filter(|e| *e != crate::types::Event::Null)",
+        (NormType::EventMsg, false) => ".filter(|e| *e != Event::Null)",
+        _ => "",
+    }
 }
 
 /// `args` holds the record and the new value of the field at `place`.

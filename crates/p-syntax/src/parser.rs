@@ -1501,6 +1501,20 @@ impl<'a> Parser<'a> {
             If => {
                 let start = self.bump().span;
                 self.expect(LParen)?;
+                let var = match self.eat(Var) {
+                    Some(_) => {
+                        let name = self.expect_ident()?;
+                        if self.at(Colon) {
+                            let text = "the variable has the type of the value inside the option, \
+                                        so write no type here";
+                            self.error(self.peek().span, text);
+                            return Err(());
+                        }
+                        self.expect(Eq)?;
+                        Some(name)
+                    }
+                    None => None,
+                };
                 let cond = self.parse_expr()?;
                 self.expect(RParen)?;
                 let then_branch = Box::new(self.parse_stmt()?);
@@ -1512,11 +1526,21 @@ impl<'a> Parser<'a> {
                 let end = else_branch
                     .as_ref()
                     .map_or_else(|| then_branch.span(), |b| b.span());
-                Ok(Stmt::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                    span: start.merge(end),
+                let span = start.merge(end);
+                Ok(match var {
+                    Some(name) => Stmt::IfVar {
+                        name,
+                        value: cond,
+                        then_branch,
+                        else_branch,
+                        span,
+                    },
+                    None => Stmt::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                        span,
+                    },
                 })
             }
             New => {

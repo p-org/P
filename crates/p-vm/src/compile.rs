@@ -380,10 +380,15 @@ impl<'a> CodeBuilder<'a> {
             HirExprKind::String(s) => CodeConst::Str(self.intern_str(s)),
             HirExprKind::EventRef(eid) => CodeConst::Event(self.map_event_id(*eid)?),
             HirExprKind::EnumElem(eid, elem) => self.enum_const(*eid, *elem, e.span)?,
+            HirExprKind::Default(PType::Option(_)) => CodeConst::Null,
             // An empty collection.
             HirExprKind::Default(ty) => {
                 return Some(FieldInit::Parts(self.intern_type(ty), Vec::new()));
             }
+            HirExprKind::Collection {
+                op: CollectionOp::Some,
+                args,
+            } => return self.field_init(args.first()?),
             HirExprKind::Tuple(es)
             | HirExprKind::Collection {
                 op: CollectionOp::Literal,
@@ -1791,6 +1796,34 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             (CollectionOp::Get, &[map, key, other]) => {
                 let found = self.alloc_reg(span)?;
                 self.emit(Instr::Move(dst, other), span);
+                self.emit(Instr::In(found, key, map), span);
+                let missing = self.emit(Instr::JumpIfFalse(found, 0), span);
+                self.emit(Instr::IndexGet(dst, map, key), span);
+                let end = self.current_pc();
+                self.patch_jump(missing, end);
+            }
+            // An option is stored as the value in it, or as `null`.
+            (CollectionOp::Some, &[value]) => {
+                self.emit(Instr::Move(dst, value), span);
+            }
+            (CollectionOp::Value, &[option]) => {
+                self.emit(Instr::OptionValue(dst, option), span);
+            }
+            (CollectionOp::ValueOr, &[option, other]) => {
+                let is_empty = self.alloc_reg(span)?;
+                let null = self.builder.intern_const(CodeConst::Null);
+                self.emit(Instr::LoadConst(is_empty, null), span);
+                self.emit(Instr::Eq(is_empty, option, is_empty), span);
+                self.emit(Instr::Move(dst, option), span);
+                let full = self.emit(Instr::JumpIfFalse(is_empty, 0), span);
+                self.emit(Instr::Move(dst, other), span);
+                let end = self.current_pc();
+                self.patch_jump(full, end);
+            }
+            (CollectionOp::Find, &[map, key]) => {
+                let found = self.alloc_reg(span)?;
+                let null = self.builder.intern_const(CodeConst::Null);
+                self.emit(Instr::LoadConst(dst, null), span);
                 self.emit(Instr::In(found, key, map), span);
                 let missing = self.emit(Instr::JumpIfFalse(found, 0), span);
                 self.emit(Instr::IndexGet(dst, map, key), span);

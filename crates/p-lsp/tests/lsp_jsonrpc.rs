@@ -1557,6 +1557,7 @@ machine M {
     on eGo do (color) { assert color == RED; }
 }
 test tcA(n: int in [N, 9]) where (n > N) { system { M }; main M; }
+const MAYBE: seq[option[int]] = [none, 4];
 ";
     let ask = |id: i64, method: &str, (line, character): (u32, u32), new_name: &str| {
         json!({
@@ -1609,11 +1610,13 @@ test tcA(n: int in [N, 9]) where (n > N) { system { M }; main M; }
         ask(18, "documentSymbol", (0, 0), ""),
         ask(19, "completion", at("light = GREEN"), ""),
         ask(20, "rename", at("inner = N"), "NAMES"),
-        json!({ "jsonrpc": "2.0", "id": 21, "method": "shutdown", "params": null }),
+        ask(21, "hover", at("MAYBE"), ""),
+        json!({ "jsonrpc": "2.0", "id": 22, "method": "shutdown", "params": null }),
         json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
     ]);
     let result = |id| &find_response(&responses, id)["result"];
     for (id, shown) in [
+        (21, "const MAYBE: seq[option[int]] = [none, 4];"),
         (2, "const N: int = 4;"),
         (3, "const NAMES: map[int, string] = {1: \"a\"};"),
         (
@@ -3036,4 +3039,83 @@ machine Worker {
         "{}",
         results[1]
     );
+}
+
+/// `if (var x = ..)` stands for a test and a copy, which must not show.
+#[test]
+fn options_have_hover_definition_rename_and_completion() {
+    let uri = "file:///virtual/p_lsp_ask/options.p";
+    let src = "\
+event ePing: option[int];
+machine Worker {
+    var best: option[int];
+    start state Waiting {
+        on ePing do (n) {
+            if (var got = n) {
+                best = got + best.getOr(0);
+                gott = 1;
+            } else {
+                best = none;
+                gotten = 2;
+            }
+        }
+        on idle do { best = 1; }
+    }
+}
+";
+    let at = |needle| json!({ "position": position(src, needle) });
+    let fix = |needle| {
+        let start = position(src, needle);
+        json!({ "range": { "start": start, "end": start } })
+    };
+    let valid = src.replace("                gott = 1;\n", "");
+    let valid = valid.replace("                gotten = 2;\n", "");
+    let at_valid = |needle| json!({ "position": position(&valid, needle) });
+    let results = ask(
+        uri,
+        &valid,
+        &[
+            ("textDocument/hover", at_valid("got = n")),
+            ("textDocument/hover", at_valid("got + best")),
+            ("textDocument/hover", at_valid("best.getOr")),
+            ("textDocument/hover", at_valid("n) {\n                best")),
+            ("textDocument/definition", at_valid("got + best")),
+            (
+                "textDocument/rename",
+                json!({ "position": position(&valid, "got + best"), "newName": "value" }),
+            ),
+            ("textDocument/completion", at_valid("best = 1")),
+        ],
+    );
+    let types = [
+        "got: int",
+        "got: int",
+        "best: option[int]",
+        "n: option[int]",
+    ];
+    for (result, text) in results.iter().zip(types) {
+        assert!(result.to_string().contains(text), "{text}: {result}");
+    }
+    let start = position(&valid, "got = n");
+    assert_eq!(results[4]["range"]["start"], start);
+    let edits = results[5].to_string();
+    assert_eq!(edits.matches("\"newText\":\"value\"").count(), 2, "{edits}");
+    let labels: Vec<_> = (results[6].as_array().unwrap().iter())
+        .map(|item| item["label"].as_str().unwrap())
+        .collect();
+    assert!(labels.contains(&"none") && labels.contains(&"idle"));
+
+    // The variable is visible in the first branch only.
+    let results = ask(
+        uri,
+        src,
+        &[
+            ("textDocument/codeAction", fix("gott = 1")),
+            ("textDocument/codeAction", fix("gotten = 2")),
+            ("textDocument/hover", at("best = none")),
+        ],
+    );
+    let offers_it = |result: &Value| result.to_string().contains("\"newText\":\"got\"");
+    assert!(offers_it(&results[0]), "{}", results[0]);
+    assert!(!offers_it(&results[1]), "{}", results[1]);
 }

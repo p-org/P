@@ -434,7 +434,11 @@ pub fn constant_text(prog: &Program, e: &HirExpr) -> String {
                 .collect();
             format!("({})", fields.join(", "))
         }
+        HirExprKind::Default(PType::Option(_)) => "none".to_string(),
+        HirExprKind::Default(PType::Seq(_)) => "[]".to_string(),
+        HirExprKind::Default(PType::Set(_) | PType::Map(..)) => "{}".to_string(),
         HirExprKind::Collection { args, .. } => match &e.ty {
+            PType::Option(_) => list(args),
             PType::Seq(_) => format!("[{}]", list(args)),
             PType::Map(..) => {
                 let (pairs, _) = args.as_chunks::<2>();

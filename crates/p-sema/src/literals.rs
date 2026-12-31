@@ -30,6 +30,8 @@ pub(crate) enum Constant {
     String(SmolStr),
     Enum(EnumId, EnumElemId),
     Event(EventId),
+    /// An empty option. One that is not empty is the value in it.
+    None,
     Tuple(Vec<Constant>),
     NamedTuple(Vec<(SmolStr, Constant)>),
     Seq(Vec<Constant>),
@@ -74,7 +76,12 @@ pub(crate) fn constant(e: &HirExpr) -> Option<Constant> {
                 .map(|(n, e)| Some((n.clone(), constant(e)?)))
                 .collect::<Option<_>>()?,
         ),
+        HirExprKind::Default(PType::Option(_)) => Constant::None,
         HirExprKind::Default(ty) => collection(ty, Vec::new())?,
+        HirExprKind::Collection {
+            op: CollectionOp::Some,
+            args,
+        } => constant(args.first()?)?,
         HirExprKind::Collection {
             op: CollectionOp::Literal,
             args,

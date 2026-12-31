@@ -125,6 +125,8 @@ pub fn is_assignable_from(target: &PType, source: &PType, perms: &dyn Permission
         return true;
     }
     match target {
+        // An empty option has no value that 'any' could hold.
+        PType::Any | PType::Data if matches!(source, PType::Option(_)) => false,
         PType::Any => true,
         PType::Data => allowed_permissions(source, perms).is_some_and(|s| s.is_empty()),
         PType::Machine => matches!(source, PType::Machine | PType::Null) || source.is_permission(),

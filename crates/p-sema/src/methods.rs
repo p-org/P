@@ -8,6 +8,7 @@ use p_syntax::ast::{BinOp, Expr, Ident, LValue, VarDecl};
 use crate::check::{BodyChecker, err_expr};
 use crate::desugar::{binary, block, can_repeat, find_var, has_call, int, place_is_ghost, read};
 use crate::hir::{CollectionOp, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStmt, VarId};
+use crate::options::invalid_option;
 use crate::ty::{PType, format_type};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,6 +44,7 @@ const SET: &[Method] = &[
     ("isEmpty", 0, Value),
 ];
 const MAP: &[Method] = &[
+    ("get", 1, Value),
     ("get", 2, Value),
     ("insertNew", 2, Change),
     ("remove", 1, Change),
@@ -52,6 +54,8 @@ const MAP: &[Method] = &[
     ("size", 0, Value),
     ("isEmpty", 0, Value),
 ];
+
+const OPTION: &[Method] = &[("value", 0, Value), ("getOr", 1, Value)];
 
 /// `s.popFront()` or `s.popBack()`, as the whole right side of an assignment.
 pub(crate) struct Pop<'a> {
@@ -139,10 +143,32 @@ impl BodyChecker<'_> {
                     once(CollectionOp::Last, vec![base], *t)
                 }
             }
+            ("get", PType::Map(k, v)) if args.len() == 1 => {
+                let key = self.check_expr_as(&args[0], &k)?;
+                if let Some(why) = invalid_option(&v) {
+                    let text = format!("'get' with one argument gives an option, but {why}");
+                    let help = "use 'k in m' and 'm[k]', or give the value for a missing key: \
+                                'm.get(k, d)'";
+                    self.report_method(method.span, text, Some(help.to_string()))?;
+                    return Ok(err_expr(span));
+                }
+                once(CollectionOp::Find, vec![base, key], PType::Option(v))
+            }
             ("get", PType::Map(k, v)) => {
                 let key = self.check_expr_as(&args[0], &k)?;
                 let other = self.check_expr_as(&args[1], &v)?;
                 once(CollectionOp::Get, vec![base, key, other], *v)
+            }
+            ("value", PType::Option(_)) if self.verif_mode => {
+                let text = "'value' can fail, so it cannot be used here";
+                let help = "compare the option itself, as in 'x == 3', or use 'x.getOr(d)'";
+                self.report_method(method.span, text.to_string(), Some(help.to_string()))?;
+                err_expr(span)
+            }
+            ("value", PType::Option(t)) => once(CollectionOp::Value, vec![base], *t),
+            ("getOr", PType::Option(t)) => {
+                let other = self.check_expr_as(&args[0], &t)?;
+                once(CollectionOp::ValueOr, vec![base, other], *t)
             }
             ("keys", PType::Map(k, _)) => once(CollectionOp::KeySet, vec![base], PType::Set(k)),
             ("values", PType::Map(_, v)) => HirExpr {
@@ -375,10 +401,11 @@ impl BodyChecker<'_> {
             PType::Seq(_) => SEQ,
             PType::Set(_) => SET,
             PType::Map(..) => MAP,
+            PType::Option(_) => OPTION,
             PType::Error => return Ok(None),
             _ => {
                 let text = format!(
-                    "'{}' has no methods; a seq, a set and a map have them",
+                    "'{}' has no methods; a seq, a set, a map and an option have them",
                     format_type(ty, self.prog)
                 );
                 self.report_method(method.span, text, None)?;
@@ -386,12 +413,14 @@ impl BodyChecker<'_> {
             }
         };
         let name = method.as_str();
-        let Some(&(_, count, kind)) = methods.iter().find(|m| m.0 == name) else {
+        let named = || methods.iter().filter(|m| m.0 == name);
+        let Some(&(_, count, kind)) = named().find(|m| m.1 == args).or(named().next()) else {
             let text = format!("'{}' has no method '{name}'", format_type(ty, self.prog));
             let help = match usual_name(ty, name) {
                 Some(usual) => format!("write '{usual}'"),
                 None => {
-                    let names: Vec<&str> = methods.iter().map(|m| m.0).collect();
+                    let mut names: Vec<&str> = methods.iter().map(|m| m.0).collect();
+                    names.dedup();
                     format!("it has {}", names.join(", "))
                 }
             };
@@ -399,15 +428,12 @@ impl BodyChecker<'_> {
             return Ok(None);
         };
         if args != count {
-            let text = match (name, args) {
-                ("get", 1) => {
-                    "'get' also needs the value for a missing key: 'm.get(k, d)'".to_string()
-                }
-                _ => {
-                    let s = if count == 1 { "" } else { "s" };
-                    format!("'{name}' takes {count} argument{s}, found {args}")
-                }
+            let count = match name {
+                "get" => "1 or 2 arguments".to_string(),
+                _ if count == 1 => "1 argument".to_string(),
+                _ => format!("{count} arguments"),
             };
+            let text = format!("'{name}' takes {count}, found {args}");
             self.diag
                 .report(Diagnostic::error(method.span, text).with_code(codes::E_ARITY_MISMATCH))?;
             return Ok(None);
@@ -433,6 +459,15 @@ impl BodyChecker<'_> {
 fn usual_name(ty: &PType, name: &str) -> Option<&'static str> {
     let is_seq = matches!(ty, PType::Seq(_));
     let is_map = matches!(ty, PType::Map(..));
+    if matches!(ty, PType::Option(_)) {
+        return Some(match name {
+            "get" | "unwrap" | "some" => "x.value()",
+            "unwrapOr" | "valueOr" | "getOrElse" | "orElse" => "x.getOr(d)",
+            "isSome" | "hasValue" | "isPresent" | "is_some" | "nonEmpty" => "x != none",
+            "isNone" | "isEmpty" | "is_none" => "x == none",
+            _ => return None,
+        });
+    }
     Some(match name {
         "add" | "push" | "pushBack" if is_seq => "s.append(x)",
         "pushFront" | "prepend" if is_seq => "s.insert(0, x)",

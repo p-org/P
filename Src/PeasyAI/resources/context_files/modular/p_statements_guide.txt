@@ -14,6 +14,7 @@ statement : { statement* }                           # CompoundStmt
 | foreach (iden in expr) statement                   # ForeachStmt
 | while ( expr ) statement                           # WhileStmt
 | if ( expr ) statement (else statement)?            # IfThenElseStmt
+| if ( var iden = expr ) statement (else statement)? # IfVarStmt, looks into an option
 | break ;                                            # BreakStmt
 | continue ;                                         # ContinueStmt
 | return expr? ;                                     # ReturnStmt
@@ -53,6 +54,7 @@ expr :
 | { expr : expr (, expr : expr)* }  # MapExpr
 | expr in expr                  # ContainsExpr
 | default(type)                 # DefaultExpr
+| none                          # an empty option
 | new iden ( rvalueList? )      # NewExpr
 | iden ( rvalueList? )          # FunCallExpr
 | (- | !) expr                  # UnaryExpr
@@ -156,6 +158,8 @@ fun Larger(a: int, b: int): int {
   return if (a > b) a else b;
 }
 </if_value_example>
+
+`if (var x = o) { ... }` looks into an option, see <about_options></about_options>.
 </about_if_then_else_statement>
 
 <about_switch_statement>

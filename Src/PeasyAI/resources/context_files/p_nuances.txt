@@ -17,7 +17,7 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 7. The target machine in a `send` statement must be a variable of the same type as the target machine.
 8. To check that a collection does not contain something, write `x !in c`. `!x in c` is an error.
 9. Handlers can leave out the type of their parameter: `on eReq do (r) { ... }`.
-10. Default values for types are obtained using 'default(type)' syntax.
+10. Default values for types are obtained using 'default(type)' syntax. A value that may be missing has the type `option[T]`, with `none` and `if (var x = o) { ... }`, as described in <about_options></about_options> tags.
 11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
 12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
 13. The `ignore` statement must list the event names: `ignore eventList;`.

@@ -37,8 +37,18 @@ impl BodyChecker<'_> {
             Expr::Tuple(es, _) => es.iter().any(|e| self.needs_type(e)),
             Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| self.needs_type(e)),
             Expr::If { then, other, .. } => self.needs_type(then) && self.needs_type(other),
-            _ => has_literal(e) || self.is_shared_enum_value(e),
+            _ => has_literal(e) || self.is_shared_enum_value(e) || self.is_none(e),
         }
+    }
+
+    /// Whether `e` can be of more than one type: `(1, 2)` is also an `(option[int], int)`.
+    fn can_adapt(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Tuple(..) | Expr::NamedTuple(..) | Expr::If { .. }) || self.needs_type(e)
+    }
+
+    /// Whether to look at `other` first, as it says more about the type of `e` than `e` itself.
+    pub(crate) fn type_comes_from(&self, other: &Expr, e: &Expr) -> bool {
+        self.needs_type(e) && !self.needs_type(other) || self.can_adapt(e) && !self.can_adapt(other)
     }
 
     fn enum_expr(&mut self, (eid, elem): (EnumId, EnumElemId), name: Span, span: Span) -> HirExpr {
@@ -59,10 +69,6 @@ impl BodyChecker<'_> {
         expected: Option<&PType>,
     ) -> Result<HirExpr, StrictAbort> {
         let found = self.enums_with(&name.name);
-        let expected = match expected {
-            Some(PType::Option(t)) => Some(&**t),
-            other => other,
-        };
         let of_expected = |&&(eid, _): &&(EnumId, EnumElemId)| Some(&PType::Enum(eid)) == expected;
         if let Some(&value) = found.iter().find(of_expected).or(match &found[..] {
             [only] => Some(only),

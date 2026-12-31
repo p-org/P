@@ -377,7 +377,10 @@ fn analyze_reg_provenance(code: &Code, fun_idx: usize) -> Vec<Vec<RegProv>> {
                 };
                 set_reg(&mut out, dst, kind);
             }
-            Instr::Move(dst, src) | Instr::CastAs(dst, src, _) | Instr::CoerceTo(dst, src, _) => {
+            Instr::Move(dst, src)
+            | Instr::OptionValue(dst, src)
+            | Instr::CastAs(dst, src, _)
+            | Instr::CoerceTo(dst, src, _) => {
                 let propagated = match out.get(src as usize).copied().unwrap_or(RegProv::Unknown) {
                     RegProv::This => RegProv::This,
                     RegProv::ConstEvent(e) => RegProv::ConstEvent(e),

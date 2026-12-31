@@ -31,6 +31,7 @@ MACHINE_SYNTAX_HINTS = [
     "Do NOT access functions contained inside other machines.",
     "Send syntax: `send target, eventName, payload;` — target must be a machine-typed variable.",
     "Send to each machine of a set or a sequence: `send all targets, eventName, payload;` — no loop needed.",
+    "A value that may be missing has the type `option[T]`: `none`, `m.get(k)`, `if (var x = o) { ... }`, `o.getOr(d)`.",
     "Collections are empty by default on declaration — do NOT redundantly re-initialize them.",
     "Sequence insert: `seq += (index, value)` — NOT `seq += (value)`.",
     "Set insert: `set += (element)` — parentheses required around element.",

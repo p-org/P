@@ -24,6 +24,8 @@ enum Ty {
     Event,
     Machine,
     Any,
+    /// Never of an `Any`, or of another option.
+    Opt(Box<Ty>),
     Seq(Box<Ty>),
     Set(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
@@ -33,10 +35,7 @@ enum Ty {
 
 /// Without the keys that the compiler could see to be equal to an earlier one.
 fn different_keys(ty: &Ty, mut keys: Vec<String>) -> Vec<String> {
-    let is_simple = !matches!(
-        ty,
-        Ty::Seq(_) | Ty::Set(_) | Ty::Map(..) | Ty::Tuple(_) | Ty::Named(_)
-    );
+    let is_simple = ty.is_scalar();
     if keys.iter().any(|key| key.contains("CONST")) {
         keys.truncate(1);
     }
@@ -44,6 +43,11 @@ fn different_keys(ty: &Ty, mut keys: Vec<String>) -> Vec<String> {
     keys.retain(|key| {
         let key = key.replace("Color.", "");
         let key = key.replace("(-0)", "0");
+        let key = if key.starts_with("default(") {
+            "none".to_string()
+        } else {
+            key
+        };
         let is_new = seen.is_empty() || is_simple && !seen.contains(&key);
         seen.push(key);
         is_new
@@ -62,6 +66,7 @@ impl Ty {
             Ty::Event => "event".to_string(),
             Ty::Machine => "machine".to_string(),
             Ty::Any => "any".to_string(),
+            Ty::Opt(t) => format!("option[{}]", t.syntax()),
             Ty::Seq(t) => format!("seq[{}]", t.syntax()),
             Ty::Set(t) => format!("set[{}]", t.syntax()),
             Ty::Map(k, v) => format!("map[{}, {}]", k.syntax(), v.syntax()),
@@ -80,16 +85,28 @@ impl Ty {
     }
 
     fn is_scalar(&self) -> bool {
-        !matches!(
-            self,
-            Ty::Seq(_) | Ty::Set(_) | Ty::Map(_, _) | Ty::Tuple(_) | Ty::Named(_)
-        )
+        match self {
+            Ty::Opt(t) => t.is_scalar(),
+            Ty::Seq(_) | Ty::Set(_) | Ty::Map(_, _) | Ty::Tuple(_) | Ty::Named(_) => false,
+            _ => true,
+        }
+    }
+
+    fn has_option(&self) -> bool {
+        match self {
+            Ty::Opt(_) => true,
+            Ty::Seq(t) | Ty::Set(t) => t.has_option(),
+            Ty::Map(k, v) => k.has_option() || v.has_option(),
+            Ty::Tuple(ts) => ts.iter().any(Ty::has_option),
+            Ty::Named(fs) => fs.iter().any(|(_, t)| t.has_option()),
+            _ => false,
+        }
     }
 
     /// Whether this type is one of `leaves` or has one of them inside.
     fn holds(&self, leaves: &[Ty]) -> bool {
         match self {
-            Ty::Seq(t) | Ty::Set(t) => t.holds(leaves),
+            Ty::Opt(t) | Ty::Seq(t) | Ty::Set(t) => t.holds(leaves),
             Ty::Map(k, v) => k.holds(leaves) || v.holds(leaves),
             Ty::Tuple(ts) => ts.iter().any(|t| t.holds(leaves)),
             Ty::Named(fs) => fs.iter().any(|(_, t)| t.holds(leaves)),
@@ -110,8 +127,10 @@ impl Ty {
     fn accepts(&self, other: &Ty) -> bool {
         match (self, other) {
             (Ty::Any, Ty::Any) => true,
-            (Ty::Any, t) => !t.holds(&[Ty::Any]),
-            (Ty::Seq(a), Ty::Seq(b)) | (Ty::Set(a), Ty::Set(b)) => a.accepts(b),
+            (Ty::Any, t) => !matches!(t, Ty::Opt(_)) && !t.holds(&[Ty::Any]),
+            (Ty::Opt(a), Ty::Opt(b)) | (Ty::Seq(a), Ty::Seq(b)) | (Ty::Set(a), Ty::Set(b)) => {
+                a.accepts(b)
+            }
             (Ty::Map(a, b), Ty::Map(c, d)) => a.accepts(c) && b.accepts(d),
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.accepts(y))
@@ -295,6 +314,14 @@ impl Gen {
                 g.scalar_ty()
             }
         };
+        if self.chance(18) {
+            let ty = inner(self);
+            return if ty == Ty::Any || matches!(ty, Ty::Opt(_)) {
+                Ty::Opt(Box::new(Ty::Machine))
+            } else {
+                Ty::Opt(Box::new(ty))
+            };
+        }
         match self.rng.gen_range(6) {
             0 | 1 => Ty::Seq(Box::new(inner(self))),
             2 => Ty::Set(Box::new(inner(self))),
@@ -355,6 +382,8 @@ impl Gen {
                     self.value(&inner, below)
                 }
             }
+            Ty::Opt(_) if self.chance(35) => LockstepVal::Unit,
+            Ty::Opt(t) => self.value(t, depth),
             Ty::Seq(t) => LockstepVal::Seq((0..len).map(|_| self.value(t, below)).collect()),
             Ty::Set(t) => LockstepVal::Set((0..len).map(|_| self.value(t, below)).collect()),
             Ty::Map(k, v) => LockstepVal::Map(
@@ -397,7 +426,9 @@ impl Gen {
                     self.literal(&inner, depth)
                 }
             }
-            Ty::Seq(_) | Ty::Set(_) | Ty::Map(_, _) => format!("default({})", ty.syntax()),
+            Ty::Opt(_) | Ty::Seq(_) | Ty::Set(_) | Ty::Map(_, _) => {
+                format!("default({})", ty.syntax())
+            }
             Ty::Tuple(ts) => {
                 let parts: Vec<String> = ts.iter().map(|t| self.expr(t, depth)).collect();
                 format!("({})", parts.join(", "))
@@ -424,6 +455,8 @@ impl Gen {
             return format!("(if ({cond}) {then} else {})", self.typed(ty, d));
         }
         match ty {
+            Ty::Opt(_) if self.chance(30) => "none".to_string(),
+            Ty::Opt(t) => self.typed(t, d),
             Ty::Seq(t) => {
                 let parts: Vec<String> = (0..n).map(|_| self.typed(t, d)).collect();
                 format!("[{}]", parts.join(", "))
@@ -639,6 +672,18 @@ impl Gen {
                 return format!("{place}.get({key}, {other})");
             }
         }
+        if self.chance(8) {
+            let options = self.places_where(|t| matches!(t, Ty::Opt(v) if ty.accepts(v)), false);
+            if !options.is_empty() {
+                let (place, have) = self.pick(&options).clone();
+                let Ty::Opt(t) = &have else { unreachable!() };
+                // This can fail, so it is rare.
+                if self.chance(8) {
+                    return format!("{place}.value()");
+                }
+                return format!("{place}.getOr({})", self.typed(t, depth - 1));
+            }
+        }
         // An element of a collection. This can fail, so it is rare.
         if self.chance(1) {
             let maps = self.places_where(
@@ -661,7 +706,7 @@ impl Gen {
                 return format!("{place}[{}]", self.expr(&key, depth - 1));
             }
         }
-        if self.chance(1) && *ty != Ty::Any {
+        if self.chance(1) && !matches!(ty, Ty::Any | Ty::Opt(_)) {
             let any = self.places(&Ty::Any, true);
             if !any.is_empty() {
                 return format!("({} as {})", self.pick(&any), ty.syntax());
@@ -674,6 +719,15 @@ impl Gen {
             return format!("(if ({cond}) {then} else {})", self.expr(ty, d));
         }
         match ty {
+            Ty::Opt(t) => {
+                let maps = self.places_where(|m| matches!(m, Ty::Map(_, v) if v == t), false);
+                if maps.is_empty() || self.chance(20) {
+                    return self.literal(ty, d);
+                }
+                let (place, have) = self.pick(&maps).clone();
+                let Ty::Map(k, _) = &have else { unreachable!() };
+                format!("{place}.get({})", self.typed(k, d))
+            }
             Ty::Bool => self.bool_expr(d),
             // The call changes the field on its left.
             Ty::Int if self.has_next && self.chance(12) => {
@@ -751,7 +805,8 @@ impl Gen {
                 } else {
                     self.pool_ty()
                 };
-                if inner == Ty::Any {
+                // An option is no `any`.
+                if matches!(inner, Ty::Any | Ty::Opt(_)) {
                     self.literal(ty, d)
                 } else if inner.holds(&[Ty::Any]) {
                     self.constant(&inner)
@@ -837,6 +892,22 @@ impl Gen {
         if !boxes.is_empty() && self.chance(20) {
             return format!("({} {} null)", self.pick(&boxes), self.pick(&["==", "!="]));
         }
+        let options = self.places_where(|t| matches!(t, Ty::Opt(_)), false);
+        if !options.is_empty() && self.chance(15) {
+            let (place, ty) = self.pick(&options).clone();
+            let Ty::Opt(t) = &ty else { unreachable!() };
+            let op = self.pick(&["==", "!="]);
+            let other = if self.chance(60) {
+                "none".to_string()
+            } else {
+                self.expr(t, d)
+            };
+            return if self.chance(50) {
+                format!("({place} {op} {other})")
+            } else {
+                format!("({other} {op} {place})")
+            };
+        }
         match self.rng.gen_range(8) {
             0 => format!("(!{})", self.expr(&Ty::Bool, d)),
             1 => format!(
@@ -875,7 +946,9 @@ impl Gen {
                 };
                 let mut rhs = self.typed(&ty, d);
                 // On the left, nothing says yet that both sides of an `if` can be an `any`.
-                let needs_type = ty.has_subtypes() && rhs.contains("(if (");
+                let needs_type = ty.has_subtypes() && rhs.contains("(if (")
+                    // If both sides are written out, the left one says what the type is.
+                    || ty.has_option() && lhs.starts_with('(') && rhs.starts_with('(');
                 if self.chance(50) && !needs_type {
                     std::mem::swap(&mut lhs, &mut rhs);
                 }
@@ -938,6 +1011,7 @@ impl Gen {
                 );
                 self.line(out, indent, &text);
             }
+            13 | 14 if depth > 0 && self.chance(40) && self.if_some(out, indent, depth) => {}
             13 | 14 if depth > 0 => {
                 let cond = self.expr(&Ty::Bool, 2);
                 self.line(out, indent, &format!("if ({cond}) {{"));
@@ -977,7 +1051,8 @@ impl Gen {
                     self.pool_ty()
                 };
                 let targets = self.places(&ty, true);
-                if !boxes.is_empty() && !targets.is_empty() && ty != Ty::Any {
+                let is_boxed = !matches!(ty, Ty::Any | Ty::Opt(_));
+                if !boxes.is_empty() && !targets.is_empty() && is_boxed {
                     let any = self.pick(&boxes).clone();
                     let target = self.pick(&targets).clone();
                     let value = if ty.holds(&[Ty::Any]) {
@@ -1015,6 +1090,43 @@ impl Gen {
             24 | 25 => self.declare(out, indent),
             _ => self.assign(out, indent),
         }
+    }
+
+    /// `if (var x = option) { .. } else { .. }`, if there is an option to look into.
+    fn if_some(&mut self, out: &mut String, indent: usize, depth: usize) -> bool {
+        let options = self.places_where(|t| matches!(t, Ty::Opt(_)), false);
+        if options.is_empty() {
+            return false;
+        }
+        let (place, ty) = self.pick(&options).clone();
+        // The value of a function changes fields while it is computed.
+        let value = match self.call(&ty, 2) {
+            Some(call) if self.chance(30) => call,
+            _ => place.clone(),
+        };
+        let Ty::Opt(inner) = ty else { unreachable!() };
+        let name = self.fresh("inside");
+        self.line(out, indent, &format!("if (var {name} = {value}) {{"));
+        self.scope.push(Var {
+            name: name.clone(),
+            ty: *inner,
+            read_only: true,
+            in_block: true,
+        });
+        let writable = self.places_where(|t| matches!(t, Ty::Opt(_)), true);
+        if self.chance(30) && writable.iter().any(|(path, _)| *path == place) {
+            // The variable is a copy.
+            self.line(out, indent + 1, &format!("{place} = none;"));
+        }
+        self.block(out, indent + 1, 2, depth - 1);
+        let at = self.scope.iter().rposition(|v| v.name == name).unwrap();
+        self.scope.remove(at);
+        if self.chance(50) {
+            self.line(out, indent, "} else {");
+            self.block(out, indent + 1, 1, depth - 1);
+        }
+        self.line(out, indent, "}");
+        true
     }
 
     fn switch(&mut self, out: &mut String, indent: usize, depth: usize) {
@@ -1444,6 +1556,8 @@ impl Gen {
     fn field_value(&mut self, ty: &Ty) -> Option<String> {
         Some(match ty {
             Ty::Machine | Ty::Any => return None,
+            Ty::Opt(_) if self.chance(35) => "none".to_string(),
+            Ty::Opt(t) => return self.field_value(t),
             Ty::Seq(t) | Ty::Set(t) => {
                 let n = self.rng.gen_range(4);
                 let parts: Vec<String> = (0..n).filter_map(|_| self.field_value(t)).collect();
@@ -1826,6 +1940,7 @@ impl Gen {
             Ty::Event,
             Ty::Machine,
             Ty::Any,
+            Ty::Opt(Box::new(Ty::Int)),
             Ty::Seq(Box::new(Ty::Int)),
             Ty::Set(Box::new(Ty::Any)),
             Ty::Map(Box::new(Ty::Int), Box::new(Ty::Set(Box::new(Ty::Any)))),

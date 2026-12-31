@@ -610,6 +610,62 @@ impl HirExpr {
             | HirExprKind::Error => Vec::new(),
         }
     }
+
+    /// The same as [`children`](Self::children), to change them.
+    pub fn children_mut(&mut self) -> Vec<&mut HirExpr> {
+        match &mut self.kind {
+            HirExprKind::Unary { expr, .. }
+            | HirExprKind::FieldAccess { base: expr, .. }
+            | HirExprKind::MachineFieldAccess { base: expr, .. }
+            | HirExprKind::EventPayloadAccess { base: expr, .. }
+            | HirExprKind::TupleAccess { base: expr, .. }
+            | HirExprKind::Keys(expr)
+            | HirExprKind::Values(expr)
+            | HirExprKind::Sizeof(expr)
+            | HirExprKind::Cast { expr, .. }
+            | HirExprKind::Choose(Some(expr))
+            | HirExprKind::Inflight(expr)
+            | HirExprKind::Unsent(expr)
+            | HirExprKind::Sent(expr)
+            | HirExprKind::Received(expr)
+            | HirExprKind::StateOf(expr)
+            | HirExprKind::Is { expr, .. }
+            | HirExprKind::NewSends { body: expr, .. }
+            | HirExprKind::Quant { body: expr, .. } => vec![expr],
+            HirExprKind::Binary { lhs, rhs, .. }
+            | HirExprKind::Index {
+                base: lhs,
+                index: rhs,
+            }
+            | HirExprKind::Targets {
+                expr: lhs,
+                target: rhs,
+            } => vec![lhs, rhs],
+            HirExprKind::Tuple(es)
+            | HirExprKind::Format { args: es, .. }
+            | HirExprKind::Collection { args: es, .. }
+            | HirExprKind::If(es)
+            | HirExprKind::New { args: es, .. }
+            | HirExprKind::Call { args: es, .. }
+            | HirExprKind::PureCall { args: es, .. } => es.iter_mut().collect(),
+            HirExprKind::NamedTuple(fs) => fs.iter_mut().map(|(_, x)| x).collect(),
+            HirExprKind::Var(_)
+            | HirExprKind::EnumElem(_, _)
+            | HirExprKind::EventRef(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Int(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::Null
+            | HirExprKind::String(_)
+            | HirExprKind::This(_)
+            | HirExprKind::SpecRef(_)
+            | HirExprKind::Nondet
+            | HirExprKind::FairNondet
+            | HirExprKind::Choose(None)
+            | HirExprKind::Default(_)
+            | HirExprKind::Error => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

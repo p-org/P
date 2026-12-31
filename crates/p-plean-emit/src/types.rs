@@ -333,63 +333,17 @@ impl TypeRegistry {
 
     fn collect_expr(&mut self, core: &CoreProgram, e: &HirExpr) {
         self.collect_type(core, &e.ty, None);
+        for x in e.children() {
+            self.collect_expr(core, x);
+        }
         match &e.kind {
-            HirExprKind::Default(ty) => self.collect_type(core, ty, None),
-            HirExprKind::Cast { expr, target, .. } => {
-                self.collect_expr(core, expr);
-                self.collect_type(core, target, None);
+            HirExprKind::Default(ty) | HirExprKind::Cast { target: ty, .. } => {
+                self.collect_type(core, ty, None);
             }
-            HirExprKind::Unary { expr, .. }
-            | HirExprKind::FieldAccess { base: expr, .. }
-            | HirExprKind::MachineFieldAccess { base: expr, .. }
-            | HirExprKind::EventPayloadAccess { base: expr, .. }
-            | HirExprKind::TupleAccess { base: expr, .. }
-            | HirExprKind::Keys(expr)
-            | HirExprKind::Values(expr)
-            | HirExprKind::Sizeof(expr)
-            | HirExprKind::Inflight(expr)
-            | HirExprKind::Unsent(expr)
-            | HirExprKind::Sent(expr)
-            | HirExprKind::Received(expr)
-            | HirExprKind::StateOf(expr)
-            | HirExprKind::Is { expr, .. } => self.collect_expr(core, expr),
-            HirExprKind::Binary { lhs, rhs, .. }
-            | HirExprKind::Index {
-                base: lhs,
-                index: rhs,
-            }
-            | HirExprKind::Targets {
-                expr: lhs,
-                target: rhs,
-            } => {
-                self.collect_expr(core, lhs);
-                self.collect_expr(core, rhs);
-            }
-            HirExprKind::Tuple(es)
-            | HirExprKind::Format { args: es, .. }
-            | HirExprKind::Collection { args: es, .. }
-            | HirExprKind::If(es)
-            | HirExprKind::New { args: es, .. }
-            | HirExprKind::Call { args: es, .. }
-            | HirExprKind::PureCall { args: es, .. } => {
-                for x in es {
-                    self.collect_expr(core, x);
+            HirExprKind::Quant { binders, .. } => {
+                for v in binders.iter().filter_map(|v| core.vars.get(v.0 as usize)) {
+                    self.collect_type(core, &v.ty, None);
                 }
-            }
-            HirExprKind::NamedTuple(fs) => {
-                for (_, x) in fs {
-                    self.collect_expr(core, x);
-                }
-            }
-            HirExprKind::Choose(Some(x)) => self.collect_expr(core, x),
-            HirExprKind::NewSends { body, .. } => self.collect_expr(core, body),
-            HirExprKind::Quant { binders, body, .. } => {
-                for &vid in binders {
-                    if let Some(v) = core.vars.get(vid.0 as usize) {
-                        self.collect_type(core, &v.ty, None);
-                    }
-                }
-                self.collect_expr(core, body);
             }
             _ => {}
         }

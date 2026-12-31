@@ -118,7 +118,7 @@ impl PureMeta {
 /// `received`/`targets`/`is`/`new_sends`/`≺`), or call to a `Prop`-returning pure function, so
 /// that any `bool`-returning `pure` wrapping it must be lowered as Lean `Prop` rather than `Bool`.
 fn expr_has_prop_subexpr(e: &HirExpr, prop_pures: &BTreeSet<PureId>) -> bool {
-    match &e.kind {
+    let here = match &e.kind {
         HirExprKind::Quant { .. }
         | HirExprKind::NewSends { .. }
         | HirExprKind::Inflight(_)
@@ -126,41 +126,15 @@ fn expr_has_prop_subexpr(e: &HirExpr, prop_pures: &BTreeSet<PureId>) -> bool {
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::Targets { .. }
-        | HirExprKind::Is { .. } => true,
-        HirExprKind::Binary {
+        | HirExprKind::Is { .. }
+        | HirExprKind::Binary {
             op: BinOp::Precedes,
             ..
         } => true,
-        HirExprKind::PureCall { pure, args } => {
-            prop_pures.contains(pure) || args.iter().any(|a| expr_has_prop_subexpr(a, prop_pures))
-        }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::StateOf(expr) => expr_has_prop_subexpr(expr, prop_pures),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        } => expr_has_prop_subexpr(lhs, prop_pures) || expr_has_prop_subexpr(rhs, prop_pures),
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. } => {
-            es.iter().any(|a| expr_has_prop_subexpr(a, prop_pures))
-        }
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, a)| expr_has_prop_subexpr(a, prop_pures)),
-        HirExprKind::Choose(Some(x)) => expr_has_prop_subexpr(x, prop_pures),
+        HirExprKind::PureCall { pure, .. } => prop_pures.contains(pure),
         _ => false,
-    }
+    };
+    here || (e.children().into_iter()).any(|x| expr_has_prop_subexpr(x, prop_pures))
 }
 
 fn pure_is_recursive(core: &CoreProgram, start: PureId) -> bool {
@@ -186,215 +160,51 @@ fn pure_is_recursive(core: &CoreProgram, start: PureId) -> bool {
 }
 
 fn collect_pure_callees(e: &HirExpr, out: &mut BTreeSet<PureId>) {
-    match &e.kind {
-        HirExprKind::PureCall { pure, args } => {
-            out.insert(*pure);
-            for a in args {
-                collect_pure_callees(a, out);
-            }
-        }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. } => collect_pure_callees(expr, out),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => {
-            collect_pure_callees(lhs, out);
-            collect_pure_callees(rhs, out);
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. } => {
-            for a in es {
-                collect_pure_callees(a, out);
-            }
-        }
-        HirExprKind::NamedTuple(fs) => {
-            for (_, x) in fs {
-                collect_pure_callees(x, out);
-            }
-        }
-        HirExprKind::Choose(Some(x)) => collect_pure_callees(x, out),
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            collect_pure_callees(body, out);
-        }
-        _ => {}
+    if let HirExprKind::PureCall { pure, .. } = &e.kind {
+        out.insert(*pure);
+    }
+    for x in e.children() {
+        collect_pure_callees(x, out);
     }
 }
 
+/// Whether `e` needs the global state `s`, which is not in scope in a PLean loop invariant.
 pub(crate) fn expr_uses_global_world_in_loop(e: &HirExpr) -> bool {
-    match &e.kind {
+    reads_world(e) || (e.children().into_iter()).any(expr_uses_global_world_in_loop)
+}
+
+/// Whether `e` itself, without its parts, reads the state of machines, messages or specs.
+fn reads_world(e: &HirExpr) -> bool {
+    matches!(
+        e.kind,
         HirExprKind::MachineFieldAccess { .. }
-        | HirExprKind::Inflight(_)
-        | HirExprKind::Unsent(_)
-        | HirExprKind::Sent(_)
-        | HirExprKind::Received(_)
-        | HirExprKind::StateOf(_)
-        | HirExprKind::SpecRef(_) => true,
-        HirExprKind::Quant {
-            diff: false,
-            binders,
-            body,
-            ..
-        } => {
-            // Non-`new` quantifiers over event or machine kinds require global state `s`
-            // (not in scope inside a PLean handler loop invariant).
-            !binders.is_empty() && expr_uses_global_world_in_loop(body)
-        }
-        HirExprKind::Quant {
-            diff: true, body, ..
-        }
-        | HirExprKind::NewSends { body, .. } => expr_uses_global_world_in_loop(body),
-        HirExprKind::Is { expr, target } => {
-            matches!(target, IsTarget::Machine(_) | IsTarget::State(_, _))
-                || expr_uses_global_world_in_loop(expr)
-        }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. } => expr_uses_global_world_in_loop(expr),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => expr_uses_global_world_in_loop(lhs) || expr_uses_global_world_in_loop(rhs),
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_uses_global_world_in_loop),
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_uses_global_world_in_loop(x)),
-        HirExprKind::Choose(Some(x)) => expr_uses_global_world_in_loop(x),
-        _ => false,
-    }
+            | HirExprKind::Inflight(_)
+            | HirExprKind::Unsent(_)
+            | HirExprKind::Sent(_)
+            | HirExprKind::Received(_)
+            | HirExprKind::StateOf(_)
+            | HirExprKind::SpecRef(_)
+            | HirExprKind::Is {
+                target: IsTarget::Machine(_) | IsTarget::State(_, _),
+                ..
+            }
+    )
 }
 
 pub(crate) fn expr_uses_world_state(core: &CoreProgram, e: &HirExpr) -> bool {
-    match &e.kind {
-        HirExprKind::MachineFieldAccess { .. }
-        | HirExprKind::Inflight(_)
-        | HirExprKind::Unsent(_)
-        | HirExprKind::Sent(_)
-        | HirExprKind::Received(_)
-        | HirExprKind::StateOf(_)
-        | HirExprKind::SpecRef(_) => true,
-        HirExprKind::Is { expr, target } => {
-            matches!(target, IsTarget::Machine(_) | IsTarget::State(_, _))
-                || expr_uses_world_state(core, expr)
-        }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. } => expr_uses_world_state(core, expr),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => expr_uses_world_state(core, lhs) || expr_uses_world_state(core, rhs),
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => {
-            es.iter().any(|x| expr_uses_world_state(core, x))
-        }
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_uses_world_state(core, x)),
-        HirExprKind::Choose(Some(x)) => expr_uses_world_state(core, x),
-        // `forall (x: machine)` is about the machines that exist.
-        HirExprKind::Quant { binders, body, .. } => {
-            (binders.iter())
-                .filter_map(|v| core.vars.get(v.0 as usize))
-                .any(|v| matches!(v.ty, PType::Machine))
-                || expr_uses_world_state(core, body)
-        }
-        HirExprKind::NewSends { body, .. } => expr_uses_world_state(core, body),
+    // `forall (x: machine)` is about the machines that exist.
+    let machines = match &e.kind {
+        HirExprKind::Quant { binders, .. } => (binders.iter())
+            .filter_map(|v| core.vars.get(v.0 as usize))
+            .any(|v| matches!(v.ty, PType::Machine)),
         _ => false,
-    }
+    };
+    machines || reads_world(e) || (e.children().into_iter()).any(|x| expr_uses_world_state(core, x))
 }
 
 fn expr_calls_any_pure(e: &HirExpr, pures: &BTreeSet<PureId>) -> bool {
-    match &e.kind {
-        HirExprKind::PureCall { pure, args } => {
-            pures.contains(pure) || args.iter().any(|a| expr_calls_any_pure(a, pures))
-        }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. } => expr_calls_any_pure(expr, pures),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => expr_calls_any_pure(lhs, pures) || expr_calls_any_pure(rhs, pures),
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. } => es.iter().any(|a| expr_calls_any_pure(a, pures)),
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_calls_any_pure(x, pures)),
-        HirExprKind::Choose(Some(x)) => expr_calls_any_pure(x, pures),
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            expr_calls_any_pure(body, pures)
-        }
-        _ => false,
-    }
+    matches!(&e.kind, HirExprKind::PureCall { pure, .. } if pures.contains(pure))
+        || (e.children().into_iter()).any(|x| expr_calls_any_pure(x, pures))
 }
 
 /// The spec monitors whose state `e` reads, directly or through pure functions.
@@ -418,58 +228,11 @@ pub(crate) fn collect_spec_refs_transitive(
 }
 
 fn collect_spec_refs_expr(e: &HirExpr, out: &mut BTreeSet<MachineId>) {
-    match &e.kind {
-        HirExprKind::SpecRef(mid) => {
-            out.insert(*mid);
-        }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. } => collect_spec_refs_expr(expr, out),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => {
-            collect_spec_refs_expr(lhs, out);
-            collect_spec_refs_expr(rhs, out);
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => {
-            for x in es {
-                collect_spec_refs_expr(x, out);
-            }
-        }
-        HirExprKind::NamedTuple(fs) => {
-            for (_, x) in fs {
-                collect_spec_refs_expr(x, out);
-            }
-        }
-        HirExprKind::Choose(Some(x)) => collect_spec_refs_expr(x, out),
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            collect_spec_refs_expr(body, out);
-        }
-        _ => {}
+    if let HirExprKind::SpecRef(mid) = e.kind {
+        out.insert(mid);
+    }
+    for x in e.children() {
+        collect_spec_refs_expr(x, out);
     }
 }
 
@@ -725,171 +488,27 @@ impl<'a> SpecExprCtx<'a> {
     /// callee body, so nested calls like `f(f(x))` expand the inner `f(x)` BEFORE `f` is pushed
     /// onto `inline_stack` (`H9`).
     fn expand_inlined_pures_in_expr(&mut self, e: &HirExpr) -> HirExpr {
-        let kind = match &e.kind {
-            HirExprKind::PureCall { pure, args } => {
-                let expanded_args: Vec<HirExpr> = args
-                    .iter()
-                    .map(|a| self.expand_inlined_pures_in_expr(a))
-                    .collect();
-                if self.pures.inlined_pures.contains(pure)
-                    && !self.inline_stack.contains(pure)
-                    && let Some(p) = self.core.pures.get(pure.0 as usize)
-                    && let Some(body) = &p.body
-                {
-                    let mut subst = BTreeMap::new();
-                    for (&param_vid, arg) in p.params.iter().zip(expanded_args.iter()) {
-                        subst.insert(param_vid, arg.clone());
-                    }
-                    let substituted = subst_hir_expr(body, &subst);
-                    self.inline_stack.push(*pure);
-                    let res = self.expand_inlined_pures_in_expr(&substituted);
-                    self.inline_stack.pop();
-                    return res;
-                }
-                HirExprKind::PureCall {
-                    pure: *pure,
-                    args: expanded_args,
-                }
-            }
-            HirExprKind::Unary { op, expr } => HirExprKind::Unary {
-                op: *op,
-                expr: Box::new(self.expand_inlined_pures_in_expr(expr)),
-            },
-            HirExprKind::Binary { op, lhs, rhs } => HirExprKind::Binary {
-                op: *op,
-                lhs: Box::new(self.expand_inlined_pures_in_expr(lhs)),
-                rhs: Box::new(self.expand_inlined_pures_in_expr(rhs)),
-            },
-            HirExprKind::FieldAccess { base, field, index } => HirExprKind::FieldAccess {
-                base: Box::new(self.expand_inlined_pures_in_expr(base)),
-                field: field.clone(),
-                index: *index,
-            },
-            HirExprKind::MachineFieldAccess { base, machine, var } => {
-                HirExprKind::MachineFieldAccess {
-                    base: Box::new(self.expand_inlined_pures_in_expr(base)),
-                    machine: *machine,
-                    var: *var,
-                }
-            }
-            HirExprKind::EventPayloadAccess { base, field } => HirExprKind::EventPayloadAccess {
-                base: Box::new(self.expand_inlined_pures_in_expr(base)),
-                field: field.clone(),
-            },
-            HirExprKind::TupleAccess { base, index } => HirExprKind::TupleAccess {
-                base: Box::new(self.expand_inlined_pures_in_expr(base)),
-                index: *index,
-            },
-            HirExprKind::Index { base, index } => HirExprKind::Index {
-                base: Box::new(self.expand_inlined_pures_in_expr(base)),
-                index: Box::new(self.expand_inlined_pures_in_expr(index)),
-            },
-            HirExprKind::Keys(inner) => {
-                HirExprKind::Keys(Box::new(self.expand_inlined_pures_in_expr(inner)))
-            }
-            HirExprKind::Values(inner) => {
-                HirExprKind::Values(Box::new(self.expand_inlined_pures_in_expr(inner)))
-            }
-            HirExprKind::Sizeof(inner) => {
-                HirExprKind::Sizeof(Box::new(self.expand_inlined_pures_in_expr(inner)))
-            }
-            HirExprKind::Cast { expr, kind, target } => HirExprKind::Cast {
-                expr: Box::new(self.expand_inlined_pures_in_expr(expr)),
-                kind: *kind,
-                target: target.clone(),
-            },
-            HirExprKind::Tuple(es) => HirExprKind::Tuple(
-                es.iter()
-                    .map(|a| self.expand_inlined_pures_in_expr(a))
-                    .collect(),
-            ),
-            HirExprKind::If(es) => HirExprKind::If(
-                es.iter()
-                    .map(|a| self.expand_inlined_pures_in_expr(a))
-                    .collect(),
-            ),
-            HirExprKind::Collection { op, args } => HirExprKind::Collection {
-                op: *op,
-                args: args
-                    .iter()
-                    .map(|a| self.expand_inlined_pures_in_expr(a))
-                    .collect(),
-            },
-            HirExprKind::NamedTuple(fs) => HirExprKind::NamedTuple(
-                fs.iter()
-                    .map(|(n, a)| (n.clone(), self.expand_inlined_pures_in_expr(a)))
-                    .collect(),
-            ),
-            HirExprKind::Format { template, args } => HirExprKind::Format {
-                template: template.clone(),
-                args: args
-                    .iter()
-                    .map(|a| self.expand_inlined_pures_in_expr(a))
-                    .collect(),
-            },
-            HirExprKind::New { interface, args } => HirExprKind::New {
-                interface: *interface,
-                args: args
-                    .iter()
-                    .map(|a| self.expand_inlined_pures_in_expr(a))
-                    .collect(),
-            },
-            HirExprKind::Call { fun, args } => HirExprKind::Call {
-                fun: *fun,
-                args: args
-                    .iter()
-                    .map(|a| self.expand_inlined_pures_in_expr(a))
-                    .collect(),
-            },
-            HirExprKind::Choose(inner) => HirExprKind::Choose(
-                inner
-                    .as_ref()
-                    .map(|a| Box::new(self.expand_inlined_pures_in_expr(a))),
-            ),
-            HirExprKind::Is { expr, target } => HirExprKind::Is {
-                expr: Box::new(self.expand_inlined_pures_in_expr(expr)),
-                target: target.clone(),
-            },
-            HirExprKind::Targets { expr, target } => HirExprKind::Targets {
-                expr: Box::new(self.expand_inlined_pures_in_expr(expr)),
-                target: Box::new(self.expand_inlined_pures_in_expr(target)),
-            },
-            HirExprKind::Inflight(inner) => {
-                HirExprKind::Inflight(Box::new(self.expand_inlined_pures_in_expr(inner)))
-            }
-            HirExprKind::Unsent(inner) => {
-                HirExprKind::Unsent(Box::new(self.expand_inlined_pures_in_expr(inner)))
-            }
-            HirExprKind::Sent(inner) => {
-                HirExprKind::Sent(Box::new(self.expand_inlined_pures_in_expr(inner)))
-            }
-            HirExprKind::Received(inner) => {
-                HirExprKind::Received(Box::new(self.expand_inlined_pures_in_expr(inner)))
-            }
-            HirExprKind::StateOf(inner) => {
-                HirExprKind::StateOf(Box::new(self.expand_inlined_pures_in_expr(inner)))
-            }
-            HirExprKind::NewSends { binder, body } => HirExprKind::NewSends {
-                binder: *binder,
-                body: Box::new(self.expand_inlined_pures_in_expr(body)),
-            },
-            HirExprKind::Quant {
-                kind,
-                diff,
-                binders,
-                body,
-            } => HirExprKind::Quant {
-                kind: *kind,
-                diff: *diff,
-                binders: binders.clone(),
-                body: Box::new(self.expand_inlined_pures_in_expr(body)),
-            },
-            other => other.clone(),
-        };
-        HirExpr {
-            kind,
-            ty: e.ty.clone(),
-            span: e.span,
+        let mut out = e.clone();
+        self.expand_inlined_pures(&mut out);
+        out
+    }
+
+    fn expand_inlined_pures(&mut self, e: &mut HirExpr) {
+        for x in e.children_mut() {
+            self.expand_inlined_pures(x);
+        }
+        if let HirExprKind::PureCall { pure, args } = &e.kind
+            && self.pures.inlined_pures.contains(pure)
+            && !self.inline_stack.contains(pure)
+            && let Some(p) = self.core.pures.get(pure.0 as usize)
+            && let Some(body) = &p.body
+        {
+            let args = p.params.iter().copied().zip(args.iter().cloned());
+            let mut expanded = subst_hir_expr(body, &args.collect());
+            self.inline_stack.push(*pure);
+            self.expand_inlined_pures(&mut expanded);
+            self.inline_stack.pop();
+            *e = expanded;
         }
     }
 
@@ -2814,140 +2433,21 @@ fn says_sent(kind: QuantKind, body: &HirExpr, e: VarId) -> bool {
     }
 }
 
-/// Substitutes formal parameter `VarId`s with actual argument `HirExpr`s (capture-avoiding for
-/// shadowed quantifier and `new_sends` binders).
+/// Puts the arguments in the place of the parameters. Every variable has its own `VarId`, so none
+/// of them is bound inside `expr`.
 fn subst_hir_expr(expr: &HirExpr, map: &BTreeMap<VarId, HirExpr>) -> HirExpr {
-    let kind = match &expr.kind {
-        HirExprKind::Var(vid) => {
-            if let Some(rep) = map.get(vid) {
-                return rep.clone();
+    fn replace(e: &mut HirExpr, map: &BTreeMap<VarId, HirExpr>) {
+        if let HirExprKind::Var(vid) = &e.kind {
+            if let Some(new) = map.get(vid) {
+                *e = new.clone();
             }
-            HirExprKind::Var(*vid)
+            return;
         }
-        HirExprKind::Unary { op, expr: inner } => HirExprKind::Unary {
-            op: *op,
-            expr: Box::new(subst_hir_expr(inner, map)),
-        },
-        HirExprKind::Binary { op, lhs, rhs } => HirExprKind::Binary {
-            op: *op,
-            lhs: Box::new(subst_hir_expr(lhs, map)),
-            rhs: Box::new(subst_hir_expr(rhs, map)),
-        },
-        HirExprKind::FieldAccess { base, field, index } => HirExprKind::FieldAccess {
-            base: Box::new(subst_hir_expr(base, map)),
-            field: field.clone(),
-            index: *index,
-        },
-        HirExprKind::MachineFieldAccess { base, machine, var } => HirExprKind::MachineFieldAccess {
-            base: Box::new(subst_hir_expr(base, map)),
-            machine: *machine,
-            var: *var,
-        },
-        HirExprKind::EventPayloadAccess { base, field } => HirExprKind::EventPayloadAccess {
-            base: Box::new(subst_hir_expr(base, map)),
-            field: field.clone(),
-        },
-        HirExprKind::TupleAccess { base, index } => HirExprKind::TupleAccess {
-            base: Box::new(subst_hir_expr(base, map)),
-            index: *index,
-        },
-        HirExprKind::Index { base, index } => HirExprKind::Index {
-            base: Box::new(subst_hir_expr(base, map)),
-            index: Box::new(subst_hir_expr(index, map)),
-        },
-        HirExprKind::Keys(inner) => HirExprKind::Keys(Box::new(subst_hir_expr(inner, map))),
-        HirExprKind::Values(inner) => HirExprKind::Values(Box::new(subst_hir_expr(inner, map))),
-        HirExprKind::Sizeof(inner) => HirExprKind::Sizeof(Box::new(subst_hir_expr(inner, map))),
-        HirExprKind::Cast {
-            expr: inner,
-            kind,
-            target,
-        } => HirExprKind::Cast {
-            expr: Box::new(subst_hir_expr(inner, map)),
-            kind: *kind,
-            target: target.clone(),
-        },
-        HirExprKind::Tuple(es) => {
-            HirExprKind::Tuple(es.iter().map(|a| subst_hir_expr(a, map)).collect())
+        for x in e.children_mut() {
+            replace(x, map);
         }
-        HirExprKind::If(es) => HirExprKind::If(es.iter().map(|a| subst_hir_expr(a, map)).collect()),
-        HirExprKind::Collection { op, args } => HirExprKind::Collection {
-            op: *op,
-            args: args.iter().map(|a| subst_hir_expr(a, map)).collect(),
-        },
-        HirExprKind::NamedTuple(fs) => HirExprKind::NamedTuple(
-            fs.iter()
-                .map(|(n, a)| (n.clone(), subst_hir_expr(a, map)))
-                .collect(),
-        ),
-        HirExprKind::Format { template, args } => HirExprKind::Format {
-            template: template.clone(),
-            args: args.iter().map(|a| subst_hir_expr(a, map)).collect(),
-        },
-        HirExprKind::New { interface, args } => HirExprKind::New {
-            interface: *interface,
-            args: args.iter().map(|a| subst_hir_expr(a, map)).collect(),
-        },
-        HirExprKind::Call { fun, args } => HirExprKind::Call {
-            fun: *fun,
-            args: args.iter().map(|a| subst_hir_expr(a, map)).collect(),
-        },
-        HirExprKind::PureCall { pure, args } => HirExprKind::PureCall {
-            pure: *pure,
-            args: args.iter().map(|a| subst_hir_expr(a, map)).collect(),
-        },
-        HirExprKind::Choose(inner) => {
-            HirExprKind::Choose(inner.as_ref().map(|a| Box::new(subst_hir_expr(a, map))))
-        }
-        HirExprKind::Is {
-            expr: inner,
-            target,
-        } => HirExprKind::Is {
-            expr: Box::new(subst_hir_expr(inner, map)),
-            target: target.clone(),
-        },
-        HirExprKind::Targets {
-            expr: inner,
-            target,
-        } => HirExprKind::Targets {
-            expr: Box::new(subst_hir_expr(inner, map)),
-            target: Box::new(subst_hir_expr(target, map)),
-        },
-        HirExprKind::Inflight(inner) => HirExprKind::Inflight(Box::new(subst_hir_expr(inner, map))),
-        HirExprKind::Unsent(inner) => HirExprKind::Unsent(Box::new(subst_hir_expr(inner, map))),
-        HirExprKind::Sent(inner) => HirExprKind::Sent(Box::new(subst_hir_expr(inner, map))),
-        HirExprKind::Received(inner) => HirExprKind::Received(Box::new(subst_hir_expr(inner, map))),
-        HirExprKind::StateOf(inner) => HirExprKind::StateOf(Box::new(subst_hir_expr(inner, map))),
-        HirExprKind::NewSends { binder, body } => {
-            let mut inner_map = map.clone();
-            inner_map.remove(binder);
-            HirExprKind::NewSends {
-                binder: *binder,
-                body: Box::new(subst_hir_expr(body, &inner_map)),
-            }
-        }
-        HirExprKind::Quant {
-            kind,
-            diff,
-            binders,
-            body,
-        } => {
-            let mut inner_map = map.clone();
-            for b in binders {
-                inner_map.remove(b);
-            }
-            HirExprKind::Quant {
-                kind: *kind,
-                diff: *diff,
-                binders: binders.clone(),
-                body: Box::new(subst_hir_expr(body, &inner_map)),
-            }
-        }
-        other => other.clone(),
-    };
-    HirExpr {
-        kind,
-        ty: expr.ty.clone(),
-        span: expr.span,
     }
+    let mut out = expr.clone();
+    replace(&mut out, map);
+    out
 }

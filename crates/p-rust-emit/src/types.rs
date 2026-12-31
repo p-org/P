@@ -632,44 +632,11 @@ impl RustTypeRegistry {
 
     fn collect_expr(&mut self, core: &CoreProgram, e: &HirExpr) {
         self.collect_type(core, &e.ty, None);
-        match &e.kind {
-            HirExprKind::Default(ty) => self.collect_type(core, ty, None),
-            HirExprKind::Cast { expr, target, .. } => {
-                self.collect_expr(core, expr);
-                self.collect_type(core, target, None);
-            }
-            HirExprKind::Unary { expr, .. }
-            | HirExprKind::FieldAccess { base: expr, .. }
-            | HirExprKind::TupleAccess { base: expr, .. }
-            | HirExprKind::Keys(expr)
-            | HirExprKind::Values(expr)
-            | HirExprKind::Sizeof(expr) => self.collect_expr(core, expr),
-            HirExprKind::Binary { lhs, rhs, .. }
-            | HirExprKind::Index {
-                base: lhs,
-                index: rhs,
-            } => {
-                self.collect_expr(core, lhs);
-                self.collect_expr(core, rhs);
-            }
-            HirExprKind::Tuple(es)
-            | HirExprKind::Format { args: es, .. }
-            | HirExprKind::Collection { args: es, .. }
-            | HirExprKind::If(es)
-            | HirExprKind::New { args: es, .. }
-            | HirExprKind::Call { args: es, .. }
-            | HirExprKind::PureCall { args: es, .. } => {
-                for x in es {
-                    self.collect_expr(core, x);
-                }
-            }
-            HirExprKind::NamedTuple(fs) => {
-                for (_, x) in fs {
-                    self.collect_expr(core, x);
-                }
-            }
-            HirExprKind::Choose(Some(x)) => self.collect_expr(core, x),
-            _ => {}
+        for x in e.children() {
+            self.collect_expr(core, x);
+        }
+        if let HirExprKind::Default(ty) | HirExprKind::Cast { target: ty, .. } = &e.kind {
+            self.collect_type(core, ty, None);
         }
     }
 

@@ -2341,7 +2341,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 }
 
 fn contains_verif_only_expr(expr: &HirExpr, verif_only_pures: &FxHashSet<PureId>) -> bool {
-    match &expr.kind {
+    let here = match &expr.kind {
         HirExprKind::SpecRef(_)
         | HirExprKind::MachineFieldAccess { .. }
         | HirExprKind::EventPayloadAccess { .. }
@@ -2354,57 +2354,11 @@ fn contains_verif_only_expr(expr: &HirExpr, verif_only_pures: &FxHashSet<PureId>
         | HirExprKind::StateOf(_)
         | HirExprKind::NewSends { .. }
         | HirExprKind::Quant { .. } => true,
-        HirExprKind::PureCall { pure, args } => {
-            verif_only_pures.contains(pure)
-                || args
-                    .iter()
-                    .any(|a| contains_verif_only_expr(a, verif_only_pures))
-        }
-        HirExprKind::Binary { op, lhs, rhs } => {
-            *op == BinOp::Precedes
-                || contains_verif_only_expr(lhs, verif_only_pures)
-                || contains_verif_only_expr(rhs, verif_only_pures)
-        }
-        HirExprKind::Unary { expr: inner, .. }
-        | HirExprKind::FieldAccess { base: inner, .. }
-        | HirExprKind::TupleAccess { base: inner, .. }
-        | HirExprKind::Keys(inner)
-        | HirExprKind::Values(inner)
-        | HirExprKind::Sizeof(inner)
-        | HirExprKind::Cast { expr: inner, .. } => {
-            contains_verif_only_expr(inner, verif_only_pures)
-        }
-        HirExprKind::Index { base, index } => {
-            contains_verif_only_expr(base, verif_only_pures)
-                || contains_verif_only_expr(index, verif_only_pures)
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. } => es
-            .iter()
-            .any(|e| contains_verif_only_expr(e, verif_only_pures)),
-        HirExprKind::NamedTuple(fs) => fs
-            .iter()
-            .any(|(_, e)| contains_verif_only_expr(e, verif_only_pures)),
-        HirExprKind::Choose(Some(e)) => contains_verif_only_expr(e, verif_only_pures),
-        HirExprKind::Var(_)
-        | HirExprKind::EnumElem(_, _)
-        | HirExprKind::EventRef(_)
-        | HirExprKind::Bool(_)
-        | HirExprKind::Int(_)
-        | HirExprKind::Float(_)
-        | HirExprKind::Null
-        | HirExprKind::String(_)
-        | HirExprKind::This(_)
-        | HirExprKind::Nondet
-        | HirExprKind::FairNondet
-        | HirExprKind::Default(_)
-        | HirExprKind::Choose(None)
-        | HirExprKind::Error => false,
-    }
+        HirExprKind::PureCall { pure, .. } => verif_only_pures.contains(pure),
+        HirExprKind::Binary { op, .. } => *op == BinOp::Precedes,
+        _ => false,
+    };
+    here || (expr.children().into_iter()).any(|e| contains_verif_only_expr(e, verif_only_pures))
 }
 
 #[cfg(test)]

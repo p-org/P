@@ -184,6 +184,7 @@ impl Search<'_> {
     }
 
     fn expr(&mut self, e: &HirExpr) {
+        e.children().into_iter().for_each(|x| self.expr(x));
         match &e.kind {
             HirExprKind::Nondet | HirExprKind::FairNondet | HirExprKind::Choose(_) => {
                 self.note(
@@ -196,12 +197,8 @@ impl Search<'_> {
                 );
             }
             HirExprKind::New { .. } => self.note(e.span, "creates a machine"),
-            HirExprKind::Call { fun, args } => {
-                args.iter().for_each(|a| self.expr(a));
-                self.call(*fun, e.span);
-            }
-            HirExprKind::PureCall { pure, args } => {
-                args.iter().for_each(|a| self.expr(a));
+            HirExprKind::Call { fun, .. } => self.call(*fun, e.span),
+            HirExprKind::PureCall { pure, .. } => {
                 if let Some(body) = &self.prog.pures[pure.0 as usize].body
                     && self.seen_pures.insert(*pure)
                 {
@@ -210,16 +207,11 @@ impl Search<'_> {
             }
             HirExprKind::SpecRef(_)
             | HirExprKind::MachineFieldAccess { .. }
-            | HirExprKind::StateOf(_) => {
-                self.note(e.span, "reads the state of another machine or of a spec");
-            }
-            HirExprKind::Is {
-                expr,
+            | HirExprKind::StateOf(_)
+            | HirExprKind::Is {
                 target: IsTarget::Machine(_) | IsTarget::State(..),
-            } => {
-                self.expr(expr);
-                self.note(e.span, "reads the state of another machine or of a spec");
-            }
+                ..
+            } => self.note(e.span, "reads the state of another machine or of a spec"),
             HirExprKind::Targets { .. }
             | HirExprKind::Inflight(_)
             | HirExprKind::Sent(_)
@@ -229,43 +221,13 @@ impl Search<'_> {
             | HirExprKind::EventPayloadAccess { .. } => {
                 self.note(e.span, "asks about messages, which only a proof can do");
             }
-            HirExprKind::Quant { body, .. } => self.expr(body),
-            HirExprKind::Format { args, .. }
-            | HirExprKind::If(args)
-            | HirExprKind::Collection { args, .. }
-            | HirExprKind::Tuple(args) => {
-                args.iter().for_each(|a| self.expr(a));
-            }
-            HirExprKind::NamedTuple(fields) => fields.iter().for_each(|(_, a)| self.expr(a)),
-            HirExprKind::FieldAccess { base: a, .. }
-            | HirExprKind::TupleAccess { base: a, .. }
-            | HirExprKind::Keys(a)
-            | HirExprKind::Values(a)
-            | HirExprKind::Sizeof(a)
-            | HirExprKind::Unary { expr: a, .. }
-            | HirExprKind::Cast { expr: a, .. }
-            | HirExprKind::Is { expr: a, .. } => self.expr(a),
-            HirExprKind::Index { base: a, index: b }
-            | HirExprKind::Binary { lhs: a, rhs: b, .. } => {
-                self.expr(a);
-                self.expr(b);
-            }
             HirExprKind::Var(vid) => {
                 let v = &self.prog.vars[vid.0 as usize];
                 if self.in_test && v.role == VarRole::GlobalParam {
                     self.note(e.span, format!("reads the global param '{}'", v.name));
                 }
             }
-            HirExprKind::EnumElem(..)
-            | HirExprKind::EventRef(_)
-            | HirExprKind::Bool(_)
-            | HirExprKind::Int(_)
-            | HirExprKind::Float(_)
-            | HirExprKind::Null
-            | HirExprKind::String(_)
-            | HirExprKind::This(_)
-            | HirExprKind::Default(_)
-            | HirExprKind::Error => {}
+            _ => {}
         }
     }
 }

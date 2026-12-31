@@ -1202,73 +1202,24 @@ fn report_unsupported_expr_calls_expr(
     core: &CoreProgram,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match &e.kind {
-        HirExprKind::Call { fun, args } => {
-            let fun_info = core.funs.get(fun.0 as usize);
-            let is_emitted_lean_fn = fun_info.is_some_and(|f| f.is_foreign && f.owner.is_none());
-            if !is_emitted_lean_fn {
-                let raw_name = fun_info.map(|f| f.name.as_str()).unwrap_or("<unknown>");
-                diags.push(
-                    Diagnostic::error(
-                        e.span,
-                        format!(
-                            "call to non-inlined function '{raw_name}' is not supported by PLean deductive verification"
-                        ),
-                    )
-                    .with_code(codes::V_UNSUPPORTED_PLEAN),
-                );
-            }
-            for a in args {
-                report_unsupported_expr_calls_expr(a, core, diags);
-            }
+    if let HirExprKind::Call { fun, .. } = &e.kind {
+        let fun_info = core.funs.get(fun.0 as usize);
+        let is_emitted_lean_fn = fun_info.is_some_and(|f| f.is_foreign && f.owner.is_none());
+        if !is_emitted_lean_fn {
+            let raw_name = fun_info.map(|f| f.name.as_str()).unwrap_or("<unknown>");
+            diags.push(
+                Diagnostic::error(
+                    e.span,
+                    format!(
+                        "call to non-inlined function '{raw_name}' is not supported by PLean deductive verification"
+                    ),
+                )
+                .with_code(codes::V_UNSUPPORTED_PLEAN),
+            );
         }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. } => report_unsupported_expr_calls_expr(expr, core, diags),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => {
-            report_unsupported_expr_calls_expr(lhs, core, diags);
-            report_unsupported_expr_calls_expr(rhs, core, diags);
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => {
-            for a in es {
-                report_unsupported_expr_calls_expr(a, core, diags);
-            }
-        }
-        HirExprKind::NamedTuple(fs) => {
-            for (_, a) in fs {
-                report_unsupported_expr_calls_expr(a, core, diags);
-            }
-        }
-        HirExprKind::Choose(Some(x)) => report_unsupported_expr_calls_expr(x, core, diags),
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            report_unsupported_expr_calls_expr(body, core, diags);
-        }
-        _ => {}
+    }
+    for x in e.children() {
+        report_unsupported_expr_calls_expr(x, core, diags);
     }
 }
 

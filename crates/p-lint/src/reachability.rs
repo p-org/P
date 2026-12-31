@@ -385,69 +385,14 @@ fn collect_calls_in_expr(
     core: &CoreProgram,
     fun_queue: &mut VecDeque<FunId>,
 ) {
-    match &expr.kind {
-        HirExprKind::Call { fun, args } => {
-            if core
-                .funs
-                .get(fun.0 as usize)
-                .is_some_and(|f| f.owner == Some(machine_id))
-            {
-                fun_queue.push_back(*fun);
-            }
-            for a in args {
-                collect_calls_in_expr(a, machine_id, core, fun_queue);
-            }
+    if let HirExprKind::Call { fun, .. } = &expr.kind {
+        let callee = core.funs.get(fun.0 as usize);
+        if callee.is_some_and(|f| f.owner == Some(machine_id)) {
+            fun_queue.push_back(*fun);
         }
-        HirExprKind::Unary { expr: inner, .. }
-        | HirExprKind::FieldAccess { base: inner, .. }
-        | HirExprKind::MachineFieldAccess { base: inner, .. }
-        | HirExprKind::EventPayloadAccess { base: inner, .. }
-        | HirExprKind::TupleAccess { base: inner, .. }
-        | HirExprKind::Keys(inner)
-        | HirExprKind::Values(inner)
-        | HirExprKind::Sizeof(inner)
-        | HirExprKind::Cast { expr: inner, .. }
-        | HirExprKind::Inflight(inner)
-        | HirExprKind::Unsent(inner)
-        | HirExprKind::Sent(inner)
-        | HirExprKind::Received(inner)
-        | HirExprKind::StateOf(inner)
-        | HirExprKind::Is { expr: inner, .. }
-        | HirExprKind::NewSends { body: inner, .. }
-        | HirExprKind::Quant { body: inner, .. } => {
-            collect_calls_in_expr(inner, machine_id, core, fun_queue);
-        }
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => {
-            collect_calls_in_expr(lhs, machine_id, core, fun_queue);
-            collect_calls_in_expr(rhs, machine_id, core, fun_queue);
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => {
-            for e in es {
-                collect_calls_in_expr(e, machine_id, core, fun_queue);
-            }
-        }
-        HirExprKind::NamedTuple(fs) => {
-            for (_, e) in fs {
-                collect_calls_in_expr(e, machine_id, core, fun_queue);
-            }
-        }
-        HirExprKind::Choose(Some(inner)) => {
-            collect_calls_in_expr(inner, machine_id, core, fun_queue);
-        }
-        _ => {}
+    }
+    for e in expr.children() {
+        collect_calls_in_expr(e, machine_id, core, fun_queue);
     }
 }
 
@@ -720,65 +665,14 @@ fn collect_event_refs_in_expr(
         HirExprKind::EventRef(eid) => {
             summary.expr_referenced.insert(*eid);
         }
-        HirExprKind::Call { fun, args } => {
+        HirExprKind::Call { fun, .. } => {
             fun_em.callees.insert(*fun);
-            for e in args {
-                collect_event_refs_in_expr(e, fun_em, summary);
-            }
         }
-        HirExprKind::New { args, .. } => {
-            fun_em.initiates = true;
-            for e in args {
-                collect_event_refs_in_expr(e, fun_em, summary);
-            }
-        }
-        HirExprKind::Unary { expr: inner, .. }
-        | HirExprKind::FieldAccess { base: inner, .. }
-        | HirExprKind::MachineFieldAccess { base: inner, .. }
-        | HirExprKind::EventPayloadAccess { base: inner, .. }
-        | HirExprKind::TupleAccess { base: inner, .. }
-        | HirExprKind::Keys(inner)
-        | HirExprKind::Values(inner)
-        | HirExprKind::Sizeof(inner)
-        | HirExprKind::Cast { expr: inner, .. }
-        | HirExprKind::Inflight(inner)
-        | HirExprKind::Unsent(inner)
-        | HirExprKind::Sent(inner)
-        | HirExprKind::Received(inner)
-        | HirExprKind::StateOf(inner)
-        | HirExprKind::Is { expr: inner, .. }
-        | HirExprKind::NewSends { body: inner, .. }
-        | HirExprKind::Quant { body: inner, .. } => {
-            collect_event_refs_in_expr(inner, fun_em, summary);
-        }
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => {
-            collect_event_refs_in_expr(lhs, fun_em, summary);
-            collect_event_refs_in_expr(rhs, fun_em, summary);
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::PureCall { args: es, .. } => {
-            for e in es {
-                collect_event_refs_in_expr(e, fun_em, summary);
-            }
-        }
-        HirExprKind::NamedTuple(fs) => {
-            for (_, e) in fs {
-                collect_event_refs_in_expr(e, fun_em, summary);
-            }
-        }
-        HirExprKind::Choose(Some(inner)) => collect_event_refs_in_expr(inner, fun_em, summary),
+        HirExprKind::New { .. } => fun_em.initiates = true,
         _ => {}
+    }
+    for e in expr.children() {
+        collect_event_refs_in_expr(e, fun_em, summary);
     }
 }
 

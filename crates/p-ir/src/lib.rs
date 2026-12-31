@@ -58,6 +58,8 @@ pub struct CoreProgram {
     pub impls: Vec<SystemPlan>,
     pub verif: VerifMeta,
     pub unhashed: UnhashedMask,
+    /// Variables that the program may read before they have a value.
+    pub unassigned: Vec<Diagnostic>,
 }
 
 #[derive(Debug, Clone)]
@@ -402,6 +404,9 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
             verifiable_foreach_spans: program.verif.verifiable_foreach_spans.clone(),
         },
         unhashed: UnhashedMask::default(),
+        unassigned: (program.unassigned.iter())
+            .map(|v| v.describe(program))
+            .collect(),
     };
 
     if opts.inline_machine_helpers {

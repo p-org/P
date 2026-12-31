@@ -313,7 +313,7 @@ fn effects_of(
 }
 
 /// All variables that are the target of an assignment or the variable of a `foreach`.
-fn assigned_vars(prog: &Program) -> BTreeSet<VarId> {
+pub(crate) fn assigned_vars(prog: &Program) -> BTreeSet<VarId> {
     fn root(lv: &HirLValue) -> Option<VarId> {
         match &lv.kind {
             HirLValueKind::Var(vid) => Some(*vid),

@@ -156,6 +156,7 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
   - The driver defines a name during the setup (2.1a). It is an error to define a name later, twice, or in another machine, and to use one before it is defined. The specs start before the driver, so what they use there is defined in the test. An `if` around a `define` is allowed: then a run can go wrong because it did not define a name that it uses.
   - The compiler reports a name that a machine of the test, a spec that it checks, an argument or another definition uses, and that neither the test nor its driver defines. It does not follow which branch runs.
   - Only what the model leaves open can be defined, because a proof uses the body or value that is there.
+- **10.20 A value before the first read.** A machine, an event, `any`, `data`, a foreign type and a tuple with one of them inside have no default value. **[D]** Until `null` is gone, a variable of such a type starts with `null`, and `p check` warns about it (L0104) if some way through the code reads the variable before it has a value. For a local variable, every way through its function counts. For a field, every way through the machine counts: entry, exit and handler code, `goto`, `raise`, actions, `receive`, and the functions that they call. A loop may run no round, and a condition may be true or false whatever it says. An event that no machine sends can only be raised. A variable that the model compares with `null` gets no warning; it becomes an option.
 
 ## 11. Lean
 

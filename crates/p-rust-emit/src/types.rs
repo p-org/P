@@ -10,6 +10,7 @@ use p_ir::p_sema::hir::{
     HirLValueKind, HirStmt, MachineId, PureId, StateId, VarId, VarRole,
 };
 use p_ir::p_sema::ty::PType;
+use p_span::Span;
 use smol_str::SmolStr;
 
 use crate::expr::EmitLog;
@@ -1404,18 +1405,36 @@ fn emit_called_functions(
 ) {
     let mut funs: BTreeMap<FunId, String> = BTreeMap::new();
     let mut pures: BTreeMap<PureId, String> = BTreeMap::new();
+    // What each function calls, and where it has an `assume`.
+    let mut inside: BTreeMap<FunId, (BTreeSet<FunId>, Vec<Span>)> = BTreeMap::new();
     loop {
         let next_fun = log.called_funs.iter().find(|f| !funs.contains_key(f));
         let next_pure = log.called_pures.iter().find(|p| !pures.contains_key(p));
         let mut out = RustWriter::new();
         if let Some(&fid) = next_fun {
+            let called_before = std::mem::take(&mut log.called_funs);
+            log.assumes.clear();
             crate::stmt::emit_global_fun(&mut out, core, reg, &core.funs[fid.0 as usize], log);
             funs.insert(fid, out.finish());
+            let calls = log.called_funs.clone();
+            log.called_funs.extend(called_before);
+            inside.insert(fid, (calls, std::mem::take(&mut log.assumes)));
         } else if let Some(&pid) = next_pure {
             crate::stmt::emit_pure_fun(&mut out, core, reg, &core.pures[pid.0 as usize], log);
             pures.insert(pid, out.finish());
         } else {
             break;
+        }
+    }
+    let mut reached = BTreeSet::new();
+    let mut todo: Vec<FunId> = log.called_by_specs.iter().copied().collect();
+    while let Some(fid) = todo.pop() {
+        if reached.insert(fid) {
+            let (calls, assumes) = &inside[&fid];
+            todo.extend(calls);
+            for &span in assumes {
+                log.assume_in_spec(span);
+            }
         }
     }
     for text in pures.values().chain(funs.values()) {

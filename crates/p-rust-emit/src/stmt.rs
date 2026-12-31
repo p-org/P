@@ -262,7 +262,11 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
                 "assertion failed",
             );
         }
-        HirStmt::Assume { cond, msg, .. } => {
+        HirStmt::Assume { cond, msg, span } => {
+            if ctx.is_monitor {
+                ctx.log.assume_in_spec(*span);
+            }
+            ctx.log.assumes.push(*span);
             emit_check(
                 w,
                 ctx,

@@ -1889,6 +1889,52 @@ machine Fine {
     );
 }
 
+/// A monitor of a running system cannot discard the run, and an error would look like a violation.
+#[test]
+fn an_assume_that_a_spec_can_reach_is_an_error() {
+    let program = |in_handler: &str, in_function: &str| {
+        let src = format!(
+            r#"
+event eStep: int;
+
+fun check(n: int) {{ {in_function} }}
+fun checkTwice(n: int) {{ check(n); check(n + 1); }}
+
+machine Worker {{
+    start state S {{ on eStep do (n: int) {{ checkTwice(n); assume n < 100; }} }}
+}}
+
+spec Grows observes eStep {{
+    start state S {{ on eStep do (n: int) {{ checkTwice(n); {in_handler} }} }}
+}}
+"#
+        );
+        compile_source("AssumeInSpec.p", &src)
+    };
+    let export = |core: &CoreProgram, emit_monitors: bool| {
+        let opts = RustEmitOptions {
+            emit_monitors,
+            ..RustEmitOptions::default()
+        };
+        emit_rust(core, &opts).map_err(|errors| {
+            errors
+                .iter()
+                .map(|e| format!("{}: {}", e.code.unwrap_or("none"), e.message))
+                .collect::<Vec<_>>()
+        })
+    };
+    let refused = vec!["R0101: generated Rust cannot run `assume` in a spec".to_string()];
+
+    export(&program("", "assert n > 0;"), true).expect("only the machine has an `assume`");
+    for core in [
+        program("assume n > 0;", "assert n > 0;"),
+        program("", "assume n > 0;"),
+    ] {
+        assert_eq!(export(&core, true).unwrap_err(), refused);
+        export(&core, false).expect("a machine can use the same functions");
+    }
+}
+
 #[test]
 fn a_failed_step_returns_its_effects_and_new_machines_get_their_id_from_the_host() {
     let src = r#"

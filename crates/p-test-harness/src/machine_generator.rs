@@ -736,7 +736,12 @@ impl Gen {
             22 if self.chance(30) => {
                 let cond = self.expr(&Ty::Bool, 2);
                 let msg = self.expr(&Ty::Str, 2);
-                let word = if self.chance(80) { "assert" } else { "assume" };
+                // Generated Rust refuses an `assume` in a spec.
+                let word = if self.spec || self.chance(80) {
+                    "assert"
+                } else {
+                    "assume"
+                };
                 self.line(out, indent, &format!("{word} {cond}, {msg};"));
             }
             23 if self.in_loop => {

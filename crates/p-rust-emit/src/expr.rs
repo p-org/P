@@ -22,9 +22,23 @@ pub(crate) struct EmitLog {
     /// Global functions and pure functions that the emitted code calls.
     pub(crate) called_funs: BTreeSet<FunId>,
     pub(crate) called_pures: BTreeSet<PureId>,
+    /// The ones of `called_funs` that a spec or scenario calls itself.
+    pub(crate) called_by_specs: BTreeSet<FunId>,
+    /// Where the code emitted since this was last emptied has an `assume`.
+    pub(crate) assumes: Vec<Span>,
 }
 
 impl EmitLog {
+    /// A monitor watches a system that runs. It cannot discard the run, and if it stopped with an
+    /// error, that would look like a violation.
+    pub(crate) fn assume_in_spec(&mut self, span: Span) {
+        self.unsupported(
+            span,
+            "`assume` in a spec",
+            "state the assumption in a machine of the model, or export without specs with `--machines-only`",
+        );
+    }
+
     pub(crate) fn unsupported(&mut self, span: Span, what: impl std::fmt::Display, help: &str) {
         self.errors.push(
             Diagnostic::error(span, format!("generated Rust cannot run {what}"))
@@ -1673,6 +1687,9 @@ pub(crate) fn emit_fun_call_expr(ctx: &mut EmitCtx<'_>, fun: FunId, args: &[HirE
         }
     } else {
         ctx.log.called_funs.insert(fun);
+        if ctx.is_monitor {
+            ctx.log.called_by_specs.insert(fun);
+        }
         let pfx = ctx.types_prefix();
         let gname = ctx
             .reg

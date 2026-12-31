@@ -238,6 +238,9 @@ pub(crate) fn has_usable_ensures(core: &CoreProgram, f: &IrFun) -> bool {
 ///
 /// A variable of a machine that no `init-condition` mentions starts with the default of its type,
 /// as in P. PLean would leave it arbitrary.
+///
+/// A parameter can have any value that its type allows: the proof begins when the driver has created
+/// the machines, and then they have their arguments.
 pub(crate) fn emit_inits(
     w: &mut LeanWriter<'_>,
     core: &CoreProgram,
@@ -262,12 +265,14 @@ pub(crate) fn emit_inits(
         {
             let m_name = sanitize_ident(&m.name);
             let mut clauses = Vec::new();
-            for &vid in &m.fields {
+            for (i, &vid) in m.fields.iter().enumerate() {
                 let Some(v) = core.vars.get(vid.0 as usize) else {
                     continue;
                 };
-                if is_default_init_field_type(&v.ty) && !given.contains(&vid) {
-                    let v_name = sanitize_ident(&v.name);
+                let v_name = sanitize_ident(&v.name);
+                if i < m.param_count {
+                    clauses.extend(existing_machine(core, &v.ty, &format!("m.{v_name}")));
+                } else if is_default_init_field_type(&v.ty) && !given.contains(&vid) {
                     let dflt = types.default_expr(core, &v.ty);
                     clauses.push(format!("(m.{v_name} = {dflt})"));
                 }
@@ -288,6 +293,26 @@ pub(crate) fn emit_inits(
     }
 
     emitted
+}
+
+/// Says that a `value` with a machine type is a machine that exists, or `null`. PLean's references
+/// do not have to be.
+fn existing_machine(core: &CoreProgram, ty: &PType, value: &str) -> Option<String> {
+    let exists = |t: &PType, r: &str| match t {
+        PType::Machine => Some(format!("stateOf {r} s ≠ none")),
+        PType::NamedMachine(mid) => {
+            let m = core.machines.get(mid.0 as usize)?;
+            Some(format!("is_{} {r} s", sanitize_ident(&m.name)))
+        }
+        _ => None,
+    };
+    match ty {
+        PType::Set(t) => Some(format!("(∀ r, r ∈ {value} → {})", exists(t, "r")?)),
+        t => {
+            let exists = exists(t, value)?;
+            Some(format!("({value} ≠ PLean.MachineRef.null → {exists})"))
+        }
+    }
 }
 
 /// The machine variables that an `init-condition` reads, also through `pure` functions.

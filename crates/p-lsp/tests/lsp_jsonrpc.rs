@@ -1096,6 +1096,164 @@ machine Main { start state S {} }
 }
 
 /// Escapes `/` and `~` for JSON Pointer lookups (RFC 6901).
+#[test]
+fn machine_parameters_have_hover_outline_completion_and_rename() {
+    let dir = "file:///virtual/p_lsp_params";
+    let uri = format!("{dir}/sample.p");
+    let text = "\
+event eAdd: int;
+machine Sum(reader: machine, step: int) [buffer = bag] {
+    var total: int;
+    on eAdd do (n: int) { total = total + n * step; }
+}
+machine Plain { start state S { entry (n: int) { } } }
+machine Main {
+    start state S {
+        entry {
+            new Sum(reader = this, step = 2);
+        }
+    }
+}
+";
+    // Each `|` is a cursor. An argument can start at the first five, but not at the others.
+    let typed = [
+        "new Sum(|);",
+        "new Sum(st|);",
+        "new Sum(step = 2, |);",
+        "new Sum(step = xs[0], re|);",
+        "new Sum(step = sizeof(xs), |);",
+        "new Sum(step = |);",
+        "new Sum(step = sizeof(|));",
+        "new Sum(step = 2, reader = this)|;",
+        "new Plain(|);",
+        "xs[|] = 1;",
+        "xs += (0, |);",
+    ];
+    let open = |uri: &str, text: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument":
+                { "uri": uri, "languageId": "p", "version": 1, "text": text } }
+        })
+    };
+    let ask = |id: i64, method: &str, uri: &str, (line, character): (u32, u32)| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": format!("textDocument/{method}"),
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "newName": "factor"
+            }
+        })
+    };
+    let named_argument = pos_of(text, "step = 2");
+    let mut session = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": dir, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        open(&uri, text),
+        ask(2, "documentSymbol", &uri, (0, 0)),
+        ask(3, "hover", &uri, pos_of(text, "Sum")),
+        ask(4, "hover", &uri, named_argument),
+        ask(5, "hover", &uri, pos_of(text, "total + n")),
+        ask(6, "definition", &uri, named_argument),
+        ask(7, "rename", &uri, named_argument),
+        // The declaration is no call.
+        ask(8, "completion", &uri, pos_of(text, "step: int")),
+    ];
+    for (i, line) in typed.iter().enumerate() {
+        let uri = format!("{dir}{i}/typed.p");
+        let text = text.replace("new Sum(reader = this, step = 2);", line);
+        let text = text.replace("        entry {\n", "        entry { var xs: seq[int];\n");
+        let cursor = pos_of(&text, "|");
+        session.push(open(&uri, &text.replace('|', "")));
+        session.push(ask(20 + i as i64, "completion", &uri, cursor));
+    }
+    session.push(json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown", "params": null }));
+    session.push(json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
+    let responses = run_session(&session);
+    let result = |id| &find_response(&responses, id)["result"];
+
+    let sum = (result(2).as_array().unwrap().iter())
+        .find(|s| s["name"] == "Sum")
+        .unwrap();
+    let children: Vec<&str> = (sum["children"].as_array().unwrap().iter())
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(children, ["reader", "step", "total"]);
+
+    let hover = |id| result(id)["contents"]["value"].as_str().unwrap();
+    assert!(
+        hover(3).contains("machine Sum(reader: machine, step: int) [buffer = bag]"),
+        "{}",
+        hover(3)
+    );
+    assert!(!hover(3).contains("payload"), "{}", hover(3));
+    assert_eq!(
+        hover(4),
+        "```p\nstep: int\n```\n\nparameter of machine `Sum`"
+    );
+    assert_eq!(
+        hover(5),
+        "```p\nvar total: int\n```\n\nfield of machine `Sum`"
+    );
+
+    let (line, character) = pos_of(text, "step: int");
+    assert_eq!(
+        result(6)["range"]["start"],
+        json!({ "line": line, "character": character })
+    );
+    let edits = result(7)["changes"][&uri].as_array().unwrap();
+    let mut places: Vec<(u64, u64)> = (edits.iter())
+        .map(|e| {
+            assert_eq!(e["newText"], "factor");
+            let start = &e["range"]["start"];
+            (
+                start["line"].as_u64().unwrap(),
+                start["character"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    places.sort_unstable();
+    let expected = ["step: int", "step; }", "step = 2"]
+        .map(|needle| pos_of(text, needle))
+        .map(|(line, character)| (u64::from(line), u64::from(character)));
+    assert_eq!(places, expected);
+
+    let items = result(8).as_array().unwrap();
+    assert!(!items.is_empty());
+    assert!(
+        (items.iter()).all(|item| !item["label"].as_str().unwrap().ends_with(" =")),
+        "{items:?}"
+    );
+
+    for (i, line) in typed.iter().enumerate() {
+        let items = result(20 + i as i64).as_array().unwrap();
+        let named: Vec<(&str, &str)> = (items.iter())
+            .filter(|item| item["label"].as_str().unwrap().ends_with(" ="))
+            .map(|item| {
+                (
+                    item["label"].as_str().unwrap(),
+                    item["detail"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let expected: &[(&str, &str)] = if i < 5 {
+            &[("reader =", "Sum: machine"), ("step =", "Sum: int")]
+        } else {
+            &[]
+        };
+        assert_eq!(named, expected, "{line}");
+    }
+}
+
 fn escape_ptr(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")
 }

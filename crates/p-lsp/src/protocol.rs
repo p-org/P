@@ -381,6 +381,7 @@ pub mod completion_item_kind {
     pub const CLASS: u32 = 7;
     pub const INTERFACE: u32 = 8;
     pub const MODULE: u32 = 9;
+    pub const PROPERTY: u32 = 10;
     pub const ENUM: u32 = 13;
     pub const KEYWORD: u32 = 14;
     pub const ENUM_MEMBER: u32 = 20;

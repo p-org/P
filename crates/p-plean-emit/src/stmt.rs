@@ -767,7 +767,10 @@ impl<'a> StmtEmitter<'a> {
             } => {
                 let m_name = resolve_interface_machine_name(self.core, *interface);
                 let mut ec = self.make_ec();
-                if args.is_empty() {
+                if let Some(machine) = ec.emit_machine_with_params(*interface, args) {
+                    Self::flush_hoisted(w, ec.hoisted);
+                    w.writeln(&format!("PLean.H.spawn ({machine})"));
+                } else if args.is_empty() {
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("pnew {m_name}"));
                 } else {

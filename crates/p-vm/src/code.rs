@@ -355,6 +355,9 @@ pub struct CodeMachine {
     pub payload_ty: TypeIdx,
     /// Non-ghost fields in declaration order (`is_ghost == true` completely stripped).
     pub fields: Vec<CodeField>,
+    /// The first `param_count` fields are parameters: `new` sets them from the fields of its
+    /// argument, a named tuple.
+    pub param_count: usize,
     pub states: Vec<CodeState>,
     pub start_state: u32,
     /// Dense non-ghost event IDs observed by this spec/scenario monitor.

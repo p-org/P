@@ -660,6 +660,7 @@ impl<'a> Parser<'a> {
     fn parse_machine(&mut self, kind: MachineKind) -> Result<MachineDecl, ()> {
         let start = self.bump().span;
         let name = self.expect_ident()?;
+        let params = self.parse_machine_params(kind);
         let buffer = self.parse_buffer_annotation(kind);
         let mut receives = Vec::new();
         let mut sends = Vec::new();
@@ -805,6 +806,7 @@ impl<'a> Parser<'a> {
         Ok(MachineDecl {
             kind,
             name,
+            params,
             buffer,
             receives,
             sends,
@@ -1390,16 +1392,11 @@ impl<'a> Parser<'a> {
             New => {
                 let start = self.bump().span;
                 let interface = self.expect_ident()?;
-                self.expect(LParen)?;
-                let args = if self.at(RParen) {
-                    Vec::new()
-                } else {
-                    self.parse_rvalue_list()?
-                };
-                self.expect(RParen)?;
+                let (names, args) = self.parse_new_args()?;
                 let end = self.expect(Semi)?.span;
                 Ok(Stmt::Ctor {
                     interface,
+                    names,
                     args,
                     span: start.merge(end),
                 })
@@ -2223,17 +2220,12 @@ impl<'a> Parser<'a> {
             New => {
                 let start = self.bump().span;
                 let interface = self.expect_ident()?;
-                self.expect(LParen)?;
-                let args = if self.at(RParen) {
-                    Vec::new()
-                } else {
-                    self.parse_rvalue_list()?
-                };
-                let end = self.expect(RParen)?.span;
+                let (names, args) = self.parse_new_args()?;
                 Ok(Expr::New {
                     interface,
+                    names,
                     args,
-                    span: start.merge(end),
+                    span: start.merge(self.prev_span()),
                 })
             }
             Choose => {
@@ -2765,6 +2757,61 @@ impl<'a> Parser<'a> {
             ids.push(self.expect_ident()?);
         }
         Ok(ids)
+    }
+
+    /// `(c, 2)` or `(server = c, n = 2)` after `new Client`.
+    fn parse_new_args(&mut self) -> Result<(Vec<Ident>, Vec<Expr>), ()> {
+        self.expect(TokenKind::LParen)?;
+        let (mut names, mut args) = (Vec::new(), Vec::new());
+        while !self.at(TokenKind::RParen) {
+            if !args.is_empty() {
+                self.expect(TokenKind::Comma)?;
+            }
+            let is_named = self.peek_at(1).kind == TokenKind::Eq;
+            if !args.is_empty() && is_named == names.is_empty() {
+                let span = self.peek().span;
+                self.error(span, "name every argument or none of them");
+                return Err(());
+            }
+            if is_named {
+                names.push(self.expect_ident()?);
+                self.expect(TokenKind::Eq)?;
+            }
+            args.push(self.parse_expr()?);
+        }
+        self.expect(TokenKind::RParen)?;
+        Ok((names, args))
+    }
+
+    /// `(server: Server, n: int)` after the name of a machine. A wrong list gives one error, and
+    /// the machine is parsed as if it had none.
+    fn parse_machine_params(&mut self, owner: MachineKind) -> Vec<Param> {
+        if !self.at(TokenKind::LParen) {
+            return Vec::new();
+        }
+        let start = self.bump().span;
+        let params = if let Some(end) = self.eat(TokenKind::RParen) {
+            let message = "a machine without parameters has no parentheses after its name";
+            self.error(start.merge(end.span), message);
+            return Vec::new();
+        } else {
+            self.parse_param_list()
+        };
+        if params.is_err() || self.expect(TokenKind::RParen).is_err() {
+            while !matches!(
+                self.peek_kind(),
+                TokenKind::RParen | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof
+            ) {
+                self.bump();
+            }
+            self.eat(TokenKind::RParen);
+            return Vec::new();
+        }
+        if owner != MachineKind::Machine {
+            let span = start.merge(self.prev_span());
+            self.error(span, "only a machine can have parameters");
+        }
+        params.unwrap_or_default()
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<Param>, ()> {

@@ -723,9 +723,28 @@ impl<'a> Formatter<'a> {
         let rbrace_start = d.span.end.saturating_sub(1);
 
         let mut header_end = d.name.span.end;
+        if let Some(last) = d.params.last() {
+            let paren = |kind, from| {
+                self.find_token_in_range(kind, from, lbrace_start)
+                    .map(|t| t.span)
+            };
+            let lparen = paren(TokenKind::LParen, header_end);
+            let rparen = paren(TokenKind::RParen, last.span.end);
+            if let Some(lp) = lparen {
+                self.flush_inline_comments(lp.start, Some(header_end), false, false);
+            }
+            self.out.push('(');
+            self.format_param_list(&d.params, lparen.map(|s| s.end));
+            header_end = last.span.end;
+            if let Some(rp) = rparen {
+                self.flush_inline_comments(rp.start, Some(header_end), false, true);
+                header_end = rp.end;
+            }
+            self.out.push(')');
+        }
         if let Some(kind) = d.buffer
             && let Some(close) = self
-                .find_token_in_range(TokenKind::RBrack, d.name.span.end, lbrace_start)
+                .find_token_in_range(TokenKind::RBrack, header_end, lbrace_start)
                 .map(|t| t.span)
         {
             self.flush_inline_comments(close.end, Some(header_end), false, false);
@@ -1888,13 +1907,14 @@ impl<'a> Formatter<'a> {
             }
             Stmt::Ctor {
                 interface,
+                names,
                 args,
                 span,
             } => {
                 self.out.push_str("new ");
                 self.flush_inline_comments(interface.span.start, Some(span.start + 3), true, false);
                 self.out.push_str(interface.as_str());
-                self.format_call_args(args, interface.span.end, span.end);
+                self.format_named_args(names, args, interface.span.end, span.end);
                 self.out.push(';');
             }
             Stmt::FunCall { name, args, span } => {
@@ -2102,6 +2122,17 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_call_args(&mut self, args: &[Expr], callee_end: u32, call_end: u32) {
+        self.format_named_args(&[], args, callee_end, call_end);
+    }
+
+    /// `(a, b)`, or `(x = a, y = b)` with `names`.
+    fn format_named_args(
+        &mut self,
+        names: &[Ident],
+        args: &[Expr],
+        callee_end: u32,
+        call_end: u32,
+    ) {
         let lparen = self
             .find_token_in_range(TokenKind::LParen, callee_end, call_end)
             .map(|t| t.span);
@@ -2128,6 +2159,18 @@ impl<'a> Formatter<'a> {
                     prev_end = Some(c.end);
                 }
                 self.out.push_str(", ");
+            }
+            if let Some(name) = names.get(i) {
+                self.flush_inline_comments(name.span.start, prev_end, true, false);
+                self.out.push_str(name.as_str());
+                let eq = self
+                    .find_token_in_range(TokenKind::Eq, name.span.end, arg.span().start)
+                    .map(|t| t.span);
+                if let Some(eq) = eq {
+                    self.flush_inline_comments(eq.start, Some(name.span.end), false, false);
+                }
+                self.out.push_str(" = ");
+                prev_end = eq.map(|s| s.end);
             }
             self.flush_inline_comments(arg.span().start, prev_end, true, false);
             self.format_expr(arg, 0, true);
@@ -2442,13 +2485,14 @@ impl<'a> Formatter<'a> {
             }
             Expr::New {
                 interface,
+                names,
                 args,
                 span,
             } => {
                 self.out.push_str("new ");
                 self.flush_inline_comments(interface.span.start, Some(span.start + 3), true, false);
                 self.out.push_str(interface.as_str());
-                self.format_call_args(args, interface.span.end, span.end);
+                self.format_named_args(names, args, interface.span.end, span.end);
             }
             Expr::Call { name, args, span } => {
                 self.out.push_str(name.as_str());

@@ -15,7 +15,7 @@ use p_ir::p_sema::{BinOp, EVENT_HALT, EVENT_NULL, EventId, MachineKind, PureId};
 use p_ir::{CoreProgram, IrFun};
 use p_span::Span;
 
-use crate::expr::{Cast, PureMeta, cast_of};
+use crate::expr::{Cast, PureMeta, cast_of, resolve_interface_machine};
 use crate::types::sanitize_ident;
 
 /// The Lean names a P name must not hide: everything the module declares at its top level.
@@ -52,6 +52,7 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
         diags,
         in_spec: false,
         in_loop: false,
+        core,
         reads_state: PureMeta::analyze(core).state_dep_pures,
     };
     c.check_names(core);
@@ -167,6 +168,7 @@ struct Checker<'a> {
     /// Inside an invariant, axiom, `init-condition`, loop invariant or pure function.
     in_spec: bool,
     in_loop: bool,
+    core: &'a CoreProgram,
     /// The pure functions that read the state of machines or messages.
     reads_state: BTreeSet<PureId>,
 }
@@ -309,9 +311,22 @@ impl Checker<'_> {
                 self.stmt(then_branch);
                 else_branch.iter().for_each(|e| self.stmt(e));
             }
-            HirStmt::Ctor { args, .. }
-            | HirStmt::FunCall { args, .. }
-            | HirStmt::Goto { args, .. } => args.iter().for_each(|a| self.expr(a)),
+            HirStmt::Ctor {
+                interface,
+                args,
+                span,
+            } => {
+                let machine = resolve_interface_machine(self.core, *interface);
+                if self.in_loop && machine.is_some_and(|m| m.param_count > 0) {
+                    let what =
+                        "PLean cannot follow a machine with parameters created inside a loop";
+                    self.report(*span, what.into());
+                }
+                args.iter().for_each(|a| self.expr(a));
+            }
+            HirStmt::FunCall { args, .. } | HirStmt::Goto { args, .. } => {
+                args.iter().for_each(|a| self.expr(a))
+            }
             HirStmt::Raise { event, args, .. } | HirStmt::Announce { event, args, .. } => {
                 self.expr(event);
                 args.iter().for_each(|a| self.expr(a));

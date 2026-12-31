@@ -292,6 +292,7 @@ pub fn collect_declarations(
                         has_explicit_receives: !m.receives.is_empty(),
                         has_explicit_sends: !m.sends.is_empty(),
                         vars: Vec::new(),
+                        params: Vec::new(),
                         var_by_name: FxHashMap::default(),
                         funs: Vec::new(),
                         fun_by_name: FxHashMap::default(),
@@ -1126,11 +1127,13 @@ fn resolve_machine_decl(
         }
     }
 
-    // 2. Machine fields (`var` / `ghost var`)
+    // 2. Machine parameters and fields (`var` / `ghost var`)
     let mut field_spans: FxHashMap<SmolStr, Span> = FxHashMap::default();
-    for vd in &m.vars {
-        let ty = resolve_type_expr(&vd.ty, prog, diag)?;
-        for name in &vd.names {
+    let params = (m.params.iter()).map(|p| (std::slice::from_ref(&p.name), &p.ty, false, true));
+    let vars = (m.vars.iter()).map(|vd| (&vd.names[..], &vd.ty, vd.is_ghost, false));
+    for (names, ty, is_ghost, is_param) in params.chain(vars) {
+        let ty = resolve_type_expr(ty, prog, diag)?;
+        for name in names {
             if !check_dup(&mut field_spans, name, "machine variable", diag)? {
                 continue;
             }
@@ -1141,12 +1144,15 @@ fn resolve_machine_decl(
                 prog,
                 name.name.clone(),
                 ty.clone(),
-                vd.is_ghost,
+                is_ghost,
                 VarRole::Field,
                 Some(mid),
                 name.span,
             );
             prog.machines[mid.0 as usize].vars.push(vid);
+            if is_param {
+                prog.machines[mid.0 as usize].params.push(vid);
+            }
             prog.machines[mid.0 as usize]
                 .var_by_name
                 .insert(name.name.clone(), vid);

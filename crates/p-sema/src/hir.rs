@@ -211,6 +211,8 @@ pub struct HirMachine {
     pub has_explicit_receives: bool,
     pub has_explicit_sends: bool,
     pub vars: Vec<VarId>,
+    /// The first of `vars`: read-only fields that `new` sets.
+    pub params: Vec<VarId>,
     pub var_by_name: FxHashMap<SmolStr, VarId>,
     pub funs: Vec<FunId>,
     pub fun_by_name: FxHashMap<SmolStr, FunId>,

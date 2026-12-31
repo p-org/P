@@ -453,6 +453,7 @@ impl<'a> CodeBuilder<'a> {
                 implicit_interface: m.implicit_interface.map(|i| i.0),
                 payload_ty,
                 fields,
+                param_count: m.param_count,
                 states,
                 start_state: m.start_state.map(|s| s.0).unwrap_or(0),
                 observes,

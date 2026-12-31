@@ -1903,6 +1903,51 @@ machine Main {
 }
 
 #[test]
+fn a_machine_has_its_parameters_before_its_entry_code_runs() {
+    let src = r#"
+machine Worker(id: int, parent: machine, tags: seq[int]) {
+    var n: int;
+    start state S { entry { n = id + 1; } }
+}
+machine Main {
+    start state S {
+        entry {
+            var tags: seq[int];
+            tags += (0, 7);
+            new Worker(4, this, tags);
+            tags += (1, 8);
+            new Worker(tags = tags, parent = this, id = 5);
+        }
+    }
+}
+"#;
+    let code = compile_p_sources(&[("parameters.p", src)]);
+    let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
+    let main = MachineInstanceId(0);
+    while rt.machines().len() < 3 {
+        rt.step(StepAction::RunActor(main)).unwrap();
+    }
+    let fields = |rt: &Runtime, i: usize| rt.machines()[i].fields.to_vec();
+    let created = |id: i64, tags: &[i64], n: i64| {
+        let tags = tags.iter().map(|&t| Value::Int(t)).collect::<Vec<_>>();
+        vec![
+            Value::Int(id),
+            Value::Machine(main),
+            Value::Seq(Rc::new(tags)),
+            Value::Int(n),
+        ]
+    };
+    // The entry code, which sets `n`, has not run.
+    assert_eq!(fields(&rt, 1), created(4, &[7], 0));
+    assert_eq!(fields(&rt, 2), created(5, &[7, 8], 0));
+    assert_eq!(hash_full(&rt), incremental_state_hash(&mut rt));
+    rt.step(StepAction::RunActor(MachineInstanceId(2))).unwrap();
+    assert_eq!(fields(&rt, 1), created(4, &[7], 0));
+    assert_eq!(fields(&rt, 2), created(5, &[7, 8], 6));
+    assert_eq!(hash_full(&rt), incremental_state_hash(&mut rt));
+}
+
+#[test]
 fn c4_yield_on_comm_exposes_all_three_interleaving_counterexamples() {
     let reg = Arc::new(ForeignRegistry::new());
 

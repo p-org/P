@@ -915,10 +915,19 @@ fn run_machine_in_vm(
     }
     let arg_ty = machine_arg_type(base_core, machine_name);
     let mut b = PValueBuilder::default();
-    let arg = if matches!(arg_ty, PType::Null) {
-        String::new()
-    } else {
-        b.build(base_core, &case.arg, &arg_ty)?
+    let has_params =
+        (base_core.machines.iter()).any(|m| m.name == machine_name && m.param_count > 0);
+    let arg = match (&arg_ty, &case.arg) {
+        (PType::Null, _) => String::new(),
+        // One argument for each parameter.
+        (PType::NamedTuple(types), LockstepVal::NamedTuple(values)) if has_params => {
+            let mut args = Vec::with_capacity(values.len());
+            for ((name, value), (_, ty)) in values.iter().zip(types) {
+                args.push(format!("{name} = {}", b.build(base_core, value, ty)?));
+            }
+            args.join(", ")
+        }
+        _ => b.build(base_core, &case.arg, &arg_ty)?,
     };
     let _ = writeln!(wrapper, "    fun __begin() {{\n{}", b.decls);
     push_sink_and_peer_creation(&mut wrapper, n_peers);

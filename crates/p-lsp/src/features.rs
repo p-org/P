@@ -188,6 +188,9 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
             let m = &prog.machines[mid.0 as usize];
             let kind = machine_kind_str(m.kind);
             let mut header = format!("{kind} {}", m.name);
+            if !m.params.is_empty() {
+                header.push_str(&format!("({})", format_params(prog, &m.params)));
+            }
             if m.is_monitor() && !m.observes.is_empty() {
                 let evs = format_event_list(prog, m.observes.iter().copied());
                 header.push_str(&format!(" observes {evs}"));
@@ -196,7 +199,7 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
                 header.push_str(&format!(" [buffer = {}]", kind.name()));
             }
             let mut extra = Vec::new();
-            if m.payload != PType::Null && !m.payload.is_error() {
+            if m.params.is_empty() && m.payload != PType::Null && !m.payload.is_error() {
                 extra.push(format!(
                     "entry payload: `{}`",
                     format_type(&m.payload, prog)
@@ -272,31 +275,33 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
         }
         SymbolRef::Pure(pid) => {
             let p = &prog.pures[pid.0 as usize];
-            let params: Vec<String> = p
-                .params
-                .iter()
-                .map(|vid| {
-                    let v = &prog.vars[vid.0 as usize];
-                    format!("{}: {}", v.name, format_type(&v.ty, prog))
-                })
-                .collect();
             let header = format!(
                 "pure {}({}): {}",
                 p.name,
-                params.join(", "),
+                format_params(prog, &p.params),
                 format_type(&p.ret, prog)
             );
             format_md_block(&header, &["pure verification function".to_string()])
         }
         SymbolRef::Var(vid) => {
             let v = &prog.vars[vid.0 as usize];
-            let ghost = if v.is_ghost { "ghost " } else { "" };
-            let header = format!("{ghost}var {}: {}", v.name, format_type(&v.ty, prog));
+            let owner = v.owner_machine.map(|mid| &prog.machines[mid.0 as usize]);
+            let machine_of_param = owner.filter(|m| m.params.contains(&vid));
+            let word = match (v.is_ghost, machine_of_param) {
+                (_, Some(_)) => "",
+                (true, None) => "ghost var ",
+                (false, None) => "var ",
+            };
+            let header = format!("{word}{}: {}", v.name, format_type(&v.ty, prog));
             let role_desc = match v.role {
-                VarRole::Field => match v.owner_machine {
-                    Some(mid) => {
-                        let m = &prog.machines[mid.0 as usize];
-                        format!("field of {} `{}`", machine_kind_str(m.kind), m.name)
+                VarRole::Field => match owner {
+                    Some(m) => {
+                        let what = if machine_of_param.is_some() {
+                            "parameter"
+                        } else {
+                            "field"
+                        };
+                        format!("{what} of {} `{}`", machine_kind_str(m.kind), m.name)
                     }
                     None => "machine field".to_string(),
                 },
@@ -395,14 +400,6 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
 fn format_fun_signature(prog: &Program, fid: FunId) -> String {
     let f = &prog.funs[fid.0 as usize];
     let foreign = if f.is_foreign { "foreign " } else { "" };
-    let params: Vec<String> = f
-        .params
-        .iter()
-        .map(|vid| {
-            let v = &prog.vars[vid.0 as usize];
-            format!("{}: {}", v.name, format_type(&v.ty, prog))
-        })
-        .collect();
     let ret = if f.ret == PType::Null {
         String::new()
     } else {
@@ -415,8 +412,18 @@ fn format_fun_signature(prog: &Program, fid: FunId) -> String {
     format!(
         "{foreign}fun {}({}){ret}{creates}",
         f.name,
-        params.join(", ")
+        format_params(prog, &f.params)
     )
+}
+
+fn format_params(prog: &Program, params: &[VarId]) -> String {
+    let params: Vec<String> = (params.iter())
+        .map(|vid| {
+            let v = &prog.vars[vid.0 as usize];
+            format!("{}: {}", v.name, format_type(&v.ty, prog))
+        })
+        .collect();
+    params.join(", ")
 }
 
 fn format_md_block(code: &str, details: &[String]) -> String {
@@ -2745,8 +2752,13 @@ fn build_machine_symbol(
     });
 
     let mut children = Vec::new();
-    for vdecl in &m.vars {
-        for vname in &vdecl.names {
+    let params = m
+        .params
+        .iter()
+        .map(|p| (std::slice::from_ref(&p.name), p.span));
+    let vars = m.vars.iter().map(|vdecl| (&vdecl.names[..], vdecl.span));
+    for (names, span) in params.chain(vars) {
+        for vname in names {
             let detail = prog.and_then(|p| {
                 hir_machine.and_then(|hm| {
                     hm.var_by_name
@@ -2759,7 +2771,7 @@ fn build_machine_symbol(
                 vname.as_str(),
                 detail,
                 symbol_kind::FIELD,
-                vdecl.span,
+                span,
                 vname.span,
                 None,
             ) {
@@ -2985,6 +2997,41 @@ fn buffer_annotation_words(sf: &SourceFile, offset: u32) -> Option<Vec<&'static 
     }
 }
 
+/// The name `M` if an argument of `new M(...)` can start at `offset`.
+fn machine_to_create(sf: &SourceFile, offset: u32) -> Option<&str> {
+    let mut before: Vec<_> = (lex(sf.id, &sf.text).tokens.into_iter())
+        .take_while(|t| t.span.end <= offset)
+        .filter(|t| t.kind != TokenKind::Eof)
+        .collect();
+    // The word that is being typed.
+    if (before.last()).is_some_and(|t| t.kind == TokenKind::Ident && t.span.end == offset) {
+        before.pop();
+    }
+    use TokenKind::{Comma, Ident, LBrace, LBrack, LParen, New, RBrace, RBrack, RParen};
+    if !matches!(before.last()?.kind, LParen | Comma) {
+        return None;
+    }
+    let mut closed = 0usize;
+    let open = before.iter().rposition(|t| match t.kind {
+        RParen | RBrack | RBrace => {
+            closed += 1;
+            false
+        }
+        LParen | LBrack | LBrace if closed > 0 => {
+            closed -= 1;
+            false
+        }
+        LParen | LBrack | LBrace => true,
+        _ => false,
+    })?;
+    match &before[..=open] {
+        [.., new, name, paren] if (new.kind, name.kind, paren.kind) == (New, Ident, LParen) => sf
+            .text
+            .get(name.span.start as usize..name.span.end as usize),
+        _ => None,
+    }
+}
+
 pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<CompletionItem> {
     let file = (snap.file_id_for_uri(uri)).and_then(|fid| snap.source_map.get(fid));
     if let Some(words) =
@@ -3010,6 +3057,24 @@ pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<Com
             });
         }
     };
+
+    if let Some(name) = file.and_then(|sf| machine_to_create(sf, position_to_offset(sf, pos))) {
+        // There is no program after `new M(a = 1, `, which does not parse yet.
+        for sf in snap.source_map.files() {
+            for decl in parse(sf.id, &sf.text).file.decls {
+                let TopDecl::Machine(m) = decl else { continue };
+                for p in m.params.iter().filter(|_| m.name.as_str() == name) {
+                    let ty = p.ty.span();
+                    let ty = sf.text.get(ty.start as usize..ty.end as usize);
+                    push_item(
+                        format!("{} =", p.name.as_str()),
+                        completion_item_kind::PROPERTY,
+                        ty.map(|ty| format!("{name}: {ty}")),
+                    );
+                }
+            }
+        }
+    }
 
     if let Some(prog) = snap.program.as_ref() {
         // Determine enclosing machine if cursor lies inside one in this file.

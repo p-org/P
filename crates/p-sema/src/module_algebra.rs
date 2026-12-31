@@ -174,16 +174,15 @@ fn check_main_machine(
         return Ok(None);
     }
     if !is_same_type(&prog.machines[mid.0 as usize].payload, &PType::Null, prog) {
-        diag.report(
-            Diagnostic::error(
-                main_ident.span,
-                format!(
-                    "main machine '{}' cannot take a constructor parameter in its start state entry",
-                    main_ident.as_str()
-                ),
+        let name = main_ident.as_str();
+        let message = if prog.machines[mid.0 as usize].params.is_empty() {
+            format!(
+                "main machine '{name}' cannot take a constructor parameter in its start state entry"
             )
-            .with_code(codes::E_INVALID_MAIN),
-        )?;
+        } else {
+            format!("main machine '{name}' has parameters, but a test cannot give them a value yet")
+        };
+        diag.report(Diagnostic::error(main_ident.span, message).with_code(codes::E_INVALID_MAIN))?;
         return Ok(None);
     }
     Ok(Some(mid))

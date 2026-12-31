@@ -107,6 +107,26 @@ impl Ty {
     }
 }
 
+/// What `new` needs for a machine without behavior.
+#[derive(Clone)]
+enum Helper {
+    Plain,
+    /// The entry code takes an argument.
+    Entry(Ty),
+    Params(Vec<(String, Ty)>),
+}
+
+/// `(a: int, b: bool)`, or nothing.
+fn param_list(params: &[(String, Ty)]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let params: Vec<String> = (params.iter())
+        .map(|(name, ty)| format!("{name}: {}", ty.syntax()))
+        .collect();
+    format!("({})", params.join(", "))
+}
+
 struct Var {
     name: String,
     ty: Ty,
@@ -139,8 +159,8 @@ struct Gen {
     rng: SplitMix64,
     pool: Vec<Ty>,
     events: Vec<EventDecl>,
-    /// Constructor arguments of the machines `Helper0`, `Helper1`, ...
-    helpers: Vec<Option<Ty>>,
+    /// The machines `Helper0`, `Helper1`, ...
+    helpers: Vec<Helper>,
     fields: Vec<Var>,
     scope: Vec<Var>,
     funs: Vec<Fun>,
@@ -177,7 +197,7 @@ pub fn generate_spec(seed: u64) -> GeneratedSpec {
     g.constructing = true;
     g.spec = true;
     let mut source = g.declarations();
-    source.push_str(&g.machine("Watcher", None));
+    source.push_str(&g.machine("Watcher", None, &[]));
     GeneratedSpec {
         source,
         name: "Watcher".to_string(),
@@ -648,8 +668,22 @@ impl Gen {
         let i = self.rng.gen_range(self.helpers.len());
         let printed = std::mem::replace(&mut self.printed, false);
         let arg = match self.helpers[i].clone() {
-            Some(t) => self.expr(&t, depth),
-            None => String::new(),
+            Helper::Plain => String::new(),
+            Helper::Entry(t) => self.expr(&t, depth),
+            Helper::Params(params) => {
+                let named = self.chance(50);
+                let args: Vec<String> = (params.iter())
+                    .map(|(name, ty)| {
+                        let value = self.expr(ty, depth);
+                        if named {
+                            format!("{name} = {value}")
+                        } else {
+                            value
+                        }
+                    })
+                    .collect();
+                args.join(", ")
+            }
         };
         self.printed = printed;
         format!("new Helper{i}({arg})")
@@ -1075,7 +1109,7 @@ impl Gen {
         (out, stmts)
     }
 
-    fn machine(&mut self, name: &str, arg: Option<Ty>) -> String {
+    fn machine(&mut self, name: &str, arg: Option<Ty>, params: &[(String, Ty)]) -> String {
         self.fields = (0..7)
             .map(|i| Var {
                 name: format!("f{i}"),
@@ -1088,6 +1122,12 @@ impl Gen {
             ty: Ty::Int,
             read_only: false,
         });
+        let declared = self.fields.len();
+        self.fields.extend(params.iter().map(|(name, ty)| Var {
+            name: name.clone(),
+            ty: ty.clone(),
+            read_only: true,
+        }));
         self.state_payloads = vec![arg.clone()];
         for _ in 1..STATES {
             let payload = self.chance(50).then(|| self.pool_ty());
@@ -1098,10 +1138,10 @@ impl Gen {
             let events: Vec<&str> = self.events.iter().map(|e| e.name.as_str()).collect();
             format!("spec {name} observes {}", events.join(", "))
         } else {
-            format!("machine {name}")
+            format!("machine {name}{}", param_list(params))
         };
         let mut out = format!("{head} {{\n    var fuel: int;\n    var begun: bool;\n");
-        for f in &self.fields {
+        for f in &self.fields[..declared] {
             let _ = writeln!(out, "    var {}: {};", f.name, f.ty.syntax());
         }
         out.push('\n');
@@ -1379,7 +1419,13 @@ impl Gen {
                 payload,
             });
         }
-        self.helpers = vec![None, Some(self.pool_ty()), Some(self.pool_ty())];
+        self.helpers = vec![
+            Helper::Plain,
+            Helper::Entry(self.pool_ty()),
+            Helper::Entry(self.pool_ty()),
+            Helper::Params(vec![("a".to_string(), self.pool_ty())]),
+            Helper::Params((0..3).map(|i| (format!("a{i}"), self.pool_ty())).collect()),
+        ];
 
         let mut source = String::from("enum Color { RED = 4, GREEN = 0, BLUE = 9 }\n\n");
         for e in &self.events {
@@ -1390,11 +1436,16 @@ impl Gen {
             let _ = writeln!(source, "event {}{payload};", e.name);
         }
         source.push('\n');
-        for (i, arg) in self.helpers.iter().enumerate() {
-            let entry = arg.as_ref().map_or(String::new(), |t| {
-                format!(" entry (p: {}) {{}} ", t.syntax())
-            });
-            let _ = writeln!(source, "machine Helper{i} {{ start state S {{{entry}}} }}");
+        for (i, helper) in self.helpers.iter().enumerate() {
+            let (params, entry) = match helper {
+                Helper::Plain => (String::new(), String::new()),
+                Helper::Entry(t) => (String::new(), format!(" entry (p: {}) {{}} ", t.syntax())),
+                Helper::Params(params) => (param_list(params), String::new()),
+            };
+            let _ = writeln!(
+                source,
+                "machine Helper{i}{params} {{ start state S {{{entry}}} }}"
+            );
         }
         source.push('\n');
         source.push_str(&self.collection_makers());
@@ -1425,11 +1476,30 @@ impl Gen {
             // The harness writes constructor arguments as Rust values. It has no names for the
             // structs of named tuples inside other types.
             let arg = Some(self.pool_ty()).filter(|t| t.is_scalar());
-            let text = self.machine(&name, arg.clone());
+            // Every second machine has parameters.
+            let (arg, params) = if i % 2 == 0 {
+                (arg, Vec::new())
+            } else {
+                let types = (0..4).map(|_| self.pool_ty()).filter(|t| t.is_scalar());
+                let names = ["a0", "a1", "a2", "a3"].map(String::from);
+                let first = ("start_".to_string(), Ty::Int);
+                (
+                    None,
+                    std::iter::once(first)
+                        .chain(names.into_iter().zip(types))
+                        .collect(),
+                )
+            };
+            let text = self.machine(&name, arg.clone(), &params);
             source.push_str(&text);
             for _ in 0..2 {
                 self.constructing = true;
-                let arg = arg.as_ref().map_or(LockstepVal::Unit, |t| self.value(t, 3));
+                let arg = if params.is_empty() {
+                    arg.as_ref().map_or(LockstepVal::Unit, |t| self.value(t, 3))
+                } else {
+                    let value = |(name, t): &(String, Ty)| (name.clone(), self.value(t, 3));
+                    LockstepVal::NamedTuple(params.iter().map(value).collect())
+                };
                 self.constructing = false;
                 let events = self.messages(8);
                 let picks = (0..9).map(|_| self.rng.gen_range(6)).collect();

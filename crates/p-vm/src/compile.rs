@@ -1150,51 +1150,8 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let eval_steps = self.eval_lvalue_steps(&steps)?;
                 let val_reg = self.compile_expr(rhs)?;
 
-                // 2. Load container chain `chain[0 .. eval_steps.len()]` (from root down to parent of leaf).
-                let depth = eval_steps.len();
-                let mut chain = Vec::with_capacity(depth);
-                chain.push(self.load_var_to_fresh_reg(root_vid, *span)?);
-                for step in &eval_steps[..depth - 1] {
-                    let parent = *chain.last().unwrap();
-                    let child = self.alloc_reg(*span)?;
-                    match step {
-                        EvalLValueStep::TupleField(idx, sp) => {
-                            self.emit(Instr::TupleGet(child, parent, *idx as u16), *sp);
-                        }
-                        EvalLValueStep::Index(idx_reg, sp) => {
-                            self.emit(Instr::IndexGet(child, parent, *idx_reg), *sp);
-                        }
-                    }
-                    chain.push(child);
-                }
-
-                // 3. Apply leaf update on `chain[depth - 1]`.
-                let leaf_container = chain[depth - 1];
-                match &eval_steps[depth - 1] {
-                    EvalLValueStep::TupleField(idx, sp) => {
-                        self.emit(Instr::TupleSet(leaf_container, *idx as u16, val_reg), *sp);
-                    }
-                    EvalLValueStep::Index(idx_reg, sp) => {
-                        self.emit(Instr::IndexSet(leaf_container, *idx_reg, val_reg), *sp);
-                    }
-                }
-
-                // 4. Write back updated child containers up to the root.
-                for d in (0..depth - 1).rev() {
-                    let parent = chain[d];
-                    let updated_child = chain[d + 1];
-                    match &eval_steps[d] {
-                        EvalLValueStep::TupleField(idx, sp) => {
-                            self.emit(Instr::TupleSet(parent, *idx as u16, updated_child), *sp);
-                        }
-                        EvalLValueStep::Index(idx_reg, sp) => {
-                            self.emit(Instr::IndexSet(parent, *idx_reg, updated_child), *sp);
-                        }
-                    }
-                }
-
-                // 5. Store updated root back to field/local.
-                self.store_var(root_vid, chain[0], *span)
+                // 2. Write into the containers as they are now.
+                self.store_nested(root_vid, &eval_steps, val_reg, *span)
             }
             HirStmt::Insert {
                 lhs,
@@ -1206,48 +1163,34 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 if self.is_ghost_var(root_vid) {
                     return Ok(());
                 }
-                let eval_steps = self.eval_lvalue_steps(&steps)?;
-                let idx_reg = self.compile_expr(index)?;
-                let val_reg = self.compile_expr(value)?;
-                let mutation = match &lhs.ty {
-                    PType::Map(_, _) => ContainerMutation::MapInsert {
-                        key: idx_reg,
-                        val: val_reg,
-                    },
-                    _ => ContainerMutation::SeqInsert {
-                        idx: idx_reg,
-                        val: val_reg,
-                    },
-                };
-                self.apply_container_mutation(root_vid, &eval_steps, mutation, *span)
+                self.compile_container_mutation(root_vid, &steps, *span, |cx| {
+                    let idx = cx.compile_expr(index)?;
+                    let val = cx.compile_expr(value)?;
+                    Ok(match &lhs.ty {
+                        PType::Map(_, _) => ContainerMutation::MapInsert { key: idx, val },
+                        _ => ContainerMutation::SeqInsert { idx, val },
+                    })
+                })
             }
             HirStmt::Add { lhs, value, span } => {
                 let (root_vid, steps) = self.flatten_lvalue(lhs)?;
                 if self.is_ghost_var(root_vid) {
                     return Ok(());
                 }
-                let eval_steps = self.eval_lvalue_steps(&steps)?;
-                let val_reg = self.compile_expr(value)?;
-                self.apply_container_mutation(
-                    root_vid,
-                    &eval_steps,
-                    ContainerMutation::SetAdd { val: val_reg },
-                    *span,
-                )
+                self.compile_container_mutation(root_vid, &steps, *span, |cx| {
+                    let val = cx.compile_expr(value)?;
+                    Ok(ContainerMutation::SetAdd { val })
+                })
             }
             HirStmt::Remove { lhs, key, span } => {
                 let (root_vid, steps) = self.flatten_lvalue(lhs)?;
                 if self.is_ghost_var(root_vid) {
                     return Ok(());
                 }
-                let eval_steps = self.eval_lvalue_steps(&steps)?;
-                let key_reg = self.compile_expr(key)?;
-                self.apply_container_mutation(
-                    root_vid,
-                    &eval_steps,
-                    ContainerMutation::Remove { key: key_reg },
-                    *span,
-                )
+                self.compile_container_mutation(root_vid, &steps, *span, |cx| {
+                    let key = cx.compile_expr(key)?;
+                    Ok(ContainerMutation::Remove { key })
+                })
             }
             HirStmt::If {
                 cond,
@@ -1539,19 +1482,25 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         }
     }
 
-    fn apply_container_mutation(
+    /// Compiles `x += e` and `x -= e`: reads the container, then evaluates `e`, then writes.
+    ///
+    /// `operands` compiles `e`. What a call in `e` does to the container is overwritten, but
+    /// below the top level (`a[i] += e`) the write goes into `a` as the call left it.
+    fn compile_container_mutation(
         &mut self,
         root_vid: VarId,
-        eval_steps: &[EvalLValueStep],
-        mutation: ContainerMutation,
+        steps: &[LValueStep<'_>],
         span: Span,
+        operands: impl FnOnce(&mut Self) -> Result<ContainerMutation, ()>,
     ) -> Result<(), ()> {
-        // Fast path: direct mutation of a local/param container with no nesting.
+        // Fast path: direct mutation of a local/param container with no nesting. Nothing that
+        // `e` does can change it.
         let is_local = matches!(
             self.builder.core.vars[root_vid.0 as usize].role,
             VarRole::Local | VarRole::Param
         );
-        if eval_steps.is_empty() && is_local {
+        if steps.is_empty() && is_local {
+            let mutation = operands(self)?;
             let Some(&target) = self.var_regs.get(&root_vid) else {
                 let name = &self.builder.core.vars[root_vid.0 as usize].name;
                 self.builder.errors.push(
@@ -1567,11 +1516,34 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             return Ok(());
         }
 
-        // General nested CoW load -> mutate -> writeback -> store path.
-        let depth = eval_steps.len();
-        let mut chain = Vec::with_capacity(depth + 1);
+        let eval_steps = self.eval_lvalue_steps(steps)?;
+        let chain = self.load_chain(root_vid, &eval_steps, span)?;
+        let operands_start = self.instructions.len();
+        let mutation = operands(self)?;
+        let may_change_fields = self.instructions[operands_start..]
+            .iter()
+            .any(|i| matches!(i, Instr::Call(..)));
+
+        let container = chain[eval_steps.len()];
+        self.emit_container_mutation(container, mutation, span);
+        if may_change_fields && !is_local {
+            self.store_nested(root_vid, &eval_steps, container, span)
+        } else {
+            self.write_back_chain(root_vid, &eval_steps, &chain, span)
+        }
+    }
+
+    /// Loads a variable and the containers inside it that `steps` leads through, from the root to
+    /// the last one.
+    fn load_chain(
+        &mut self,
+        root_vid: VarId,
+        steps: &[EvalLValueStep],
+        span: Span,
+    ) -> Result<Vec<Reg>, ()> {
+        let mut chain = Vec::with_capacity(steps.len() + 1);
         chain.push(self.load_var_to_fresh_reg(root_vid, span)?);
-        for step in eval_steps {
+        for step in steps {
             let parent = *chain.last().unwrap();
             let child = self.alloc_reg(span)?;
             match step {
@@ -1584,13 +1556,21 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             }
             chain.push(child);
         }
+        Ok(chain)
+    }
 
-        self.emit_container_mutation(chain[depth], mutation, span);
-
-        for d in (0..depth).rev() {
+    /// Writes the last value of `chain` into its container, and so on up to the variable.
+    fn write_back_chain(
+        &mut self,
+        root_vid: VarId,
+        steps: &[EvalLValueStep],
+        chain: &[Reg],
+        span: Span,
+    ) -> Result<(), ()> {
+        for d in (0..steps.len()).rev() {
             let parent = chain[d];
             let updated_child = chain[d + 1];
-            match &eval_steps[d] {
+            match &steps[d] {
                 EvalLValueStep::TupleField(idx, sp) => {
                     self.emit(Instr::TupleSet(parent, *idx as u16, updated_child), *sp);
                 }
@@ -1599,8 +1579,23 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 }
             }
         }
-
         self.store_var(root_vid, chain[0], span)
+    }
+
+    /// Writes `val` to the place that `steps` leads to in the variable as it is now.
+    fn store_nested(
+        &mut self,
+        root_vid: VarId,
+        steps: &[EvalLValueStep],
+        val: Reg,
+        span: Span,
+    ) -> Result<(), ()> {
+        let Some((_, parents)) = steps.split_last() else {
+            return self.store_var(root_vid, val, span);
+        };
+        let mut chain = self.load_chain(root_vid, parents, span)?;
+        chain.push(val);
+        self.write_back_chain(root_vid, steps, &chain, span)
     }
 
     fn emit_container_mutation(&mut self, target: Reg, mutation: ContainerMutation, span: Span) {

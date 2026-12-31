@@ -1011,6 +1011,10 @@ pub struct TestBlock {
     pub main: TestUse,
     pub checks: Vec<CheckClause>,
     pub defines: Vec<Definition>,
+    /// The name in `expect violation X;`: an invariant or a spec that the test breaks.
+    pub expect: Option<Ident>,
+    /// Each `reachable name: e;`, for this test only.
+    pub reachables: Vec<InvariantDecl>,
     /// The words in the order written, for the formatter.
     pub order: Vec<TestItem>,
 }
@@ -1023,12 +1027,20 @@ pub enum TestItem {
     Check(Span),
     /// The next one of `TestBlock::defines`.
     Define(Span),
+    Expect(Span),
+    /// The next one of `TestBlock::reachables`.
+    Reachable(Span),
 }
 
 impl TestItem {
     pub fn span(self) -> Span {
         match self {
-            TestItem::System(s) | TestItem::Main(s) | TestItem::Check(s) | TestItem::Define(s) => s,
+            TestItem::System(s)
+            | TestItem::Main(s)
+            | TestItem::Check(s)
+            | TestItem::Define(s)
+            | TestItem::Expect(s)
+            | TestItem::Reachable(s) => s,
         }
     }
 }

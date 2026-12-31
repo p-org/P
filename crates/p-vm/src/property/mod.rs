@@ -60,6 +60,8 @@ pub struct Property {
     pub name: SmolStr,
     pub kind: PropertyKind,
     pub span: Span,
+    /// A `reachable` of the test itself, which no other test can reach for it.
+    pub of_this_test: bool,
     body: Body,
     /// The specs that it reads. It has to hold for each choice of one instance of each.
     specs: Vec<u32>,
@@ -391,7 +393,7 @@ pub struct PropertyCounts {
     pub left_out: u64,
     /// Evaluations that left out a machine, because a field that the property reads had no value.
     pub without_some_machine: u64,
-    /// It was false, or had no value.
+    /// It was false. If it had no value, [`PropertyWatch::failure`] says why.
     pub violated: bool,
     /// For a `reachable`: it was true.
     pub reached: bool,
@@ -404,7 +406,7 @@ struct Counter {
     without_some_machine: AtomicU64,
     violated: AtomicBool,
     reached: AtomicBool,
-    /// For a `reachable`: why it had no value in some state.
+    /// Why it had no value in some state.
     failure: OnceLock<String>,
 }
 
@@ -482,7 +484,7 @@ impl PropertyWatch {
         }
     }
 
-    /// Why the `reachable` at `index` had no value in some state.
+    /// Why the property at `index` had no value in some state.
     pub fn failure(&self, index: usize) -> Option<&str> {
         self.counters[index].failure.get().map(String::as_str)
     }
@@ -643,7 +645,10 @@ impl Runtime {
                     }
                     eval::Verdict::Violated(violation) => {
                         count(&counter.evaluated);
-                        counter.violated.store(true, Ordering::Relaxed);
+                        match &violation.failure {
+                            None => counter.violated.store(true, Ordering::Relaxed),
+                            Some(why) => drop(counter.failure.set(why.clone())),
+                        }
                         first.get_or_insert(violation);
                     }
                 }

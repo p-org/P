@@ -58,7 +58,8 @@ pub struct PropertyReport {
     /// Why it was not checked, or not reached.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reason: Option<String>,
-    /// For a `reachable`: the error because of which it had no value in some state.
+    /// The error because of which it had no value in some state. Left out if it was also false in
+    /// some state.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub failure: Option<String>,
     /// For a `reachable` that is not reached here: another test of the same command that does.
@@ -71,6 +72,9 @@ pub struct PropertyReport {
     /// It is not checked here for that reason.
     #[serde(skip)]
     pub needs_other_test: bool,
+    /// A `reachable` of the test itself, which no other test can reach for it.
+    #[serde(skip)]
+    pub of_this_test: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub span: Option<JsonSpan>,
 }
@@ -135,7 +139,8 @@ impl PropertyReport {
 
     /// Whether the result of another test can change what this one means.
     fn waits_for_other_tests(&self) -> bool {
-        self.is_unreached() || (self.needs_other_test && self.checked_by.is_none())
+        (self.is_unreached() && !self.of_this_test)
+            || (self.needs_other_test && self.checked_by.is_none())
     }
 
     /// One line for the text report, such as `invariant Agree: held, evaluated 12 times`.
@@ -146,7 +151,10 @@ impl PropertyReport {
         };
         let result = match self.status {
             PropertyStatus::Held => format!("held, evaluated {times}"),
-            PropertyStatus::Violated => format!("VIOLATED, evaluated {times}"),
+            PropertyStatus::Violated => match &self.failure {
+                Some(why) => format!("HAS NO VALUE in some state, evaluated {times}: {why}"),
+                None => format!("VIOLATED, evaluated {times}"),
+            },
             PropertyStatus::Reached => format!("reached, evaluated {times}"),
             PropertyStatus::NotReached => {
                 let (title, why) = match &self.reached_by {
@@ -250,7 +258,10 @@ impl CheckReport {
 /// `not_run` more.
 pub fn combine_tests(reports: &mut [CheckReport], not_run: usize) {
     let (mut reached, mut evaluated) = (BTreeMap::new(), BTreeMap::new());
-    for (test, p) in (reports.iter()).flat_map(|r| r.properties.iter().map(|p| (&r.test_case, p))) {
+    // A test that expects a violation says nothing about where the invariant holds.
+    let others = (reports.iter()).filter(|r| r.expected_violation.is_none());
+    let of_all = others.flat_map(|r| r.properties.iter().map(|p| (&r.test_case, p)));
+    for (test, p) in of_all {
         if p.status == PropertyStatus::Reached {
             reached
                 .entry(p.name.clone())
@@ -302,6 +313,7 @@ pub(crate) fn property_reports(
             reached_by: None,
             checked_by: None,
             needs_other_test: false,
+            of_this_test: false,
             span: span_to_json(span, sm),
         };
         let never = match kind {
@@ -312,12 +324,19 @@ pub(crate) fn property_reports(
                 "no run got to the end of the setup"
             }
         };
-        report.settle(counts.violated || counts.reached, all_states, never);
+        if counts.violated {
+            report.failure = None;
+        }
+        let no_value = report.failure.is_some() && kind != PropertyKind::Reachable;
+        let found = counts.violated || counts.reached || no_value;
+        report.settle(found, all_states, never);
         (span.start, report)
     };
     let checked = (properties.list().iter().enumerate()).map(|(i, p)| {
         let failure = watch.failure(i).map(str::to_string);
-        report(&p.name, p.kind, p.span, watch.counts(i), None, failure)
+        let (at, mut report) = report(&p.name, p.kind, p.span, watch.counts(i), None, failure);
+        report.of_this_test = p.of_this_test;
+        (at, report)
     });
     let unchecked = (properties.unchecked().iter()).map(|p| {
         let (reason, counts) = (Some(p.reason.clone()), PropertyCounts::default());
@@ -337,8 +356,8 @@ pub(crate) fn properties_for(
     plan_idx: usize,
     invariants: bool,
 ) -> Option<Arc<Properties>> {
-    let core = core.filter(|_| invariants && plan_idx < code.plans.len())?;
-    Some(Arc::new(Properties::compile(core, code, plan_idx)))
+    let core = core.filter(|_| plan_idx < code.plans.len())?;
+    Properties::for_test(core, code, plan_idx, invariants).map(Arc::new)
 }
 
 /// `config` without the reductions that would hide a state from the invariants, and what the

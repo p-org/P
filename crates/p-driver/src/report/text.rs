@@ -103,10 +103,10 @@ pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -
                 "queue" => String::new(),
                 kind => format!("--default-buffer {kind} "),
             };
-            let invariants = if report.properties.is_empty() {
-                ""
-            } else {
+            let invariants = if report.with_invariants {
                 "--invariants "
+            } else {
+                ""
             };
             let _ = writeln!(out, "  Replay:   {buffer}{invariants}--strategy {spec}");
         }

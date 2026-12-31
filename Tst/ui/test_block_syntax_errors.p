@@ -15,8 +15,8 @@ spec Done observes eDone { ignore eDone; }
 test tcCode {
     system { Driver };
     main Plain;
-    var n: int; //~ ERROR E0010: a test contains only `system`, `main`, `check` and `define`; code belongs in the machine that `main` names
-    if (n > 0) { check Done; } //~ ERROR E0010: a test contains only `system`, `main`, `check` and `define`
+    var n: int; //~ ERROR E0010: a test contains only `system`, `main`, `check`, `define`, `reachable` and `expect violation`; code belongs in the machine that `main` names
+    if (n > 0) { check Done; } //~ ERROR E0010: a test contains only `system`, `main`, `check`, `define`, `reachable` and `expect violation`
     check Done;
 }
 
@@ -45,7 +45,7 @@ test tcEmptyArguments {
 test tcNoParameters() { //~ ERROR E0010: without parameters, there are no parentheses after the name
     system { Plain };
     main Plain;
-    stop; //~ ERROR E0010: a test contains only `system`, `main`, `check` and `define`
+    stop; //~ ERROR E0010: a test contains only `system`, `main`, `check`, `define`, `reachable` and `expect violation`
 }
 
 test tcNoValues(n: int in []) { //~ ERROR E0010: list at least one value for 'n'

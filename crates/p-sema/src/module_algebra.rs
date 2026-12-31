@@ -13,8 +13,8 @@ use crate::env::{AstIndex, resolve_event_ref_flags};
 use crate::hir::{EVENT_HALT, EventId, InterfaceId, MachineId, ModuleId, ModuleInfo, Program};
 use crate::index::SymbolRef;
 use crate::test_system::{
-    attach_specs, check_all_clauses, check_spec_group, check_system, event_names, missing_machine,
-    warn_about_unused,
+    attach_specs, check_all_clauses, check_expectation, check_spec_group, check_system,
+    event_names, missing_machine, warn_about_unused,
 };
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
 
@@ -126,6 +126,7 @@ pub fn check_modules_and_tests(
                 };
                 attach_specs(idx, clause, check, part.as_ref(), &info, prog, diag)?;
             }
+            check_expectation(idx, block, prog, diag)?;
             check_all_clauses(idx, prog, diag)?;
         }
 

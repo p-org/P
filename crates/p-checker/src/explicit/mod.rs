@@ -9,6 +9,7 @@ pub mod scalarset;
 pub mod symmetry;
 pub mod unhashed;
 
+use p_ir::Expected;
 use p_vm::BufferKind;
 use p_vm::code::Code;
 use p_vm::replay::CoverageTracker;
@@ -16,12 +17,14 @@ use p_vm::runtime::Runtime;
 use p_vm::{MachineInstanceId, StepAction, TransitionMeta, VmError, VmStepper};
 
 use crate::bugfinding::CheckOutcome;
+use crate::expectation::{OtherBugs, expected, is_wanted, is_wanted_at_end};
+use crate::explicit::engine::{FoundExplicitBug, check_quiescence_bug};
 pub use crate::explicit::scalarset::{
     IneligibilityReason, ScalarsetConfig, ScalarsetPoolReport, ScalarsetSymmetry,
 };
 use crate::limits::LimitLog;
 use crate::quality::shrink::{RunEnd, classify_vm_error};
-use crate::quality::trace_convert::limit_detail;
+use crate::quality::trace_convert::{format_vm_error, limit_detail};
 use crate::report::BugCategory;
 
 /// Explicit state-space exploration strategy.
@@ -139,10 +142,25 @@ pub struct ExplicitStats {
     pub discarded_by_assume: usize,
     /// Distinct final configurations reached.
     pub final_states: usize,
+    /// With `expect violation X;`: what was found instead.
+    pub other_bugs: OtherBugs,
     pub(crate) coverage: CoverageTracker,
+    expected: Option<Expected>,
 }
 
 impl ExplicitStats {
+    /// Nothing explored yet, for the test at `plan_idx`.
+    pub(crate) fn for_test(code: &Code, plan_idx: usize) -> Self {
+        Self {
+            expected: expected(code, plan_idx).cloned(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn expected(&self) -> Option<&Expected> {
+        self.expected.as_ref()
+    }
+
     /// Takes one step in `rt`, measuring coverage.
     pub(crate) fn step(
         &mut self,
@@ -156,8 +174,9 @@ impl ExplicitStats {
         result
     }
 
-    /// Accounts for a step of `actor` that failed. Returns the category if that is a bug;
-    /// otherwise the run was discarded or cut short, and the search goes on without it.
+    /// Accounts for a step of `actor` that failed. Returns the category if that is a bug that ends
+    /// the search; otherwise the run was discarded or cut short, or showed another bug than the
+    /// test expects, and the search goes on without it.
     pub(crate) fn end_run(
         &mut self,
         code: &Code,
@@ -166,12 +185,31 @@ impl ExplicitStats {
         err: &VmError,
     ) -> Option<BugCategory> {
         match classify_vm_error(err) {
-            RunEnd::Bug(category) => return Some(category),
+            RunEnd::Bug(category) if is_wanted(self.expected(), rt, err) => return Some(category),
+            RunEnd::Bug(category) => {
+                (self.other_bugs).add(0, category, format_vm_error(code, rt, err));
+            }
             RunEnd::Discarded => self.discarded_by_assume += 1,
             RunEnd::Limit(kind) => self
                 .limits
                 .hit_at(kind, || limit_detail(code, rt, actor, err)),
         }
+        None
+    }
+
+    /// The bug that a run shows if it ends in `rt`, after `actions`. If the test expects another
+    /// one, the search goes on, also from here.
+    pub(crate) fn bug_at_end(
+        &mut self,
+        code: &Code,
+        rt: &Runtime,
+        actions: &[StepAction],
+    ) -> Option<FoundExplicitBug> {
+        let bug = check_quiescence_bug(code, rt, actions)?;
+        if is_wanted_at_end(self.expected(), rt) {
+            return Some(bug);
+        }
+        self.other_bugs.add(0, bug.category, bug.message);
         None
     }
 
@@ -183,6 +221,7 @@ impl ExplicitStats {
         self.symmetry_pruned_actions += other.symmetry_pruned_actions;
         self.max_depth_reached = self.max_depth_reached.max(other.max_depth_reached);
         self.limits.merge(&other.limits);
+        self.other_bugs.merge(other.other_bugs);
         self.coverage.merge(&other.coverage);
     }
 }

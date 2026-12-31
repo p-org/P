@@ -77,6 +77,7 @@ pub const E_TWISE_ERROR: &str = "E0411";
 pub const E_TEST_ARGUMENT: &str = "E0412";
 pub const E_DEFINITION: &str = "E0413";
 pub const E_MISSING_DEFINITION: &str = "E0414";
+pub const E_EXPECTATION: &str = "E0415";
 
 // ---- E0450–E0499: p-sema (Verification & ghost isolation) ----
 pub const E_VERIF_TYPE: &str = "E0451";

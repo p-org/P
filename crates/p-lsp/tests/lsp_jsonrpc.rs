@@ -3609,3 +3609,174 @@ fn a_definition_does_not_get_a_name_that_is_in_use() {
         );
     }
 }
+
+const EXPECTATIONS: &str = "\
+event eAdd: int;
+machine Counter { var count: int; start state S { on eAdd do (n: int) { count += n; } } }
+machine Driver(number: int) { start state S { entry { send new Counter(), eAdd, number; } } }
+spec Few observes eAdd { start state S { on eAdd do (n: int) { assert n < 2; } } }
+invariant small: forall (c: Counter) :: c.count < 2;
+reachable done: true;
+test tcSmall { system { Counter }; main Driver(3); expect violation small; }
+test tcFew { system { Counter }; main Driver(3); check Few; expect violation Few; }
+test tcOne(added: int in [1, 2]) {
+  system { Counter }; main Driver(added);
+  reachable all: exists (c: Counter) :: c.count == added;
+  reachable none_yet: forall (c: Counter) :: c.count == 0;
+}
+test tcTwo { system { Counter }; main Driver(2); reachable all: true; }
+";
+
+/// What a test expects can be asked about and renamed from both places.
+#[test]
+fn what_a_test_expects_has_hover_definition_and_rename() {
+    let uri = "file:///virtual/p_lsp_ask/expect.p";
+    let src = EXPECTATIONS;
+    let at = |needle: &str| json!({ "position": position(src, needle) });
+    let rename = |needle: &str, to: &str| {
+        let mut params = at(needle);
+        params["newName"] = json!(to);
+        params
+    };
+    let results = ask(
+        uri,
+        src,
+        &[
+            ("textDocument/hover", at("tcSmall")),
+            ("textDocument/hover", at("tcFew")),
+            ("textDocument/hover", at("small; }")),
+            ("textDocument/definition", at("small; }")),
+            ("textDocument/definition", at("Few; }")),
+            ("textDocument/rename", rename("small:", "little")),
+            ("textDocument/rename", rename("Few; }", "Rare")),
+        ],
+    );
+    let text = |i: usize| results[i].to_string();
+    assert!(
+        text(0).contains("expects a violation of `small`"),
+        "{}",
+        text(0)
+    );
+    assert!(text(1).contains("checks `Few`"), "{}", text(1));
+    assert!(
+        text(1).contains("expects a violation of `Few`"),
+        "{}",
+        text(1)
+    );
+    assert!(text(2).contains("invariant small"), "{}", text(2));
+    let line = |i: usize| {
+        let found = &results[i];
+        let place = found.get(0).unwrap_or(found);
+        place["range"]["start"]["line"].as_u64()
+    };
+    assert_eq!((line(3), line(4)), (Some(4), Some(3)));
+
+    assert_eq!(
+        renamed(src, &results[5]),
+        [
+            "invariant [small]: forall (c: Counter) :: c.count < 2;",
+            "test tcSmall { system { Counter }; main Driver(3); expect violation [small]; }",
+        ]
+    );
+    assert_eq!(
+        renamed(src, &results[6]),
+        [
+            "spec [Few] observes eAdd { start state S { on eAdd do (n: int) { assert n < 2; } } }",
+            "test tcFew { system { Counter }; main Driver(3); check [Few]; expect violation Few; }",
+            "test tcFew { system { Counter }; main Driver(3); check Few; expect violation [Few]; }",
+        ]
+    );
+}
+
+#[test]
+fn a_reachable_in_a_test_belongs_to_that_test() {
+    let uri = "file:///virtual/p_lsp_ask/reachable_in_test.p";
+    let src = EXPECTATIONS;
+    let rename =
+        |needle: &str, to: &str| json!({ "position": position(src, needle), "newName": to });
+    let results = ask(
+        uri,
+        src,
+        &[
+            (
+                "textDocument/hover",
+                json!({ "position": position(src, "all: exists") }),
+            ),
+            (
+                "textDocument/hover",
+                json!({ "position": position(src, "done: true") }),
+            ),
+            ("textDocument/documentSymbol", json!({})),
+            ("textDocument/rename", rename("added: int", "count_")),
+            ("textDocument/rename", rename("none_yet", "fresh")),
+            (
+                "textDocument/completion",
+                json!({ "position": position(src, "tcTwo") }),
+            ),
+            // The names that are in use: in the same test, outside of tests, and not in another
+            // test.
+            ("textDocument/rename", rename("none_yet", "all")),
+            ("textDocument/rename", rename("none_yet", "done")),
+            ("textDocument/rename", rename("none_yet", "small")),
+            ("textDocument/rename", rename("small:", "none_yet")),
+            ("textDocument/rename", rename("all: true", "none_yet")),
+        ],
+    );
+    let hover = results[0].to_string();
+    assert!(
+        hover.contains("reachable all") && hover.contains("in test `tcOne`"),
+        "{hover}"
+    );
+    assert!(
+        !results[1].to_string().contains("in test"),
+        "{}",
+        results[1]
+    );
+
+    let symbols = results[2].as_array().unwrap();
+    let children = |test: &str| -> Vec<&str> {
+        let test = symbols.iter().find(|s| s["name"] == test).unwrap();
+        let children = test["children"].as_array().map_or(&[][..], Vec::as_slice);
+        children.iter().filter_map(|c| c["name"].as_str()).collect()
+    };
+    assert_eq!(children("tcOne"), ["all", "none_yet"]);
+    assert!(children("tcSmall").is_empty());
+
+    assert_eq!(
+        renamed(src, &results[3]),
+        [
+            "test tcOne([added]: int in [1, 2]) {",
+            "system { Counter }; main Driver([added]);",
+            "reachable all: exists (c: Counter) :: c.count == [added];",
+        ]
+    );
+    assert_eq!(
+        renamed(src, &results[4]),
+        ["reachable [none_yet]: forall (c: Counter) :: c.count == 0;"]
+    );
+
+    let words = results[5].to_string();
+    assert!(words.contains("\"expect\"") && words.contains("\"violation\""));
+
+    let works: Vec<bool> = results[6..].iter().map(|r| !r.is_null()).collect();
+    assert_eq!(works, [false, false, false, false, true]);
+}
+
+/// A typo inside a `reachable` of a test can be a parameter of the test or a machine.
+#[test]
+fn typo_fixes_know_a_reachable_in_a_test() {
+    let uri = "file:///virtual/p_lsp_ask/typo_in_test.p";
+    let src = EXPECTATIONS.replace("c.count == added", "c.count == addd");
+    let results = ask(
+        uri,
+        &src,
+        &[(
+            "textDocument/codeAction",
+            json!({
+                "range": { "start": position(&src, "addd;"), "end": position(&src, "addd;") },
+                "context": { "diagnostics": [] }
+            }),
+        )],
+    );
+    assert!(results[0].to_string().contains("added"), "{}", results[0]);
+}

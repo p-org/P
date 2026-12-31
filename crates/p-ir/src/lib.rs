@@ -20,8 +20,8 @@ use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 pub use p_sema::BufferKind;
 use p_sema::effects::params_read;
 use p_sema::hir::{
-    self, ConstVal, EnumId, EventId, EventSetId, FunId, FunRole, HirDefinition, HirExpr,
-    HirExprKind, HirFun, HirLValue, HirLValueKind, HirLoopInvariant, HirStmt, InterfaceId,
+    self, ConstVal, EnumId, EventId, EventSetId, FunId, FunRole, HirDefinition, HirExpected,
+    HirExpr, HirExprKind, HirFun, HirLValue, HirLValueKind, HirLoopInvariant, HirStmt, InterfaceId,
     MachineId, ModuleInfo, Program, PureId, StateId, VarId, VarRole,
 };
 use p_sema::ty::PType;
@@ -220,12 +220,38 @@ pub struct SystemPlan {
     /// What the test defines for functions and constants that the model leaves open. The code of
     /// the driver can define others.
     pub defines: Vec<(PureId, FunId)>,
+    /// What the test has to break, from `expect violation X;`.
+    pub expect: Option<Expected>,
+    /// What only this test has to reach.
+    pub reachables: Vec<hir::ReachableId>,
     /// In the order in which they see an event.
     pub monitors: Vec<PlanMonitor>,
     pub private_events: BTreeSet<EventId>,
     pub private_interfaces: BTreeSet<InterfaceId>,
     pub param_values: BTreeMap<VarId, ConstVal>,
     pub span: Span,
+}
+
+/// The invariant, or the spec that the test checks, in `expect violation X;`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expected {
+    Invariant(SmolStr),
+    Spec(MachineId, SmolStr),
+}
+
+impl Expected {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Invariant(name) | Self::Spec(_, name) => name,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Invariant(_) => "invariant",
+            Self::Spec(..) => "spec",
+        }
+    }
 }
 
 /// Verification metadata carried unchanged from `p-sema` into `p-plean-emit` and `p-lint`.
@@ -545,6 +571,18 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
             plan.main_args = t.main_args;
             plan.defines = t.defines.iter().map(|d| (d.pure, d.fun)).collect();
             plan.monitors.extend(checks.iter().cloned());
+            plan.expect = t.expect.map(|expected| match expected {
+                HirExpected::Invariant(id) => {
+                    Expected::Invariant(prog.verif.invariants[id.0 as usize].name.clone())
+                }
+                HirExpected::Spec(id) => {
+                    Expected::Spec(id, prog.machines[id.0 as usize].name.clone())
+                }
+            });
+            plan.reachables = (prog.verif.reachables.iter())
+                .filter(|r| r.test == Some(t.id))
+                .map(|r| r.id)
+                .collect();
         }
     }
 
@@ -625,6 +663,8 @@ fn plan_from_module_info(
         link_map: info.link_map.clone(),
         main_args: None,
         defines: Vec::new(),
+        expect: None,
+        reachables: Vec::new(),
         monitors: (info.monitor_map.iter())
             .map(|(&machine, interfaces)| PlanMonitor {
                 machine,

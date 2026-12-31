@@ -846,6 +846,7 @@ impl<'a> CodeBuilder<'a> {
                 defines: (p.defines.iter())
                     .map(|&(open, fun)| (self.pure_fn_map[&open], fun.0))
                     .collect(),
+                expect: p.expect.clone(),
                 monitors,
                 private_events,
                 private_interfaces,

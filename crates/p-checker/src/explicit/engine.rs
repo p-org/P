@@ -28,6 +28,7 @@ use p_vm::{BufferKind, ForeignRegistry, MachineInstanceId, StepAction, VmStepper
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bugfinding::{CheckOutcome, plan_has_hot_spec, specs_without_events};
+use crate::expectation::expected;
 use crate::explicit::dpor::{ActorDporReduction, run_source_set_dpor_with_context};
 use crate::explicit::liveness::{
     GraphEdge, LivenessCounterexample, StateGraph, action_actor, check_liveness,
@@ -49,8 +50,8 @@ use crate::quality::trace_convert::{
     deadlock_message, format_vm_error, hot_at_end_message, replay_for_bug_report,
 };
 use crate::report::{
-    BugCategory, BugSummary, CheckReport, ExecutionTrace, Exploration, LivenessSummary,
-    ReductionWithoutEffect, Verdict,
+    BugCategory, BugSummary, CheckReport, ExecutionTrace, ExpectedViolation, Exploration,
+    LivenessSummary, ReductionWithoutEffect, Verdict,
 };
 
 /// Number of lock-striped visited-set shards used during multi-core frontier exploration.
@@ -885,6 +886,17 @@ pub(crate) fn check_quiescence_bug(
     None
 }
 
+fn hot_cycle_message(ce: &LivenessCounterexample) -> String {
+    format!(
+        "Liveness violation: spec monitor {}({}) has a fair accepting cycle avoiding cold states (prefix {} steps, cycle {} steps, SCC size {})",
+        ce.monitor_name,
+        ce.monitor_id.0,
+        ce.prefix_actions.len(),
+        ce.cycle_actions.len(),
+        ce.scc_size,
+    )
+}
+
 /// Creates the initial configuration, or the final result if initialization already ended the run.
 pub(crate) fn init_root_runtime(
     code: &Arc<Code>,
@@ -892,7 +904,7 @@ pub(crate) fn init_root_runtime(
     registry: &Arc<ForeignRegistry>,
     runtime_config: &RuntimeConfig,
 ) -> Result<(Runtime, ExplicitStats), Box<SearchRunResult>> {
-    let mut stats = ExplicitStats::default();
+    let mut stats = ExplicitStats::for_test(code, plan_idx);
     let begun = Runtime::begin(
         Arc::clone(code),
         plan_idx,
@@ -1085,7 +1097,7 @@ fn run_dfs<R: Reduction>(
     }
 
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = stats.bug_at_end(&code, &root_rt, &[]) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -1205,7 +1217,7 @@ fn run_dfs<R: Reduction>(
                 if may_end {
                     let mut candidate_actions = action_path.clone();
                     candidate_actions.push(action);
-                    if let Some(bug) = check_quiescence_bug(&code, &child_rt, &candidate_actions) {
+                    if let Some(bug) = stats.bug_at_end(&code, &child_rt, &candidate_actions) {
                         found_bug = Some(bug);
                         break;
                     }
@@ -1284,17 +1296,15 @@ fn run_dfs<R: Reduction>(
     if found_bug.is_none()
         && let Some(ref g) = graph
     {
-        let live_res = check_liveness(g);
+        let live_res = check_liveness(g, stats.expected());
         stats.liveness_sccs_checked = live_res.sccs_checked;
+        for ce in live_res.others {
+            stats
+                .other_bugs
+                .add(0, BugCategory::LivenessViolation, hot_cycle_message(&ce));
+        }
         if let Some(ce) = live_res.counterexample {
-            let msg = format!(
-                "Liveness violation: spec monitor {}({}) has a fair accepting cycle avoiding cold states (prefix {} steps, cycle {} steps, SCC size {})",
-                ce.monitor_name,
-                ce.monitor_id.0,
-                ce.prefix_actions.len(),
-                ce.cycle_actions.len(),
-                ce.scc_size,
-            );
+            let msg = hot_cycle_message(&ce);
             let combined = ce.combined_actions();
             found_bug = Some(FoundExplicitBug {
                 category: BugCategory::LivenessViolation,
@@ -1363,7 +1373,7 @@ fn run_bfs<R: Reduction>(
 
     let root_enabled = root_rt.enabled_actions();
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = stats.bug_at_end(&code, &root_rt, &[]) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -1457,7 +1467,7 @@ fn run_bfs<R: Reduction>(
                     let may_end = child_rt.may_end(&child_enabled);
                     if may_end {
                         let path = reconstruct_bfs_path(&parents, node.state_id, action);
-                        if let Some(bug) = check_quiescence_bug(&code, &child_rt, &path) {
+                        if let Some(bug) = stats.bug_at_end(&code, &child_rt, &path) {
                             found_bug = Some(bug);
                             reduction.on_backtrack(node.state_hash);
                             break 'bfs;
@@ -1541,7 +1551,7 @@ fn run_parallel_bfs(
 
     let root_enabled = root_rt.enabled_actions();
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = stats.bug_at_end(&code, &root_rt, &[]) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -1589,7 +1599,7 @@ fn run_parallel_bfs(
 
                 handles.push(s.spawn(move || {
                     let mut local_next: Vec<ParallelBfsChild> = Vec::new();
-                    let mut local = ExplicitStats::default();
+                    let mut local = ExplicitStats::for_test(&code_c, plan_idx);
 
                     for &(parent_id, ref state_bytes) in chunk {
                         if stop_ref.load(Ordering::Relaxed) {
@@ -1643,7 +1653,7 @@ fn run_parallel_bfs(
                                     let may_end = child_rt.may_end(&child_enabled);
                                     if may_end
                                         && let Some(qbug) =
-                                            check_quiescence_bug(&code_c, &child_rt, &[])
+                                            local.bug_at_end(&code_c, &child_rt, &[])
                                     {
                                         let mut guard = bug_ref.lock().expect("bug mutex poisoned");
                                         if guard.as_ref().is_none_or(|cur| parent_id < cur.0) {
@@ -1784,7 +1794,7 @@ fn run_parallel_split_dfs(
 
     let root_enabled = root_rt.enabled_actions();
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = stats.bug_at_end(&code, &root_rt, &[]) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -1853,7 +1863,7 @@ fn run_parallel_split_dfs(
                         if may_end {
                             let mut bug_path = path.clone();
                             bug_path.push(action);
-                            if let Some(bug) = check_quiescence_bug(&code, &child_rt, &bug_path) {
+                            if let Some(bug) = stats.bug_at_end(&code, &child_rt, &bug_path) {
                                 return SearchRunResult {
                                     found_bug: Some(bug),
                                     stats,
@@ -1922,7 +1932,7 @@ fn run_parallel_split_dfs(
             let bug_ref = &found_bug_mutex;
 
             handles.push(s.spawn(move || {
-                let mut local = ExplicitStats::default();
+                let mut local = ExplicitStats::for_test(&code_c, plan_idx);
                 loop {
                     if stop_ref.load(Ordering::Relaxed) {
                         break;
@@ -2024,7 +2034,7 @@ fn run_parallel_split_dfs(
                                     let mut bug_path = path.clone();
                                     bug_path.push(action);
                                     if let Some(qbug) =
-                                        check_quiescence_bug(&code_c, &child_rt, &bug_path)
+                                        local.bug_at_end(&code_c, &child_rt, &bug_path)
                                     {
                                         let mut guard = bug_ref.lock().expect("bug mutex poisoned");
                                         if guard.is_none() {
@@ -2124,7 +2134,7 @@ fn run_iddfs<R: Reduction>(
     stats.states_visited = 1;
 
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = stats.bug_at_end(&code, &root_rt, &[]) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -2239,7 +2249,7 @@ fn run_iddfs<R: Reduction>(
                     if may_end {
                         let mut bug_actions = action_path.clone();
                         bug_actions.push(action);
-                        if let Some(bug) = check_quiescence_bug(&code, &child_rt, &bug_actions) {
+                        if let Some(bug) = stats.bug_at_end(&code, &child_rt, &bug_actions) {
                             found_bug = Some(bug);
                             break;
                         }
@@ -2426,6 +2436,10 @@ pub(crate) fn finalize_outcome(
             ..Exploration::default()
         },
         liveness,
+        expected_violation: ExpectedViolation::of(
+            expected(&code, plan_idx),
+            std::mem::take(&mut stats.other_bugs),
+        ),
         specs_without_events,
         properties,
         lints: lint_json,

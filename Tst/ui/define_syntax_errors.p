@@ -27,5 +27,5 @@ test tcOne {
     main M;
     define top: int = 3; //~ ERROR E0010: the declaration of 'top' says what type it has; remove this one
     define top = ; //~ ERROR E0010: expected expression, found ';'
-    let top = 3; //~ ERROR E0010: a test contains only `system`, `main`, `check` and `define`; code belongs in the machine that `main` names
+    let top = 3; //~ ERROR E0010: a test contains only `system`, `main`, `check`, `define`, `reachable` and `expect violation`; code belongs in the machine that `main` names
 }

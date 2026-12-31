@@ -6,15 +6,18 @@ use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
 use p_syntax::ast::TopDecl;
 use p_syntax::ast::{
-    CheckClause, Ident, MachineKind, ModExpr, ProgramFile, SpecGroupDecl, TestDecl,
+    CheckClause, Ident, MachineKind, ModExpr, ProgramFile, SpecGroupDecl, TestBlock, TestDecl,
 };
 use smol_str::SmolStr;
 
 use crate::effects::{creatable, creation_site};
 use crate::env::AstIndex;
-use crate::hir::{EventId, HirSpecUse, InterfaceId, MachineId, ModuleInfo, Program, TestId};
+use crate::hir::{
+    EventId, HirExpected, HirSpecUse, InterfaceId, MachineId, ModuleInfo, Program, TestId,
+};
 use crate::index::SymbolRef;
 use crate::module_algebra::{bind, check_observed, combine, find_spec, summarize};
+use crate::with_did_you_mean;
 
 /// Reports members of a group that are no specs. What they observe is checked where a test uses it.
 pub fn check_spec_group(
@@ -252,6 +255,79 @@ fn module_name(expr: &ModExpr, info: &ModuleInfo, prog: &Program) -> SmolStr {
     SmolStr::new(format!("{{ {} }}", names.join(", ")))
 }
 
+/// Finds what `expect violation X;` names: an invariant, or a spec that the test checks.
+pub fn check_expectation(
+    idx: usize,
+    block: &TestBlock,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let Some(name) = &block.expect else {
+        return Ok(());
+    };
+    let error = |message: String, help: &str| {
+        let error = Diagnostic::error(name.span, message).with_code(codes::E_EXPECTATION);
+        error.with_help(help)
+    };
+    for r in &block.reachables {
+        let message = "a test that expects a violation ends when it finds one, so it has no \
+                       `reachable`";
+        diag.report(
+            Diagnostic::error(r.span, message)
+                .with_code(codes::E_EXPECTATION)
+                .with_secondary(name.span, "the expected violation")
+                .with_help("write another test for the `reachable`"),
+        )?;
+    }
+    let text = name.as_str();
+    if let Some(inv) = prog.verif.invariants.iter().find(|i| i.name == text) {
+        let id = inv.id;
+        prog.index.record_ref(SymbolRef::Invariant(id), name.span);
+        prog.tests[idx].expect = Some(HirExpected::Invariant(id));
+        return Ok(());
+    }
+    if let Some(&mid) = prog.machine_by_name.get(&name.name) {
+        prog.index.record_ref(SymbolRef::Machine(mid), name.span);
+        let kind = prog.machines[mid.0 as usize].kind;
+        if kind != MachineKind::Spec {
+            let word = prog.machines[mid.0 as usize].kind_word();
+            let message = format!("'{text}' is a {word}, which nothing can violate");
+            diag.report(error(message, "name an invariant or a spec"))?;
+        } else if !prog.tests[idx].checks.iter().any(|used| used.spec == mid) {
+            let message = format!("the test does not check '{text}', so it cannot violate it");
+            diag.report(error(message, &format!("add `check {text};` to the test")))?;
+        } else {
+            prog.tests[idx].expect = Some(HirExpected::Spec(mid));
+        }
+        return Ok(());
+    }
+    let group = prog.verif.groups.iter().find(|g| g.name == text);
+    let members: Vec<&str> = match group {
+        Some(group) => (group.invariants.iter())
+            .map(|i| prog.verif.invariants[i.0 as usize].name.as_str())
+            .collect(),
+        None => match prog.spec_group_by_name.get(&name.name) {
+            Some(g) => (prog.spec_groups[g.0 as usize].specs.iter())
+                .map(|used| prog.machines[used.spec.0 as usize].name.as_str())
+                .collect(),
+            None => {
+                let what = format!("there is no invariant or spec '{text}'");
+                let error = Diagnostic::error(name.span, what).with_code(codes::E_EXPECTATION);
+                let invariants = prog.verif.invariants.iter().map(|i| i.name.as_str());
+                let specs = prog.machines.iter().filter(|m| m.kind == MachineKind::Spec);
+                let known = invariants.chain(specs.map(|m| m.name.as_str()));
+                return diag.report(with_did_you_mean(error, text, known));
+            }
+        },
+    };
+    let message = format!("'{text}' is a group, and a test expects one violation");
+    let help = format!(
+        "name the one that this test has to break: {}",
+        members.join(", ")
+    );
+    diag.report(error(message, &help))
+}
+
 /// Reports a spec that the test checks twice in the same way, and a test that checks nothing.
 pub fn check_all_clauses(
     idx: usize,
@@ -275,7 +351,11 @@ pub fn check_all_clauses(
             )?;
         }
     }
-    if test.checks.is_empty() && prog.machines.iter().any(|m| m.kind == MachineKind::Spec) {
+    // Its block says what else the test looks for.
+    let looks_for_something = matches!(test.expect, Some(HirExpected::Invariant(_)))
+        || (prog.verif.reachables.iter()).any(|r| r.test == Some(test.id));
+    let checks_nothing = test.checks.is_empty() && !looks_for_something;
+    if checks_nothing && prog.machines.iter().any(|m| m.kind == MachineKind::Spec) {
         diag.warn(
             Diagnostic::warning(test.span, format!("test '{}' checks no spec", test.name))
                 .with_help("name the specs that it should check: `check S, T;`"),

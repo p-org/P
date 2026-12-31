@@ -91,6 +91,27 @@ def describe_inconclusive(data: Any) -> Optional[str]:
     )
 
 
+def _name_expected(expected: Dict[str, Any]) -> str:
+    return f"{expected.get('kind')} `{expected.get('name')}`"
+
+
+def describe_missing_violation(data: Any) -> Optional[str]:
+    """Say why a test with ``expect violation X;`` failed, or return ``None`` for any other report."""
+    if not is_check_report(data) or data.get("verdict") != "expected_bug_not_found":
+        return None
+    expected = data.get("expected_violation") or {}
+    exploration = data.get("exploration") or {}
+    if exploration.get("exhaustive"):
+        result = "no behaviour of the model shows one"
+    else:
+        result = f"none of the {data.get('schedules_explored', 0)} schedule(s) showed one"
+    text = f"The test expects a violation of {_name_expected(expected)}, but {result}."
+    others = [str(bug.get("message")) for bug in expected.get("other_bugs") or []]
+    if others:
+        text += f" Other bugs on the way [{'; '.join(others)}]."
+    return text
+
+
 def describe_unchecked(data: Any) -> List[str]:
     """What a report says nothing about, whatever its verdict; one sentence for each thing."""
     if not is_check_report(data):
@@ -113,6 +134,9 @@ def describe_unchecked(data: Any) -> List[str]:
         for p in _properties(data, "held", "not_reached")
         if p.get("states_left_out")
     )
+    if data.get("expected_violation"):
+        name = _name_expected(data["expected_violation"])
+        notes.append(f"The test only looks for a violation of {name}, and says nothing about the rest of the model.")
     ignored = data.get("not_evaluated") or {}
     counts = [
         f"{ignored[key]} `{keyword}`"
@@ -358,8 +382,12 @@ class CheckReport:
     exploration: Dict[str, Any] = field(default_factory=dict)
     liveness: Optional[Dict[str, Any]] = None
     replay: Optional[str] = None
+    # For a test with `expect violation X;`: `name` and `kind` of what it expects to fail, and the
+    # `other_bugs` that the check came across. If it was found, `ok` is true and `bug` describes it.
+    expected_violation: Optional[Dict[str, Any]] = None
     # With `--invariants`: the result for each invariant, init-condition, axiom and reachable, and
-    # how often it was evaluated.
+    # how often it was evaluated. Without it: the result for each `reachable` inside the test, and
+    # for the invariant that the test expects to fail.
     properties: List[Dict[str, Any]] = field(default_factory=list)
     # What the report says nothing about, in words.
     unchecked: List[str] = field(default_factory=list)
@@ -380,6 +408,7 @@ class CheckReport:
             "limits": self.limits,
             "exploration": self.exploration,
             "liveness": self.liveness,
+            "expected_violation": self.expected_violation,
             "properties": self.properties,
             "unchecked": self.unchecked,
             "schedules_explored": self.schedules_explored,
@@ -573,6 +602,7 @@ class PCheckerErrorParser:
             exploration=dict(data.get("exploration") or {}),
             liveness=data.get("liveness"),
             replay=data.get("replay"),
+            expected_violation=data.get("expected_violation"),
             properties=[p for p in (data.get("properties") or []) if isinstance(p, dict)],
             unchecked=describe_unchecked(data),
         )
@@ -581,7 +611,7 @@ class PCheckerErrorParser:
     def _no_bug(data: Dict[str, Any]) -> CheckerError:
         return CheckerError(
             CheckerErrorCategory.UNKNOWN,
-            describe_inconclusive(data) or "No bug reported in CheckReport",
+            describe_inconclusive(data) or describe_missing_violation(data) or "No bug reported in CheckReport",
         )
 
     @classmethod

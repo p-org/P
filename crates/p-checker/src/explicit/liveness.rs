@@ -25,6 +25,7 @@
 
 use std::collections::VecDeque;
 
+use p_ir::Expected;
 use p_ir::p_sema::Temperature;
 use p_vm::runtime::{MachineStage, Runtime};
 use p_vm::{FairStep, MachineInstanceId, StepAction};
@@ -279,6 +280,8 @@ impl LivenessCounterexample {
 pub struct LivenessCheckResult {
     pub sccs_checked: usize,
     pub counterexample: Option<LivenessCounterexample>,
+    /// A cycle for a spec that the test does not expect to be violated.
+    pub others: Vec<LivenessCounterexample>,
 }
 
 /// Extracts the executing actor from a [`StepAction`].
@@ -378,7 +381,22 @@ fn tarjan_nontrivial_sccs_masked(
 
 /// Runs exact Emerson-Lei fair-cycle liveness verification across every `MachineKind::Spec`
 /// monitor recorded in `graph`.
-pub fn check_liveness(graph: &StateGraph) -> LivenessCheckResult {
+///
+/// If the test expects a violation, only its spec gives a counterexample. What the other specs show
+/// is in [`LivenessCheckResult::others`].
+pub fn check_liveness(graph: &StateGraph, expected: Option<&Expected>) -> LivenessCheckResult {
+    let Some(expected) = expected else {
+        return check_specs(graph, |_| true);
+    };
+    let is_expected = |name: &str| matches!(expected, Expected::Spec(_, spec) if spec == name);
+    let mut result = check_specs(graph, is_expected);
+    let others = check_specs(graph, |name| !is_expected(name));
+    result.sccs_checked += others.sccs_checked;
+    result.others = others.counterexample.into_iter().collect();
+    result
+}
+
+fn check_specs(graph: &StateGraph, look_at: impl Fn(&str) -> bool) -> LivenessCheckResult {
     let n = graph.nodes.len();
     if n == 0 || graph.spec_monitors.is_empty() {
         return LivenessCheckResult::default();
@@ -387,6 +405,9 @@ pub fn check_liveness(graph: &StateGraph) -> LivenessCheckResult {
     let mut total_sccs_checked = 0usize;
 
     for (mon_idx, (mon_id, mon_name)) in graph.spec_monitors.iter().enumerate() {
+        if !look_at(mon_name) {
+            continue;
+        }
         // Restrict to fully expanded states where monitor `mon_idx` is NOT `Cold`
         // (i.e. `Hot` or `Warm`), and exclude any transition edge where `mon_id` visited a
         // `Cold` state transiently mid-step (`Hot -> Cold -> Hot`).
@@ -576,6 +597,7 @@ pub fn check_liveness(graph: &StateGraph) -> LivenessCheckResult {
             return LivenessCheckResult {
                 sccs_checked: total_sccs_checked,
                 counterexample: Some(witness),
+                others: Vec::new(),
             };
         }
     }
@@ -583,6 +605,7 @@ pub fn check_liveness(graph: &StateGraph) -> LivenessCheckResult {
     LivenessCheckResult {
         sccs_checked: total_sccs_checked,
         counterexample: None,
+        others: Vec::new(),
     }
 }
 
@@ -1183,7 +1206,7 @@ mod tests {
             },
         );
 
-        let res = check_liveness(&g);
+        let res = check_liveness(&g, None);
         let cx = res
             .counterexample
             .expect("SCC {0,1,2} has a valid weakly fair hot cycle");
@@ -1310,7 +1333,7 @@ mod tests {
             },
         );
 
-        let res = check_liveness(&g);
+        let res = check_liveness(&g, None);
         let cx = res
             .counterexample
             .expect("SCC {0,1,2} has a valid fair hot cycle");
@@ -1383,13 +1406,13 @@ mod tests {
     fn a_cycle_that_starves_a_message_is_not_a_bug() {
         // Message 7 can be taken all the time, but the cycle only ever takes message 5.
         let g = message_graph(&[&[5, 7], &[7]], &[(0, 1, Some(5)), (1, 0, None)]);
-        assert!(check_liveness(&g).counterexample.is_none());
+        assert!(check_liveness(&g, None).counterexample.is_none());
         // Also if it can be taken only now and then.
         let g = message_graph(&[&[5, 7], &[]], &[(0, 1, Some(5)), (1, 0, None)]);
-        assert!(check_liveness(&g).counterexample.is_none());
+        assert!(check_liveness(&g, None).counterexample.is_none());
         // Without message 7 the same cycle is a bug.
         let g = message_graph(&[&[5], &[]], &[(0, 1, Some(5)), (1, 0, None)]);
-        assert!(check_liveness(&g).counterexample.is_some());
+        assert!(check_liveness(&g, None).counterexample.is_some());
     }
 
     #[test]
@@ -1399,7 +1422,7 @@ mod tests {
             &[&[5, 7], &[5, 7], &[]],
             &[(0, 1, Some(5)), (1, 0, Some(5)), (0, 2, Some(7))],
         );
-        assert!(check_liveness(&g).counterexample.is_none());
+        assert!(check_liveness(&g, None).counterexample.is_none());
     }
 
     #[test]
@@ -1410,7 +1433,7 @@ mod tests {
             &[&[], &[], &[7]],
             &[(0, 1, None), (1, 0, None), (1, 2, None), (2, 0, None)],
         );
-        let cx = check_liveness(&g).counterexample.expect("fair cycle");
+        let cx = check_liveness(&g, None).counterexample.expect("fair cycle");
         let traced = trace_cycle(&g, &cx);
         assert!(!traced.visited_nodes.contains(&2), "{traced:?}");
     }
@@ -1427,7 +1450,7 @@ mod tests {
                 (2, 1, Some(5)),
             ],
         );
-        let cx = check_liveness(&g).counterexample.expect("fair cycle");
+        let cx = check_liveness(&g, None).counterexample.expect("fair cycle");
         assert_eq!(messages_taken(&g, &cx), [5, 7]);
     }
 
@@ -1626,7 +1649,7 @@ mod tests {
             }
             let fair = |g: &StateGraph| (1..1u32 << g.nodes.len()).any(|set| is_fair_set(g, set));
             let expected = fair(&g);
-            let found = check_liveness(&g).counterexample;
+            let found = check_liveness(&g, None).counterexample;
             assert_eq!(found.is_some(), expected, "seed {seed}: {g:#?}");
             if let Some(cx) = found {
                 bugs += 1;

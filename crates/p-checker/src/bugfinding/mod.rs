@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use p_ir::CoreProgram;
 use p_ir::p_sema::{MachineKind, Temperature};
+use p_ir::{CoreProgram, Expected};
 use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::property::PropertyWatch;
@@ -23,20 +23,23 @@ use serde::{Deserialize, Serialize};
 use crate::bugfinding::prng::mix64;
 pub use crate::bugfinding::scheduler::Strategy;
 use crate::bugfinding::scheduler::{Scheduler, action_actor};
+use crate::expectation::{OtherBugs, expected, is_wanted, is_wanted_at_end};
 use crate::limits::{LimitKind, LimitLog};
 use crate::properties::{
-    config_for_replay, finish_paused_handlers, properties_for, property_reports,
+    LateBug, config_for_replay, finish_paused_handlers, properties_for, property_reports,
 };
 use crate::quality::coverage::CoverageAggregator;
 use crate::quality::lint::run_lints;
 use crate::quality::shrink::{
-    DEFAULT_MAX_SHRINK_REPLAYS, RunEnd, classify_vm_error, shrink_bug_trace,
+    DEFAULT_MAX_SHRINK_REPLAYS, LivenessTracker, RunEnd, classify_vm_error, shrink_bug_trace,
 };
 use crate::quality::trace_convert::{
     deadlock_message, format_instance, format_vm_error, hot_at_end_message,
     instance_state_and_span, limit_detail, replay_for_bug_report, stuck_hot_message,
 };
-use crate::report::{BugCategory, CheckReport, ExecutionTrace, Exploration, LivenessSummary};
+use crate::report::{
+    BugCategory, CheckReport, ExecutionTrace, ExpectedViolation, Exploration, LivenessSummary,
+};
 
 /// Maximum number of exploration schedules on which structural coverage is sampled so large
 /// schedule counts (`-s 10000`) run at peak native Rust speed with zero hot-path overhead.
@@ -263,6 +266,7 @@ struct RunTotals {
     pruned: usize,
     cut_at_step_bound: usize,
     limits: LimitLog,
+    other_bugs: OtherBugs,
     coverage: CoverageAggregator,
 }
 
@@ -303,6 +307,11 @@ impl BugFindingEngine {
         config: &CheckConfig,
         mut on_progress: Option<&mut dyn FnMut(ProgressEvent)>,
     ) -> CheckOutcome {
+        let expects_invariant = matches!(expected(&code, plan_idx), Some(Expected::Invariant(_)));
+        assert!(
+            core.is_some() || !expects_invariant,
+            "without the model, no invariant can be evaluated"
+        );
         let start_time = Instant::now();
         let test_case = code
             .plans
@@ -461,6 +470,10 @@ impl BugFindingEngine {
                 ..Exploration::default()
             },
             liveness: config.liveness_summary(&code, plan_idx),
+            expected_violation: ExpectedViolation::of(
+                expected(&code, plan_idx),
+                std::mem::take(&mut totals.other_bugs),
+            ),
             specs_without_events,
             properties,
             lints: lint_json,
@@ -517,6 +530,7 @@ fn run_single_threaded(
             runtime_config,
             sched_idx,
             deadline,
+            &mut totals.other_bugs,
         );
 
         let coverage = match res {
@@ -607,7 +621,7 @@ fn run_multi_threaded(
 
     let (tx, rx) = mpsc::channel::<ProgressEvent>();
 
-    let worker_results: Vec<(Option<FoundBug>, LimitLog, CoverageSnapshot)> =
+    let worker_results: Vec<(Option<FoundBug>, LimitLog, OtherBugs, CoverageSnapshot)> =
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
@@ -625,6 +639,7 @@ fn run_multi_threaded(
                     let mut local_bug: Option<FoundBug> = None;
                     let mut local_limits = LimitLog::default();
                     let mut local_cov = CoverageSnapshot::default();
+                    let mut local_others = OtherBugs::default();
 
                     loop {
                         if stop_ref.load(Ordering::Relaxed) {
@@ -650,6 +665,7 @@ fn run_multi_threaded(
                             runtime_config,
                             sched_idx,
                             deadline,
+                            &mut local_others,
                         );
 
                         match res {
@@ -728,7 +744,7 @@ fn run_multi_threaded(
                         }
                     }
 
-                    (local_bug, local_limits, local_cov)
+                    (local_bug, local_limits, local_others, local_cov)
                 }));
             }
 
@@ -753,12 +769,16 @@ fn run_multi_threaded(
         cut_at_step_bound: cut_atomic.load(Ordering::Relaxed),
         ..RunTotals::default()
     };
-    for (bug, limits, snap) in worker_results {
+    for (bug, limits, others, snap) in worker_results {
         totals.coverage.merge_snapshot(&snap);
         totals.limits.merge(&limits);
+        totals.other_bugs.merge(others);
         if let Some(bug) = bug {
             totals.keep_earliest(bug);
         }
+    }
+    if let Some(bug) = &totals.winning_bug {
+        totals.other_bugs.before(bug.schedule_index);
     }
     totals
 }
@@ -808,7 +828,9 @@ fn execute_one_schedule(
     runtime_config: &RuntimeConfig,
     schedule_index: usize,
     deadline: Option<Instant>,
+    other_bugs: &mut OtherBugs,
 ) -> SingleScheduleResult {
+    let expected = expected(&code, plan_idx);
     let strategy = config.strategy.of_schedule(schedule_index);
     let liveness_threshold = config.enforced_liveness_threshold(strategy);
     let schedule_seed = match &config.strategy {
@@ -836,6 +858,14 @@ fn execute_one_schedule(
                 .and_then(Runtime::take_coverage)
                 .map(|c| c.snapshot());
             return match classify_vm_error(&error) {
+                RunEnd::Bug(category) if !is_wanted(expected, run.as_ref(), &error) => {
+                    let message = format_vm_error(&code, run.as_ref(), &error);
+                    other_bugs.add(schedule_index, category, message);
+                    SingleScheduleResult::Passed {
+                        ended: true,
+                        coverage,
+                    }
+                }
                 RunEnd::Discarded => SingleScheduleResult::Pruned { coverage },
                 RunEnd::Limit(kind) => SingleScheduleResult::Limit {
                     kind,
@@ -860,7 +890,8 @@ fn execute_one_schedule(
 
     let mut scheduler = Scheduler::new(strategy, schedule_seed, estimated_depth);
     let mut actions = Vec::with_capacity(config.max_steps.min(256));
-    let mut liveness = crate::quality::shrink::LivenessTracker::new(&rt);
+    let mut liveness = LivenessTracker::new(&rt);
+    let mut liveness_of_others = LivenessTracker::of_other_specs(&rt);
     let unfair_bias = unfair_bias(schedule_seed);
 
     for step in 0..config.step_bound_of(strategy) {
@@ -889,7 +920,11 @@ fn execute_one_schedule(
             } else {
                 None
             };
-            if let Some((category, message)) = end {
+            let is_wanted = is_wanted_at_end(expected, &rt);
+            if let (Some((category, message)), false) = (&end, is_wanted) {
+                other_bugs.add(schedule_index, *category, message.clone());
+            }
+            if let Some((category, message)) = end.filter(|_| is_wanted) {
                 return SingleScheduleResult::Bug {
                     bug: FoundBug {
                         schedule_index,
@@ -957,8 +992,25 @@ fn execute_one_schedule(
                         coverage: cov,
                     };
                 }
+                if let Some(others) = &mut liveness_of_others
+                    && let Some((spec, streak)) = others.observe(&rt, &meta)
+                    && streak > liveness_threshold
+                {
+                    let message = stuck_hot_message(
+                        Some(&format_instance(&rt, spec)),
+                        instance_state_and_span(&code, &rt, spec).0.as_deref(),
+                        streak,
+                        liveness_threshold,
+                    );
+                    other_bugs.add(schedule_index, BugCategory::LivenessViolation, message);
+                    // Once in a run is enough.
+                    liveness_of_others = None;
+                }
                 let seed = mix64(schedule_seed, step as u64);
-                if let Some(late) = finish_paused_handlers(&mut rt, meta.actor, seed) {
+                let late = finish_paused_handlers(&mut rt, meta.actor, seed);
+                // Another bug that only shows up in this way is not worth ending the run for.
+                let is_wanted = |late: &LateBug| is_wanted(expected, Some(&late.rt), &late.error);
+                if let Some(late) = late.filter(is_wanted) {
                     actions.extend(late.steps);
                     return SingleScheduleResult::Bug {
                         bug: FoundBug {
@@ -977,6 +1029,14 @@ fn execute_one_schedule(
             Err(err) => {
                 let cov = rt.take_coverage().map(|c| c.snapshot());
                 return match classify_vm_error(&err) {
+                    RunEnd::Bug(category) if !is_wanted(expected, Some(&rt), &err) => {
+                        let message = format_vm_error(&code, Some(&rt), &err);
+                        other_bugs.add(schedule_index, category, message);
+                        SingleScheduleResult::Passed {
+                            ended: true,
+                            coverage: cov,
+                        }
+                    }
                     RunEnd::Discarded => SingleScheduleResult::Pruned { coverage: cov },
                     RunEnd::Limit(kind) => SingleScheduleResult::Limit {
                         kind,

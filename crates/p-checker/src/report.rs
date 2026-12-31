@@ -3,10 +3,11 @@
 //! Single data model rendered by 4 pure views (text, `--json`/`--ndjson`, Mermaid, `--legacy-output`).
 
 use p_diag::{JsonDiagnostic, JsonSpan};
-use p_ir::CoreProgram;
+use p_ir::{CoreProgram, Expected};
 use p_vm::BufferKind;
 use serde::{Deserialize, Serialize};
 
+use crate::expectation::{OtherBug, OtherBugs};
 use crate::limits::LimitHit;
 use crate::properties::{PropertyReport, ViolatedProperty};
 
@@ -18,6 +19,8 @@ use crate::properties::{PropertyReport, ViolatedProperty};
 /// it got `default_buffer`, and `mode` no longer ends in `-bag`. Later still it got `properties`,
 /// `bug.property`, the verdict `invariants_not_checked` and the bug categories for `--invariants`,
 /// then the verdict `not_reached`, and in `properties` the fields `reached_by` and `checked_by`.
+/// For a test with `expect violation X;` it got `expected_violation` and the verdict
+/// `expected_bug_not_found`; if the violation is found, `verdict` is `bug` and `ok` is true.
 ///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
@@ -116,7 +119,8 @@ pub enum Verdict {
     /// [`CheckReport::properties`] says how much that means: random testing does not see every
     /// state.
     NotReached,
-    /// `--expect-bug` was given and the check finished without finding one.
+    /// `--expect-bug` was given, or the test has `expect violation X;`, and the check finished
+    /// without finding one.
     ExpectedBugNotFound,
     /// The check did not run: compile error, unknown test, or blocking lints (see `lints`).
     NotRun,
@@ -187,7 +191,10 @@ impl NotEvaluated {
             invariants: core.verif.invariants.len(),
             init_conditions: core.verif.inits.len(),
             axioms: core.verif.axioms.len(),
-            reachables: core.verif.reachables.len(),
+            // A test evaluates its own ones without being asked.
+            reachables: (core.verif.reachables.iter())
+                .filter(|r| r.test.is_none())
+                .count(),
         }
     }
 
@@ -229,6 +236,7 @@ impl CheckReport {
         let mut notes = Vec::new();
         let ex = &self.exploration;
         match self.verdict {
+            Verdict::ExpectedBugNotFound | Verdict::Bug if self.expected_violation.is_some() => {}
             Verdict::Pass if ex.exhaustive => {
                 notes.push("Every behaviour of the model was explored.".to_string());
             }
@@ -275,6 +283,26 @@ impl CheckReport {
                     .to_string(),
             ),
             Verdict::Bug | Verdict::NotRun => {}
+        }
+        if let Some(expected) = &self.expected_violation {
+            let result = match self.verdict {
+                Verdict::Bug => "and it was found".to_string(),
+                Verdict::ExpectedBugNotFound if ex.exhaustive => {
+                    "but no behaviour of the model shows one".to_string()
+                }
+                Verdict::ExpectedBugNotFound => {
+                    let n = self.schedules_explored;
+                    format!("but none of the {n} schedule(s) showed one")
+                }
+                _ => "but none was found so far".to_string(),
+            };
+            notes.push(format!(
+                "The test expects a violation of {} `{}`, {result}. It checks nothing else.",
+                expected.kind, expected.name
+            ));
+            for bug in &expected.other_bugs {
+                notes.push(format!("Another bug on the way: {}", bug.message));
+            }
         }
         for hit in &self.limits {
             notes.push(hit.describe());
@@ -410,6 +438,13 @@ pub struct CheckReport {
     /// `reachable`.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub properties: Vec<PropertyReport>,
+    /// `--invariants` was given.
+    #[serde(skip)]
+    pub with_invariants: bool,
+    /// For a test with `expect violation X;`. Then `bug` is that violation, and `ok` says whether
+    /// it was found.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub expected_violation: Option<ExpectedViolation>,
     pub bugs_found: usize,
     pub lints: Vec<JsonDiagnostic>,
     pub bug: Option<BugSummary>,
@@ -446,6 +481,8 @@ impl CheckReport {
             reductions_without_effect: Vec::new(),
             not_evaluated: NotEvaluated::default(),
             properties: Vec::new(),
+            with_invariants: false,
+            expected_violation: None,
             bugs_found: 0,
             lints: Vec::new(),
             bug: None,
@@ -514,6 +551,7 @@ impl CheckReport {
         if self.verdict == Verdict::Bug {
             self.specs_without_events.clear();
         }
+        self.apply_expect_bug(false);
         self
     }
 
@@ -538,10 +576,11 @@ impl CheckReport {
         }
     }
 
-    /// Applies `--expect-bug`: a real bug is success, and a finished check without one is
-    /// failure. A check that proved nothing keeps its verdict. No bug is ever made up.
+    /// Applies `--expect-bug` or `expect violation X;`: a real bug is success, and a finished check
+    /// without one is failure. A check that proved nothing keeps its verdict. No bug is ever made
+    /// up.
     pub fn apply_expect_bug(&mut self, expect_bug: bool) {
-        if !expect_bug {
+        if !expect_bug && self.expected_violation.is_none() {
             return;
         }
         match self.verdict {
@@ -557,6 +596,36 @@ impl CheckReport {
             | Verdict::NotRun
             | Verdict::NoTests => {}
         }
+    }
+}
+
+/// What a test with `expect violation X;` is there to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedViolation {
+    pub name: String,
+    /// `invariant` or `spec`.
+    pub kind: String,
+    /// What the search came across on its way: the first few different bugs.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub other_bugs: Vec<OtherBug>,
+}
+
+impl ExpectedViolation {
+    pub(crate) fn of(expected: Option<&Expected>, other_bugs: OtherBugs) -> Option<Self> {
+        expected.map(|it| Self {
+            name: it.name().to_string(),
+            kind: it.kind().to_string(),
+            other_bugs: other_bugs.into_list(),
+        })
+    }
+
+    /// Adds what another check of the same test came across.
+    pub(crate) fn add(&mut self, more: &[OtherBug]) {
+        let mut all = OtherBugs::default();
+        for bug in self.other_bugs.iter().chain(more) {
+            all.add(0, bug.category, bug.message.clone());
+        }
+        self.other_bugs = all.into_list();
     }
 }
 

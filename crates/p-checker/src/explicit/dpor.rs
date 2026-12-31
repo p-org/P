@@ -26,7 +26,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::explicit::engine::{
     FoundExplicitBug, SearchRunResult, StateKey, StateKeyer, check_blocking_lints_early,
-    check_quiescence_bug, finalize_outcome, init_root_runtime, runtime_config_for, zero_budget,
+    finalize_outcome, init_root_runtime, runtime_config_for, zero_budget,
 };
 use crate::explicit::liveness::action_actor;
 use crate::explicit::{ExplicitConfig, ExplicitOutcome, Reduction};
@@ -1511,7 +1511,7 @@ fn run_source_set_dpor_inner(
     distinct.insert(root_hash);
 
     if root_enabled.is_empty() {
-        if let Some(bug) = check_quiescence_bug(&code, &root_rt, &[]) {
+        if let Some(bug) = stats.bug_at_end(&code, &root_rt, &[]) {
             return SearchRunResult {
                 found_bug: Some(bug),
                 stats,
@@ -1785,7 +1785,7 @@ fn run_source_set_dpor_inner(
                 if child_enabled.is_empty() {
                     let mut candidate_actions = path_actions.clone();
                     candidate_actions.push(action);
-                    if let Some(bug) = check_quiescence_bug(&code, &child_rt, &candidate_actions) {
+                    if let Some(bug) = stats.bug_at_end(&code, &child_rt, &candidate_actions) {
                         found_bug = Some(bug);
                         break;
                     }

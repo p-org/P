@@ -43,6 +43,7 @@ from core.compilation.checker_error_parser import (
     CheckerErrorCategory,
     PCheckerErrorParser,
     describe_inconclusive,
+    describe_missing_violation,
     check_reports,
     parse_check_report,
 )
@@ -669,6 +670,96 @@ test tcLate [main=Late]: { Late };
         assert parsed.bug.category == CheckerErrorCategory.INVARIANT_VIOLATION
         assert report["bug"]["property"]["name"] == "late"
         assert parsed.bug.root_cause and parsed.analysis.last_actions
+
+    def test_a_missing_violation_is_described(self):
+        payload = json.loads((FIXTURES_DIR / "check_ok.json").read_text(encoding="utf-8"))["reports"][0]
+        payload.update(
+            ok=False, verdict="expected_bug_not_found", schedules_explored=7,
+            expected_violation={
+                "name": "small", "kind": "invariant",
+                "other_bugs": [{"category": "deadlock", "message": "stuck"}],
+            },
+        )
+        payload["exploration"] = {**payload["exploration"], "exhaustive": False}
+        text = (
+            "The test expects a violation of invariant `small`, but none of the 7 schedule(s) showed one. "
+            "Other bugs on the way [stuck]."
+        )
+        assert describe_missing_violation(payload) == text
+        report = parse_check_report(payload)
+        # It is a failure, not an open question.
+        assert not report.ok and not report.inconclusive and report.bug is None
+        assert report.to_dict()["expected_violation"]["name"] == "small"
+        assert PCheckerErrorParser().parse(payload).message == text
+
+        payload["exploration"]["exhaustive"] = True
+        del payload["expected_violation"]["other_bugs"]
+        assert describe_missing_violation(payload) == (
+            "The test expects a violation of invariant `small`, but no behaviour of the model shows one."
+        )
+        payload["verdict"] = "bug"
+        assert describe_missing_violation(payload) is None
+        assert describe_missing_violation({}) is None
+
+    def test_live_rust_p_what_a_test_expects(self, tmp_path):
+        from ui.mcp.contracts import with_metadata
+        from ui.mcp.tools.compilation import PCheckParams, register_compilation_tools
+
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        proj = tmp_path / "Expect"
+        proj.mkdir()
+        (proj / "Expect.pproj").write_text(
+            "<Project><ProjectName>Expect</ProjectName><InputFiles><PFile>./</PFile></InputFiles></Project>",
+            encoding="utf-8",
+        )
+        (proj / "Expect.p").write_text(
+            """event eGo;
+machine Main(until: int) {
+  var n: int = 0;
+  start state S { entry { send this, eGo; } on eGo do { n += 1; if (n < until) { send this, eGo; } } }
+}
+invariant small: forall (m: Main) :: m.n < 3;
+test tcFound { system { Main }; main Main(3); expect violation small; }
+test tcMissing { system { Main }; main Main(2); expect violation small; }
+test tcReached { system { Main }; main Main(2); reachable two: exists (m: Main) :: m.n == 2; }
+test tcNotReached { system { Main }; main Main(1); reachable two: exists (m: Main) :: m.n == 2; }
+""",
+            encoding="utf-8",
+        )
+
+        class _DummyMCP:
+            def tool(self, *args, **kwargs):
+                return lambda fn: fn
+
+        services = {"compilation": CompilationService()}
+        meta = lambda name, payload, **kw: with_metadata(tool_name=name, payload=payload)
+        tools = register_compilation_tools(_DummyMCP(), lambda: services, meta)
+        with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True), \
+             patch("ui.mcp.tools.compilation.validate_project_path", return_value=proj):
+            response = tools["p_check"](PCheckParams(path=str(proj), schedules=5))
+
+        assert response["success"] is False
+        assert response["test_results"] == {
+            "tcFound": True, "tcMissing": False, "tcReached": True, "tcNotReached": False,
+        }
+        # A violation that a test expects is no bug to repair, and a missing one has no trace.
+        assert set(response["bugs"]) == {"tcMissing"}
+        assert response["bugs"]["tcMissing"]["message"] == (
+            "The test expects a violation of invariant `small`, but none of the 5 schedule(s) showed one."
+        )
+        assert response["bugs"]["tcMissing"]["expected_violation"]["name"] == "small"
+        assert set(response["inconclusive_tests"]) == {"tcNotReached"}
+        assert "[reachable two:" in response["inconclusive_tests"]["tcNotReached"]
+        # Both need no option.
+        results = {t: {p["name"]: p["status"] for p in ps} for t, ps in response["properties"].items()}
+        assert results["tcFound"] == {"small": "violated"}
+        assert results["tcReached"] == {"two": "reached"}
+        assert response["unchecked"]["tcFound"] == [
+            "The test only looks for a violation of invariant `small`, and says nothing about the rest of the model."
+        ]
 
     def test_live_rust_p_the_check_tool_has_an_option_for_invariants(self, tmp_path):
         from ui.mcp.contracts import with_metadata

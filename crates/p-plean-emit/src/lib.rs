@@ -380,7 +380,7 @@ fn not_covered_declarations(core: &CoreProgram) -> Vec<NotCovered> {
             blocks_pass: false,
         });
     }
-    for r in &core.verif.reachables {
+    for r in core.verif.reachables.iter().filter(|r| r.test.is_none()) {
         out.push(NotCovered {
             what: format!(
                 "that some run gets to a state as in reachable '{}'; 'p check --invariants' looks for one",

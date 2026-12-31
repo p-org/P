@@ -233,6 +233,67 @@ test tcTwice { system { Voter, Leader, Driver }; main Driver; define TRIES = 2; 
 6. A function with a body and a constant with a value cannot be defined again.
 </definitions_in_tests>
 
+<expected_violations>
+## Tests That Have to Fail, and Tests That Have to Get Somewhere
+
+A check that passes says little if the invariant can never fail, or if the test never gets to the interesting part. Two clauses of a test find that out. Both work without the option `invariants`.
+
+```p
+event eWrite: (lease: int);
+
+pure fenced(): bool;
+
+machine Store {
+  var newest: int = 0;
+  var wentBack: bool = false;
+  on eWrite do (w) {
+    if (fenced() && w.lease < newest) { return; }
+    if (w.lease < newest) { wentBack = true; }
+    newest = w.lease;
+  }
+}
+
+machine Writer(store: Store, lease: int) {
+  start state Init { entry { send store, eWrite, (lease = lease,); } }
+}
+
+machine Driver {
+  start state Init {
+    entry {
+      var store = new Store();
+      new Writer(store, 1);
+      new Writer(store, 2);
+    }
+  }
+}
+
+invariant forward: forall (s: Store) :: !s.wentBack;
+
+// With fencing, the later lease is stored in the end. Run it with the option `invariants` to check `forward` too.
+test tcFenced {
+  system { Store, Writer, Driver };
+  main Driver;
+  define fenced() = true;
+  reachable last_one_wins: exists (s: Store) :: s.newest == 2;
+}
+
+// Without fencing, an old lease overwrites a new one. So the rule in `Store` is needed.
+test tcWithoutFencing {
+  system { Store, Writer, Driver };
+  main Driver;
+  define fenced() = false;
+  expect violation forward;
+}
+```
+
+1. `expect violation X;` names one invariant, or one spec that the test checks. The test passes if X fails and fails if it does not. The other bugs that the check meets are only listed.
+2. Such a test evaluates nothing else. Write another test for what has to hold.
+3. Only a false invariant counts, or a spec with a false `assert` or a `hot` state that lasts. An error inside X, such as a missing map key, does not.
+4. `reachable name: e;` in a test has to be reached by this test, in every variant. It can use the parameters of the test.
+5. A test with parameters has to find the violation in every variant. Leave out the values for which X holds.
+6. If the violation is not found, first run more schedules. Then ask whether X says what it should.
+</expected_violations>
+
 <test_case_examples>
 ## Test Case Examples
 

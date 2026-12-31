@@ -443,6 +443,7 @@ pub fn collect_declarations(
                         main: None,
                         main_args: None,
                         defines: Vec::new(),
+                        expect: None,
                         checks: Vec::new(),
                         params: Vec::new(),
                         info: None,
@@ -533,6 +534,26 @@ pub fn collect_declarations(
                 TopDecl::ProofBlock(_) => ast_index.proof_asts.push((file_idx, decl_idx)),
                 TopDecl::Error(_) => {}
             }
+        }
+    }
+
+    // The names inside a test can be there in another test too, but not at top level.
+    for (file, decl) in ast_index
+        .test_ast
+        .values()
+        .copied()
+        .collect::<BTreeSet<_>>()
+    {
+        let TopDecl::Test(test) = &files[file].decls[decl] else {
+            continue;
+        };
+        let reachables = (test.block.iter()).flat_map(|b| &b.reachables);
+        let mut names = FxHashMap::default();
+        for r in reachables {
+            if let Some(&top) = property_ns.get(&r.name.name) {
+                names.insert(r.name.name.clone(), top);
+            }
+            check_dup(&mut names, &r.name, "reachable", diag)?;
         }
     }
 

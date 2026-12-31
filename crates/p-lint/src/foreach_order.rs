@@ -15,7 +15,7 @@ pub(crate) fn check(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
         || !core.verif.inits.is_empty()
         || !core.verif.axioms.is_empty()
         || !core.verif.proofs.is_empty()
-        || !core.pures.is_empty();
+        || core.pures.iter().any(|p| !p.is_const);
     if !is_verifiable_module && core.verif.verifiable_foreach_spans.is_empty() {
         return;
     }
@@ -195,7 +195,8 @@ fn body_has_order_sensitive_effect(stmt: &HirStmt, vars: &[IrVar], round: Span) 
         HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
             expr_has_side_effect(cond) || msg.as_ref().is_some_and(expr_has_side_effect)
         }
-        HirStmt::Empty(_) | HirStmt::Error(_) => false,
+        // A second `define` of the same name is an error in any order.
+        HirStmt::Define(_) | HirStmt::Empty(_) | HirStmt::Error(_) => false,
     }
 }
 

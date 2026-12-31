@@ -180,6 +180,7 @@ fn exprs(s: &HirStmt) -> Vec<&HirExpr> {
             std::iter::once(cond).chain(msg).collect()
         }
         HirStmt::Print { msg, .. } => vec![msg],
+        HirStmt::Define(d) => d.captured.iter().collect(),
         HirStmt::Return { value, .. } => value.iter().collect(),
         HirStmt::Assign { rhs, .. } => vec![rhs],
         HirStmt::Insert { index, value, .. } => vec![index, value],

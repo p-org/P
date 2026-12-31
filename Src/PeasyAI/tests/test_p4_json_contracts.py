@@ -161,7 +161,7 @@ class TestFrozenFixtures:
         assert not_checked.unchecked == [
             "invariant waiting was not checked: it only speaks of `unsent` messages, and there are none "
             "when no handler is running; `p verify` checks it.",
-            "axiom 1 was not checked: `p check` cannot call the function `quorum`, which has no body.",
+            "axiom 1 was not checked: it uses `quorum`, which neither the test nor its driver defines.",
             "invariant small was left out in 3 state(s), because evaluating it there takes too long.",
         ]
         reason = describe_inconclusive(raw["tcNotChecked"])

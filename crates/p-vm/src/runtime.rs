@@ -371,6 +371,8 @@ pub struct Runtime {
     pub(crate) step_count: u64,
     /// The setup is not over (see [`Runtime`], "The setup").
     pub(crate) in_setup: bool,
+    /// What the driver has defined, in the order of the open functions.
+    pub(crate) definitions: Vec<Definition>,
     pub(crate) record: Record,
     /// For each property, see [`crate::property::PropertyWatch::sampling`]. No part of the state.
     pub(crate) credit: Vec<i64>,
@@ -378,6 +380,15 @@ pub struct Runtime {
     pub(crate) coverage: Option<CoverageTracker>,
     /// What the last step did if it failed (see [`Runtime::take_failed_meta`]).
     failed_meta: Option<TransitionMeta>,
+}
+
+/// What the driver defined for an open function.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Definition {
+    pub open: FuncId,
+    pub fun: FuncId,
+    /// The first arguments of `fun`.
+    pub captured: Vec<Value>,
 }
 
 const INSTRUCTION_BUDGET_EXCEEDED: &str = "instruction budget exceeded";
@@ -501,6 +512,7 @@ impl Runtime {
             dirty_machines: Vec::new(),
             step_count: 0,
             in_setup: false,
+            definitions: Vec::new(),
             record: Record::default(),
             credit: Vec::new(),
             trace,
@@ -521,6 +533,7 @@ impl Runtime {
         next_instance_id: u32,
         step_count: u64,
         in_setup: bool,
+        definitions: Vec<Definition>,
         record: Record,
     ) -> Self {
         let dirty_monitors = (0..monitors.len()).collect();
@@ -540,6 +553,7 @@ impl Runtime {
             dirty_machines,
             step_count,
             in_setup,
+            definitions,
             record,
             credit: Vec::new(),
             trace: None,
@@ -932,6 +946,65 @@ impl Runtime {
             "the test cannot compute the arguments of '{}': {failed}",
             self.code.machines[of as usize].name
         )))
+    }
+
+    /// The function that a call of `open` calls, and its first arguments.
+    pub(crate) fn definition_of(&self, open: FuncId) -> Result<(FuncId, &[Value]), VmError> {
+        let in_test = &self.code.plans[self.plan_idx].defines;
+        if let Some(&(_, fun)) = in_test.iter().find(|(name, _)| *name == open) {
+            return Ok((fun, &[]));
+        }
+        if let Ok(at) = self.definitions.binary_search_by_key(&open, |d| d.open) {
+            let d = &self.definitions[at];
+            return Ok((d.fun, &d.captured));
+        }
+        let name = &self.code.funs[open as usize].name;
+        let defines = self.code.definitions_of_driver(self.plan_idx);
+        Err(VmError::InvalidOperation(
+            if !defines.iter().any(|&(name, _, _)| name == open) {
+                format!("neither the test nor its driver defines '{name}'")
+            } else if self.in_setup || self.machines.is_empty() {
+                // The specs start before the driver exists.
+                format!("'{name}' is used before the driver of the test defines it")
+            } else {
+                format!("the driver of the test did not define '{name}' in this run")
+            },
+        ))
+    }
+
+    fn define(
+        &mut self,
+        owner: ExecOwner,
+        open: FuncId,
+        fun: FuncId,
+        captured: Vec<Value>,
+    ) -> Result<(), VmError> {
+        let name = &self.code.funs[open as usize].name;
+        let error = |text: String| Err(VmError::InvalidOperation(text));
+        if owner != ExecOwner::Actor(0) {
+            return error(format!(
+                "'{name}' can be defined only by a test and by the machine that it starts with"
+            ));
+        }
+        if !self.in_setup {
+            return error(format!(
+                "'{name}' is defined too late; the driver defines it before its first `send`, \
+                 `announce` or `receive`"
+            ));
+        }
+        let is_defined = self.definition_of(open).is_ok();
+        match self.definitions.binary_search_by_key(&open, |d| d.open) {
+            Err(at) if !is_defined => {
+                let new = Definition {
+                    open,
+                    fun,
+                    captured,
+                };
+                self.definitions.insert(at, new);
+                Ok(())
+            }
+            _ => error(format!("'{name}' is defined twice")),
+        }
     }
 
     /// Sets the parameters, which are the first fields, from the arguments of `new` or of the test.
@@ -2206,10 +2279,19 @@ impl Runtime {
                     Instr::Call(dst, callee_id, base, count) => {
                         let start = base as usize;
                         let end = start + count as usize;
-                        let args = frame.regs[start..end].to_vec();
-                        let callee = self.code.funs.get(callee_id as usize).ok_or_else(|| {
-                            VmError::InvalidOperation(format!("invalid callee func_id {callee_id}"))
-                        })?;
+                        let mut callee_id = callee_id;
+                        let mut args = frame.regs[start..end].to_vec();
+                        let mut callee =
+                            self.code.funs.get(callee_id as usize).ok_or_else(|| {
+                                VmError::InvalidOperation(format!(
+                                    "invalid callee func_id {callee_id}"
+                                ))
+                            })?;
+                        if callee.is_open {
+                            let (fun, captured) = self.definition_of(callee_id)?;
+                            args = captured.iter().cloned().chain(args).collect();
+                            (callee_id, callee) = (fun, &self.code.funs[fun as usize]);
+                        }
                         if callee.is_foreign {
                             let ret_ty = self.code.types[callee.ret_ty as usize].clone();
                             let raw_res = self.registry.call_fn(callee.name.as_str(), &args)?;
@@ -2234,6 +2316,11 @@ impl Runtime {
                                 return_dst: Some(dst),
                             });
                         }
+                    }
+                    Instr::Define(open, fun, base, count) => {
+                        let start = base as usize;
+                        let captured = frame.regs[start..start + count as usize].to_vec();
+                        self.define(owner, open, fun, captured)?;
                     }
                     Instr::Return(opt_reg) => {
                         let ret_val = opt_reg

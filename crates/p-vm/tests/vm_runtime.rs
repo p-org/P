@@ -2855,26 +2855,39 @@ machine Main {
     );
 }
 
+/// `assume` about a function without a body holds or not as the test defines the function. Skipping
+/// it would check runs that a proof leaves out.
 #[test]
-fn h5_assume_verif_only_pure_is_cleanly_skipped() {
-    let src = r#"
-pure isValidNode(x: int): bool;
-
-machine Main {
-    var v: int;
-    start state S {
-        entry {
-            v = 42;
-            assume isValidNode(v);
-            assert v == 42;
-        }
-    }
-}
-"#;
-    let code = compile_p_sources(&[("h5_verif_pure.p", src)]);
-    let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
-    rt.step(StepAction::RunActor(rt.machines()[0].id)).unwrap();
-    assert_eq!(rt.machines()[0].fields[0], Value::Int(42));
+fn an_assumption_uses_the_definition_of_the_test() {
+    let run = |define: &str| {
+        let src = format!(
+            "pure isValidNode(x: int): bool;
+            machine Main {{
+                var v: int;
+                start state S {{
+                    entry {{
+                        {define}
+                        v = 42;
+                        assume isValidNode(v);
+                        v = 43;
+                    }}
+                }}
+            }}"
+        );
+        let code = compile_p_sources(&[("assume.p", &src)]);
+        let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
+        let result = rt.step(StepAction::RunActor(rt.machines()[0].id));
+        (result.map(|_| ()), rt.machines()[0].fields[0].clone())
+    };
+    assert_eq!(
+        run("define isValidNode(x) = x > 0;"),
+        (Ok(()), Value::Int(43))
+    );
+    let (result, _) = run("define isValidNode(x) = x > 42;");
+    assert!(Runtime::is_assumption_failure(&result.unwrap_err()));
+    let (result, _) = run("");
+    let expected = "neither the test nor its driver defines 'isValidNode'";
+    assert_eq!(result, Err(VmError::InvalidOperation(expected.to_string())));
 }
 
 #[test]

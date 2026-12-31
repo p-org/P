@@ -456,6 +456,7 @@ fn analyze_reg_provenance(code: &Code, fun_idx: usize) -> Vec<Vec<RegProv>> {
             | Instr::Goto(_, _)
             | Instr::Assert(_, _)
             | Instr::Assume(_, _)
+            | Instr::Define(..)
             | Instr::Print(_) => {}
         }
 

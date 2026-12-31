@@ -276,13 +276,15 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
         }
         SymbolRef::Pure(pid) => {
             let p = &prog.pures[pid.0 as usize];
-            let header = format!(
-                "pure {}({}): {}",
-                p.name,
-                format_params(prog, &p.params),
-                format_type(&p.ret, prog)
-            );
-            format_md_block(&header, &["pure verification function".to_string()])
+            let ret = format_type(&p.ret, prog);
+            if p.is_const {
+                let header = format!("const {}: {ret};", p.name);
+                return format_md_block(&header, &[DEFINED_BY_TEST.to_string()]);
+            }
+            let header = format!("pure {}({}): {ret}", p.name, format_params(prog, &p.params));
+            let mut extra = vec!["pure verification function".to_string()];
+            extra.extend(p.is_open.then(|| DEFINED_BY_TEST.to_string()));
+            format_md_block(&header, &extra)
         }
         SymbolRef::Var(vid) => {
             let v = &prog.vars[vid.0 as usize];
@@ -710,6 +712,9 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
                 }
             }
         }
+        SymbolRef::Pure(id) if prog.pures[id.0 as usize].is_const => {
+            check_constant_rename_conflict(prog, new_name, sym)?;
+        }
         SymbolRef::Pure(_) => {
             check_global_fun_ns_conflict(prog, new_name, sym)?;
         }
@@ -731,6 +736,15 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
                             test.name
                         ));
                     }
+                    if let Some(test) = test_of_param(prog, vid)
+                        && (test.defines.iter())
+                            .any(|d| fun_declares_var_named(prog, d.fun, new_name, None))
+                    {
+                        return Err(format!(
+                            "a definition in test '{}' already has a variable '{new_name}'",
+                            test.name
+                        ));
+                    }
                 }
                 VarRole::Field => {
                     if let Some(mid) = v.owner_machine {
@@ -746,7 +760,11 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
                             ));
                         }
                         check_global_value_ns_conflict(prog, new_name, sym)?;
-                        for &mfid in &m.funs {
+                        let mut funs = m.funs.clone();
+                        for &fid in &m.funs {
+                            collect_nested_funs(prog, fid, &mut funs);
+                        }
+                        for mfid in funs {
                             if fun_declares_var_named(prog, mfid, new_name, Some(vid)) {
                                 return Err(format!(
                                     "renaming field '{}' to '{new_name}' would be captured by a local variable or parameter '{new_name}' in '{}'",
@@ -763,21 +781,24 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
                                 "variable or parameter '{new_name}' is already declared in the same function scope"
                             ));
                         }
-                        // Check nested `receive` case scopes inside this function.
+                        // Check the `receive` cases and definitions inside this function.
                         let mut nested = Vec::new();
-                        collect_nested_receive_funs(prog, fid, &mut nested);
+                        collect_nested_funs(prog, fid, &mut nested);
                         for rfid in nested {
                             if fun_declares_var_named(prog, rfid, new_name, Some(vid)) {
                                 return Err(format!(
-                                    "renaming '{}' to '{new_name}' would be shadowed by a variable or parameter '{new_name}' in a nested receive handler",
+                                    "renaming '{}' to '{new_name}' would be shadowed by a variable or parameter '{new_name}' in a nested receive handler or definition",
                                     v.name
                                 ));
                             }
                         }
-                        // Check enclosing outer function scopes when `fid` is a `receive` case handler.
+                        // Check the functions around it when `fid` is a `receive` case or a definition.
                         let mut cur = fid;
-                        while prog.funs[cur.0 as usize].role == FunRole::ReceiveHandler {
-                            let Some(parent_fid) = find_enclosing_fun_of_receive(prog, cur) else {
+                        while matches!(
+                            prog.funs[cur.0 as usize].role,
+                            FunRole::ReceiveHandler | FunRole::Definition
+                        ) {
+                            let Some(parent_fid) = find_enclosing_fun(prog, cur) else {
                                 break;
                             };
                             if fun_declares_var_named(prog, parent_fid, new_name, Some(vid)) {
@@ -788,8 +809,18 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
                             }
                             cur = parent_fid;
                         }
+                        if let Some(test) =
+                            (prog.tests.iter()).find(|t| t.defines.iter().any(|d| d.fun == fid))
+                            && (test.params.iter())
+                                .any(|p| prog.vars[p.0 as usize].name == new_name)
+                        {
+                            return Err(format!(
+                                "test '{}' already has a parameter '{new_name}'",
+                                test.name
+                            ));
+                        }
                         // Check enclosing machine fields.
-                        if let Some(mid) = prog.funs[fid.0 as usize].owner {
+                        if let Some(mid) = prog.funs[cur.0 as usize].owner {
                             let m = &prog.machines[mid.0 as usize];
                             if m.var_by_name.contains_key(new_name) {
                                 return Err(format!(
@@ -844,14 +875,7 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
             }
         }
         SymbolRef::SpecGroup(_) => check_type_ns_conflict(prog, new_name, sym)?,
-        SymbolRef::Const(_) => {
-            check_global_value_ns_conflict(prog, new_name, sym)?;
-            // The checked program has values in place of constants, so it does not say where a
-            // variable with this name would hide the constant.
-            if prog.vars.iter().any(|v| v.name == new_name) {
-                return Err(format!("a variable is already called '{new_name}'"));
-            }
-        }
+        SymbolRef::Const(_) => check_constant_rename_conflict(prog, new_name, sym)?,
         SymbolRef::Test(id) => {
             if prog
                 .test_by_name
@@ -888,6 +912,20 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
         }
     }
 
+    Ok(())
+}
+
+fn check_constant_rename_conflict(
+    prog: &Program,
+    new_name: &str,
+    sym: SymbolRef,
+) -> Result<(), String> {
+    check_global_value_ns_conflict(prog, new_name, sym)?;
+    // The checked program has values in place of constants, so it does not say where a variable with
+    // this name would hide the constant.
+    if prog.vars.iter().any(|v| v.name == new_name) {
+        return Err(format!("a variable is already called '{new_name}'"));
+    }
     Ok(())
 }
 
@@ -959,6 +997,11 @@ fn check_global_value_ns_conflict(
     {
         return Err(format!("constant '{new_name}' is already declared"));
     }
+    if let Some(&id) = prog.open_const_by_name.get(new_name)
+        && ignore != SymbolRef::Pure(id)
+    {
+        return Err(format!("constant '{new_name}' is already declared"));
+    }
     Ok(())
 }
 
@@ -1020,17 +1063,18 @@ fn fun_declares_var_named(
     qvars.into_iter().any(has_name)
 }
 
-fn collect_nested_receive_funs(prog: &Program, fid: FunId, out: &mut Vec<FunId>) {
+fn collect_nested_funs(prog: &Program, fid: FunId, out: &mut Vec<FunId>) {
     fn walk_stmt(prog: &Program, stmt: &HirStmt, out: &mut Vec<FunId>) {
         match stmt {
             HirStmt::Receive { cases, .. } => {
                 for c in cases {
                     if !out.contains(&c.handler) {
                         out.push(c.handler);
-                        collect_nested_receive_funs(prog, c.handler, out);
+                        collect_nested_funs(prog, c.handler, out);
                     }
                 }
             }
+            HirStmt::Define(d) => out.push(d.fun),
             HirStmt::Block(stmts, _) => {
                 for s in stmts {
                     walk_stmt(prog, s, out);
@@ -1058,31 +1102,30 @@ fn collect_nested_receive_funs(prog: &Program, fid: FunId, out: &mut Vec<FunId>)
     }
 }
 
-fn find_enclosing_fun_of_receive(prog: &Program, target_rfid: FunId) -> Option<FunId> {
-    fn stmt_has_direct_recv(stmt: &HirStmt, target: FunId) -> bool {
+fn find_enclosing_fun(prog: &Program, target: FunId) -> Option<FunId> {
+    fn contains(stmt: &HirStmt, target: FunId) -> bool {
         match stmt {
+            HirStmt::Define(d) => d.fun == target,
             HirStmt::Receive { cases, .. } => cases.iter().any(|c| c.handler == target),
-            HirStmt::Block(stmts, _) => stmts.iter().any(|s| stmt_has_direct_recv(s, target)),
+            HirStmt::Block(stmts, _) => stmts.iter().any(|s| contains(s, target)),
             HirStmt::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                stmt_has_direct_recv(then_branch, target)
+                contains(then_branch, target)
                     || else_branch
                         .as_deref()
-                        .is_some_and(|eb| stmt_has_direct_recv(eb, target))
+                        .is_some_and(|eb| contains(eb, target))
             }
-            HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => {
-                stmt_has_direct_recv(body, target)
-            }
+            HirStmt::While { body, .. } | HirStmt::Foreach { body, .. } => contains(body, target),
             _ => false,
         }
     }
 
     prog.funs
         .iter()
-        .find(|f| f.body.iter().any(|s| stmt_has_direct_recv(s, target_rfid)))
+        .find(|f| f.body.iter().any(|s| contains(s, target)))
         .map(|f| f.id)
 }
 
@@ -1358,6 +1401,7 @@ fn stmt_references_sym(stmt: &HirStmt, sym: SymbolRef) -> bool {
         | HirStmt::Continue(_)
         | HirStmt::Empty(_)
         | HirStmt::Error(_) => false,
+        HirStmt::Define(d) => d.captured.iter().any(|e| expr_references_sym(e, sym)),
     }
 }
 
@@ -1622,7 +1666,7 @@ fn suggest_typo_for_diag(snap: &AnalysisSnapshot, diag: &Diagnostic) -> Option<(
         }
         codes::E_UNDEF_FUN => {
             let mut c: Vec<&str> = prog.global_fun_by_name.keys().map(|k| k.as_str()).collect();
-            c.extend(prog.pures.iter().map(|p| p.name.as_str()));
+            c.extend(prog.pure_by_name.keys().map(|name| name.as_str()));
             if let Some(mid) = scope.machine {
                 c.extend(
                     prog.machines[mid.0 as usize]
@@ -1841,6 +1885,10 @@ fn collect_stmt_nested_locals(stmt: &Stmt, offset: u32, out: &mut Vec<String>) {
                     collect_anon_handler_locals(&c.handler, offset, out);
                 }
             }
+        }
+        Stmt::Define(d) => {
+            let names = d.params.iter().flatten().map(|p| p.name.as_str());
+            out.extend(names.map(str::to_string));
         }
         _ => {}
     }
@@ -2836,6 +2884,9 @@ fn make_doc_symbol(
     })
 }
 
+/// What the hover text says about a constant or a `pure` function without a body.
+const DEFINED_BY_TEST: &str = "a test or its driver defines it";
+
 // ---- 9. Basic Completion (`textDocument/completion`) ----
 
 const P_KEYWORDS: &[&str] = &[
@@ -2859,6 +2910,7 @@ const P_KEYWORDS: &[&str] = &[
     "data",
     "default",
     "defer",
+    "define",
     "do",
     "else",
     "entry",
@@ -3173,11 +3225,12 @@ pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<Com
             );
         }
         for p in &prog.pures {
-            push_item(
-                p.name.to_string(),
-                completion_item_kind::FUNCTION,
-                Some(format!("pure -> {}", format_type(&p.ret, prog))),
-            );
+            let ty = format_type(&p.ret, prog);
+            let (kind, detail) = match p.is_const {
+                true => (completion_item_kind::CONSTANT, ty),
+                false => (completion_item_kind::FUNCTION, format!("pure -> {ty}")),
+            };
+            push_item(p.name.to_string(), kind, Some(detail));
         }
         for group in &prog.spec_groups {
             push_item(

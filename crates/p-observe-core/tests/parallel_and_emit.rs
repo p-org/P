@@ -12,6 +12,7 @@ use p_observe_core::{
 };
 use p_span::SourceMap;
 use p_vm::ForeignRegistry;
+use p_vm::code::Code;
 use serde_json::json;
 
 fn compile_inline_p(src: &str) -> Arc<p_vm::code::Code> {
@@ -863,29 +864,41 @@ test tcGroup { system { Driver }; main Driver; check Both; }
 test tcPart { system { Driver }; main Driver; check AtMost(3, "all"); check Positive in { Driver }; }
 "#;
 
+/// The verdict, and each error as the name of the monitor and the message.
+type Observed = (ObserveVerdict, Vec<(String, String)>);
+
+/// Checks a log with one `eNumber` for each number against the specs of `test`.
+fn observe_numbers(
+    code: &Arc<Code>,
+    test: &str,
+    only: &[&str],
+    numbers: &[i64],
+) -> Result<Observed, String> {
+    let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
+    let registry = Arc::new(ForeignRegistry::new());
+    let factory = VmMonitorFactory::from_test(Arc::clone(code), test, &only, registry)?;
+    let records: Vec<EventRecord> = (numbers.iter().enumerate())
+        .map(|(i, n)| {
+            let line = json!({"timestamp_ns": i + 1, "event": "eNumber", "payload": n});
+            parse_jsonl_line(&line.to_string()).unwrap()
+        })
+        .collect();
+    let config = ObserveEngineConfig::default();
+    let report =
+        ParallelObserveEngine::new(|| factory.instantiate(), config).observe_slice(&records);
+    let mut errors: Vec<(String, String)> = (report.errors.iter())
+        .map(|e| (e.monitor.clone(), e.message.clone()))
+        .collect();
+    errors.sort();
+    Ok((report.verdict, errors))
+}
+
 #[test]
 fn a_test_gives_the_specs_of_a_log_their_arguments() {
     let code = compile_inline_p(SPECS_WITH_PARAMETERS);
-    let run = |test: &str, only: &[&str], numbers: &[i64]| {
-        let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
-        let registry = Arc::new(ForeignRegistry::new());
-        let factory = VmMonitorFactory::from_test(Arc::clone(&code), test, &only, registry)?;
-        let records: Vec<EventRecord> = (numbers.iter().enumerate())
-            .map(|(i, n)| {
-                let line = json!({"timestamp_ns": i + 1, "event": "eNumber", "payload": n});
-                parse_jsonl_line(&line.to_string()).unwrap()
-            })
-            .collect();
-        let config = ObserveEngineConfig::default();
-        let report =
-            ParallelObserveEngine::new(|| factory.instantiate(), config).observe_slice(&records);
-        let mut errors: Vec<(String, String)> = (report.errors.iter())
-            .map(|e| (e.monitor.clone(), e.message.clone()))
-            .collect();
-        errors.sort();
-        Ok::<_, String>((report.verdict, errors))
-    };
-    let ok = |found: Result<(ObserveVerdict, Vec<(String, String)>), String>| found.unwrap();
+    let run =
+        |test: &str, only: &[&str], numbers: &[i64]| observe_numbers(&code, test, only, numbers);
+    let ok = |found: Result<Observed, String>| found.unwrap();
 
     assert_eq!(
         ok(run("tcOne", &[], &[1, 5])),
@@ -952,4 +965,103 @@ fn a_test_gives_the_specs_of_a_log_their_arguments() {
              gets the arguments from there"
         );
     }
+}
+
+const SPECS_WITH_DEFINITIONS: &str = r#"
+event eNumber: int;
+const top: int;
+pure isSmall(n: int): bool;
+pure twice(n: int): int;
+pure both(n: int): bool = isSmall(n) && twice(n) < 100;
+spec Small(offset: int) observes eNumber {
+    var first: int;
+    start state Init {
+        entry { first = top; }
+        on eNumber do (n: int) { assert both(n + offset), format("{0} from {1}", n, first); }
+    }
+}
+pure weight(n: int): int;
+spec Heavy observes eNumber {
+    on eNumber do (n: int) { assert weight(n) < 100; }
+}
+spec Even observes eNumber {
+    on eNumber do (n: int) { assert twice(n) == 2 * n, "not even"; }
+}
+spec Plain observes eNumber {
+    on eNumber do (n: int) { assert n != 7, "seven"; }
+}
+machine Driver { entry { announce eNumber, 1; } }
+machine Definer {
+    entry { define isSmall(n) = n < 3; define twice(n) = n + n; announce eNumber, 1; }
+}
+test tcOne(limit: int in [5, 10]) {
+    system { Driver };
+    main Driver;
+    check Small(twice(0)), Plain;
+    define top = limit;
+    define isSmall(n) = n < top;
+    define twice(n) = if (n == 0) 0 else 2 + twice(n - 1);
+}
+test tcDriver {
+    system { Definer };
+    main Definer;
+    check Small(0), Plain;
+    define top = 3;
+}
+test tcLongChain {
+    system { Definer };
+    main Definer;
+    check Heavy;
+    define top = 3;
+    define weight(n) = if (isSmall(n)) n else top;
+}
+"#;
+
+#[test]
+fn a_test_defines_what_the_specs_of_a_log_use() {
+    let code = compile_inline_p(SPECS_WITH_DEFINITIONS);
+    let run =
+        |test: &str, only: &[&str], numbers: &[i64]| observe_numbers(&code, test, only, numbers);
+    let small = "Small(offset = 0)".to_string();
+    let error = |message: &str| vec![(small.clone(), message.to_string())];
+    assert_eq!(
+        run("tcOne_limit_5", &[], &[1, 4]),
+        Ok((ObserveVerdict::Pass, vec![]))
+    );
+    assert_eq!(
+        run("tcOne_limit_5", &[], &[4, 5]),
+        Ok((ObserveVerdict::Violation, error("5 from 5")))
+    );
+    assert_eq!(
+        run("tcOne_limit_10", &[], &[5, 10]),
+        Ok((ObserveVerdict::Violation, error("10 from 10")))
+    );
+
+    // A log does not say what the driver of a test defines.
+    let refused = "'Small' uses 'twice', which the driver of test 'tcDriver' defines, and a log \
+                   does not have that value; define it in the test";
+    assert_eq!(run("tcDriver", &[], &[1]).unwrap_err(), refused);
+    assert_eq!(run("tcDriver", &["Small"], &[1]).unwrap_err(), refused);
+    assert_eq!(
+        run("tcDriver", &["Plain"], &[1]),
+        Ok((ObserveVerdict::Pass, vec![]))
+    );
+
+    // The test defines `weight` with something that the driver defines.
+    let refused = "'Heavy' uses 'isSmall', which the driver of test 'tcLongChain' defines, and a \
+                   log does not have that value; define it in the test";
+    assert_eq!(run("tcLongChain", &[], &[1]).unwrap_err(), refused);
+
+    // Without a test, nothing is defined.
+    let without_test = |only: &[&str]| {
+        let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
+        let registry = Arc::new(ForeignRegistry::new());
+        VmMonitorFactory::from_code(Arc::clone(&code), &only, registry).map(|_| ())
+    };
+    assert_eq!(without_test(&["Plain"]), Ok(()));
+    assert_eq!(
+        without_test(&["Plain", "Even"]).unwrap_err(),
+        "'Even' uses 'twice', which only a test defines: name a test that checks it with \
+         '-tc <test>'"
+    );
 }

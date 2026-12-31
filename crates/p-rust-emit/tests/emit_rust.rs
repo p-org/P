@@ -1833,6 +1833,7 @@ fun waitTwice() : int { return waitForReply() + waitForReply(); }
 fun clock() : int;
 
 pure limit(x: int) : int;
+const top: int;
 
 machine Chooses {
     start state S { entry { var x: int; x = choose(3); } }
@@ -1854,9 +1855,17 @@ machine CallsPureWithoutBody {
     start state S { entry { var x: int; x = limit(2); } }
 }
 
+machine ReadsConstantWithoutValue {
+    start state S { entry { var x: int; x = top; } }
+}
+
 machine Fine {
     var n: int;
     start state S { on eGo do { n = n + 1; } }
+}
+
+machine Driver {
+    start state S { entry { define top = 3; define limit(x) = x; send new Fine(), eGo; } }
 }
 "#;
     let core = compile_source("Unsupported.p", src);
@@ -1869,6 +1878,10 @@ machine Fine {
             "CallsPureWithoutBody",
             "'limit', a `pure` function without a body",
         ),
+        (
+            "ReadsConstantWithoutValue",
+            "'top', a constant without a value",
+        ),
     ] {
         assert_eq!(
             emit_only(&core, &[machine, "Fine"]).unwrap_err(),
@@ -1878,9 +1891,10 @@ machine Fine {
     }
 
     let errors = emit_rust(&core, &RustEmitOptions::default()).unwrap_err();
-    assert_eq!(errors.len(), 5, "one error per construct: {errors:?}");
+    assert_eq!(errors.len(), 6, "one error per construct: {errors:?}");
 
-    let fine = emit_only(&core, &["Fine"]).expect("a machine that uses none of them");
+    // A definition does nothing where nobody uses the name.
+    let fine = emit_only(&core, &["Fine", "Driver"]).expect("machines that use none of them");
     compile_and_run_generated("selected", &fine, None);
 
     assert_eq!(

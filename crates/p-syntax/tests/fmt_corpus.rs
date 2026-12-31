@@ -993,3 +993,103 @@ fn collections_and_methods_keep_their_comments() {
     let formatted = assert_format_invariants("collections", src, &FormatOptions::default());
     assert_eq!(formatted, want);
 }
+
+#[test]
+fn formats_definitions_and_constants_without_a_value() {
+    let src = r#"const/*a*/limit/*b*/:/*c*/int/*d*/;// e
+const    one:int=/*x*/3;
+pure weight(n:int):int; pure name():string;
+machine M { start state Init { entry {
+// before
+define/*1*/weight/*2*/(/*3*/n/*4*/:/*5*/int/*6*/,/*7*/)/*8*/=/*9*/n+1/*10*/;/*11*/ // twelve
+if ($) define limit=4; else { define name( )="a"; } } } }
+test tcOne {
+  // first
+  system {M}; main M;
+  define  /*q*/ limit /*r*/ = /*s*/ 3 /*t*/ ; // u
+  // last
+}
+test tcTwo { define weight (n)=n; system{M}; define limit=3; main M; define name()="b";}
+"#;
+    let want = r#"const /*a*/ limit /*b*/: /*c*/ int /*d*/; // e
+const one: int = /*x*/ 3;
+pure weight(n: int): int;
+pure name(): string;
+
+machine M {
+    start state Init {
+        entry {
+            // before
+            define /*1*/ weight /*2*/(/*3*/ n /*4*/: /*5*/ int /*6*/ /*7*/) /*8*/ = /*9*/ n + 1 /*10*/; /*11*/ // twelve
+            if ($)
+                define limit = 4;
+            else {
+                define name() = "a";
+            }
+        }
+    }
+}
+
+test tcOne {
+    // first
+    system { M };
+    main M;
+    define /*q*/ limit /*r*/ = /*s*/ 3 /*t*/; // u
+    // last
+}
+
+test tcTwo {
+    define weight(n) = n;
+    system { M };
+    define limit = 3;
+    main M;
+    define name() = "b";
+}
+"#;
+    let formatted = assert_format_invariants("definitions", src, &FormatOptions::default());
+    assert_eq!(formatted, want);
+}
+
+#[test]
+fn a_comment_stays_after_the_code_that_it_follows() {
+    let src = r#"machine Worker { start state Init { on eGo do { assert true; // why
+} } } // end
+machine Other { // other
+start state Init { // init
+entry { var x = 1; x = 2; // two
+if (x == 1) { x = 3; // three
+} else { x = 4; } // four
+} } }
+test tc { system { Worker, Other }; main Other; // main
+}
+"#;
+    let want = r#"machine Worker {
+    start state Init {
+        on eGo do {
+            assert true; // why
+        }
+    }
+} // end
+
+machine Other { // other
+    start state Init { // init
+        entry {
+            var x = 1;
+            x = 2; // two
+            if (x == 1) {
+                x = 3; // three
+            } else {
+                x = 4;
+            } // four
+        }
+    }
+}
+
+test tc {
+    system { Worker, Other };
+    main Other; // main
+}
+"#;
+    let formatted = assert_format_invariants("trailing", src, &FormatOptions::default());
+    assert_eq!(formatted, want);
+}

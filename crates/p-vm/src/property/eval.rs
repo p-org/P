@@ -14,6 +14,7 @@ use super::{
     Violation, explain,
 };
 use crate::builtins::{self, compare_ordered};
+use crate::code::FuncId;
 use crate::meta::{MachineInstanceId, VmError};
 use crate::runtime::{MachineInstance, MonitorInstance, Runtime, format_p_string};
 use crate::value::{StringInterner, Value};
@@ -60,6 +61,16 @@ pub(super) fn evaluate<'a>(
             values,
         })
     };
+    let is_missing = |open: &&FuncId| rt.definition_of(**open).is_err();
+    if let Some(&open) = property.needs.iter().find(is_missing) {
+        let name = &rt.code.funs[open as usize].name;
+        let failure = format!("the driver of the test did not define '{name}'");
+        return Outcome {
+            verdict: violated(Some(failure), Vec::new()),
+            without_some_machine: false,
+            cases: 0,
+        };
+    }
     // One combination that satisfies a `reachable` is enough, whatever the others do.
     let one_is_enough = property.kind == PropertyKind::Reachable;
     let mut verdict = Verdict::Holds;
@@ -306,6 +317,10 @@ impl<'a> Eval<'a> {
                     return Err(Stop::Failed("a message is used as a value".to_string()));
                 }
             },
+            Ex::Captured(open, place, _) => {
+                self.rt.definition_of(*open)?.1[*place as usize].clone()
+            }
+            Ex::DefinedBy(open, fun) => Value::Bool(self.rt.definition_of(*open)?.0 == *fun),
             Ex::Param(slot) => (self.rt.code.plans[self.rt.plan_idx].param_values)
                 .get(*slot as usize)
                 .map_or(Value::Null, |c| c.to_value()),

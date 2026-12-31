@@ -3,8 +3,8 @@
 //@ engines: bugfinding, pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact
 //@ buffer: queue=invariants-not-checked, perSender=invariants-not-checked, bag=invariants-not-checked
 //@ expect-property: invariant fine: held
-//@ expect-property: invariant no_body: not checked: it uses `rank`, which has no body
-//@ expect-property: invariant through_a_pure: not checked: it uses `rank`, which has no body
+//@ expect-property: invariant no_body: not checked: it uses `rank`, which neither the test nor its driver defines
+//@ expect-property: invariant through_a_pure: not checked: it uses `rank`, which neither the test nor its driver defines
 //@ expect-property: invariant other_spec: not checked: it reads spec `Other`, which test `tc` does not check
 //@ expect-property: invariant no_limit: not checked: `i` can have too many values
 //@ expect-property: invariant state_number: not checked: it uses a state as a number

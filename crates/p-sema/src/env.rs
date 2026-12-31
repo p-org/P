@@ -344,6 +344,8 @@ pub fn collect_declarations(
                         params: Vec::new(),
                         ret: PType::Error,
                         body: None,
+                        is_open: p.body.is_none(),
+                        is_const: false,
                         span: p.name.span,
                     });
                     prog.pure_by_name.insert(p.name.name.clone(), id);
@@ -376,6 +378,22 @@ pub fn collect_declarations(
                 }
                 TopDecl::Const(c) => {
                     if !check_dup(&mut value_ns, &c.name, "constant", diag)? {
+                        continue;
+                    }
+                    if c.value.is_none() {
+                        let id = PureId(prog.pures.len() as u32);
+                        prog.pures.push(HirPure {
+                            id,
+                            name: c.name.name.clone(),
+                            params: Vec::new(),
+                            ret: PType::Error,
+                            body: None,
+                            is_open: true,
+                            is_const: true,
+                            span: c.name.span,
+                        });
+                        prog.open_const_by_name.insert(c.name.name.clone(), id);
+                        prog.index.record_def(SymbolRef::Pure(id), c.name.span);
                         continue;
                     }
                     let id = ConstId(prog.consts.len() as u32);
@@ -424,6 +442,7 @@ pub fn collect_declarations(
                         name: t.name.name.clone(),
                         main: None,
                         main_args: None,
+                        defines: Vec::new(),
                         checks: Vec::new(),
                         params: Vec::new(),
                         info: None,
@@ -613,6 +632,14 @@ pub fn collect_declarations(
                         resolve_fun_header(fid, f, None, prog, diag)?;
                     }
                 }
+                TopDecl::Const(c) => {
+                    if let Some(&id) = prog.open_const_by_name.get(&c.name.name)
+                        && prog.pures[id.0 as usize].span == c.name.span
+                        && let Some(ty) = &c.ty
+                    {
+                        prog.pures[id.0 as usize].ret = resolve_type_expr(ty, prog, diag)?;
+                    }
+                }
                 TopDecl::Pure(p) => {
                     if let Some(&pid) = prog.pure_by_name.get(&p.name.name)
                         && prog.pures[pid.0 as usize].span == p.name.span
@@ -628,11 +655,10 @@ pub fn collect_declarations(
                                     )
                                     .with_code(codes::E_DUP_DECL),
                                 )?;
-                                continue;
+                            } else {
+                                check_global_param_collision(&param.name, "parameter", prog, diag)?;
                             }
-                            if check_global_param_collision(&param.name, "parameter", prog, diag)? {
-                                continue;
-                            }
+                            // Calls and definitions still have to fit the number of parameters.
                             let pty = resolve_type_expr(&param.ty, prog, diag)?;
                             let vid = alloc_var(
                                 prog,
@@ -1066,12 +1092,11 @@ pub(crate) fn check_constant_collision(
     prog: &Program,
     diag: &mut DiagnosticBag,
 ) -> Result<bool, StrictAbort> {
-    if let Some(&id) = prog.const_by_name.get(&ident.name) {
+    if let Some(declared) = prog.span_of_const(&ident.name) {
         let text = format!(
             "{kind} '{}' has the same name as a constant",
             ident.as_str()
         );
-        let declared = prog.consts[id.0 as usize].span;
         diag.report(
             Diagnostic::error(ident.span, text)
                 .with_code(codes::E_DUP_DECL)

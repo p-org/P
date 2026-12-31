@@ -553,7 +553,7 @@ impl<'a> CodeBuilder<'a> {
                     continue;
                 }
                 let is_verif = match &p.body {
-                    None => true,
+                    None => false,
                     Some(body) => contains_verif_only_expr(body, &self.verif_only_pures),
                 };
                 if is_verif {
@@ -597,6 +597,7 @@ impl<'a> CodeBuilder<'a> {
                 owner: fun.owner.map(|m| m.0),
                 role: fun.role,
                 is_foreign: true,
+                is_open: false,
                 num_params: fun.params.len() as u16,
                 num_regs: fun.params.len() as u16,
                 ret_ty,
@@ -613,6 +614,7 @@ impl<'a> CodeBuilder<'a> {
                 owner: fun.owner.map(|m| m.0),
                 role: fun.role,
                 is_foreign: false,
+                is_open: false,
                 num_params: fun.params.len() as u16,
                 num_regs: fun.params.len() as u16,
                 ret_ty,
@@ -702,6 +704,7 @@ impl<'a> CodeBuilder<'a> {
             owner: fun.owner.map(|m| m.0),
             role: fun.role,
             is_foreign: false,
+            is_open: false,
             num_params,
             num_regs,
             ret_ty,
@@ -719,7 +722,8 @@ impl<'a> CodeBuilder<'a> {
                 name: pure.name.clone(),
                 owner: None,
                 role: FunRole::Global,
-                is_foreign: true,
+                is_foreign: false,
+                is_open: true,
                 num_params: pure.params.len() as u16,
                 num_regs: pure.params.len() as u16,
                 ret_ty,
@@ -739,6 +743,7 @@ impl<'a> CodeBuilder<'a> {
                 owner: None,
                 role: FunRole::Global,
                 is_foreign: true,
+                is_open: false,
                 num_params: pure.params.len() as u16,
                 num_regs: pure.params.len() as u16,
                 ret_ty,
@@ -765,6 +770,7 @@ impl<'a> CodeBuilder<'a> {
                     owner: None,
                     role: FunRole::Global,
                     is_foreign: false,
+                    is_open: false,
                     num_params,
                     num_regs,
                     ret_ty,
@@ -781,6 +787,7 @@ impl<'a> CodeBuilder<'a> {
                     owner: None,
                     role: FunRole::Global,
                     is_foreign: true,
+                    is_open: false,
                     num_params,
                     num_regs: num_params,
                     ret_ty,
@@ -836,6 +843,9 @@ impl<'a> CodeBuilder<'a> {
                 interface_def,
                 link_map,
                 main_args: p.main_args.map(|f| f.0),
+                defines: (p.defines.iter())
+                    .map(|&(open, fun)| (self.pure_fn_map[&open], fun.0))
+                    .collect(),
                 monitors,
                 private_events,
                 private_interfaces,
@@ -1251,6 +1261,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             HirStmt::Print { msg, span } => {
                 let m_reg = self.compile_expr(msg)?;
                 self.emit(Instr::Print(m_reg), *span);
+                Ok(())
+            }
+            HirStmt::Define(d) => {
+                let open = self.builder.pure_fn_map[&d.pure];
+                let (base, count) = self.compile_args_contig(&d.captured, d.span)?;
+                self.emit(Instr::Define(open, d.fun.0, base, count), d.span);
                 Ok(())
             }
             HirStmt::Return { value, span } => {

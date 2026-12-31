@@ -269,6 +269,7 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::Receive(_)
         | Instr::Assert(_, _)
         | Instr::Assume(_, _)
+        | Instr::Define(..)
         | Instr::Print(_) => None,
     }
 }
@@ -328,6 +329,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
         | Instr::MakeNamedTuple { base, count, .. }
         | Instr::Format(_, _, base, count)
         | Instr::BuiltIn(_, _, base, count)
+        | Instr::Define(_, _, base, count)
         | Instr::Call(_, _, base, count) => {
             for offset in 0..count {
                 out.push(base + offset);

@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use p_checker::explicit::auto::{run_auto, run_mutation_check};
+use p_checker::explicit::auto::{MutationReport, run_auto, run_mutation_check};
 use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::{BugCategory, ExplicitConfig, ExplicitMode, LimitKind, StateKeyMode, Verdict};
 use p_ir::{CoreProgram, LowerOptions};
@@ -828,6 +828,47 @@ fn mutation_testing_kills_mutants_with_strong_spec() {
     );
     assert_eq!(report.killed + report.survived, report.total_mutants);
     assert_eq!(report.surviving_mutants.len(), report.survived);
+}
+
+/// A definition says what the test wants the model to run with, so a changed one says nothing
+/// about the specs.
+#[test]
+fn mutation_testing_does_not_change_what_a_test_defines() {
+    let run = |in_driver: &str, arguments: &str, in_test: &str| {
+        let src = format!(
+            "event eGo: int;
+            const top: int;
+            pure weight(n: int): int;
+            machine Worker {{ start state S {{
+                on eGo do (n: int) {{ if (n > 1) {{ assert weight(n) == top; }} }}
+            }} }}
+            machine Driver(first: int) {{ start state S {{ entry {{
+                {in_driver}
+                send new Worker(), eGo, first;
+            }} }} }}
+            test tc {{ system {{ Driver, Worker }}; main Driver({arguments}); {in_test} }}"
+        );
+        let (core, code) = compile_src(&src);
+        let reg = Arc::new(ForeignRegistry::new());
+        run_mutation_check(&core, code, 0, reg, &ExplicitConfig::default(), None)
+    };
+    let plain = run("define weight(n) = 3;", "2", "define top = 3;");
+    let ops = |report: &MutationReport| {
+        let found = report.surviving_mutants.iter();
+        let found = found.map(|m| (m.func_name.clone(), m.operator));
+        (
+            report.total_mutants,
+            report.killed,
+            found.collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(plain.total_mutants, 3, "{plain:?}");
+    let with_conditions = run(
+        "define weight(n) = if (n > 1 && n != 7) 3 else 4;",
+        "if (top == 3) 2 else 1",
+        "define top = if (1 < 2) 3 else 4;",
+    );
+    assert_eq!(ops(&with_conditions), ops(&plain));
 }
 
 #[test]

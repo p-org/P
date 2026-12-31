@@ -192,6 +192,7 @@ impl<'a> Flow<'a> {
                 }
             }
             HirStmt::Print { msg, .. } => self.expr(msg),
+            HirStmt::Define(d) => self.exprs(&d.captured),
             HirStmt::Send {
                 target,
                 event,

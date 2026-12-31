@@ -232,6 +232,7 @@ impl<'a> Search<'a> {
             HirStmt::Assert { span, .. } => self.note(*span, "contains an `assert`"),
             HirStmt::Assume { span, .. } => self.note(*span, "contains an `assume`"),
             HirStmt::Print { span, .. } => self.note(*span, "prints something"),
+            HirStmt::Define(d) => self.note(d.span, "defines something"),
             HirStmt::Ctor { span, .. } => self.note(*span, "creates a machine"),
             HirStmt::Raise { span, .. } => self.note(*span, "raises an event"),
             HirStmt::Send { span, .. } => self.note(*span, "sends an event"),

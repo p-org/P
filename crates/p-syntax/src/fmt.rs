@@ -341,7 +341,11 @@ impl<'a> Formatter<'a> {
             if self.line_of(t.span.start) != end_line {
                 break;
             }
-            if line_comment_only && t.kind != TriviaKind::LineComment {
+            // After `{ x;`, a comment belongs to `x`.
+            let next = self.tokens.partition_point(|t| t.span.start < node_end);
+            let is_after_token =
+                (self.tokens.get(next)).is_some_and(|n| n.span.start < t.span.start);
+            if line_comment_only && (is_after_token || t.kind != TriviaKind::LineComment) {
                 break;
             }
             self.trivia_idx += 1;
@@ -977,7 +981,49 @@ impl<'a> Formatter<'a> {
         self.flush_inline_comments(d.name.span.start, Some(d.span.start + 5), true, false);
         self.out.push_str(d.name.as_str());
         let name_end = Some(d.name.span.end);
-        self.format_type_and_value(d.ty.as_ref(), Some(&d.value), name_end, d.span.end);
+        self.format_type_and_value(d.ty.as_ref(), d.value.as_ref(), name_end, d.span.end);
+    }
+
+    /// `define f(x, y: int) = e;`, without the indentation.
+    fn format_definition(&mut self, d: &Definition) {
+        self.out.push_str("define ");
+        self.flush_inline_comments(d.name.span.start, Some(d.span.start + 6), true, false);
+        self.out.push_str(d.name.as_str());
+        let mut end = d.name.span.end;
+        let value_start = d.value.span().start;
+        let after = |p: &Self, kind, from: u32| {
+            (p.find_token_in_range(kind, from, value_start)).map_or(from, |tok| tok.span.end)
+        };
+        if let Some(params) = &d.params {
+            let open = after(self, TokenKind::LParen, end);
+            self.flush_inline_comments(open, Some(end), false, false);
+            self.out.push('(');
+            end = open;
+            for (i, p) in params.iter().enumerate() {
+                if i > 0 {
+                    let comma = after(self, TokenKind::Comma, end);
+                    self.flush_inline_comments(comma, Some(end), false, false);
+                    self.out.push_str(", ");
+                    end = comma;
+                }
+                self.flush_inline_comments(p.name.span.start, Some(end), true, false);
+                self.out.push_str(p.name.as_str());
+                end = p.name.span.end;
+                if let Some(ty) = &p.ty {
+                    let colon = after(self, TokenKind::Colon, end);
+                    self.flush_inline_comments(colon, Some(end), false, false);
+                    self.out.push_str(": ");
+                    self.flush_inline_comments(ty.span().start, Some(colon), true, false);
+                    self.format_type(ty);
+                    end = ty.span().end;
+                }
+            }
+            let close = after(self, TokenKind::RParen, end);
+            self.flush_inline_comments(close, Some(end), false, true);
+            self.out.push(')');
+            end = close;
+        }
+        self.format_type_and_value(None, Some(&d.value), Some(end), d.span.end);
     }
 
     fn format_fun_decl(&mut self, f: &FunDecl) {
@@ -1632,6 +1678,7 @@ impl<'a> Formatter<'a> {
         match stmt {
             Stmt::Block(stmts, sp) => self.format_block_stmt(stmts, *sp),
             Stmt::Var(v) => self.format_var_decl(v),
+            Stmt::Define(d) => self.format_definition(d),
             Stmt::Assert { cond, msg, span } => {
                 self.out.push_str("assert ");
                 self.flush_inline_comments(cond.span().start, Some(span.start + 6), true, false);
@@ -3458,6 +3505,7 @@ impl<'a> Formatter<'a> {
         self.indent += 1;
         let mut prev_end = trail;
         let mut checks = block.checks.iter();
+        let mut defines = block.defines.iter();
         for (i, item) in block.order.iter().enumerate() {
             let next_start = (block.order.get(i + 1)).map_or(rbrace_start, |n| n.span().start);
             let span = item.span();
@@ -3492,6 +3540,13 @@ impl<'a> Formatter<'a> {
                     } else {
                         end
                     }
+                }
+                TestItem::Define(_) => {
+                    self.format_definition(defines.next().expect("one for each item"));
+                    let trail = self.flush_trailing_same_line_comments(span.end, next_start, false);
+                    self.out.push('\n');
+                    prev_end = Some(trail.unwrap_or(span.end));
+                    continue;
                 }
             };
             self.flush_inline_comments(span.end, Some(last), false, true);

@@ -425,7 +425,7 @@ pub(crate) fn shared_contrib(rt: &Runtime) -> u128 {
     if rt.in_setup {
         acc ^= mix128_tag(DOMAIN_SETUP, 0, 1);
     }
-    if !rt.record.is_empty() {
+    if !rt.record.is_empty() || !rt.definitions.is_empty() {
         let bytes = rt.history_bytes(&|m| m.0, &|out, v| {
             out.extend_from_slice(&hash_value(v, &rt.strings).to_le_bytes());
         });

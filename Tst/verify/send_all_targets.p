@@ -1,5 +1,5 @@
 //@ verify: pass
-//@ check: skip
+//@ check: pass
 
 // Only the targets get the message.
 
@@ -28,4 +28,8 @@ invariant members: forall (m: machine) :: m in Members() ==> m is Node;
 invariant asked: forall (m: Main, node: machine) :: node in m.nodes ==> node is Node;
 invariant to_nodes: forall (e: eAsk, m: machine) :: (sent e || unsent e) && e targets m ==> m is Node;
 
-test tc { system { Main, Node }; main Main; }
+test tc {
+    system { Main, Node };
+    main Main;
+    define Members() = {};
+}

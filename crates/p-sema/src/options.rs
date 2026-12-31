@@ -34,7 +34,7 @@ impl BodyChecker<'_> {
         matches!(e, Expr::Ident(name) if name.as_str() == "none"
             && self.find_var(&name.name).is_none()
             && !self.prog.enum_elem_by_name.contains_key(&name.name)
-            && !self.prog.const_by_name.contains_key(&name.name)
+            && self.prog.span_of_const(&name.name).is_none()
             && !self.prog.event_by_name.contains_key(&name.name))
     }
 

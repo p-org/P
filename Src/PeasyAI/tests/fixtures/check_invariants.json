@@ -153,7 +153,7 @@
           "kind": "axiom",
           "status": "not_checked",
           "evaluations": 0,
-          "reason": "`p check` cannot call the function `quorum`, which has no body",
+          "reason": "it uses `quorum`, which neither the test nor its driver defines",
           "span": {
             "file": "PSpec/Spec.p",
             "line": 13,

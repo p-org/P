@@ -48,6 +48,9 @@ struct Parser<'a> {
     errors: Vec<Diagnostic>,
 }
 
+/// What to say when `define` stands outside a test and outside of code.
+const MISPLACED_DEFINE: &str = "`define` goes in a test or in the code of its driver";
+
 const ONE_FOR: &str = "a collection has one 'for' and nothing else; use a loop for more";
 
 impl<'a> Parser<'a> {
@@ -512,10 +515,11 @@ impl<'a> Parser<'a> {
             Proof => self.parse_proof_block().map(TopDecl::ProofBlock),
             _ => {
                 let tok = self.peek();
-                self.error(
-                    tok.span,
-                    format!("unexpected token {} at top level", tok.kind.describe()),
-                );
+                let message = match self.at_define() {
+                    true => MISPLACED_DEFINE.to_owned(),
+                    false => format!("unexpected token {} at top level", tok.kind.describe()),
+                };
+                self.error(tok.span, message);
                 Err(())
             }
         }
@@ -833,14 +837,15 @@ impl<'a> Parser<'a> {
                 },
                 _ => {
                     let tok = self.peek();
-                    self.error(
-                        tok.span,
-                        format!(
+                    let message = match self.at_define() {
+                        true => MISPLACED_DEFINE.to_owned(),
+                        false => format!(
                             "expected 'var', 'fun', 'state', or a handler such as 'on' inside \
                              machine body, found {}",
                             tok.kind.describe()
                         ),
-                    );
+                    };
+                    self.error(tok.span, message);
                     self.sync_member();
                 }
             }
@@ -1460,6 +1465,7 @@ impl<'a> Parser<'a> {
                     span: start.merge(end),
                 })
             }
+            Ident if self.at_define() => self.parse_definition().map(|d| Stmt::Define(Box::new(d))),
             Break => {
                 let start = self.bump().span;
                 let end = self.expect(Semi)?.span;
@@ -3223,12 +3229,69 @@ impl<'a> Parser<'a> {
             Some(_) => Some(self.parse_type()?),
             None => None,
         };
-        self.expect(TokenKind::Eq)?;
-        let value = self.parse_expr()?;
+        let value = if self.at(TokenKind::Semi) {
+            if ty.is_none() {
+                let message = format!(
+                    "a constant without a value needs a type: `const {}: int;`",
+                    name.as_str()
+                );
+                self.error(name.span, message);
+            }
+            None
+        } else {
+            self.expect(TokenKind::Eq)?;
+            Some(self.parse_expr()?)
+        };
         let end = self.expect(TokenKind::Semi)?.span;
         Ok(ConstDecl {
             name,
             ty,
+            value,
+            span: start.merge(end),
+        })
+    }
+
+    fn at_define(&self) -> bool {
+        self.at_ident_text("define") && Self::is_ident_kind(self.peek_at(1).kind)
+    }
+
+    /// `define f(x, y: int) = e;` or, for a constant, `define n = e;`
+    fn parse_definition(&mut self) -> Result<Definition, ()> {
+        let start = self.bump().span;
+        let name = self.expect_ident()?;
+        let mut params = None;
+        if self.eat(TokenKind::LParen).is_some() {
+            let mut list = Vec::new();
+            while !self.at(TokenKind::RParen) {
+                let name = self.expect_ident()?;
+                let ty = match self.eat(TokenKind::Colon) {
+                    Some(_) => Some(self.parse_type()?),
+                    None => None,
+                };
+                let span = name.span.merge(self.prev_span());
+                list.push(HandlerParam { name, ty, span });
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen)?;
+            params = Some(list);
+        }
+        if let Some(colon) = self.eat(TokenKind::Colon) {
+            self.parse_type()?;
+            let span = colon.span.merge(self.prev_span());
+            let message = format!(
+                "the declaration of '{}' says what type it has; remove this one",
+                name.as_str()
+            );
+            self.error(span, message);
+        }
+        self.expect(TokenKind::Eq)?;
+        let value = self.parse_expr()?;
+        let end = self.expect(TokenKind::Semi)?.span;
+        Ok(Definition {
+            name,
+            params,
             value,
             span: start.merge(end),
         })
@@ -3414,6 +3477,7 @@ impl<'a> Parser<'a> {
 
         self.expect(TokenKind::LBrace)?;
         let (mut system, mut main, mut checks, mut order) = (None, None, Vec::new(), Vec::new());
+        let mut defines = Vec::new();
         let errors_before = self.errors.len();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let first = self.peek().span;
@@ -3437,11 +3501,17 @@ impl<'a> Parser<'a> {
                     checks.push(clause);
                     None
                 })
+            } else if self.at_define() {
+                self.parse_definition().map(|definition| {
+                    order.push(TestItem::Define(definition.span));
+                    defines.push(definition);
+                    None
+                })
             } else {
                 self.error(
                     first,
-                    "a test contains only `system`, `main` and `check`; code belongs in the \
-                     machine that `main` names",
+                    "a test contains only `system`, `main`, `check` and `define`; code belongs in \
+                     the machine that `main` names",
                 );
                 Err(())
             };
@@ -3479,6 +3549,7 @@ impl<'a> Parser<'a> {
             block: Some(TestBlock {
                 main,
                 checks,
+                defines,
                 order,
             }),
             span: start.merge(end),

@@ -131,9 +131,15 @@ impl Query {
     }
 }
 
-/// The constants that every model has.
+/// The constants that every model has, and the functions that its handlers call. What stands in a
+/// line of its own, with its type, can also be defined in the test: see [`place_definitions`].
 const CONSTANTS: &str = "const LIMIT = 1 + 1; const FEW = [0, LIMIT]; \
-                         const BASE = (n = LIMIT, up = 0); const RAISED = BASE with (up = 3);\n";
+                         const BASE = (n = LIMIT, up = 0);\n\
+                         const RAISED: (n: int, up: int) = BASE with (up = 3);\n\
+                         const STEP: int = 1;\n\
+                         pure bump(x: int, n: int): int = (x + n + STEP) % 4;\n\
+                         pure other(b: bool): bool = !b;\n\
+                         const LEADER: N;\n";
 
 struct Pure {
     name: &'static str,
@@ -364,6 +370,11 @@ pub fn generate_model(rng: &mut SplitMix64, size: ModelSize) -> String {
     for i in 0..size.nodes {
         let _ = writeln!(out, "      ns += ({i}, new N({}, this));", rng.gen_range(3));
     }
+    let _ = writeln!(
+        out,
+        "      define LEADER = ns[{}];",
+        rng.gen_range(size.nodes)
+    );
     for i in 0..size.nodes + rng.gen_range(2) {
         let (to, who) = (rng.gen_range(size.nodes), rng.gen_range(size.nodes));
         let n = rng.gen_range(3);
@@ -418,17 +429,56 @@ pub fn generate_model(rng: &mut SplitMix64, size: ModelSize) -> String {
     out
 }
 
+/// The same model, with some of its constants and functions defined in the test or in the driver
+/// instead of at their declaration.
+pub fn place_definitions(rng: &mut SplitMix64, model: &str) -> String {
+    let (mut out, mut in_test, mut in_driver) = (String::new(), String::new(), String::new());
+    for line in model.lines() {
+        let declared = (line.strip_prefix("const ").or(line.strip_prefix("pure ")))
+            .and_then(|rest| rest.strip_suffix(';')?.split_once(" = "));
+        // Only the declaration can have a body that reads machines or messages.
+        let is_movable = |head: &str, value: &str| {
+            head.contains(": ") && !value.contains('.') && !value.contains("received")
+        };
+        let place = rng.gen_range(4);
+        let declared = declared.filter(|(head, value)| place > 0 && is_movable(head, value));
+        let Some((head, value)) = declared else {
+            let _ = writeln!(out, "{line}");
+            continue;
+        };
+        let kind = &line[..line.find(' ').unwrap()];
+        let _ = writeln!(out, "{kind} {head};");
+        // Without the type of the result. It has no parentheses, or it is the one of a constant.
+        let name = match kind {
+            "pure" => &head[..=head.rfind(')').unwrap()],
+            _ => head.split_once(": ").unwrap().0,
+        };
+        match (place, kind) {
+            (1, _) => _ = write!(in_test, " define {name} = {value};"),
+            (2, "const") => {
+                let _ = writeln!(in_driver, "      var v_{name} = {value};");
+                let _ = writeln!(in_driver, "      define {name} = v_{name};");
+            }
+            _ => _ = writeln!(in_driver, "      define {name} = {value};"),
+        }
+    }
+    let driver = "machine Main {\n  var ns: seq[N];\n  start state S {\n    entry {\n";
+    assert!(out.contains(driver) && out.contains("main Main;"), "{out}");
+    out.replace(driver, &format!("{driver}{in_driver}"))
+        .replace("main Main;", &format!("main Main;{in_test}"))
+}
+
 fn actions(rng: &mut SplitMix64, n: &str, who: &str, most: usize) -> String {
     let mut out = String::new();
     for _ in 0..rng.gen_range(most + 1) {
-        let text = match rng.gen_range(18) {
-            0 | 1 => format!("x = (x + {n} + 1) % 4;"),
+        let text = match rng.gen_range(20) {
+            0 | 1 => format!("x = bump(x, {n});"),
             2 => format!("if (sizeof(xs) < 3) {{ xs += (sizeof(xs), {n}); }}"),
             3 => format!("ms[x] = {n};"),
             4 => format!("if ({n} in ms) {{ ms -= ({n}); }}"),
             5 => format!("s += ({who});"),
             6 | 7 => format!("peer = {who}; hasPeer = true;"),
-            8 => "b = !b;".to_string(),
+            8 => "b = other(b);".to_string(),
             9 => format!(
                 "if (fuel > 0) {{ fuel = fuel - 1; send {who}, eAsk, (n = x, who = this); }}"
             ),
@@ -439,6 +489,8 @@ fn actions(rng: &mut SplitMix64, n: &str, who: &str, most: usize) -> String {
             14 => "r = if (b) RAISED else (n = x, up = r.n);".to_string(),
             15 => format!("o = {n};"),
             16 => "o = xs.indexOf(x);".to_string(),
+            17 => "peer = LEADER; hasPeer = true;".to_string(),
+            18 => "if (this == LEADER) { x = 0; }".to_string(),
             _ => "x = choose(2);".to_string(),
         };
         out.push_str(&text);

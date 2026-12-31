@@ -514,6 +514,11 @@ fn check_ghost_isolation_stmt(
                 check_ghost_isolation_stmt(s, prog, diag)?;
             }
         }
+        HirStmt::Define(d) => {
+            for value in &d.captured {
+                forbid_ghost_reads(value, "definition", prog, diag)?;
+            }
+        }
         HirStmt::Assign { lhs, rhs, .. } => {
             // Assigning to a `ghost` variable may read `ghost` variables, but cannot perform
             // side-effecting or nondeterministic operations; assigning to concrete may NOT read ghost.

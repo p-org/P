@@ -215,6 +215,7 @@ impl TypeRegistry {
                 }
             }
             HirStmt::Print { msg, .. } => self.collect_expr(core, msg),
+            HirStmt::Define(d) => d.captured.iter().for_each(|e| self.collect_expr(core, e)),
             HirStmt::Return { value: Some(v), .. } => self.collect_expr(core, v),
             HirStmt::Assign { lhs, rhs, .. } => {
                 self.collect_lvalue(core, lhs);

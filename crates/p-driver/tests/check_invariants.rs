@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use p_checker::{CheckReport, CheckRunReport, Verdict};
+use p_checker::{BugCategory, CheckReport, CheckRunReport, Verdict};
 use p_driver::{MemHost, run_cli};
 use serde_json::{Value, json};
 
@@ -109,7 +109,7 @@ fn exit_codes_tell_a_pass_from_an_invariant_that_was_not_checked() {
     let (rc, host) = check(&format!("{COUNTER} {unknown}"), &["--invariants"]);
     assert_eq!(rc, 3);
     assert!(host.stdout.starts_with("[INVARIANTS NOT CHECKED] tc"));
-    let line = "invariant ranked: not checked: it uses `rank`, which has no body";
+    let line = "invariant ranked: not checked: it uses `rank`, which neither the test nor its driver defines";
     assert!(host.stdout.contains(line), "{}", host.stdout);
 }
 
@@ -134,7 +134,7 @@ fn the_json_report_has_the_counts_and_the_values() {
         json!([
             {"name": "positive", "kind": "invariant", "status": "held", "evaluations": 4},
             {"name": "ranked", "kind": "invariant", "status": "not_checked", "evaluations": 0,
-             "reason": "it uses `rank`, which has no body"},
+             "reason": "it uses `rank`, which neither the test nor its driver defines"},
             {"name": "small", "kind": "invariant", "status": "violated", "evaluations": 4},
         ])
     );
@@ -208,6 +208,51 @@ machine Main { var x: int; start state S { entry { x = limit; } } }
 test param (limit in [1]) one [main=Main]: { Main };
 test param (limit in [2]) two [main=Main]: { Main };
 ";
+
+/// One model with two tests that give an open function and a constant different meanings.
+#[test]
+fn each_test_runs_with_its_own_definitions() {
+    let src = "
+event eVote;
+const votes: int;
+pure isEnough(n: int): bool;
+axiom one_is_not_enough: !isEnough(1);
+machine Box { var n: int; var full: bool; start state S { on eVote do { n = n + 1; full = isEnough(n); } } }
+machine Main { start state S { entry {
+    var box = new Box();
+    define votes = 3;
+    for (i in 0 ..< votes) { send box, eVote; }
+} } }
+invariant enough: forall (b: Box) :: b.full ==> b.n > 1;
+test tcGood { system { Main, Box }; main Main; define isEnough(n) = n > 1; }
+test tcAxiom { system { Main, Box }; main Main; define isEnough(n) = n > 0; }
+test tcOdd { system { Main, Box }; main Main; define isEnough(n) = n != 1 && n % 2 == 1 || n == 0; }
+";
+    let (rc, host) = check(src, &["--list-tests"]);
+    assert_eq!(rc, 0, "{}", host.stderr);
+    for test in ["tcGood", "tcAxiom", "tcOdd"] {
+        assert!(host.stdout.contains(test), "{}", host.stdout);
+    }
+    for mode in ["bugfinding", "pex", "auto"] {
+        let run = |test: &str| {
+            let options = ["-tc", test, "--invariants", "--json", "--mode", mode];
+            let (rc, host) = check(src, &options);
+            let report = report(&host);
+            let bug = report.bug.map(|b| (b.category, b.message));
+            (rc, report.verdict, bug)
+        };
+        assert_eq!(run("tcGood"), (0, Verdict::Pass, None), "{mode}");
+        assert_eq!(run("tcOdd"), (0, Verdict::Pass, None), "{mode}");
+        let (rc, verdict, bug) = run("tcAxiom");
+        assert_eq!((rc, verdict), (1, Verdict::Bug), "{mode}");
+        let (category, message) = bug.unwrap();
+        assert_eq!(category, BugCategory::AxiomViolation, "{mode}");
+        assert!(
+            message.contains("'one_is_not_enough' is false"),
+            "{message}"
+        );
+    }
+}
 
 #[test]
 fn some_test_has_to_reach_a_reachable() {

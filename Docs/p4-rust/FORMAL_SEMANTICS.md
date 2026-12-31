@@ -6,6 +6,8 @@
 - **A test has no setup code** (SEMANTICS 2.1a). Below, the setup code of `ε` may do more; for P 4, read it as one `new` that creates the main machine. What SEMANTICS calls the setup is the beginning of that machine's entry code. Section C3 defines it and says why it may run alone (Theorem 7).
 - **`hide`, `rename` and declared interfaces** (Part B) are not in the language for now.
 
+A function without a body and a constant without a value (SEMANTICS 10.19) add nothing here. For each choice of their meaning, the rules describe one program. A proof covers every choice that the axioms allow, and a test with its `define`s makes one.
+
 - Part A defines machines and specs (monitors).
 - Part B defines modules, following the ModP paper.
 - Part C states what a checker must explore, with proofs, and says what is still unproved.

@@ -91,6 +91,8 @@ pub struct Program {
     pub module_by_name: FxHashMap<SmolStr, ModuleId>,
     pub spec_group_by_name: FxHashMap<SmolStr, SpecGroupId>,
     pub const_by_name: FxHashMap<SmolStr, ConstId>,
+    /// The constants without a value.
+    pub open_const_by_name: FxHashMap<SmolStr, PureId>,
     pub test_by_name: FxHashMap<SmolStr, TestId>,
     pub impl_by_name: FxHashMap<SmolStr, ImplId>,
     pub global_param_by_name: FxHashMap<SmolStr, VarId>,
@@ -103,6 +105,14 @@ impl Program {
             EVENT_NULL => "idle",
             _ => &self.events[event.0 as usize].name,
         }
+    }
+
+    /// Where the constant with this name is declared, with or without a value.
+    pub(crate) fn span_of_const(&self, name: &SmolStr) -> Option<Span> {
+        let open = self.open_const_by_name.get(name);
+        (self.const_by_name.get(name))
+            .map(|id| self.consts[id.0 as usize].span)
+            .or_else(|| open.map(|id| self.pures[id.0 as usize].span))
     }
 }
 
@@ -364,6 +374,16 @@ pub enum FunRole {
     ActionCondition,
     /// Returns the arguments that a test gives its driver or a spec, as one named tuple.
     TestArguments,
+    /// What a test or its driver defines for a [`HirPure`] without a body. The first parameters
+    /// are the values that the definition took from the driver.
+    Definition,
+}
+
+impl FunRole {
+    /// Whether the function says what a test gives to the model, and is not part of the model.
+    pub fn is_test_code(self) -> bool {
+        matches!(self, Self::TestArguments | Self::Definition)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -405,6 +425,10 @@ pub struct HirPure {
     pub params: Vec<VarId>,
     pub ret: PType,
     pub body: Option<HirExpr>,
+    /// Declared without a body, so tests define it. `body` says this only after its own check.
+    pub is_open: bool,
+    /// Declared as `const c: T;`, so it is used without parentheses.
+    pub is_const: bool,
     pub span: Span,
 }
 
@@ -415,9 +439,20 @@ pub struct HirLoopInvariant {
     pub span: Span,
 }
 
+/// `pure` is what `fun` computes, whose first arguments are always `captured`.
+#[derive(Debug, Clone)]
+pub struct HirDefinition {
+    pub pure: PureId,
+    pub fun: FunId,
+    pub captured: Vec<HirExpr>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub enum HirStmt {
     Block(Vec<HirStmt>, Span),
+    /// `define f(x) = e;` in the code of a driver.
+    Define(HirDefinition),
     Assert {
         cond: HirExpr,
         msg: Option<HirExpr>,
@@ -530,6 +565,7 @@ impl HirStmt {
     pub fn each_expr<'a>(&'a self, f: &mut dyn FnMut(&'a HirExpr)) {
         match self {
             HirStmt::Block(stmts, _) => stmts.iter().for_each(|s| s.each_expr(f)),
+            HirStmt::Define(d) => d.captured.iter().for_each(f),
             HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
                 f(cond);
                 msg.iter().for_each(f);
@@ -1090,6 +1126,8 @@ pub struct HirTestDecl {
     /// The specs of the `check` clauses. The other form of a test has them in `info`.
     pub checks: Vec<HirSpecUse>,
     pub info: Option<ModuleInfo>,
+    /// The `define` clauses. Nothing is captured.
+    pub defines: Vec<HirDefinition>,
     /// The parameters that a test with a block declares.
     pub params: Vec<VarId>,
     pub param_assignments: Vec<BTreeMap<VarId, ConstVal>>,

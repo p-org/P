@@ -18,24 +18,42 @@ use crate::hir::{
 };
 use crate::index::SymbolRef;
 use crate::literals::constant;
-use crate::ty::PType;
+use crate::ty::{PType, format_type};
 
 /// Why an expression has no value that is known before the program runs.
 struct NotConstant {
     span: Span,
-    /// What is wrong with a calculation. Without it, the expression is not a constant at all.
-    why: Option<&'static str>,
+    why: Why,
+}
+
+enum Why {
+    NotConstant,
+    /// A constant that each test defines.
+    Open,
+    /// What is wrong with a calculation.
+    Calculation(&'static str),
 }
 
 impl NotConstant {
     fn at(span: Span) -> Self {
-        Self { span, why: None }
+        let why = Why::NotConstant;
+        Self { span, why }
     }
 
     fn report(self, of: &str, help: &str, diag: &mut DiagnosticBag) -> Result<(), StrictAbort> {
         let error = match self.why {
-            Some(why) => Diagnostic::error(self.span, format!("{why} in the value of {of}")),
-            None => Diagnostic::error(
+            Why::Calculation(why) => {
+                Diagnostic::error(self.span, format!("{why} in the value of {of}"))
+            }
+            Why::Open => Diagnostic::error(
+                self.span,
+                format!(
+                    "the value of {of} must be known here, but each test gives this constant its \
+                     own value"
+                ),
+            )
+            .with_help(help.to_string()),
+            Why::NotConstant => Diagnostic::error(
                 self.span,
                 format!(
                     "the value of {of} must be a constant, such as a number, a string or an enum \
@@ -93,7 +111,10 @@ fn check_constant(
         return Ok(());
     };
     let mut names = Vec::new();
-    names_in(&decl.value, &mut names);
+    let Some(expr) = &decl.value else {
+        return Ok(());
+    };
+    names_in(expr, &mut names);
     for name in names {
         let Some(&other) = prog.const_by_name.get(&name.name) else {
             continue;
@@ -118,9 +139,20 @@ fn check_constant(
     prog.consts[id.0 as usize].ty = ty;
     let what = format!("constant '{}'", decl.name.as_str());
     let mut ctx = BodyChecker::outside_functions(None, prog, diag);
-    let value = match ctx.constant_of(&decl.value, declared.as_ref())? {
+    let value = match ctx.constant_of(expr, declared.as_ref())? {
         Ok(value) => value,
-        Err(problem) => return problem.report(&what, "use a function for other values", diag),
+        Err(problem) => {
+            let help = match (&problem.why, &decl.ty) {
+                (Why::Open, ty) => {
+                    let name = decl.name.as_str();
+                    let ty = ty.as_ref().and(declared.as_ref());
+                    let ty = ty.map_or("<type>".to_owned(), |ty| format_type(ty, ctx.prog));
+                    format!("write a function and call it: `pure {name}(): {ty} = ...;`")
+                }
+                _ => "use a function for other values".to_owned(),
+            };
+            return problem.report(&what, &help, diag);
+        }
     };
     if let Some(ty) = declared {
         ctx.check_assignable(&ty, &value.ty, value.span)?;
@@ -407,6 +439,11 @@ fn constant_value(mut e: HirExpr) -> Result<HirExpr, NotConstant> {
         | HirExprKind::EventRef(_)
         | HirExprKind::Default(_)
         | HirExprKind::Error) => kind,
+        // The syntax of a constant has no calls, so this is the name of a constant.
+        HirExprKind::PureCall { .. } => {
+            let why = Why::Open;
+            return Err(NotConstant { span, why });
+        }
         _ => return Err(NotConstant::at(span)),
     };
     Ok(e)
@@ -415,13 +452,13 @@ fn constant_value(mut e: HirExpr) -> Result<HirExpr, NotConstant> {
 fn overflow(span: Span) -> NotConstant {
     NotConstant {
         span,
-        why: Some("a number is too large"),
+        why: Why::Calculation("a number is too large"),
     }
 }
 
 fn calculate(op: BinOp, a: i64, b: i64, span: Span) -> Result<i64, NotConstant> {
     if b == 0 && matches!(op, BinOp::Div | BinOp::Mod) {
-        let why = Some("division by zero");
+        let why = Why::Calculation("division by zero");
         return Err(NotConstant { span, why });
     }
     let value = match op {

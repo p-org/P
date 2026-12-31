@@ -4,11 +4,11 @@ P specification monitors or spec machines are used to write the safety and liven
 
 Syntactically, machines and spec machines in P are very similar in terms of the state machine structure. But, they have some key differences:
 1. spec machines in P are observer machines (imagine runtime monitors); they observe a set of events in the execution of the system and, based on these observed events (may keep track of local states), assert the desired global safety and liveness specifications.
-2. Since spec machines are observer machines, they cannot have any side effects on the system behavior and hence, spec machines cannot perform send, receive, new, and annouce.
+2. Since spec machines are observer machines, they cannot have any side effects on the system behavior and hence, spec machines cannot perform send, receive, new, and announce.
 3. spec machines are global machines; in other words, there is only a single instance of each monitor created at the start of the execution of the system.
 4. Since dynamic creation of monitors is not supported, spec machines cannot use this expression described in <about_this_expression></about_this_expression> tags.
 5. spec machines are synchronously composed with the system that is monitored. The way this is achieved is: each time there is a send or announce of an event during the execution of a system, all the monitors or specifications that are observing that event are executed synchronously at that point.
-6. Another way to imagine this is: just before send or annouce of an event, we deliver this event to all the monitors that are observing the event and synchronously execute the monitors at that point.
+6. Another way to imagine this is: just before send or announce of an event, we deliver this event to all the monitors that are observing the event and synchronously execute the monitors at that point.
 7. spec machines can have hot and cold annotations on their states to model liveness specifications.
 8. $, $$, this, new, send, announce, receive, and pop are NOT allowed in monitors.
 9. Entry functions in spec machines CANNOT take any parameter.
@@ -32,7 +32,7 @@ spec ReqIdsAreMonotonicallyIncreasing observes eRequest {
     // keep track of the Id in the previous request
     var previousId : int;
     start state Init {
-        on eRequest do AfterRequest;
+        on eRequest do CheckIfReqIdsAreMonotonicallyIncreasing;
     }
 
     fun CheckIfReqIdsAreMonotonicallyIncreasing(req: tRequest) {
@@ -44,10 +44,12 @@ spec ReqIdsAreMonotonicallyIncreasing observes eRequest {
 </safety_specification>
 
 <liveness_specification>
-1. hot annotation can be used on states to mark them as intermediate or error states.
-2. The key idea is that the system satisfies a liveness specification if, at the end of the execution, the monitor is not in a hot state.
-3. Properties like 'eventually something holds' or 'every event X is eventually followed by Y' or 'eventually the system enters a convergence state' can be specified by marking the intermediate state as hot states and the checker checks that all the executions of the system eventually end in a non-hot state.
-4. If there exists an execution that fails to come out of a hot state eventually, then it is flagged as a potential liveness violation.
+1. Mark a state hot while the spec waits for something that must still happen.
+2. Mark a state cold if everything that was asked for has happened there. A state without a mark is neither.
+3. A liveness specification is violated by a run that ends in a hot state, and by a run without end that is in hot states again and again but in cold states only finitely often.
+4. For 'every event X is eventually followed by Y', mark the waiting state hot and the state without open requests cold. Without the cold mark, a correct system that serves requests forever fails.
+5. For 'eventually the system enters a convergence state and stays there', mark the other states hot and leave the convergence state without a mark. With a cold mark, a system that leaves it again and again would pass.
+6. If requests overlap forever, a spec that is cold only when no request is open fails, although each request is answered.
 
 Here is a specification that checks the global liveness property that every event eRequest is eventually followed by a corresponding successful eResponse event:
 <liveness_specification_example>
@@ -58,7 +60,7 @@ it asserts that every request is always responded by a successful response.
 spec GuaranteedProgress observes eRequest, eResponse {
     // keep track of the pending requests
     var pendingReqs: set[int];
-    start state NopendingRequests {
+    start cold state NopendingRequests {
         on eRequest goto PendingReqs with AddPendingRequest;
     }
 

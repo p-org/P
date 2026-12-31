@@ -7,6 +7,13 @@ use p_checker::{BugCategory, CheckReport, ExecutionTrace, TraceStep, Verdict};
 /// Renders a concise, human-readable summary of a `p check` run.
 pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -> String {
     let mut out = String::new();
+    if report.verdict == Verdict::NoTests {
+        for (i, note) in report.notes().iter().enumerate() {
+            let start = if i == 0 { "[NOTHING CHECKED]" } else { " " };
+            let _ = writeln!(out, "{start} {note}");
+        }
+        return out;
+    }
     let ex = &report.exploration;
     let mut facts = vec![format!("mode: {}", report.mode)];
     if let Some(n) = ex.states {
@@ -82,7 +89,12 @@ pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -
             bug.shrunk_steps, bug.original_steps
         );
         if let Some(spec) = &report.replay {
-            let _ = writeln!(out, "  Replay:   --strategy {spec}");
+            let transport = if report.mode.ends_with("-bag") {
+                "--transport bag "
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "  Replay:   {transport}--strategy {spec}");
         }
         if let Some(path) = &bug.full_trace_path {
             let _ = writeln!(out, "  Saved to: {path}");
@@ -128,7 +140,7 @@ pub(crate) fn status_label(report: &CheckReport) -> &'static str {
     match report.verdict {
         _ if report.ok => "PASS",
         Verdict::Incomplete => "INCOMPLETE",
-        Verdict::AllRunsDiscarded => "NOTHING CHECKED",
+        Verdict::AllRunsDiscarded | Verdict::NoTests => "NOTHING CHECKED",
         _ => "FAIL",
     }
 }

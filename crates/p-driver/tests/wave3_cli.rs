@@ -50,9 +50,9 @@ machine Main {
     );
     assert_eq!(rc_pex, 0, "stderr: {}", host.stderr);
     let val: serde_json::Value = serde_json::from_str(&host.stdout).expect("valid JSON");
-    assert_eq!(val["schema_version"], 2);
+    assert_eq!(val["schema_version"], 3);
     assert_eq!(val["ok"], true);
-    assert_eq!(val["verdict"], "pass");
+    assert_eq!(val["reports"][0]["verdict"], "pass");
 
     // 2. Auto hybrid mode
     host.stdout.clear();
@@ -128,9 +128,10 @@ scenario SawPing observes ePing {
     assert_eq!(rc, 0, "stderr: {}", host.stderr);
     let val: serde_json::Value = serde_json::from_str(&host.stdout).expect("valid JSON");
     assert_eq!(val["ok"], true);
-    assert_eq!(val["scenarios"]["version"], 1);
-    assert_eq!(val["scenarios"]["scenarios"][0]["name"], "SawPing");
-    assert_eq!(val["scenarios"]["scenarios"][0]["satisfied"], true);
+    let scenarios = &val["reports"][0]["scenarios"];
+    assert_eq!(scenarios["version"], 1);
+    assert_eq!(scenarios["scenarios"][0]["name"], "SawPing");
+    assert_eq!(scenarios["scenarios"][0]["satisfied"], true);
 
     // Verify artifact written to MemHost and mergeable via `p merge-scenario-coverage`.
     assert!(

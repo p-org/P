@@ -38,6 +38,8 @@ class CheckerResult(ServiceResult):
     # Tests that neither passed nor failed, with the reason: the check stopped at a limit, or every
     # run was discarded by a false `assume`.
     inconclusive_tests: Dict[str, str] = field(default_factory=dict)
+    # What the check of a test says nothing about, even if it passed.
+    unchecked: Dict[str, List[str]] = field(default_factory=dict)
     trace_logs: Dict[str, str] = field(default_factory=dict)
     reports: Dict[str, Any] = field(default_factory=dict)
     coverage: Dict[str, Any] = field(default_factory=dict)
@@ -230,7 +232,11 @@ class CompilationService(BaseService):
         
         try:
             # Import checker utils
-            from core.compilation.checker_error_parser import describe_inconclusive, is_check_report
+            from core.compilation.checker_error_parser import (
+                describe_inconclusive,
+                describe_unchecked,
+                is_check_report,
+            )
             from utils import checker_utils
             
             results, all_reports, trace_dicts, trace_logs = checker_utils.try_pchecker_with_reports(
@@ -290,6 +296,8 @@ class CompilationService(BaseService):
                 if isinstance(r.get("coverage"), dict)
             }
             
+            unchecked = {t: notes for t, r in reports.items() if (notes := describe_unchecked(r))}
+
             if all_passed:
                 self._status(f"All {len(passed_tests)} tests passed")
             else:
@@ -297,11 +305,15 @@ class CompilationService(BaseService):
                     self._warning(f"{len(failed_tests)} test(s) failed")
                 for test, reason in inconclusive_tests.items():
                     self._warning(f"{test}: {reason}")
+            for test, notes in unchecked.items():
+                for note in notes:
+                    self._warning(f"{test}: {note}")
             
             return CheckerResult(
                 success=all_passed,
                 error="\n".join(f"{t}: {why}" for t, why in inconclusive_tests.items()) or None,
                 inconclusive_tests=inconclusive_tests,
+                unchecked=unchecked,
                 test_results=test_results,
                 passed_tests=passed_tests,
                 failed_tests=failed_tests,

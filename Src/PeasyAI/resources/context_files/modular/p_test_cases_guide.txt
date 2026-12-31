@@ -24,13 +24,13 @@ testcase
 
 Where:
 - `iden` (first occurrence) is the test case name
-- `iden` (second occurrence, optional) is the name of the main machine
+- `iden` (second occurrence) is the name of the main machine
 - `modExpr` is the module under test, specified using P module expressions
 </test_case_grammar>
 <test_file_organization>
-</test_file_organization>
 - **TestDriver file**: Contains state machines that implement test harnesses/environment machines
 - **TestScripts file**: Contains test case declarations that reference the test drivers
+</test_file_organization>
 <test_case_declaration>
 ## Test Case Declaration
 
@@ -38,10 +38,10 @@ Where:
 
 Where:
 - `tName` is the name of the test case
-- `mName` (optional) is the name of the **main** machine where the execution of the system starts
+- `mName` is the name of the **main** machine where the execution of the system starts
 - `module_under_test` is the module to be tested, which can be any valid module expression
 
-When a test case is executed, the P checker creates the specified main machine to start the system's execution. If no main machine is specified, the checker determines a suitable start machine automatically.
+When a test case is executed, the P checker creates the specified main machine to start the system's execution.
 </test_case_declaration>
 
 <properties_checked>
@@ -61,7 +61,7 @@ For each test case, the P checker automatically verifies several properties acro
 ## Test Case Examples
 
 ### Basic Test Case with a Main Machine
-```
+```p
 // Test with a single client and a server
 test tcSingleClient [main=TestWithSingleClient]:
   assert BankBalanceIsAlwaysCorrect, GuaranteedWithDrawProgress in
@@ -75,7 +75,7 @@ This test case:
 - Verifies properties specified by the `BankBalanceIsAlwaysCorrect` and `GuaranteedWithDrawProgress` monitors
 
 ### Multiple Test Cases for Different Scenarios
-```
+```p
 // Test with a single client and a server
 test tcSingleClient [main=TestDriverSingle]: 
   (union clientSystem, { TestDriverSingle });
@@ -104,7 +104,7 @@ These test cases validate the system under different scenarios, from simple sing
 7. **NEVER declare the same event in both test scripts and test drivers** - this causes compilation errors!
 
 Example of an incremental testing approach:
-```
+```p
 // Define component modules
 module clientModule = { Client };
 module serverModule = { Server };
@@ -126,9 +126,9 @@ test tcFullSystem [main=FullSystemTest]:
 8. When writing P test cases, the main machine must exist in the test module being executed. If using a test driver machine as the main machine, it must be included in the module expression using union syntax.
 
 Example Pattern
-```
+```p
 test testName [main=TestDriverMachine] :
-  assert specifications in (union SystemModule, {TestDriverMachine});
+  assert SystemSpec in (union SystemModule, { TestDriverMachine });
 ```
 </best_practices>
 </P_test_cases_guide>

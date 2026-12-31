@@ -36,7 +36,7 @@ machine Learner {
         ignore eAccepted, eLearn, eSetupLearnerComponents;
     }
 
-    fun InitEntry(payload: (acceptors: int,)) {
+    fun InitEntry(payload: (acceptors: int)) {
         totalAcceptors = payload.acceptors;
         majorityThreshold = (totalAcceptors / 2) + 1;
         hasChosenValue = false;

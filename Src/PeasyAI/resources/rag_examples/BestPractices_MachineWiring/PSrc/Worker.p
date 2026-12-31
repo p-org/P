@@ -38,9 +38,9 @@ machine Worker {
         goto Idle;
     }
 
-    fun HandleRequest(req: (sender: machine, data: int)) {
+    fun HandleRequest(req: (sender: machine, item: int)) {
         // Process work and send response back
-        send coordinator, eResponse, (receiver = this, result = req.data * 2);
+        send coordinator, eResponse, (receiver = this, result = req.item * 2);
         goto Working;
     }
 

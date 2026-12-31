@@ -12,7 +12,7 @@
 // ============================================================================
 
 // --- Protocol events (used during normal operation) ---
-event eRequest: (sender: machine, data: int);
+event eRequest: (sender: machine, item: int);
 event eResponse: (receiver: machine, result: int);
 event eNotifyAll: (value: int);
 

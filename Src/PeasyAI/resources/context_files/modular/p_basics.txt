@@ -11,7 +11,7 @@ A P program consists of a collection of following top-level declarations:
 
 Here is the list of all words reserved by the P language. These words have a special meaning and purpose, and they cannot be used as identifiers for variables, enums, types, events, machines, function parameters, etc.:
 <reserved_keywords>
-var, type, enum, event, on, do, goto, data, send, announce, receive, case, raise, machine, state, hot, cold, start, spec, module, test, main, fun, observes, entry, exit, with, union, foreach, else, while, return, break, continue, ignore, defer, assert, print, new, sizeof, keys, values, choose, format, if, halt, this, as, to, in, default, Interface, true, false, int, bool, float, string, seq, map, set, any
+var, type, enum, event, on, do, goto, data, send, announce, receive, case, raise, machine, state, hot, cold, start, spec, module, test, main, fun, observes, entry, exit, with, union, foreach, else, while, return, break, continue, ignore, defer, assert, print, new, sizeof, keys, values, choose, format, if, halt, this, as, to, in, is, default, null, true, false, int, bool, float, string, seq, map, set, any, interface, compose, rename, assume, param, pairwise, scenario, pure, invariant, axiom, sent, inflight, targets, creates, sends, receives
 </reserved_keywords>
 
 <p_specific_restrictions>

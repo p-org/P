@@ -12,17 +12,16 @@ Here are the syntactical details of each of these data types:
 <about_primitive_types>
 Here is an example of how primitive data types are declared:
 <primitive_type_example>
-// some function body in the P program
-{
-    var i: int;
-    var j: float;
-    var k: string;
-    var l: bool;
+fun PrimitiveTypes() {
+  var i: int;
+  var j: float;
+  var k: string;
+  var l: bool;
 
-    i = 10; 
-    j = 10.0; 
-    k = "Failure!!";
-    l = (i == (j to int));
+  i = 10;
+  j = 10.0;
+  k = "Failure!!";
+  l = (i == (j to int));
 }
 </primitive_type_example>
 </about_primitive_types>
@@ -59,52 +58,60 @@ namedTupleEx.x1 = namedTupleEx.x1 + namedTupleEx.x3;
 <create_tuple_value>
 A tuple value can be created using the following expressions:
 Syntax:: (rvalue,) for a single field tuple value, or (rvalue (, rvalue)+) for tuple with multiple fields.
+The type of a single field tuple is written without a trailing comma: (int).
 
 Here is an example of creating tuple value:
 <creating_tuple_value_example>
-// tuple value of type (int,)
-(10,)
+var single: (int);
+var nested: (string, (string, string));
+var pair: (int, string);
+var x: int;
+var y: string;
 
-// tuple value of type (string, (string, string))
-("Hello", ("World", "!"))
-
-// assume x: int and y: string
-// tuple value of type (int, string)
-(x, y)
+single = (10,);
+nested = ("Hello", ("World", "!"));
+pair = (x, y);
 </creating_tuple_value_example>
 </create_tuple_value>
 
 <create_named_tuple_value>
 A named tuple value can be created using the following syntax:
 Syntax:: (iden = rvalue,) for a single field named tuple value, or (iden = rvalue (, iden = rvalue)+) for a named tuple with multiple fields.
-A trailing comma is required after the value assignment in a single field named tuple.
+A trailing comma is required after the value assignment in a single field named tuple. The TYPE of such a tuple has no trailing comma: (reqId: int).
 
 Here is an example of creating a single field named tuple value:
 <creating_single_field_named_tuple_value_example>
-// named tuple value of type (reqId: int, )
-(reqId = 10,)
+var req: (reqId: int);
+req = (reqId = 10,);
 </creating_single_field_named_tuple_value_example>
 
 Here is an incorrect example of creating a single field named tuple value:
 <creating_single_field_named_tuple_value_incorrect_example>
-(reqId = 10) // Missing comma
+var req: (reqId: int);
+req = (reqId = 10); // Missing comma
 </creating_single_field_named_tuple_value_incorrect_example>
 
 Here is an example of creating a named tuple with multiple fields:
 <creating_named_tuple_with_multiple_fields_example>
-// assume x: int and y: string
-// named tuple value of type (val:int, str:string)
-(val = x, str = y)
+var pair: (val: int, str: string);
+var nested: (h: string, rest: (w: string, a: string));
+var x: int;
+var y: string;
 
-// named tuple value of type (h: string, (w: string, a: string))
-(h = "Hello", (w = "World", a = "!"))
+pair = (val = x, str = y);
+
+// every field needs its name, also a field that holds a named tuple
+nested = (h = "Hello", rest = (w = "World", a = "!"));
 </creating_named_tuple_with_multiple_fields_example>
 
 Here is an incorrect example of creating a named tuple with multiple fields:
 <creating_named_tuple_with_multiple_fields_incorrect_example>
-// assume x: int and y: string
-(x, y)
-<creating_named_tuple_with_multiple_fields_incorrect_example>
+var pair: (val: int, str: string);
+var x: int;
+var y: string;
+
+pair = (x, y); // Missing field names
+</creating_named_tuple_with_multiple_fields_incorrect_example>
 </create_named_tuple_value>
 </about_record>
 
@@ -228,16 +235,10 @@ machine TaskManager {
 
 Here is an incorrect example of inserting an element in a sequence:
 <insert_into_sequence_incorrect_example>
-var sq : seq[T];
-var x: T;
-
-// WRONG - Missing index:
-sq += (x);  // Wrong: Must specify index
-
-// WRONG - Cannot concatenate sequences:
-sq = sq + (x,);  // Wrong: Cannot use + operator
-sq = append(sq, x);  // Wrong: No append function exists
-sq = sq + default(seq[T]) + (x,);  // Wrong: Cannot concatenate sequences
+var sq : seq[int];
+var x: int;
+// round brackets should contain a pair of values
+sq += (x);
 </insert_into_sequence_incorrect_example>
 </about_insert_into_sequence>
 
@@ -250,7 +251,8 @@ round brackets surrounding rvalue are important.
 Here is an example of inserting an element into a map:
 <insert_into_map_example>
 var mp : map[K,V];
-var x: K, y: V;
+var x: K;
+var y: V;
 
 // adds (x, y) into the map
 mp += (x, y);
@@ -340,7 +342,7 @@ i = 0;
 numOfIterations = 5;
 
 // initialize mySeq
-while(index < numOfIterations) {
+while(i < numOfIterations) {
   mySeq += (sizeof(mySeq), i);  // Append i to the end of mySeq
   i = i + 1;
 }
@@ -377,6 +379,7 @@ while (i < num) {
   participants += (new Participant());
   i = i + 1;
 }
+</initialize_set_example>
 </about_initialize_set>
 </about_initialize_collection>
 
@@ -395,15 +398,6 @@ var i : int;
 // i is the index in sq, NOT an element of sq
 sq -= (i);
 </remove_from_sequence_example>
-
-Here is an incorrect example of removing an element at an index from a sequence:
-<remove_from_sequence_incorrect_example>
-var sq : seq[T];
-var i : int;
-
-// Missing round brackets surrounding i
-sq -= i;
-</remove_from_sequence_incorrect_example>
 </about_remove_from_sequence>
 
 <about_remove_from_map>
@@ -426,15 +420,6 @@ var x: T;
 // removes x from the set st
 st -= (x);
 </remove_from_set_example>
-
-Here is an INCORRECT example of removing an element from a set:
-<remove_from_set_incorrect_example>
-var st : set[T];
-var x: T;
-
-// Missing round brackets surrounding x
-st -= x;
-</remove_from_set_incorrect_example>
 </about_remove_from_set>
 </about_remove_from_collection>
 
@@ -452,6 +437,7 @@ expr is a value of type set, seq or map, returns an integer value representing t
 Here is an example of sizeof:
 <sizeof_example>
 var sq: seq[int];
+var i: int;
 while (i < sizeof(sq)) {
     i = i + 1;
 }
@@ -483,11 +469,11 @@ Syntax:: values(expr)
 
 Here is an example of values function:
 <get_values_of_map_example>
-var iter: int;
+var iter: tRoomInfo;
 var rooms: map[int, tRoomInfo];
 foreach(iter in values(rooms))
 {
-    assert iter == 0, "All values must be zero!";
+    assert iter.numGuests == 0, "All rooms must be empty!";
 }
 </get_values_of_map_example>
 </about_values_of_map>
@@ -572,10 +558,11 @@ Here is an example of default value:
 <default_value_initialization_example>
 type tRequest = (client: machine, requestId: int);
 
-// somewhere inside a function
-x = default(tRequest);
-
-assert x.client == default(machine);
+fun DefaultRequest() {
+  var x: tRequest;
+  x = default(tRequest);
+  assert x.client == default(machine);
+}
 </default_value_initialization_example>
 
 Here's a table of P Types and their corresponding default values:

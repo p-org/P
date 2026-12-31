@@ -79,6 +79,7 @@ pub const E_IR_RECURSION: &str = "E0502";
 
 // ---- W0100–W0299 / L0100–L0299: p-lint (Warnings & blocking lints) ----
 pub const W_FOREACH_ORDER_DEP: &str = "W0101";
+pub const W_ENTRY_LOOP: &str = "W0102";
 pub const L_DEAD_STATE: &str = "L0101";
 pub const L_COLD_SCENARIO_START: &str = "L0102";
 pub const L_UNREACHABLE_HANDLER: &str = "L0103";

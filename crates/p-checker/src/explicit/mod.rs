@@ -12,7 +12,6 @@ pub mod unhashed;
 use p_vm::code::Code;
 use p_vm::replay::CoverageTracker;
 use p_vm::runtime::Runtime;
-use p_vm::transport_bag::{BagAction, BagRuntime};
 use p_vm::{MachineInstanceId, StepAction, TransitionMeta, TransportMode, VmError, VmStepper};
 
 use crate::bugfinding::CheckOutcome;
@@ -125,6 +124,10 @@ pub struct ExplicitStats {
     pub exhaustive_completed: bool,
     pub dpor_pruned_actions: usize,
     pub symmetry_pruned_actions: usize,
+    /// Values of a `choose` or `$` that the `choose(n)` symmetry skipped.
+    pub choices_skipped: usize,
+    /// Whether the scalarset symmetry merged any states; `None` if it was not used.
+    pub scalarset_merged: Option<bool>,
     pub handed_off_to_bugfinding: bool,
     pub liveness_sccs_checked: usize,
     /// `true` if the state graph was recorded and searched for hot cycles.
@@ -150,20 +153,6 @@ impl ExplicitStats {
         rt.attach_coverage(std::mem::take(&mut self.coverage));
         let result = rt.step(action);
         self.coverage = rt.take_coverage().unwrap_or_default();
-        result
-    }
-
-    /// [`Self::step`] for a bag transport.
-    pub(crate) fn step_bag(
-        &mut self,
-        rt: &mut BagRuntime,
-        action: BagAction,
-    ) -> Result<TransitionMeta, VmError> {
-        self.transitions_explored += 1;
-        rt.runtime_mut()
-            .attach_coverage(std::mem::take(&mut self.coverage));
-        let result = rt.step(action);
-        self.coverage = rt.runtime_mut().take_coverage().unwrap_or_default();
         result
     }
 

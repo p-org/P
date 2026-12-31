@@ -64,19 +64,21 @@ assert (requestId > 1) && (requestId in allRequestsSet);
 </assert_example>
 
 Here is an example of assert statement with error message:
-<assert_example_with_error_message>
+<assert_with_error_message_example>
 assert x >= 0, "Expected x to be always positive";
-</assert_example_with_error_message>
+</assert_with_error_message_example>
 
 Here is an example of assert with formatted error message:
+<assert_with_formatted_error_message_example>
 assert (requestId in allRequestsSet),
 format ("requestId {0} is not in the requests set = {1}", requestId, allRequestsSet);
-</assert_example_with_formatted_error_message>
+</assert_with_formatted_error_message_example>
 </about_assert_statement>
 
 <about_print_statement>
 Print statements can be used for writing or printing log messages into the error traces (especially for debugging purposes).
 Syntax:: print expr;
+expr must be a string. Use format to print other values.
 The print statement must have an expression of type string.
 
 Here is an example of print statement that prints "Hello World!" in the execution trace log:
@@ -85,10 +87,10 @@ print "Hello World!";
 </print_example>
 
 Here is an example of print statement that prints formatted string message "Hello World to You!!" in the execution trace log:
-<print_formatted_string_message>
+<print_formatted_string_example>
 x = "You";
 print format("Hello World to {0}!!", x);
-</print_formatted_string_message>
+</print_formatted_string_example>
 </about_print_statement>
 
 <about_while_statement>
@@ -110,7 +112,7 @@ Here is an example of while loop iterating over collection:
 i = 0;
 while (i < sizeof(s))
 {
-    print s[i];
+    print format("{0}", s[i]);
     i = i + 1;
 }
 </while_iterating_over_collection_example>
@@ -199,8 +201,8 @@ var b: seq[string];
 b += (0, "b");
 a = b; // copy value
 a += (1, "a");
-print a; // will print ["b", "a"]
-print b; // will print ["b"]
+print format("{0}", a); // will print ["b", "a"]
+print format("{0}", b); // will print ["b"]
 </assignment_example>
 
 Here is another example of assignment:
@@ -215,10 +217,10 @@ t = foo();
 Here is an INCORRECT example of assignment:
 <assignment_incorrect_example>
 var i: int;
-var requestId = 5;  // Direct assignment without variable declaration is incorrect
+var requestId = 5;  // a declaration needs a type, and no value
 var availableServer: machine = ChooseAvailableServer(); // Incorrect to combine declaration and assignment
 i += 1; // operator += not supported for int
-<assignment_incorrect_example>
+</assignment_incorrect_example>
 </about_assignment>
 
 <about_new_statement>
@@ -226,6 +228,7 @@ New statement is used to create an instance of a machine in P.
 Syntax:: new iden (rvalue?);
 
 Here is an example that uses new to create a dynamic instance of a Client machine
+<new_example>
 new Client();
 </new_example>
 </about_new_statement>
@@ -241,11 +244,11 @@ Here is an example of raise event:
 <raise_event_example>
 fun handleRequest(req: tRequest)
 {
-    // ohh, this is a Add request and I have a event handler for it
-    if(req.type == "Add")
+    // this is an Add request and there is an event handler for it
+    if(req.kind == "Add")
       raise eAddOperation; // terminates function
-    
-    assert req.type != "Add"; // valid
+
+    assert req.kind != "Add"; // valid
 }
 
 state HandleRequest {
@@ -267,17 +270,18 @@ rvalue should STRICTLY be of the same type as the payload type defined for the e
 
 Here is an example of send event with no payload:
 <send_event_example>
-machine BankServer {
-  // inside machine
-}
-
 machine Database {
     // BankServer is a state machine
     var server: BankServer;
-    
+    var balance: map[int, int];
+
+    start state WaitForQueries {
+      on eReadQuery do AfterReadQuery;
+    }
+
     fun AfterReadQuery(query: (accountId: int)) {
       assert query.accountId in balance, "Invalid accountId received in the read query!";
-      send server, eReadQueryResp;
+      send server, eReadQueryDone;
     }
 }
 </send_event_example>
@@ -290,8 +294,12 @@ send server, eReadQueryResp, (accountId = query.accountId, balance = balance[que
 
 Here is an INCORRECT example of send event with payload:
 <send_event_with_payload_incorrect_example>
-// Missing names in the tuple
-send server, eReadQueryResp, (query.accountId, balance[query.accountId]);
+event eReadQueryResp: (accountId: int, balance: int);
+
+fun SendResponse(server: machine) {
+  // Missing names in the tuple
+  send server, eReadQueryResp, (1, 100);
+}
 </send_event_with_payload_incorrect_example>
 </about_send_statement>
 
@@ -299,18 +307,27 @@ send server, eReadQueryResp, (query.accountId, balance[query.accountId]);
 1. Announce is used to publish messages to specification monitors in P.
 2. Each monitor observes a set of events and whenever a machine sends an event that is in the observes set of a monitor then it is synchronously delivered to the monitor. Announce can be used to publish an event to all the monitors that are observing that event.
 3. Announce only delivers events to specification monitors (not state machines) and hence has no side effect on the system behavior.
-Syntax:: annouce eventName (, rvalue)?;
+Syntax:: announce eventName (, rvalue)?;
 rvalue should STRICTLY be of the same type as the payload type defined for the event. Do NOT use nested named tuples as the payload when the payload type is a single field named tuple.
 
 Here is an example of announce event with payload:
 <announce_event_example>
 // Consider a specification monitor that continuously observes eStateUpdate event to keep track of the system state and then asserts a required property when the system converges.
 spec CheckConvergedState observes eStateUpdate, eSystemConverged {
-  // something inside spec
+  start state Init {
+    on eSystemConverged do CheckState;
+    ignore eStateUpdate;
+  }
+
+  fun CheckState(systemState: tSystemState) {
+    // assert the property
+  }
 }
 
-//announce statement can be used to inform the monitor when the system has converged and that we should assert the global specification.
-announce eSystemConverged, payload;
+// announce statement can be used to inform the monitor when the system has converged and that we should assert the global specification.
+fun AnnounceConverged(payload: tSystemState) {
+  announce eSystemConverged, payload;
+}
 </announce_event_example>
 </about_announce_statement>
 
@@ -327,35 +344,38 @@ start state Init {
   on eProcessRequest goto SendPingsToAllNodes;
 }
 
-state SendPingsToAllNodes { 
-  // do something 
-}
-
-state {
+state SendPingsToAllNodes {
   on eFailure, eCancelled goto Done;
+  on ePong do HandlePong;
 }
 
 state Done {
   // do something
+}
+
+fun HandlePong() {
+  goto Done;
 }
 </goto_example>
 
 Here is an example of goto with payload:
 <goto_with_payload_example>
 state ServiceRequests {
-  fun processRequest(req: tRequest) {
-    // process request with some logic
-    lastReqId = req.Id;
-    goto WaitForRequests, lastReqId;
-  }
+  on eRequest do processRequest;
 }
 
 state WaitForRequests {
-    entry AfterRequest_Entry;
+  entry AfterRequest_Entry;
 }
 
-fun AfterRequest_Entry(lastReqId: int) {
-  // do something 
+fun processRequest(req: tRequest) {
+  // process request with some logic
+  lastReqId = req.id;
+  goto WaitForRequests, lastReqId;
+}
+
+fun AfterRequest_Entry(reqId: int) {
+  // do something
 }
 </goto_with_payload_example>
 </about_goto_statement>
@@ -378,7 +398,7 @@ fun AcquireLock(lock: machine)
     receive {
         case eLockGranted: (result: tResponse) { /* case handler */ }
     }
-    print "Lock Acquired!"
+    print "Lock Acquired!";
     // Note that when executing the AcquireLock function the state machine blocks at the receive statement, it automatically defers all the events except the eLockGranted event. 
     // On receiving the eLockGranted, the case-handler is executed and then the print statement.
 }
@@ -394,7 +414,7 @@ fun WaitForTime(timer: Timer, time: int)
         case eTimeOut: { success = true; }
         case eStartTimerFailed: { success = false; }
     }
-    if (success) print "Successfully waited!"
+    if (success) print "Successfully waited!";
     // Note that when executing the WaitForTime function the state machine blocks at the receive statement, it automatically defers all the events except the eTimeOut and eStartTimerFailed events.
 }
 </receive_awaiting_multiple_events_example>
@@ -406,8 +426,8 @@ fun WaitForTime(timer: Timer, time: int)
 3. 'const' keyword is NOT supported in P. Constants in P are defined as described in <about_variables_in_machine></about_variables_in_machine> tags.
 4. 'is' operator is NOT supported in the P language.
 5. 'self' keyword is NOT supported in the P language.
-6. values() or indexOf() functions are NOT supported in P. Do not use library functions from other programming languages.
-7. to string is NOT supported in P.
+6. The only functions on collections are sizeof, keys, values and choose. indexOf(), append() and other library functions of other programming languages are NOT supported in P.
+7. to string is NOT supported in P. Use format to make a string.
 
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
 1. Variable declaration and assignment must be done in separate statements.

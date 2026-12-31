@@ -1,52 +1,57 @@
-This context file provides guidance for fixing common P language compilation errors. Keep these in mind to avoid compilation issues
+This context file provides guidance for fixing common P language compilation errors. Keep these in mind to avoid compilation issues.
+
 1. Variable Declarations:
    CORRECT: var i: int; i = 0;
    WRONG: var i: int = 0;
+   The error message says: "expected ';', found '='"
+   Fix: Separate the declaration and the assignment. All declarations stand at the beginning of the body, before the first statement.
 
 2. Event Payload Access:
-   CORRECT: Use function parameters to receive payloads
-   state SomeState {
-       entry (payload: PayloadType) { ... }
-       on eEvent do (payload: PayloadType) { ... }
-   }
-   WRONG: var payload = receive(eEvent);
+   Use a parameter of the handler to receive the payload.
+   CORRECT: on eEvent do (payload: PayloadType) { print format("{0}", payload); }
+   WRONG: payload = receive(eEvent);
+   The error message says: "expected expression, found 'receive'"
+   Fix: `receive` is a statement with cases, see <about_receive_statement></about_receive_statement>. A handler does not need it.
 
 3. State Transitions:
    CORRECT: goto StateName;
-   
+   CORRECT: goto StateName, payload;
+
 4. Null Handling:
-   CORRECT: if (variable != null) { ... }
+   A machine reference that was never assigned is null.
+   CORRECT: if (server != null) { send server, ePing; }
 
-5. Single-Field Named Tuple (CRITICAL — most common error):
-   Single-field named tuples REQUIRE a trailing comma.
-   Given: type tRequest = (requestId: int);
-   CORRECT: send target, eRequest, (requestId = 42,);    // trailing comma!
-   WRONG:   send target, eRequest, (requestId = 42);     // COMPILE ERROR — missing comma!
-   
-   CORRECT: new Worker((coordinator = this,));            // trailing comma!
-   WRONG:   new Worker((coordinator = this));             // COMPILE ERROR — missing comma!
-   
-   The error message will say: "no viable alternative at input 'fieldName=value)'"
-   Fix: Add a trailing comma before the closing paren.
+5. Single-Field Named Tuple (CRITICAL, most common error):
+   A VALUE with a single field REQUIRES a trailing comma. Its TYPE has none.
+   CORRECT: type tRequest = (requestId: int);
+   WRONG: type tRequest = (requestId: int,);
+   CORRECT: send target, eRequest, (requestId = 42,);
+   WRONG: send target, eRequest, (requestId = 42);
+   CORRECT: worker = new Worker((coordinator = this,));
+   WRONG: worker = new Worker((coordinator = this));
+   The error message says: "expected ',', found ')'"
+   Fix: Add a trailing comma before the closing parenthesis.
 
-COMMON ERRORS AND FIXES:
+6. Payloads with Named Fields:
+   Given: type tResult = (requestId: int, value: int);
+   CORRECT: result = (requestId = 42, value = 1);
+   WRONG: fun Result() : (requestId: int, value: int) { return (42, 1); }
+   The error message says: "type mismatch: expected '(requestId: int, value: int)', found '(int, int)'"
+   Fix: Write the name of every field.
 
-Error: "no viable alternative at input 'fieldName=value)'" (single-field tuple)
-Fix: Missing trailing comma. Add comma: (field=value) → (field=value,)
-
-Error: "extraneous input 'receive' expecting..."
-Fix: Remove receive() calls, use function parameters instead
-
-Error: Variable declaration issues
-Fix: Separate declaration and assignment
-
-Error: Type mismatch
-Fix: Add explicit type annotations
+7. Collections:
+   A collection is empty when it is declared. There are no collection literals.
+   WRONG: mySet = {};
+   CORRECT: mySet = default(set[int]);
+   CORRECT: mySet += (5);
+   WRONG: mySet += 5;
+   CORRECT: mySeq += (sizeof(mySeq), 5);
+   WRONG: mySeq = [5];
 
 DEBUGGING INSTRUCTIONS:
 - Maintain original program logic
 - Fix syntax only
-- Check for receive() calls first
-- Ensure all variables declared with types
+- One syntax error can cause more errors after it in the same file, for example "unexpected token '}' at top level". Fix the first error of each file first.
+- Ensure all variables are declared with types
 - Use parameter-based payload access
-- Keep event-driven state machine structure intact
+- Keep the event-driven state machine structure intact

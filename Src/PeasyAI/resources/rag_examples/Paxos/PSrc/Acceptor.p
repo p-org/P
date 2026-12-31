@@ -26,7 +26,7 @@ machine Acceptor {
 
     // BEST PRACTICE: Use a payload tuple to pass initialization parameters.
     // This avoids the need for setup events in simple cases.
-    fun InitEntry(payload: (learnerSet: seq[machine],)) {
+    fun InitEntry(payload: (learnerSet: seq[machine])) {
         highestProposalNumberSeen = -1;
         acceptedProposalNumber = -1;
         acceptedValue = 0;

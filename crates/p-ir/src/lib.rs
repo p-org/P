@@ -11,6 +11,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod entry_loops;
+
+pub use entry_loops::looping_entry_states;
 pub use p_sema;
 
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
@@ -400,31 +403,17 @@ fn resolve_main_interface(
         .or(implicit)
 }
 
-fn synthesize_default_main(
+/// The machine that starts a system which does not name its main machine: the one called `Main`.
+/// There is no other default, because a check from an arbitrary machine would say nothing. As in a
+/// `test`, the main machine cannot take a parameter.
+fn default_main(
     prog: &Program,
     interface_def: &BTreeMap<InterfaceId, MachineId>,
 ) -> Option<MachineId> {
-    let is_bound = |mid: MachineId| interface_def.values().any(|&m| m == mid);
-    if let Some(mid) = prog
-        .machine_by_name
-        .get("Main")
-        .copied()
-        .filter(|mid| !prog.machines[mid.0 as usize].is_monitor() && is_bound(*mid))
-    {
-        return Some(mid);
-    }
-    if let Some(m) = prog
-        .machines
-        .iter()
-        .find(|m| !m.is_monitor() && is_bound(m.id))
-    {
-        return Some(m.id);
-    }
-    prog.machine_by_name
-        .get("Main")
-        .copied()
-        .filter(|mid| !prog.machines[mid.0 as usize].is_monitor())
-        .or_else(|| prog.machines.iter().find(|m| !m.is_monitor()).map(|m| m.id))
+    let mid = *prog.machine_by_name.get("Main")?;
+    let startable = matches!(prog.machines[mid.0 as usize].payload, PType::Null)
+        && interface_def.values().any(|&m| m == mid);
+    startable.then_some(mid)
 }
 
 fn build_impl_plans(prog: &Program) -> Vec<SystemPlan> {
@@ -490,13 +479,13 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
 
     // If no explicit `test` declarations exist, lower `implementation` declarations first so
     // module bindings (`link_map` / `interface_def`) are preserved for `p check`.
-    // Synthesize a default `main` (and `main_interface`) when an `implementation` omitted `[main=...]`.
+    // An `implementation` without `[main=...]` starts with the machine `Main`, if there is one.
     // Only a test can give a global `param` a value, so a system that reads one gets no plan here.
     if plans.is_empty() {
         let infos = prog.impls.iter().filter_map(|imp| imp.info.as_ref());
         for (mut plan, info) in build_impl_plans(prog).into_iter().zip(infos) {
             if plan.main.is_none() {
-                plan.main = synthesize_default_main(prog, &plan.interface_def);
+                plan.main = default_main(prog, &plan.interface_def);
                 plan.main_interface = resolve_main_interface(prog, plan.main, &plan.interface_def);
             }
             if params_read(prog, plan.main, info).is_empty() {
@@ -505,29 +494,22 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
         }
     }
 
-    // If neither `test` nor `implementation` declarations exist, synthesize a default closed plan.
+    // If neither `test` nor `implementation` declarations exist, make a plan with all machines. It
+    // can be run only if there is a machine `Main` to start with.
     if prog.tests.is_empty() && prog.impls.is_empty() && !prog.machines.is_empty() {
         let mut info = ModuleInfo::default();
-        let mut main = prog
-            .machine_by_name
-            .get("Main")
-            .copied()
-            .filter(|mid| !prog.machines[mid.0 as usize].is_monitor());
         let mut bound_ifaces = Vec::new();
         for m in &prog.machines {
-            if !m.is_monitor() {
-                if main.is_none() {
-                    main = Some(m.id);
+            if !m.is_monitor()
+                && let Some(iid) = m.implicit_interface
+            {
+                info.interface_def.insert(iid, m.id);
+                bound_ifaces.push(iid);
+                let mut links = BTreeMap::new();
+                for &cr in &m.creates {
+                    links.insert(cr, cr);
                 }
-                if let Some(iid) = m.implicit_interface {
-                    info.interface_def.insert(iid, m.id);
-                    bound_ifaces.push(iid);
-                    let mut links = BTreeMap::new();
-                    for &cr in &m.creates {
-                        links.insert(cr, cr);
-                    }
-                    info.link_map.insert(iid, links);
-                }
+                info.link_map.insert(iid, links);
             }
         }
         for m in &prog.machines {
@@ -535,6 +517,7 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
                 info.monitor_map.insert(m.id, bound_ifaces.clone());
             }
         }
+        let main = default_main(prog, &info.interface_def);
         if params_read(prog, main, &info).is_empty() {
             plans.push(plan_from_module_info(
                 prog,
@@ -1676,7 +1659,7 @@ machine M {
     }
 
     #[test]
-    fn core_program_retains_impls_and_fallback_main_skips_monitors() {
+    fn core_program_retains_impls_and_default_main_skips_monitors() {
         let src = r#"
 event ePing;
 spec Main observes ePing {
@@ -1706,7 +1689,7 @@ test tCheck [main=Worker]: assert Main in { Worker };
         assert_eq!(core.impls.len(), 1);
         assert_eq!(core.impls[0].name, "ProdImpl");
 
-        // Fallback plan without test/implementation must NOT pick `spec Main` as main machine.
+        // Without test and implementation, neither `spec Main` nor another machine is the main one.
         let fallback_src = r#"
 event ePing;
 spec Main observes ePing {
@@ -1727,8 +1710,7 @@ machine Worker {
         assert!(!sdiag2.has_errors(), "{:?}", sdiag2.diagnostics);
         let (core2, _) = lower(&prog2, &LowerOptions::default());
         assert_eq!(core2.plans.len(), 1);
-        let main_mid = core2.plans[0].main.expect("fallback main");
-        assert_eq!(core2.machines[main_mid.0 as usize].name, "Worker");
+        assert_eq!(core2.plans[0].main, None);
     }
 
     #[test]
@@ -1889,7 +1871,7 @@ machine M {
     }
 
     #[test]
-    fn system_plan_main_interface_and_impl_fallback_synthesize_main() {
+    fn system_plan_main_interface_and_default_main() {
         // H1: Multi-interface binding to Main prefers Main's implicit interface over alias IAlias.
         let src_multi = r#"
 event ePing;
@@ -1943,28 +1925,28 @@ test tcRenamed [main=Main]:
         let ren_iid = plan_r.main_interface.expect("renamed main_interface");
         assert_eq!(core_r.interfaces[ren_iid.0 as usize].name, "IMain");
 
-        // M1: When falling back to `implementation` with no explicit main, synthesize default main.
-        let src_impl = r#"
-event ePing;
-machine Worker {
-    start state Ready {
-        ignore ePing;
-    }
-}
-implementation ProdImpl: { Worker };
-"#;
-        let fid_i = sm.add_file("m1_impl.p", src_impl);
-        let parsed_i = p_syntax::parse(fid_i, src_impl);
-        assert!(parsed_i.errors.is_empty(), "{:?}", parsed_i.errors);
-        let (prog_i, sdiag_i) = p_sema::analyze(&sm, &[parsed_i.file], true);
-        assert!(!sdiag_i.has_errors(), "{:?}", sdiag_i.diagnostics);
-        let (core_i, irdiag_i) = lower(&prog_i, &LowerOptions::default());
-        assert!(!irdiag_i.has_errors(), "{:?}", irdiag_i.diagnostics);
-        assert_eq!(core_i.plans.len(), 1);
-        let impl_main = core_i.plans[0]
-            .main
-            .expect("M1: impl fallback must synthesize default main");
-        assert_eq!(core_i.machines[impl_main.0 as usize].name, "Worker");
-        assert!(core_i.plans[0].main_interface.is_some());
+        // Without a named main machine, only a machine `Main` starts the system.
+        for decl in ["", "implementation ProdImpl: { %, Worker };"] {
+            for (name, has_main) in [("Main", true), ("Other", false)] {
+                let machine = |m| format!("machine {m} {{ start state S {{}} }}\n");
+                let src = machine("Worker") + &machine(name) + &decl.replace('%', name);
+                let fid = sm.add_file("no_test.p", &src);
+                let parsed = p_syntax::parse(fid, &src);
+                assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+                let (prog, sdiag) = p_sema::analyze(&sm, &[parsed.file], true);
+                assert!(!sdiag.has_errors(), "{:?}", sdiag.diagnostics);
+                let (core, irdiag) = lower(&prog, &LowerOptions::default());
+                assert!(!irdiag.has_errors(), "{:?}", irdiag.diagnostics);
+                let main = core.plans[0]
+                    .main
+                    .map(|m| &core.machines[m.0 as usize].name);
+                assert_eq!(
+                    main.map(|m| m.as_str()),
+                    has_main.then_some("Main"),
+                    "{src}"
+                );
+                assert_eq!(core.plans[0].main_interface.is_some(), has_main, "{src}");
+            }
+        }
     }
 }

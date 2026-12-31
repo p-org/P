@@ -111,7 +111,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
 
     @mcp.tool(
         name="peasy-ai-check",
-        description="Run PChecker on a compiled P project to verify correctness via model checking. The project must compile successfully first (use peasy-ai-compile). Explores random schedules to find concurrency bugs like deadlocks, assertion failures, and unhandled events. For each failed test, 'bugs' has the message, the place in the code, the steps that lead to the bug and a replay string."
+        description="Run PChecker on a compiled P project to verify correctness via model checking. The project must compile successfully first (use peasy-ai-compile). Explores random schedules to find concurrency bugs like deadlocks, assertion failures, and unhandled events. For each failed test, 'bugs' has the message, the place in the code, the steps that lead to the bug and a replay string. For each test, also a passed one, 'unchecked' names what the check says nothing about."
     )
     def p_check(params: PCheckParams) -> Dict[str, Any]:
         logger.info(f"[TOOL] peasy-ai-check: {params.path}")
@@ -139,6 +139,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
             "failed_tests": result.failed_tests,
             "bugs": _describe_failures(result),
             "inconclusive_tests": getattr(result, "inconclusive_tests", {}),
+            "unchecked": getattr(result, "unchecked", {}),
             "error": result.error
         }
         coverage = getattr(result, "coverage", None)

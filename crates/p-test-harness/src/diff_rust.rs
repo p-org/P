@@ -1034,6 +1034,19 @@ fn run_monitor_in_vm(
     if !events.is_empty() {
         wrapper.push_str("        send this, __eMonStep;\n");
     }
+    wrapper.push_str("        if (stepIdx < 0) { __announceAll(); }\n    }\n");
+    // A monitor may only observe what the system can send, so the driver has an announcement of
+    // each observed event, also of those not in `events`. It never runs.
+    wrapper.push_str("    fun __announceAll() {\n");
+    let monitors = base_core.machines.iter().filter(|m| m.name == monitor_name);
+    for id in monitors.flat_map(|m| &m.observes) {
+        let event = &base_core.events[id.0 as usize];
+        let payload = match &event.payload {
+            PType::Null => String::new(),
+            ty => format!(", default({})", p_type_syntax(base_core, ty)?),
+        };
+        let _ = writeln!(wrapper, "        announce {}{payload};", event.name);
+    }
     wrapper.push_str("    }\n}\n");
     let _ = writeln!(
         wrapper,

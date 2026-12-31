@@ -9,7 +9,7 @@ use p_ir::p_sema::hir::{
     HirLValueKind, HirStateAction, HirStmt, PureId, VarId, VarRole,
 };
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, CastKind, UnaryOp};
+use p_ir::p_sema::{BinOp, CastKind, MachineKind, UnaryOp};
 use p_ir::{CoreProgram, IrFun, IrPure};
 use p_span::Span;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -382,6 +382,10 @@ impl<'a> CodeBuilder<'a> {
                 mask.push(self.core.unhashed.is_field_unhashed(m.id, orig_slot));
             }
 
+            let own_steps = match m.kind {
+                MachineKind::Machine => p_ir::looping_entry_states(self.core, m),
+                MachineKind::Spec | MachineKind::Scenario => BTreeSet::new(),
+            };
             let mut states = Vec::with_capacity(m.states.len());
             for s in &m.states {
                 let mut handlers = BTreeMap::new();
@@ -415,6 +419,7 @@ impl<'a> CodeBuilder<'a> {
                     temperature: s.temperature,
                     entry: s.entry.map(|f| f.0),
                     exit: s.exit.map(|f| f.0),
+                    entry_is_own_step: own_steps.contains(&s.id),
                     handlers,
                     span: s.span,
                 });

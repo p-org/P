@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Pure static model-quality linter (`L0101+` blocking lints & exclusive `W0101` warning).
+//! Pure static model-quality linter (`L0101+` blocking lints & `W0101+` warnings).
 
+mod entry_loops;
 mod foreach_order;
 mod reachability;
 mod scenario;
@@ -15,6 +16,8 @@ use p_ir::CoreProgram;
 /// Diagnostics emitted:
 /// - `W0101` ([`p_diag::codes::W_FOREACH_ORDER_DEP`]): non-blocking warning for order-dependent
 ///   `foreach` over unordered `set`/`map` in the verifiable subset.
+/// - `W0102` ([`p_diag::codes::W_ENTRY_LOOP`]): non-blocking warning for entry code that can lead
+///   back to its own state without taking a message.
 /// - `L0101` ([`p_diag::codes::L_DEAD_STATE`]): blocking lint for states unreachable from `start`.
 /// - `L0102` ([`p_diag::codes::L_COLD_SCENARIO_START`]): blocking lint for trivially cold
 ///   `scenario` start states or `scenario` monitors lacking any `cold` state.
@@ -25,6 +28,7 @@ use p_ir::CoreProgram;
 pub fn lint_program(core: &CoreProgram) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     foreach_order::check(core, &mut diags);
+    entry_loops::check(core, &mut diags);
     reachability::check(core, &mut diags);
     scenario::check(core, &mut diags);
     uninit_ref::check(core, &mut diags);
@@ -33,7 +37,7 @@ pub fn lint_program(core: &CoreProgram) -> Vec<Diagnostic> {
 
 /// Returns `true` if `diag` is a blocking model-quality lint (`L0100+` code band).
 ///
-/// Non-blocking warnings such as `W0101` return `false`.
+/// Non-blocking warnings (`W0101`, `W0102`) return `false`.
 pub fn is_blocking_lint(diag: &Diagnostic) -> bool {
     diag.code.is_some_and(is_blocking_lint_code)
 }

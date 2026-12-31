@@ -33,6 +33,7 @@ from .checker_error_parser import (
     EventInfo,
     SenderInfo,
     CascadingImpact,
+    check_reports,
     parse_check_report,
 )
 
@@ -62,5 +63,6 @@ __all__ = [
     "EventInfo",
     "SenderInfo",
     "CascadingImpact",
+    "check_reports",
     "parse_check_report",
 ]

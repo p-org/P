@@ -93,7 +93,7 @@ spec GuaranteedWithDrawProgress observes eWithDrawReq, eWithDrawResp {
   // keep track of the pending withdraw requests
   var pendingWDReqs: set[int];
 
-  start state NopendingRequests {
+  start cold state NopendingRequests {
     on eWithDrawReq goto PendingReqs with (req: tWithDrawReq) {
       pendingWDReqs += (req.rId);
     }

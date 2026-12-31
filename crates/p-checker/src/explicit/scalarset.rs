@@ -12,7 +12,6 @@
 //! [`ScalarsetSymmetry::analyze`] statically inspects every compiled function in [`Code`] via
 //! interprocedural taint/type analysis and automatically rejects any machine pool whose IDs can
 //! participate in a symmetry-breaking operation:
-//! - Ordered comparisons (`<`, `<=`, `>`, `>=`),
 //! - Coercion (`to`) to a non-machine/non-interface/non-`any` type,
 //! - String formatting (`format(...)`) whose result escapes beyond diagnostic-only (`print` or
 //!   `assert`/`assume` message) contexts,
@@ -21,6 +20,8 @@
 //! - `keys(...)` / `values(...)` extraction from a `map` keyed by machine IDs (which converts an
 //!   unordered map into a `seq` ordered by raw `MachineInstanceId`),
 //! - Passing machine IDs (or machine sets/maps) to foreign Rust functions.
+//!
+//! Ordered comparisons (`<`, `<=`, `>`, `>=`) need no check: they take only numbers and strings.
 //!
 //! ## Canonical Orbit Representative
 //! [`ScalarsetSymmetry::canonical_state_bytes`] and [`ScalarsetSymmetry::canonical_state_hash`]
@@ -97,8 +98,6 @@ pub enum IneligibilityReason {
     IsMonitor,
     /// Machine name was not included in [`ScalarsetConfig::allowlist`].
     NotInAllowlist,
-    /// Machine IDs may flow into an ordered comparison (`<`, `<=`, `>`, `>=`).
-    OrderedComparison,
     /// Machine IDs may be coerced (`to`) into a non-machine/non-interface/non-`any` type.
     NonMachineCoercion,
     /// Machine IDs may be formatted (`format(...)`) into a string escaping diagnostic-only use.
@@ -111,6 +110,22 @@ pub enum IneligibilityReason {
     ForeignCallEscape,
     /// Interprocedural taint fixpoint did not converge within the safety iteration cap.
     AnalysisNonConvergent,
+}
+
+impl IneligibilityReason {
+    /// What the program does that tells machines apart, for a sentence that starts "the program ".
+    fn describe(self) -> &'static str {
+        match self {
+            Self::IsMonitor => "uses a spec",
+            Self::NotInAllowlist => "has them outside the allowed list",
+            Self::NonMachineCoercion => "converts one to another type",
+            Self::FormatEscape => "uses text made from one",
+            Self::OrderedSetIndexing => "uses the order of a set that may hold them",
+            Self::OrderedMapKeyOrder => "lists the keys or values of a map from them",
+            Self::ForeignCallEscape => "passes one to a foreign function",
+            Self::AnalysisNonConvergent => "is too complex to analyse",
+        }
+    }
 }
 
 /// Per-machine eligibility verdict produced by [`ScalarsetSymmetry::analyze`].
@@ -193,6 +208,34 @@ impl ScalarsetSymmetry {
     #[inline]
     pub fn pool_reports(&self) -> &[ScalarsetPoolReport] {
         &self.reports
+    }
+
+    /// Why the kinds of machines in the plan cannot be exchanged. Empty if all of them can.
+    pub(crate) fn describe_rejections(&self, code: &Code, plan_idx: usize) -> String {
+        let bound: BTreeSet<u32> = code
+            .plans
+            .get(plan_idx)
+            .map(|plan| plan.interface_def.values().copied().collect())
+            .unwrap_or_default();
+        let mut names: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for report in &self.reports {
+            if let Some(reason) = report.reason
+                && bound.contains(&report.machine_id)
+            {
+                let list = names.entry(reason.describe()).or_default();
+                list.push(&report.machine_name);
+            }
+        }
+        let parts: Vec<String> = names
+            .iter()
+            .map(|(why, machines)| {
+                format!(
+                    "{} cannot be exchanged, because the program {why}",
+                    machines.join(", ")
+                )
+            })
+            .collect();
+        parts.join("; ")
     }
 
     /// Computes the canonical symmetry-quotiented byte key for `rt` using `self.config.bag_mode`.
@@ -1407,21 +1450,6 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
         let regs = &func_reg_taints[fid];
         for (pc, instr) in fun.instructions.iter().enumerate() {
             match *instr {
-                Instr::Lt(_, l, r)
-                | Instr::Le(_, l, r)
-                | Instr::Gt(_, l, r)
-                | Instr::Ge(_, l, r) => {
-                    if let Some(lt) = regs.get(l as usize)
-                        && !lt.machine_refs.is_empty()
-                    {
-                        rejections.reject(&lt.machine_refs, IneligibilityReason::OrderedComparison);
-                    }
-                    if let Some(rt) = regs.get(r as usize)
-                        && !rt.machine_refs.is_empty()
-                    {
-                        rejections.reject(&rt.machine_refs, IneligibilityReason::OrderedComparison);
-                    }
-                }
                 Instr::CoerceTo(_, src, ty_idx) => {
                     if let Some(st) = regs.get(src as usize)
                         && !st.machine_refs.is_empty()

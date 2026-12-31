@@ -11,7 +11,7 @@ A P program consists of a collection of following top-level declarations:
 
 Here is the list of all words reserved by the P language. These words have a special meaning and purpose, and they cannot be used as identifiers for variables, enums, types, events, machines, function parameters, etc.:
 <reserved_keywords>
-var, type, enum, event, on, do, goto, data, send, announce, receive, case, raise, machine, state, hot, cold, start, spec, module, test, main, fun, observes, entry, exit, with, union, foreach, else, while, return, break, continue, ignore, defer, assert, print, new, sizeof, keys, values, choose, format, if, halt, this, as, to, in, default, Interface, true, false, int, bool, float, string, seq, map, set, any
+var, type, enum, event, on, do, goto, data, send, announce, receive, case, raise, machine, state, hot, cold, start, spec, module, test, main, fun, observes, entry, exit, with, union, foreach, else, while, return, break, continue, ignore, defer, assert, print, new, sizeof, keys, values, choose, format, if, halt, this, as, to, in, is, default, null, true, false, int, bool, float, string, seq, map, set, any, interface, compose, rename, assume, param, pairwise, scenario, pure, invariant, axiom, sent, inflight, targets, creates, sends, receives
 </reserved_keywords>
 
 Here is the P enums guide:
@@ -34,14 +34,16 @@ type tWithDrawResp = (status: tWithDrawRespStatus, accountId: int, balance: int,
 
 Here is an example of enum declaration with values:
 <enum_declaration_with_values_example>
-enum tResponseStatus { ERROR = 500, SUCCESS = 200, TIMEOUT = 400; }
+enum tResponseStatus { ERROR = 500, SUCCESS = 200, TIMEOUT = 400 }
 
-// usage of enums
-var status: tResponseStatus;
-status = ERROR;
+fun CheckStatus() {
+  // usage of enums
+  var status: tResponseStatus;
+  status = ERROR;
 
-// you can coerce an enum to int
-assert (ERROR to int) == 500;
+  // you can coerce an enum to int
+  assert (status to int) == 500;
+}
 </enum_declaration_with_values_example>
 </P_enums_guide>
 
@@ -59,17 +61,16 @@ Here are the syntactical details of each of these data types:
 <about_primitive_types>
 Here is an example of how primitive data types are declared:
 <primitive_type_example>
-// some function body in the P program
-{
-    var i: int;
-    var j: float;
-    var k: string;
-    var l: bool;
+fun PrimitiveTypes() {
+  var i: int;
+  var j: float;
+  var k: string;
+  var l: bool;
 
-    i = 10; 
-    j = 10.0; 
-    k = "Failure!!";
-    l = (i == (j to int));
+  i = 10;
+  j = 10.0;
+  k = "Failure!!";
+  l = (i == (j to int));
 }
 </primitive_type_example>
 </about_primitive_types>
@@ -106,52 +107,60 @@ namedTupleEx.x1 = namedTupleEx.x1 + namedTupleEx.x3;
 <create_tuple_value>
 A tuple value can be created using the following expressions:
 Syntax:: (rvalue,) for a single field tuple value, or (rvalue (, rvalue)+) for tuple with multiple fields.
+The type of a single field tuple is written without a trailing comma: (int).
 
 Here is an example of creating tuple value:
 <creating_tuple_value_example>
-// tuple value of type (int,)
-(10,)
+var single: (int);
+var nested: (string, (string, string));
+var pair: (int, string);
+var x: int;
+var y: string;
 
-// tuple value of type (string, (string, string))
-("Hello", ("World", "!"))
-
-// assume x: int and y: string
-// tuple value of type (int, string)
-(x, y)
+single = (10,);
+nested = ("Hello", ("World", "!"));
+pair = (x, y);
 </creating_tuple_value_example>
-</tuple_value_create>
+</create_tuple_value>
 
 <create_named_tuple_value>
 A named tuple value can be created using the following syntax:
 Syntax:: (iden = rvalue,) for a single field named tuple value, or (iden = rvalue (, iden = rvalue)+) for a named tuple with multiple fields.
-A trailing comma is required after the value assignment in a single field named tuple.
+A trailing comma is required after the value assignment in a single field named tuple. The TYPE of such a tuple has no trailing comma: (reqId: int).
 
 Here is an example of creating a single field named tuple value:
 <creating_single_field_named_tuple_value_example>
-// named tuple value of type (reqId: int, )
-(reqId = 10,)
+var req: (reqId: int);
+req = (reqId = 10,);
 </creating_single_field_named_tuple_value_example>
 
 Here is an incorrect example of creating a single field named tuple value:
 <creating_single_field_named_tuple_value_incorrect_example>
-(reqId = 10) // Missing comma
+var req: (reqId: int);
+req = (reqId = 10); // Missing comma
 </creating_single_field_named_tuple_value_incorrect_example>
 
 Here is an example of creating a named tuple with multiple fields:
 <creating_named_tuple_with_multiple_fields_example>
-// assume x: int and y: string
-// named tuple value of type (val:int, str:string)
-(val = x, str = y)
+var pair: (val: int, str: string);
+var nested: (h: string, rest: (w: string, a: string));
+var x: int;
+var y: string;
 
-// named tuple value of type (h: string, (w: string, a: string))
-(h = "Hello", (w = "World", a = "!"))
+pair = (val = x, str = y);
+
+// every field needs its name, also a field that holds a named tuple
+nested = (h = "Hello", rest = (w = "World", a = "!"));
 </creating_named_tuple_with_multiple_fields_example>
 
 Here is an incorrect example of creating a named tuple with multiple fields:
 <creating_named_tuple_with_multiple_fields_incorrect_example>
-// assume x: int and y: string
-(x, y)
-<creating_named_tuple_with_multiple_fields_incorrect_example>
+var pair: (val: int, str: string);
+var x: int;
+var y: string;
+
+pair = (x, y); // Missing field names
+</creating_named_tuple_with_multiple_fields_incorrect_example>
 </create_named_tuple_value>
 </about_record>
 
@@ -264,7 +273,7 @@ machine TaskManager {
 
 Here is an incorrect example of inserting an element in a sequence:
 <insert_into_sequence_incorrect_example>
-var sq : seq[T];
+var sq : seq[int];
 var x: int;
 // round brackets should contain a pair of values
 sq += (x);
@@ -280,7 +289,8 @@ round brackets surrounding rvalue are important.
 Here is an example of inserting an element into a map:
 <insert_into_map_example>
 var mp : map[K,V];
-var x: K, y: V;
+var x: K;
+var y: V;
 
 // adds (x, y) into the map
 mp += (x, y);
@@ -370,7 +380,7 @@ i = 0;
 numOfIterations = 5;
 
 // initialize mySeq
-while(index < numOfIterations) {
+while(i < numOfIterations) {
   mySeq += (sizeof(mySeq), i);  // Append i to the end of mySeq
   i = i + 1;
 }
@@ -407,6 +417,7 @@ while (i < num) {
   participants += (new Participant());
   i = i + 1;
 }
+</initialize_set_example>
 </about_initialize_set>
 </about_initialize_collection>
 
@@ -425,15 +436,6 @@ var i : int;
 // i is the index in sq, NOT an element of sq
 sq -= (i);
 </remove_from_sequence_example>
-
-Here is an incorrect example of removing an element at an index from a sequence:
-<remove_from_sequence_incorrect_example>
-var sq : seq[T];
-var i : int;
-
-// Missing round brackets surrounding i
-sq -= i;
-</remove_from_sequence_incorrect_example>
 </about_remove_from_sequence>
 
 <about_remove_from_map>
@@ -456,15 +458,6 @@ var x: T;
 // removes x from the set st
 st -= (x);
 </remove_from_set_example>
-
-Here is an INCORRECT example of removing an element from a set:
-<remove_from_set_incorrect_example>
-var st : set[T];
-var x: T;
-
-// Missing round brackets surrounding x
-st -= x;
-</remove_from_set_incorrect_example>
 </about_remove_from_set>
 </about_remove_from_collection>
 
@@ -482,6 +475,7 @@ expr is a value of type set, seq or map, returns an integer value representing t
 Here is an example of sizeof:
 <sizeof_example>
 var sq: seq[int];
+var i: int;
 while (i < sizeof(sq)) {
     i = i + 1;
 }
@@ -513,11 +507,11 @@ Syntax:: values(expr)
 
 Here is an example of values function:
 <get_values_of_map_example>
-var iter: int;
+var iter: tRoomInfo;
 var rooms: map[int, tRoomInfo];
 foreach(iter in values(rooms))
 {
-    assert iter == 0, "All values must be zero!";
+    assert iter.numGuests == 0, "All rooms must be empty!";
 }
 </get_values_of_map_example>
 </about_values_of_map>
@@ -602,10 +596,11 @@ Here is an example of default value:
 <default_value_initialization_example>
 type tRequest = (client: machine, requestId: int);
 
-// somewhere inside a function
-x = default(tRequest);
-
-assert x.client == default(machine);
+fun DefaultRequest() {
+  var x: tRequest;
+  x = default(tRequest);
+  assert x.client == default(machine);
+}
 </default_value_initialization_example>
 
 Here's a table of P Types and their corresponding default values:
@@ -639,12 +634,11 @@ Here is the P events guide:
 1. A P program is a collection of state machines communicating with each other by exchanging events.
 2. An event in P has two parts: an event name and a payload value (optional) that can be sent along with the event.
 3. Event name in P should be unique and different from Enum and Type names.
-4. There should EXIST a user defined type for EACH event payload and that declared type should be used in the event declaration. 
-5. IMPORTANT: Declaring events with named tuple payloads is INCORRECT.
+4. Declare a user defined type for each event payload that has several fields, and use that type in the event declaration. P also accepts a named tuple type in the event declaration itself, but then the handlers must repeat it.
 
 When declaring P events with payloads, always follow this EXACT syntax:
 First, declare a user defined type for the payload as detailed in the <about_user_defined_types></about_user_defined_types> tags:
-type payloadTypeName = ((fieldName: typeName)*);
+type payloadTypeName = (fieldName: typeName (, fieldName: typeName)*);
 Then, declare the event using the declared payload type payloadTypeName:
 event eventName: payloadTypeName;
 
@@ -694,14 +688,14 @@ var i: int;
 availableServer = ChooseAvailableServer();
 i = 0;
 // other statements
-<<function_body_correct_example>
+</function_body_correct_example>
 
 Here is an incorrect example of a function body:
 <function_body_incorrect_example>
 // Do not combine variable declaration and initialization
 var availableServer: machine = ChooseAvailableServer();
 // other statements
-<function_body_incorrect_example>
+</function_body_incorrect_example>
 </about_function_body>
 
 Here is an example of named function:
@@ -723,16 +717,31 @@ Here is an example of named function:
 
 Here is an example of a named function at entry or do or goto transitions:
 <named_function_at_entry_or_do_or_goto_example>
-fun UpdateBankBalance(query: (database: Database, accId: int, bal: int)) {
+machine BankServer {
+  start state WaitForRequests {
+    on eUpdateBalance do UpdateBankBalance;
+  }
+
   // Function to update the account balance for the account Id
+  fun UpdateBankBalance(query: (database: Database, accId: int, bal: int)) {
+    // do something
+  }
 }
 </named_function_at_entry_or_do_or_goto_example>
 
 Here is an example of an incorrect named function at entry or exit and do or goto transitions:
 <named_function_at_entry_or_do_or_goto_incorrect_example>
-// function has more than 1 parameter, which is incorrect
-fun UpdateBankBalance(database: Database, accId: int, bal: int) {
-  // Function to update the account balance for the account Id
+event eUpdateBalance: (database: Database, accId: int, bal: int);
+
+machine BankServer {
+  start state WaitForRequests {
+    on eUpdateBalance do UpdateBankBalance;
+  }
+
+  // the handler of an event has more than 1 parameter, which is incorrect
+  fun UpdateBankBalance(database: Database, accId: int, bal: int) {
+    // do something
+  }
 }
 </named_function_at_entry_or_do_or_goto_incorrect_example>
 </about_named_functions>
@@ -741,7 +750,7 @@ fun UpdateBankBalance(database: Database, accId: int, bal: int) {
 1. Function calls in P are similar to any other imperative programming languages.
 2. Note that the parameters passed to the functions and the return values are pass-by-value!
 3. Note that . operation CANNOT be used to make function calls.
-Syntax:: iden (rvalue?);
+Syntax:: iden (rvalueList?);
 
 Here is an example of a function call:
 <function_call_example>
@@ -842,7 +851,7 @@ P supports the following comparison binary operations on integers or floats:
 P supports the “==” operator, also known as the equality operator.
 The operator will return “true” if both the operands are equal. 
 However, it should not be confused with the “=” operator. “=” works as an assignment operator.
-<about_equality_operator>
+</about_equality_operator>
 
 <about_cast>
 1. P supports two super types any and data, as described in the <about_universal></about_universal> tags.
@@ -854,15 +863,15 @@ Here is an example of cast expression:
 <cast_expression_example>
 type tRecord = (key: int, val: any);
 
-// inside machine
-var st: set[tRecord];
-var x: any;
-var x_i: string;
-var st_i: set[(key: int, val: string)];
+fun Casts(x: any) {
+  var st: set[tRecord];
+  var x_i: string;
+  var st_i: set[(key: int, val: string)];
 
-x_i = x as string;
-st += ((key = 1, val = "hello"));
-st_i = st as set[(key: int, val: string)];
+  x_i = x as string;
+  st += ((key = 1, val = "hello"));
+  st_i = st as set[(key: int, val: string)];
+}
 </cast_expression_example>
 </about_cast>
 
@@ -875,13 +884,14 @@ Here is an example of coerce:
 <coerce_example>
 enum Status { ERROR = 101, SUCCESS = 102 }
 
-// inside machine body
-var x_f : float;
-var x_i: int;
+fun Coerce() {
+  var x_f: float;
+  var x_i: int;
 
-x_f = 101.0;
-x_i = x_f to int;
-assert x_i == ERROR to int;
+  x_f = 101.0;
+  x_i = x_f to int;
+  assert x_i == ERROR to int;
+}
 </coerce_example>
 </about_coerce>
 
@@ -898,13 +908,15 @@ expr should either be a int value or a collection.
 
 Here is an example of choose:
 <choose_example>
-choose() // returns true or false, is equivalent to $
-choose(10) // returns an integer x, 0 <= x <= 10
-choose(x) // if x is set or seq then returns a value from that collection
+var b: bool;
+var i: int;
+var s: set[string];
+var e: string;
 
-choose(10001) // throws a compile-time error
-choose(x)     // throws a runtime error if x is of integer type and has value greater than 10000
-choose(x)     // throws a runtime error if x is of seq/set/map type and has size greater than 10000 elements
+b = choose();    // returns true or false, is equivalent to $
+i = choose(10);  // returns an integer x, 0 <= x <= 10
+i = choose(i);   // throws a runtime error if i is negative or greater than 10000
+e = choose(s);   // returns a value from the set; throws a runtime error if s is empty or has more than 10000 elements
 </choose_example>
 </about_choose>
 </P_expressions_guide>
@@ -927,19 +939,21 @@ assert (requestId > 1) && (requestId in allRequestsSet);
 </assert_example>
 
 Here is an example of assert statement with error message:
-<assert_example_with_error_message>
+<assert_with_error_message_example>
 assert x >= 0, "Expected x to be always positive";
-</assert_example_with_error_message>
+</assert_with_error_message_example>
 
 Here is an example of assert with formatted error message:
+<assert_with_formatted_error_message_example>
 assert (requestId in allRequestsSet),
 format ("requestId {0} is not in the requests set = {1}", requestId, allRequestsSet);
-</assert_example_with_formatted_error_message>
+</assert_with_formatted_error_message_example>
 </about_assert_statement>
 
 <about_print_statement>
 Print statements can be used for writing or printing log messages into the error traces (especially for debugging purposes).
 Syntax:: print expr;
+expr must be a string. Use format to print other values.
 The print statement must have an expression of type string.
 
 Here is an example of print statement that prints "Hello World!" in the execution trace log:
@@ -948,10 +962,10 @@ print "Hello World!";
 </print_example>
 
 Here is an example of print statement that prints formatted string message "Hello World to You!!" in the execution trace log:
-<print_formatted_string_message>
+<print_formatted_string_example>
 x = "You";
 print format("Hello World to {0}!!", x);
-</print_formatted_string_message>
+</print_formatted_string_example>
 </about_print_statement>
 
 <about_while_statement>
@@ -973,7 +987,7 @@ Here is an example of while loop iterating over collection:
 i = 0;
 while (i < sizeof(s))
 {
-    print s[i];
+    print format("{0}", s[i]);
     i = i + 1;
 }
 </while_iterating_over_collection_example>
@@ -1062,8 +1076,8 @@ var b: seq[string];
 b += (0, "b");
 a = b; // copy value
 a += (1, "a");
-print a; // will print ["b", "a"]
-print b; // will print ["b"]
+print format("{0}", a); // will print ["b", "a"]
+print format("{0}", b); // will print ["b"]
 </assignment_example>
 
 Here is another example of assignment:
@@ -1078,10 +1092,10 @@ t = foo();
 Here is an INCORRECT example of assignment:
 <assignment_incorrect_example>
 var i: int;
-var requestId = 5;  // Direct assignment without variable declaration is incorrect
+var requestId = 5;  // a declaration needs a type, and no value
 var availableServer: machine = ChooseAvailableServer(); // Incorrect to combine declaration and assignment
 i += 1; // operator += not supported for int
-<assignment_incorrect_example>
+</assignment_incorrect_example>
 </about_assignment>
 
 <about_new_statement>
@@ -1089,6 +1103,7 @@ New statement is used to create an instance of a machine in P.
 Syntax:: new iden (rvalue?);
 
 Here is an example that uses new to create a dynamic instance of a Client machine
+<new_example>
 new Client();
 </new_example>
 </about_new_statement>
@@ -1104,11 +1119,11 @@ Here is an example of raise event:
 <raise_event_example>
 fun handleRequest(req: tRequest)
 {
-    // ohh, this is a Add request and I have a event handler for it
-    if(req.type == "Add")
+    // this is an Add request and there is an event handler for it
+    if(req.kind == "Add")
       raise eAddOperation; // terminates function
-    
-    assert req.type != "Add"; // valid
+
+    assert req.kind != "Add"; // valid
 }
 
 state HandleRequest {
@@ -1130,17 +1145,18 @@ rvalue should STRICTLY be of the same type as the payload type defined for the e
 
 Here is an example of send event with no payload:
 <send_event_example>
-machine BankServer {
-  // inside machine
-}
-
 machine Database {
     // BankServer is a state machine
     var server: BankServer;
-    
+    var balance: map[int, int];
+
+    start state WaitForQueries {
+      on eReadQuery do AfterReadQuery;
+    }
+
     fun AfterReadQuery(query: (accountId: int)) {
       assert query.accountId in balance, "Invalid accountId received in the read query!";
-      send server, eReadQueryResp;
+      send server, eReadQueryDone;
     }
 }
 </send_event_example>
@@ -1153,8 +1169,12 @@ send server, eReadQueryResp, (accountId = query.accountId, balance = balance[que
 
 Here is an INCORRECT example of send event with payload:
 <send_event_with_payload_incorrect_example>
-// Missing names in the tuple
-send server, eReadQueryResp, (query.accountId, balance[query.accountId]);
+event eReadQueryResp: (accountId: int, balance: int);
+
+fun SendResponse(server: machine) {
+  // Missing names in the tuple
+  send server, eReadQueryResp, (1, 100);
+}
 </send_event_with_payload_incorrect_example>
 </about_send_statement>
 
@@ -1162,18 +1182,27 @@ send server, eReadQueryResp, (query.accountId, balance[query.accountId]);
 1. Announce is used to publish messages to specification monitors in P.
 2. Each monitor observes a set of events and whenever a machine sends an event that is in the observes set of a monitor then it is synchronously delivered to the monitor. Announce can be used to publish an event to all the monitors that are observing that event.
 3. Announce only delivers events to specification monitors (not state machines) and hence has no side effect on the system behavior.
-Syntax:: annouce eventName (, rvalue)?;
+Syntax:: announce eventName (, rvalue)?;
 rvalue should STRICTLY be of the same type as the payload type defined for the event. Do NOT use nested named tuples as the payload when the payload type is a single field named tuple.
 
 Here is an example of announce event with payload:
 <announce_event_example>
 // Consider a specification monitor that continuously observes eStateUpdate event to keep track of the system state and then asserts a required property when the system converges.
 spec CheckConvergedState observes eStateUpdate, eSystemConverged {
-  // something inside spec
+  start state Init {
+    on eSystemConverged do CheckState;
+    ignore eStateUpdate;
+  }
+
+  fun CheckState(systemState: tSystemState) {
+    // assert the property
+  }
 }
 
-//announce statement can be used to inform the monitor when the system has converged and that we should assert the global specification.
-announce eSystemConverged, payload;
+// announce statement can be used to inform the monitor when the system has converged and that we should assert the global specification.
+fun AnnounceConverged(payload: tSystemState) {
+  announce eSystemConverged, payload;
+}
 </announce_event_example>
 </about_announce_statement>
 
@@ -1190,35 +1219,38 @@ start state Init {
   on eProcessRequest goto SendPingsToAllNodes;
 }
 
-state SendPingsToAllNodes { 
-  // do something 
-}
-
-state {
+state SendPingsToAllNodes {
   on eFailure, eCancelled goto Done;
+  on ePong do HandlePong;
 }
 
 state Done {
   // do something
+}
+
+fun HandlePong() {
+  goto Done;
 }
 </goto_example>
 
 Here is an example of goto with payload:
 <goto_with_payload_example>
 state ServiceRequests {
-  fun processRequest(req: tRequest) {
-    // process request with some logic
-    lastReqId = req.Id;
-    goto WaitForRequests, lastReqId;
-  }
+  on eRequest do processRequest;
 }
 
 state WaitForRequests {
-    entry AfterRequest_Entry;
+  entry AfterRequest_Entry;
 }
 
-fun AfterRequest_Entry(lastReqId: int) {
-  // do something 
+fun processRequest(req: tRequest) {
+  // process request with some logic
+  lastReqId = req.id;
+  goto WaitForRequests, lastReqId;
+}
+
+fun AfterRequest_Entry(reqId: int) {
+  // do something
 }
 </goto_with_payload_example>
 </about_goto_statement>
@@ -1241,7 +1273,7 @@ fun AcquireLock(lock: machine)
     receive {
         case eLockGranted: (result: tResponse) { /* case handler */ }
     }
-    print "Lock Acquired!"
+    print "Lock Acquired!";
     // Note that when executing the AcquireLock function the state machine blocks at the receive statement, it automatically defers all the events except the eLockGranted event. 
     // On receiving the eLockGranted, the case-handler is executed and then the print statement.
 }
@@ -1257,7 +1289,7 @@ fun WaitForTime(timer: Timer, time: int)
         case eTimeOut: { success = true; }
         case eStartTimerFailed: { success = false; }
     }
-    if (success) print "Successfully waited!"
+    if (success) print "Successfully waited!";
     // Note that when executing the WaitForTime function the state machine blocks at the receive statement, it automatically defers all the events except the eTimeOut and eStartTimerFailed events.
 }
 </receive_awaiting_multiple_events_example>
@@ -1269,8 +1301,8 @@ fun WaitForTime(timer: Timer, time: int)
 3. 'const' keyword is NOT supported in P. Constants in P are defined as described in <about_variables_in_machine></about_variables_in_machine> tags.
 4. 'is' operator is NOT supported in the P language.
 5. 'self' keyword is NOT supported in the P language.
-6. values() or indexOf() functions are NOT supported in P. Do not use library functions from other programming languages.
-7. to string is NOT supported in P.
+6. The only functions on collections are sizeof, keys, values and choose. indexOf(), append() and other library functions of other programming languages are NOT supported in P.
+7. to string is NOT supported in P. Use format to make a string.
 
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
 1. Variable declaration and assignment must be done in separate statements.
@@ -1307,7 +1339,6 @@ Here is a summary of the important semantic details of P State Machine:
 5. After executing the entry function, a machine tries to dequeue an event from its input buffer or blocks if the buffer is empty. Upon dequeuing an event from its input queue, a machine executes the attached event handler which might transition the machine to a different state.
 
 Do NOT leave a machine empty.
-Do NOT explicitly initialize a machine to null.
 Do NOT access functions contained inside of other machines.
 <about_variables_in_machine>
 A machine can define a set of local variables that are accessible only from within that machine.
@@ -1316,34 +1347,41 @@ iden is the name of the variable and type is the variable datatype.
 
 Here is an example of variable:
 <variable_example>
-type tWithDrawResp = (status: tWithDrawRespStatus, accountId: int, balance: int, rId: int);
-// some function body in the P program
-{
-    // all variables declared at the top of the function body
+type tWithDrawReq = (accountId: int, amount: int, rId: int);
+
+machine BankServer {
+  // a local variable of the machine
+  var bankBalance: map[int, int];
+
+  start state WaitForRequests {
+    on eWithDrawReq do WithDraw;
+  }
+
+  fun WithDraw(wReq: tWithDrawReq) {
+    // all variables of the function are declared at the top of its body
     var currentBalance: int;
-    var response: tWithDrawResp;
 
     // variables are assigned a value in separate statements after all variables are declared
-    currentBalance = ReadBankBalance(database, wReq.accountId);
-    if(currentBalance - wReq.amount >= 10) {
-      response = (status = WITHDRAW_SUCCESS, accountId = wReq.accountId, balance = currentBalance - wReq.amount, rId = wReq.rId);
+    currentBalance = bankBalance[wReq.accountId];
+    if (currentBalance - wReq.amount >= 10) {
+      bankBalance[wReq.accountId] = currentBalance - wReq.amount;
     }
+  }
 }
 </variable_example>
 
 Within EACH machine x where other machines are referenced, declare variables for the other machines with the same type as those machines.
 <reference_other_machines_example>
 machine RWLBSharedObject {
-  // LBSharedObject machine declared
   var sharedObj: LBSharedObject;
+  start state Init {}
 }
 
 machine LBSharedObject {
-  // RWLBSharedObject machine declared
   var currHolder: RWLBSharedObject;
-  // inside machine
+  start state Init {}
 }
-<reference_other_machines_example>
+</reference_other_machines_example>
 </about_variables_in_machine>
 
 <about_functions_in_machine>
@@ -1391,8 +1429,8 @@ Here are details about the constituents of a state body:
 1. The entry function gets executed when a machine enters that state. 
 2. If the corresponding state is marked as the start state, the entry function gets executed at machine creation.
 3. Defining the entry function for a state is optional.
-4. The entry function MUST be a named function defined separately.
-Syntax:: entry funName;
+4. The entry function is either a named function defined in the machine or a function body that follows the keyword entry.
+Syntax:: entry funName; or entry (param: type)? { body }
 
 Here is an example of entry function:
 <entry_function_example>
@@ -1406,21 +1444,22 @@ fun StartSteamer() {
 }
 </entry_function_example>
 
-Here is an incorrect example of entry function:
-<entry_function_incorrect_example>
-// entry should NOT be written as anonymous function as follows:
-entry {
-  // send an event to maker to start steaming
-  send coffeeMaker, eStartSteamerReq;
+Here is an example of an entry function without a name:
+<anonymous_entry_function_example>
+state CoffeeMakerRunSteam {
+  entry {
+    // send an event to maker to start steaming
+    send coffeeMaker, eStartSteamerReq;
+  }
 }
-<entry_function_incorrect_example>
+</anonymous_entry_function_example>
 </about_entry_function>
 
 <about_exit_function>
 1. The exit function gets executed when a machine exits that state to transition to another state.
 2. Defining the exit function for a state is optional.
-3. The exit function must be a named function defined separately.
-Syntax:: exit funName;
+3. The exit function is either a named function defined in the machine or a function body that follows the keyword exit. It has no parameter.
+Syntax:: exit funName; or exit { body }
 
 Here is an example of exit function:
 <exit_function_example>
@@ -1428,45 +1467,43 @@ state EncounteredError {
   exit PrintExitingState;
 }
 
-fun PrintExitingState {
-  print format ("Exiting state");
+fun PrintExitingState() {
+  print "Exiting state";
 }
 </exit_function_example>
 
 Here is an incorrect example of exit function:
 <exit_function_incorrect_example>
-// exit function should NOT be anonymous function
-exit {
-  print format ("Exiting state");
+state EncounteredError {
+  // an exit function has no parameter
+  exit (message: string) {
+    print message;
+  }
 }
-<exit_function_incorrect_example>
+</exit_function_incorrect_example>
 </about_exit_function>
 
 <about_event_handler>
 1. An event handler defined for event E in state S describes what statements are executed when a machine dequeues event E in state S.
 2. An event handler is ALWAYS defined WITHIN a state where you expect the corresponding event to be handled. It is NOT ALLOWED to define event handlers OUTSIDE of any state in the state machine.
-3. An event handler is NOT a named function.
+3. An event handler calls a named function, or a function body that follows the keyword do.
 Syntax:: on eNameList do funName;
 eNameList should STRICTLY contain only one or more event names.
 The parameter of funName should STRICTLY be same as the payloadType of eName.
 
 Here is an example of event handler:
 <event_handler_example>
-event eRead: machine;
-
 state WaitForRelease {
   on eRead do SendReadResponse;
+  on eFailure, eCancel do PrintFailure;
+  on eStop do { print "Stopped"; }
 }
 
 fun SendReadResponse(client: machine) {
   // do something
 }
 
-state WaitForResponse {
-  on eFailure, eCancel do printResponse;
-}
-
-fun printResponse() {
+fun PrintFailure() {
   // do something
 }
 </event_handler_example>
@@ -1493,16 +1530,14 @@ on eWarmUpCompleted goto CoffeeMakerReady;
 
 Here is an example of an event handler combined with goto and function:
 <event_handler_with_goto_and_function_example>
-event eTimeOut: tTransStatus;
-
 state WaitForPrepareResponses {
   on eTimeOut goto WaitForTransactions with DoGlobalAbort;
 }
 
 state WaitForTransactions {
   // when in this state it is fine to drop these messages as
-	// they are from the previous transaction
-	ignore ePrepareResp, eTimeOut;
+  // they are from the previous transaction
+  ignore ePrepareResp, eTimeOut;
 }
 
 fun DoGlobalAbort(respStatus: tTransStatus) {
@@ -1526,7 +1561,7 @@ Here is an example of defer statement:
 start state Init {
   defer eDefer;
 }
-<defer_statement_example>
+</defer_statement_example>
 </about_defer_statement>
 
 <about_ignore_statement>
@@ -1544,7 +1579,7 @@ state WaitForTimerRequests {
 state ResetAndStartAgain {
   ignore ePong;
 }
-<ignore_statement_example>
+</ignore_statement_example>
 
 Here is an incorrect example of ignore statement:
 <ignore_statement_incorrect_example>
@@ -1562,11 +1597,11 @@ P specification monitors or spec machines are used to write the safety and liven
 
 Syntactically, machines and spec machines in P are very similar in terms of the state machine structure. But, they have some key differences:
 1. spec machines in P are observer machines (imagine runtime monitors); they observe a set of events in the execution of the system and, based on these observed events (may keep track of local states), assert the desired global safety and liveness specifications.
-2. Since spec machines are observer machines, they cannot have any side effects on the system behavior and hence, spec machines cannot perform send, receive, new, and annouce.
+2. Since spec machines are observer machines, they cannot have any side effects on the system behavior and hence, spec machines cannot perform send, receive, new, and announce.
 3. spec machines are global machines; in other words, there is only a single instance of each monitor created at the start of the execution of the system.
 4. Since dynamic creation of monitors is not supported, spec machines cannot use this expression described in <about_this_expression></about_this_expression> tags.
 5. spec machines are synchronously composed with the system that is monitored. The way this is achieved is: each time there is a send or announce of an event during the execution of a system, all the monitors or specifications that are observing that event are executed synchronously at that point.
-6. Another way to imagine this is: just before send or annouce of an event, we deliver this event to all the monitors that are observing the event and synchronously execute the monitors at that point.
+6. Another way to imagine this is: just before send or announce of an event, we deliver this event to all the monitors that are observing the event and synchronously execute the monitors at that point.
 7. spec machines can have hot and cold annotations on their states to model liveness specifications.
 8. $, $$, this, new, send, announce, receive, and pop are NOT allowed in monitors.
 9. Entry functions in spec machines CANNOT take any parameter.
@@ -1589,7 +1624,7 @@ spec ReqIdsAreMonotonicallyIncreasing observes eRequest {
     // keep track of the Id in the previous request
     var previousId : int;
     start state Init {
-        on eRequest do AfterRequest;
+        on eRequest do CheckIfReqIdsAreMonotonicallyIncreasing;
     }
 
     fun CheckIfReqIdsAreMonotonicallyIncreasing(req: tRequest) {
@@ -1601,10 +1636,12 @@ spec ReqIdsAreMonotonicallyIncreasing observes eRequest {
 </safety_specification>
 
 <liveness_specification>
-1. hot annotation can be used on states to mark them as intermediate or error states.
-2. The key idea is that the system satisfies a liveness specification if, at the end of the execution, the monitor is not in a hot state.
-3. Properties like 'eventually something holds' or 'every event X is eventually followed by Y' or 'eventually the system enters a convergence state' can be specified by marking the intermediate state as hot states and the checker checks that all the executions of the system eventually end in a non-hot state.
-4. If there exists an execution that fails to come out of a hot state eventually, then it is flagged as a potential liveness violation.
+1. Mark a state hot while the spec waits for something that must still happen.
+2. Mark a state cold if everything that was asked for has happened there. A state without a mark is neither.
+3. A liveness specification is violated by a run that ends in a hot state, and by a run without end that is in hot states again and again but in cold states only finitely often.
+4. For 'every event X is eventually followed by Y', mark the waiting state hot and the state without open requests cold. Without the cold mark, a correct system that serves requests forever fails.
+5. For 'eventually the system enters a convergence state and stays there', mark the other states hot and leave the convergence state without a mark. With a cold mark, a system that leaves it again and again would pass.
+6. If requests overlap forever, a spec that is cold only when no request is open fails, although each request is answered.
 
 Here is a specification that checks the global liveness property that every event eRequest is eventually followed by a corresponding successful eResponse event:
 <liveness_specification_example>
@@ -1615,7 +1652,7 @@ it asserts that every request is always responded by a successful response.
 spec GuaranteedProgress observes eRequest, eResponse {
     // keep track of the pending requests
     var pendingReqs: set[int];
-    start state NopendingRequests {
+    start cold state NopendingRequests {
         on eRequest goto PendingReqs with AddPendingRequest;
     }
 
@@ -1729,7 +1766,7 @@ idenList is a comma separated list of monitor (spec machine) names that are bein
 Here is an example of assert monitors module:
 <assert_monitors_module_example>
 // module asserts that the executions of the module TwoPhaseCommit satisfy the properties specified by the monitors AtomicitySpec and EventualResponse.
-assert AtomicitySpec, EventualResponse in TwoPhaseCommit
+module checkedTwoPhaseCommit = (assert AtomicitySpec, EventualResponse in TwoPhaseCommit);
 </assert_monitors_module_example>
 </about_assert_monitors_module>
 
@@ -2175,9 +2212,9 @@ spec BankBalanceIsAlwaysCorrect observes eWithDrawReq,  eWithDrawResp, eSpec_Ban
   }
 
   state WaitForWithDrawReqAndResp {
-    on eWithDrawReq do AftereWithDrawReq;
+    on eWithDrawReq do AfterWithDrawReq;
 
-    on eWithDrawResp do AfterWithDrawReq;
+    on eWithDrawResp do AfterWithDrawResp;
   }
 
   fun Spec_BankBalanceIsAlwaysCorrect_Init(balance: map[int, int]) {
@@ -2231,7 +2268,7 @@ spec GuaranteedWithDrawProgress observes eWithDrawReq, eWithDrawResp {
   // keep track of the pending withdraw requests
   var pendingWDReqs: set[int];
 
-  start state NopendingRequests {
+  start cold state NopendingRequests {
     on eWithDrawReq goto PendingReqs with AfterWithDrawReq;
   }
 
@@ -2708,7 +2745,7 @@ machine EspressoCoffeeMaker
   start state WaitForRequests {
     entry WaitForRequests_Entry;
 
-    on eWarmUpReq do AftereWithDrawReq;
+    on eWarmUpReq do AfterWarmUpReq;
 
     on eGrindBeansReq do AfterGrindBeansReq;
 

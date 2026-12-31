@@ -248,7 +248,14 @@ fn run_verify(args: &[String], host: &mut NativeHost) -> i32 {
 fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage: p observe [--pproj <path>] [-pf <files...>] [--monitor <name>]... [--input <file>...] [--stdin] [--tcp <addr>] [--max-connections <N>] [--format jsonl|otel|auto] [--sort] [--window-ms <ms>] [-j <workers>] [--fail-fast] [--json]\n",
+            "Usage: p observe [--pproj <path>] [-pf <files...>] [--monitor <name>]... [--input <file>...] [--stdin] [--tcp <addr>] [--max-connections <N>] [--format jsonl|otel|auto] [--sort] [--window-ms <ms>] [--per-key] [-j <workers>] [--fail-fast] [--json]\n\n\
+             Lines are taken to be in the order of their timestamps. --sort sorts the whole log, and\n\
+             --window-ms allows each input to be out of order by this much.\n\n\
+             The key of an event says that it does not concern events with other keys. This is checked\n\
+             by also running each spec over the whole log. --per-key states that the specs are meant\n\
+             to have one instance per key, and leaves that run out.\n\n\
+             Exit code: 0 passed, 1 a spec was violated (or an error), 2 wrong usage,\n\
+             3 inconclusive: a part of the log was not understood or leaves the result open.\n",
         );
         return 0;
     }
@@ -377,6 +384,10 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
                 cfg.workers = n.max(1);
                 i += 2;
             }
+            "--per-key" => {
+                cfg.per_key = true;
+                i += 1;
+            }
             "--fail-fast" => {
                 cfg.fail_fast = true;
                 i += 1;
@@ -430,7 +441,11 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
             } else {
                 host.write_stdout(&p_driver::render_observe_text(&report));
             }
-            if report.ok { 0 } else { 1 }
+            match report.verdict {
+                p_observe_io::ObserveVerdict::Pass => 0,
+                p_observe_io::ObserveVerdict::Violation => 1,
+                p_observe_io::ObserveVerdict::Inconclusive => p_foreign_abi::EXIT_INCONCLUSIVE,
+            }
         }
         Err(err) => {
             host.write_stderr(&format!("error: {err}\n"));

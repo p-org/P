@@ -1746,8 +1746,8 @@ spec InitFailSpec observes eCheck, eRec {
         "expected from_map_key_str in types.rs"
     );
     assert!(
-        emitted.types_rs.contains("if h == 0 { 1 } else { h }"),
-        "expected non-zero FNV-1a machine hash guard in types.rs"
+        emitted.types_rs.contains("MachineId(h | (1u64 << 63))"),
+        "expected machine names above the high bit, apart from null and numbers, in types.rs"
     );
     assert!(
         emitted

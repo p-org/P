@@ -143,6 +143,24 @@ PLean must reach the same states, errors and spec event orders as sections 2 to 
 
 A handler returns all its effects at once, in order. A service that must survive a crash stores the machine's state, its still-deferred messages and the effects not yet released together, before it releases any effect. After a restart it releases the rest. If a handler fails, it returns the effects so far along with the error.
 
+## 14. Monitoring a log
+
+The project owner has not confirmed this section yet, and `FORMAL_SEMANTICS.md` does not cover it. It says what `p observe` claims about the log of a running system.
+
+- **14.1 What a log says.** Timestamps order the events. Where they are equal or missing, the `seq` numbers order the events of one host, or else the order of its lines does. For events of different hosts, the order is then open. A log stands for every order of its events that fits.
+- **14.2 Verdicts.** One instance of a spec sees the whole log, as in a model. The log **passes** if it is complete for the events that the spec observes and the spec holds in every such order. It is a **violation** if the spec fails in every such order, whatever may be missing. Otherwise it is **inconclusive**. So is a log that ends with a hot spec, because what the spec waits for may come later, and a log without any event that a spec observes.
+- **14.3 The tool is stricter than 14.2.** It does not try the orders. If it cannot tell the order of two neighbouring observed events, it says `inconclusive`, even if the spec gives the same result either way. It also says so if there is any line that it does not understand, because it cannot know what that line hides. Only a violation before those places still counts.
+- **14.4 Timestamps of different hosts are trusted.** If their clocks differ, the tool may see the events in a wrong order, and then a pass or a violation can be wrong.
+- **14.5 Keys.** The key of an event, such as an account or a lock, says that the event does not concern events with other keys. The tool checks this: it also runs one instance of each spec per key, and if the results differ, it says `inconclusive`. `--per-key` states that every spec is meant to have one instance per key. The tool then leaves out the run over the whole log, so a violation that takes events of two keys does not show.
+
+**Example.** A spec says that a lock has at most one holder. Host A logs that client 1 gets the lock at time 10 and releases it at time 20. Host B logs that client 2 gets it.
+
+| Time on host B | Orders that fit | Verdict |
+|---|---|---|
+| 25 | get, release, get | pass |
+| 15 | get, get, release | violation |
+| 20 | both of these | inconclusive |
+
 ## Not settled
 
 - How a Lean proof talks about messages still in an outbox.

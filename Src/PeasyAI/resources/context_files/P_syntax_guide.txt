@@ -1267,8 +1267,8 @@ Syntax:: leftvalue = rightvalue;
 1. Note that because of value semantics, assignment in P copies the value of the rightvalue into leftvalue.
 2. leftvalue could be any variable, a tuple field access, or an element in a collection. 
 3. rightvalue could be any expression that evaluates to the same type as lvalue.
-4. In P language syntax, variable assignment CANNOT be combined with variable declaration.
-5. Compound assignment operators (+=, -=) are NOT supported for primitive type variables.
+4. A variable can get its first value where it is declared: `var n: int = 1;` or `var n = 1;`.
+5. Numbers have `+=`, `-=`, `*=`, `/=` and `%=`, also in a field or an element: `n += 1;`, `r.tries += 1;`, `counts[id] -= 2;`. Both sides must have the same type, so write `x += 1.0;` for a float. `+=` also adds to the end of a string. There is no `n++`. For a seq, set or map, `+=` and `-=` add and remove elements.
 
 Here is an example of assignment:
 <assignment_example>
@@ -1512,12 +1512,12 @@ fun WaitForTime(timer: Timer, time: int)
 
 <additional_instructions>
 1. A `switch` has no fall-through and no `break`, as described in <about_switch_statement></about_switch_statement> tags.
-2. The 'with' keyword is VALID ONLY in event handlers, as described in <about_event_handler_with_goto></about_event_handler_with_goto> tags, and in a changed copy of a named tuple, `r with (field = value)`.
+2. The keyword `with` has two uses. `r with (id = 2)` is a copy of the named tuple `r` with another `id`. `on eGo goto S with F;` runs the function F on the way to S, as described in <about_event_handler_with_goto></about_event_handler_with_goto> tags.
 3. A constant is declared at the top level, `const N: int = 3;`, not in a machine or a function.
 4. `is` is allowed only in an `invariant`, `init-condition`, `axiom` or `reachable`, and in a `pure` function that they call: `m is Taken` (state), `m is Lock` (kind of machine), `e is eGo` (event). It is NOT allowed in code that runs; compare events there with `==`.
 5. 'self' keyword is NOT supported in the P language.
 6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack, slice, indexOf (seq), add, remove, union, intersect, difference, isSubsetOf (set), sum, min, max (seq and set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). push(), length() and other library functions of other programming languages are NOT supported in P.
-7. to string is NOT supported in P. Use format to make a string.
+7. To make a string from any value, write `f"{x}"`. There is no function like `toString`, no cast `x as string`, and `+` joins only a string with a string.
 
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
 1. A variable can get its value where it is declared: `var x: int = 5;`, or `var x = 5;`, which takes the type of the value.

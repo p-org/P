@@ -264,6 +264,16 @@ class CompilationService(BaseService):
                 else:
                     failed_tests.append(test)
             
+            compiled = None if results else self.compile(project_path)
+            if compiled is not None and not compiled.success:
+                # A model that does not compile has no tests to list either.
+                messages = [d["message"] for d in compiled.diagnostics if d.get("message")]
+                first = f": {messages[0]}" if messages else ""
+                return CheckerResult(
+                    success=False,
+                    error=compiled.error or f"The model does not compile{first}",
+                )
+
             if not results:
                 # No test cases discovered – compilation succeeded but
                 # the test driver is missing 'test' declarations.

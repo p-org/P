@@ -569,7 +569,7 @@ test param (n in [1, 2]) tcSized [main=Sized]: { Sized };
         )
         (tmp_path / "Gaps.p").write_text(
             """event eRead;
-machine Main { var n: int; start state S { entry { n = 5; } } }
+machine Main { var n: int; start state S { entry { n = 5; if (n < 5) { announce eRead; } } } }
 spec Reads observes eRead { start state S { on eRead do { assert false; } } }
 invariant wrong: forall (m: Main) :: m.n < 3;
 test tc [main=Main]: assert Reads in { Main };
@@ -587,6 +587,24 @@ test tc [main=Main]: assert Reads in { Main };
                 "`p check` did not evaluate 1 `invariant` declaration(s); only `p verify` uses them.",
             ]
         }
+
+    def test_live_rust_p_check_of_a_broken_model_names_the_compile_error(self, tmp_path):
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        (tmp_path / "Broken.pproj").write_text(
+            "<Project><ProjectName>Broken</ProjectName><InputFiles><PFile>./</PFile></InputFiles></Project>",
+            encoding="utf-8",
+        )
+        (tmp_path / "Broken.p").write_text(
+            "machine Main { start state S { entry { x = 1; } } }\ntest tc [main=Main]: { Main };\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
+            res = CompilationService().run_checker(str(tmp_path), schedules=5)
+        assert res.success is False
+        assert res.error == "The model does not compile: undefined variable 'x'"
 
     def test_live_rust_p_check_failing_project_returns_the_bug(self, tmp_path):
         from ui.mcp.contracts import with_metadata

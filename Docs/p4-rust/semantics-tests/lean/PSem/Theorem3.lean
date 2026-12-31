@@ -259,7 +259,8 @@ theorem loc_conv {a r r2} (h : Loc P a r r2) : Loc (P.withBuf β) a r r2 := by
   case whileF h1 h2 => exact .whileF h1 h2
   case receive h1 => exact .receive h1
   case goto h1 => exact .goto (P := P.withBuf β) h1
-  case enterNow h1 h2 => exact .enterNow (P := P.withBuf β) h1 h2
+  case enterNow h1 h2 h3 => exact .enterNow (P := P.withBuf β) h1 h2 h3
+  case enterIn h1 h2 h3 h4 => exact .enterIn (P := P.withBuf β) h1 h2 h3 h4
   case raiseOn h1 h2 h3 => exact .raiseOn (P := P.withBuf β) h1 h2 h3
   case raiseIgnore h1 h2 h3 h4 => exact .raiseIgnore (P := P.withBuf β) h1 h2 h3 h4
   case raiseHalt h1 h2 h3 h4 h5 h6 => exact .raiseHalt (P := P.withBuf β) h1 h2 h3 h4 h5 h6

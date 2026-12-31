@@ -1,9 +1,8 @@
 # Formal Semantics of P 4
 
-**Status:** proposal. [`SEMANTICS.md`](SEMANTICS.md) gives the same rules in words. If the two differ, that is a bug in one of them; report it rather than choosing. Four differences are known, from decisions of 2026-12-30 that this file and the Lean model do not have yet:
+**Status:** proposal. [`SEMANTICS.md`](SEMANTICS.md) gives the same rules in words. If the two differ, that is a bug in one of them; report it rather than choosing. Three differences are known, from decisions of 2026-12-30 that this file and the Lean model do not have yet:
 
 - **Faults are no longer in the language.** The rules below still have crashes, restarts, loss, duplicates and `durable` fields. For P 4, read them with `φ = 0`, `D = ∅` and no `restart` code. The theorems hold for every `φ`, so they cover this case.
-- **Entry code after a `goto` belongs to the same segment** (SEMANTICS 2.5). Below it is still a segment of its own, `enter`.
 - **A test has no setup code** (SEMANTICS 2.1a). Below, the setup code of `ε` may do more; for P 4, read it as one `new` that creates the main machine.
 - **`hide`, `rename` and declared interfaces** (Part B) are not in the language for now.
 
@@ -48,6 +47,7 @@ A machine kind `K` has:
 | `β ∈ {bag, perSender, queue}` | its buffer |
 | `R, W ⊆ Event`, `C ⊆ Kind` | what it receives, sends or announces, and creates |
 | `entry(q), exit(q)` | code with one parameter, code without; both may be empty |
+| `own(q)` | true if the entry code of `q`, after a `goto`, is a segment of its own: when it can lead back to `q` through `goto` and `raise` alone, with no `receive` on the way |
 | `on(q) : Event ⇀ (x, s̄)` | handlers |
 | `defer(q), ignore(q) ⊆ Event` | disjoint from each other and from `dom on(q)` |
 | `idle(q)`, `restart` | optional code |
@@ -69,7 +69,7 @@ M : Addr ⇀ (K, q, σ, st, b, n, i)     n = machines created so far
 H : a sequence of  (a → t, ev, v)     every send and announcement, in order (t = – for announce)
 φ : Fault → ℕ                         faults still allowed
 
-st ::= enter(v)                       entry code of q is pending
+st ::= enter(v)                       entry code of q is pending: a new machine, or own(q)
      | ready
      | run(κ, d)                      in a segment; d = true after its first visible operation
      | put(m, t, κ)                   between showing m to the specs and putting it in t's buffer
@@ -141,7 +141,9 @@ assume e           true  →  continue;   false  →  no step: the run is discar
                    (assertions and `assume` may also read Σ; they are then Visible, see C1)
 receive cases             →  st := wait(cases, κ)
 goto q', e                →  κ is dropped; run exit(q); then evaluate e, q := q', locals reset, and
-                             st := enter(⟦e⟧σ), or ready if q' has no entry code
+                             q' has no entry code        →  st := ready
+                             own(q')                     →  st := enter(⟦e⟧σ)
+                             otherwise                   →  st := run(entry(q')(⟦e⟧σ); fin, d)
 raise ev, e               →  κ is dropped;
                              on(q)(ev) = (x, s̄)          →  st := run(s̄[x := ⟦e⟧σ], d)
                              ev ∈ ignore(q)              →  st := ready, locals reset
@@ -328,7 +330,7 @@ Crash points: before every send, announce, new, assume, halt and write to a dura
 
 ### C2. Theorem: nothing is missed
 
-**Theorem 1.** Assume that every segment ends. Then
+**Theorem 1.** Assume that every segment ends. (`own` is there for this: without it, entry code that does `goto` to its own state would never end.) Then
 
 1. for every quiet `Γ ∈ Reach`, `→ᴿ` reaches a configuration with the same machines, the same specs, the same order in `H` of all `Visible` operations, the same buffers up to an order that the buffer kind cannot see, the same number of crashes left, and at least as many losses and duplications left;
 2. `↯ ∈ Reach` if and only if `→ᴿ` reaches `↯`;
@@ -373,6 +375,16 @@ For (2), let `a` make the error while other machines are in the middle of a part
 
 **Theorem 5 (ModP 5.2 to 5.4).** Under the same conditions, `R ≼ Q` implies `P ∥ R ≼ P ∥ Q`, and the circular rule for testing components holds. This follows from Theorem 4 as in the paper.
 
+**Theorem 6 (entry code).** Let `P'` be `P` with `own(q)` true for every state, so that the entry code after a `goto` is always a segment of its own. Assume that the parameter of entry code is never a `durable` field. Then
+
+1. `P` can fail if and only if `P'` can;
+2. every quiet configuration of `P` is one of `P'`, and every quiet configuration of `P'` with no entry code pending is one of `P`, each with the same specs and the same `H`;
+3. both have the same end points.
+
+**Proved in Lean** (`P.theorem6`). *Idea:* starting entry code changes only its own machine and depends on nothing else, so it can always follow the `goto` directly. No assumption about segments ending is needed, and it holds for any choice of `own`.
+
+So the choice matters in one place only: `P'` has extra quiet configurations, between a `goto` and the entry code, and there an invariant may be false. An invariant proved for `P'` holds for `P`. It says nothing about fair infinite runs.
+
 ### C4. How sure is each part?
 
 | Claim | Evidence |
@@ -381,6 +393,7 @@ For (2), let `a` make the error while other machines are in the middle of a part
 | Theorem 1 | **Proved in Lean**, for every start that well-formed setup code leaves. Not proved: end points when crashes are offered only at the crash points. Also about 1,150 random programs with crashes, loss and duplication, plus several hundred others. Without stops (2) and (3), without the exception for `Idle`, with duplicates only at the end, or without the last crash point, the same tests find small counterexamples. |
 | Theorem 2 | **Proved in Lean.** Also random programs; there is a counterexample with `assume`. |
 | Theorem 3 | **Proved in Lean**, and random programs. |
+| Theorem 6 | **Proved in Lean**, and random programs. |
 | Theorems 4 and 5 | The idea above, and simulation of a few small systems. The paper proves them for its own rules. |
 | Fairness | One small family of programs. |
 

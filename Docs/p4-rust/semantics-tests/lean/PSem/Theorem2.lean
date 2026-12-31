@@ -181,7 +181,8 @@ theorem loc_ns {a r r2} : Loc P a r r2 ↔ Loc P.noSpecs a r r2 := by
   case mp.whileF h1 h2 => exact .whileF h1 h2
   case mp.receive h1 => exact .receive h1
   case mp.goto h1 => exact .goto (P := P.noSpecs) h1
-  case mp.enterNow h1 h2 => exact .enterNow (P := P.noSpecs) h1 h2
+  case mp.enterNow h1 h2 h3 => exact .enterNow (P := P.noSpecs) h1 h2 h3
+  case mp.enterIn h1 h2 h3 h4 => exact .enterIn (P := P.noSpecs) h1 h2 h3 h4
   case mp.raiseOn h1 h2 h3 => exact .raiseOn (P := P.noSpecs) h1 h2 h3
   case mp.raiseIgnore h1 h2 h3 h4 => exact .raiseIgnore (P := P.noSpecs) h1 h2 h3 h4
   case mp.raiseHalt h1 h2 h3 h4 h5 h6 => exact .raiseHalt (P := P.noSpecs) h1 h2 h3 h4 h5 h6
@@ -198,7 +199,8 @@ theorem loc_ns {a r r2} : Loc P a r r2 ↔ Loc P.noSpecs a r r2 := by
   case mpr.whileF h1 h2 => exact .whileF h1 h2
   case mpr.receive h1 => exact .receive h1
   case mpr.goto h1 => exact .goto (P := P) h1
-  case mpr.enterNow h1 h2 => exact .enterNow (P := P) h1 h2
+  case mpr.enterNow h1 h2 h3 => exact .enterNow (P := P) h1 h2 h3
+  case mpr.enterIn h1 h2 h3 h4 => exact .enterIn (P := P) h1 h2 h3 h4
   case mpr.raiseOn h1 h2 h3 => exact .raiseOn (P := P) h1 h2 h3
   case mpr.raiseIgnore h1 h2 h3 h4 => exact .raiseIgnore (P := P) h1 h2 h3 h4
   case mpr.raiseHalt h1 h2 h3 h4 h5 h6 => exact .raiseHalt (P := P) h1 h2 h3 h4 h5 h6

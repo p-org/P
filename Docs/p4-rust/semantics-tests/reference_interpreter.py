@@ -24,7 +24,8 @@ SEMANTIC OPTIONS (class Sem), so that each claim is a comparison of two option s
   pause   every | skipfirst (draft S3) | f20 (plan F20) | atomic (PLean today)
   split   pause between the specs and the enqueue: queue (draft S5) | idle (queue, or target can idle) | none | all
   idle1   True: an `on idle` segment also pauses before its first visible operation (the fix)
-  entry   True: entry code after goto is its own step (plan 4.11); False: same step (P 3, today's VM)
+  entry   loops: entry code after goto is part of the same step, except for a state whose entry code can lead back
+          to it without a receive (SEMANTICS 2.5, 2.5b) | False: always the same step (today's VM) | True: always its own step (PLean today)
   assumepause  also pause before an `assume` that follows a visible operation in the same segment
   crash   any (between any two statements) | points (before a visible operation, a durable write or a halt) | pauses (only where the machine pauses) | cut (as any; use with atomic)
   before  True: an event whose order is asked for by `before` counts as observed for the pause rule
@@ -37,7 +38,7 @@ import sys, random, itertools
 from collections import namedtuple, deque
 
 Sem = namedtuple('Sem', 'pause split idle1 entry crash before ids newpause splitcrash assumepause dup',
-                 defaults=('skipfirst', 'queue', False, True, 'any', False, 'path', False, 'keep', False, 'any'))
+                 defaults=('skipfirst', 'queue', False, 'loops', 'any', False, 'path', False, 'keep', False, 'any'))
 # status: start (entry pending) | ready | run | wait | crashed | halted
 # boot: (argument,) while the start state's entry code has not finished, else None
 M = namedtuple('M', 'kind st fields status cont buf did src born boot', defaults=(None,))
@@ -53,6 +54,23 @@ class Interp:
         s.obsd = set(prog.get('observes', ()))
         s.canidle = {k: any('idle' in st or s._recvidle(st) for st in K['states'].values())
                      for k, K in s.kinds.items()}
+        s.own = {(k, q) for k, K in s.kinds.items() for q in K['states']
+                 if sem.entry is True or sem.entry == 'loops' and s._loops(K['states'], q)}
+
+    def _loops(s, states, q0):
+        "can the entry code of q0 lead back to q0 through goto and raise alone, with no receive on the way?"
+        seen, todo = set(), [(q0, 'entry')]
+        while todo:
+            q, key = todo.pop()
+            st = states[q]
+            def walk(b):
+                for x in b:
+                    if x[0] == 'recv': return
+                    if x[0] == 'if': walk(x[2]); walk(x[3])
+                    n = (x[1], 'entry') if x[0] == 'goto' else (q, x[1]) if x[0] == 'raise' else None
+                    if n and n not in seen: seen.add(n); todo.append(n)
+            walk(st.get('entry', ()) if key == 'entry' else st.get('on', {}).get(key, ()))
+        return (q0, 'entry') in seen
 
     def _recvidle(s, st):
         def walk(b):
@@ -304,7 +322,7 @@ class Interp:
             elif k == '_enter':
                 m2 = m._replace(st=op[1]); f = {a: b for a, b in f.items() if a[0] != '_'}
                 ent = tuple(s.S(m2).get('entry', ()))
-                if s.sem.entry and ent:
+                if ent and (m2.kind, op[1]) in s.own:
                     res.append(s.put(c, mid, m2._replace(status='start', cont=(), fields=fz(f), did=False, src='')))
                 else: nxt(c, m2, cont=ent, fields=fz(f))
             elif k == 'recv': res.append(s.put(c, mid, m._replace(status='wait', did=False, src='')))
@@ -567,8 +585,8 @@ CLAIMS = {
  'F20-before':    (F('bag', 'perSender', 'queue'), {'every': (REF, None), 'f20': (Sem(pause='f20'), None)}, [('every', 'f20')], ('both',), ('hist',)),
  'V2-idle':       (F('bag', 'perSender', 'queue', idle=True), {'every': (REFI, None), 'fix': (FIX, None)}, [('every', 'fix'), ('fix', 'every')], ALL + ('both',), ('obs', 'sent')),
  'V2-before':     (F('bag', 'perSender', 'queue', idle=True), {'every': (REFI, None), 'fix': (FIX._replace(before=True, newpause=True), None)}, [('every', 'fix'), ('fix', 'every')], ('both',), ('hist',)),
- 'ENTRY':         (F('bag', 'perSender', 'queue'), {'own': (REF, None), 'same': (REF._replace(entry=False), None)}, [('own', 'same'), ('same', 'own')], ('obs', 'final', 'dead', 'errs'), ('obs', 'sent')),
- 'ENTRY-idle':    (F('bag', 'perSender', 'queue', idle=True), {'own': (REFI, None), 'same': (REFI._replace(entry=False), None)}, [('own', 'same'), ('same', 'own')], ('obs', 'final', 'dead', 'errs'), ('obs', 'sent')),
+ 'ENTRY':         (F('bag', 'perSender', 'queue'), {'own': (REF._replace(entry=True), None), 'same': (REF._replace(entry=False), None)}, [('own', 'same'), ('same', 'own')], ('obs', 'final', 'dead', 'errs'), ('obs', 'sent')),
+ 'ENTRY-idle':    (F('bag', 'perSender', 'queue', idle=True), {'own': (REFI._replace(entry=True), None), 'same': (REFI._replace(entry=False), None)}, [('own', 'same'), ('same', 'own')], ('obs', 'final', 'dead', 'errs'), ('obs', 'sent')),
  # crash points
  'CRASH-pauses':  (F('bag', crash=True), {'any': (REF, None), 'f20': (Sem(pause='f20', crash='pauses'), None)}, [('any', 'f20')], ('quiet', 'final'), ('sent',)),
  'CRASH-every':   (F('bag', crash=True), {'any': (REF, None), 'every': (REF._replace(crash='pauses'), None)}, [('any', 'every')], ('quiet', 'final'), ('sent',)),
@@ -626,6 +644,10 @@ SINK = K({'s': dict(ignore={'x', 'y', 'z', 'e', 'e1', 'e2', 'e3', 'pong', 'ping'
 
 def run(p, sem, track=('obs',), buf=None):
     I = Interp(p, sem, buf, track); R = I.explore(); R.I = I; assert R.complete; return R
+def quiet(p, sem):
+    "configurations in which no machine is in the middle of a segment"
+    I = Interp(p, sem, None, ()); I.explore()
+    return [c for c in I.parent if all(m.status != 'run' for _, m in c.ms)]
 F20 = Sem(pause='f20'); ATOM = Sem(pause='atomic')
 
 def fair_cycle(p, sem, label, machine, goal):
@@ -741,7 +763,19 @@ def cases():
     goal = lambda c: dict(dict(c.ms)['S'].fields)['done'] == 1
     ok('atomic handlers: the timeout must happen', fair_cycle(fp(False), ATOM, 'S fires timeout', 'S', goal) == (False, False))
     ok('with a pause in the handler: naive weak fairness allows NEVER', fair_cycle(fp(False), F20, 'S fires timeout', 'S', goal) == (True, False))
-    ok('with `goto` to a state with entry code: NEVER even with atomic handlers (PLean)', fair_cycle(fp(True), ATOM, 'S fires timeout', 'S', goal) == (True, False))
+    ok('with `goto` to a state whose entry code is its own step (PLean today): NEVER even with atomic handlers', fair_cycle(fp(True), ATOM._replace(entry=True), 'S fires timeout', 'S', goal) == (True, False))
+    ok('with the entry code in the same step: the timeout must happen', fair_cycle(fp(True), ATOM, 'S fires timeout', 'S', goal) == (False, False))
+
+    print('13. entry code after `goto` (SEMANTICS 2.5, 2.5b)')
+    p = prog({'A': K({'s': dict(entry=(('goto', 't'),)), 't': dict(entry=(('set', 'v', 1),))}, fields={'v': 0})})
+    seen = lambda sem: {(m.st, dict(m.fields)['v']) for m in (dict(c[0])['A'] for c in quiet(p, sem))}
+    ok('t is never seen before its entry code has run', ('t', 0) not in seen(REF) and ('t', 0) in seen(REF._replace(entry=True)))
+    lp = lambda st: Interp(prog({'A': K(st)}), REF).own
+    ok('a direct loop is its own step', lp({'s': dict(entry=(('goto', 's'),))}) == {('A', 's')})
+    ok('so are both states of a longer loop', lp({'s': dict(entry=(('goto', 't'),)), 't': dict(entry=(('goto', 's'),))}) == {('A', 's'), ('A', 't')})
+    ok('and a loop through raise', lp({'s': dict(entry=(('raise', 'x', None),), on={'x': (('goto', 's'),)})}) == {('A', 's')})
+    ok('a receive on the way breaks the loop', lp({'s': dict(entry=(('recv', (('x', (('goto', 's'),)),)),))}) == set())
+    ok('a goto from a handler is not a loop', lp({'s': dict(entry=(('set', 'v', 1),), on={'x': (('goto', 's'),)})}) == set())
     print('all as described' if not n[0] else f'{n[0]} cases changed'); return n[0]
 
 if __name__ == '__main__':

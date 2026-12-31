@@ -307,7 +307,7 @@ enum Doing {
     /// Has not entered its start state.
     New,
     Idle,
-    /// Is before a send.
+    /// Is before a send, or at the start of the handler for an empty buffer.
     Running(Vec<Stmt>),
     Receiving(usize, Vec<Stmt>),
     Halted,
@@ -489,9 +489,14 @@ impl Explorer<'_> {
                         idle: Some(body), ..
                     })) = state
                 {
+                    // It can start only while there is no message, but messages may arrive before
+                    // its first send. For other handlers that makes no difference, because they
+                    // could start later just as well.
                     let mut body = body.clone();
                     body.push(Stmt::Goto(2));
-                    self.run(world.clone(), w, body.into(), out);
+                    let mut next = world.clone();
+                    next.workers[w].doing = Doing::Running(body);
+                    out.push(next);
                 }
             }
         }
@@ -560,9 +565,13 @@ fn compile(name: &str, source: &str) -> (CoreProgram, Arc<Code>) {
     (core, code)
 }
 
-/// Every log that the VM can reach, by trying every action in every state. `None` if there are too
-/// many states.
-fn logs_in_vm(code: &Arc<Code>, default_buffer: BufferKind) -> Option<BTreeSet<Vec<i64>>> {
+/// Every log that the VM can reach, by trying every action in every state. `None` if there are more
+/// than `max_states` states.
+fn logs_in_vm(
+    code: &Arc<Code>,
+    default_buffer: BufferKind,
+    max_states: usize,
+) -> Option<BTreeSet<Vec<i64>>> {
     let config = RuntimeConfig {
         default_buffer,
         ..RuntimeConfig::default()
@@ -573,7 +582,7 @@ fn logs_in_vm(code: &Arc<Code>, default_buffer: BufferKind) -> Option<BTreeSet<V
     let mut todo = vec![start];
     let mut logs = BTreeSet::from([Vec::new()]);
     while let Some(rt) = todo.pop() {
-        if seen.len() > MAX_STATES {
+        if seen.len() > max_states {
             return None;
         }
         for machine in rt.machines() {
@@ -721,7 +730,7 @@ fn compare(seed: u64) -> [usize; 5] {
     let source = program(&model, None);
     let (_, code) = compile(&name, &source);
     assert_eq!(
-        logs_in_vm(&code, model.default_buffer).as_ref(),
+        logs_in_vm(&code, model.default_buffer, 20 * MAX_STATES).as_ref(),
         Some(&expected.logs),
         "{name}, default {}\n{source}",
         model.default_buffer.name()
@@ -868,7 +877,7 @@ machine Main {{
 fn compare_pool(seed: u64) -> [usize; 4] {
     let (source, default_buffer) = pool(seed, None);
     let name = format!("pool {seed}");
-    let Some(logs) = logs_in_vm(&compile(&name, &source).1, default_buffer) else {
+    let Some(logs) = logs_in_vm(&compile(&name, &source).1, default_buffer, MAX_STATES) else {
         return [0; 4];
     };
     let mut counts = [1, 0, 0, 0];

@@ -142,33 +142,42 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// Whether the token at `delta` opens a parenthesis that closes right before a `;`.
+    fn is_paren_statement_end_at(&self, delta: usize) -> bool {
+        let open = self.pos + delta;
+        let mut depth = 0usize;
+        for (i, tok) in self.tokens.iter().enumerate().skip(open) {
+            match tok.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return i > open && self.tokens[i + 1].kind == TokenKind::Semi;
+            }
+        }
+        false
+    }
+
     fn looks_like_while_clause_or_block(&self) -> bool {
         if self.at(TokenKind::LBrace) || self.at(TokenKind::Invariant) {
             return true;
         }
         (self.at_ident_text("done_with") || self.at_ident_text("decreasing"))
-            && !matches!(
-                self.peek_at(1).kind,
-                TokenKind::Eq
-                    | TokenKind::PlusEq
-                    | TokenKind::MinusEq
-                    | TokenKind::Dot
-                    | TokenKind::LBrack
-            )
+            && !self.is_assigned_at(1)
+    }
+
+    /// Whether the name before the token at `delta` starts an assignment.
+    fn is_assigned_at(&self, delta: usize) -> bool {
+        let kind = self.peek_at(delta).kind;
+        kind.is_assignment() || matches!(kind, TokenKind::Dot | TokenKind::LBrack)
     }
 
     fn try_parse_while_clause(&mut self, kw: &str) -> Option<Expr> {
         if !self.at_ident_text(kw) {
             return None;
         }
-        if matches!(
-            self.peek_at(1).kind,
-            TokenKind::Eq
-                | TokenKind::PlusEq
-                | TokenKind::MinusEq
-                | TokenKind::Dot
-                | TokenKind::LBrack
-        ) {
+        if self.is_assigned_at(1) {
             return None;
         }
         let saved_pos = self.pos;
@@ -1565,7 +1574,8 @@ impl<'a> Parser<'a> {
                         rhs,
                         span: start.merge(end),
                     })
-                } else if self.eat(PlusEq).is_some() {
+                } else if self.at(PlusEq) && self.is_paren_statement_end_at(1) {
+                    self.bump();
                     self.expect(LParen)?;
                     let first = self.parse_expr()?;
                     if self.eat(Comma).is_some() {
@@ -1597,14 +1607,32 @@ impl<'a> Parser<'a> {
                     })
                 } else {
                     let tok = self.peek();
-                    self.error(
-                        tok.span,
-                        format!(
-                            "expected '=', '+=', or '-=' after l-value, found {}",
-                            tok.kind.describe()
-                        ),
-                    );
-                    Err(())
+                    let op = match tok.kind {
+                        PlusEq => BinOp::Add,
+                        StarEq => BinOp::Mul,
+                        SlashEq => BinOp::Div,
+                        PercentEq => BinOp::Mod,
+                        _ => {
+                            self.error(
+                                tok.span,
+                                format!(
+                                    "expected '=' or an operator such as '+=' after the variable, \
+                                     found {}",
+                                    tok.kind.describe()
+                                ),
+                            );
+                            return Err(());
+                        }
+                    };
+                    self.bump();
+                    let rhs = self.parse_expr()?;
+                    let end = self.expect(Semi)?.span;
+                    Ok(Stmt::OpAssign {
+                        op,
+                        lhs,
+                        rhs,
+                        span: start.merge(end),
+                    })
                 }
             }
             Var => self.reject_var_outside_block(),

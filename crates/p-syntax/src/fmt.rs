@@ -1563,6 +1563,28 @@ impl<'a> Formatter<'a> {
                 self.flush_inline_comments(span.end, Some(rhs.span().end), false, true);
                 self.out.push(';');
             }
+            Stmt::OpAssign { op, lhs, rhs, span } => {
+                self.format_lvalue(lhs);
+                let kind = match op {
+                    BinOp::Mul => TokenKind::StarEq,
+                    BinOp::Div => TokenKind::SlashEq,
+                    BinOp::Mod => TokenKind::PercentEq,
+                    _ => TokenKind::PlusEq,
+                };
+                let eq = self
+                    .find_token_in_range(kind, lhs.span().end, rhs.span().start)
+                    .map(|t| t.span);
+                if let Some(eqs) = eq {
+                    self.flush_inline_comments(eqs.start, Some(lhs.span().end), false, false);
+                }
+                self.push_space_unless_line_indent();
+                self.out.push_str(binop_str(*op));
+                self.out.push_str("= ");
+                self.flush_inline_comments(rhs.span().start, eq.map(|s| s.end), true, false);
+                self.format_expr(rhs, 0, true);
+                self.flush_inline_comments(span.end, Some(rhs.span().end), false, true);
+                self.out.push(';');
+            }
             Stmt::Insert {
                 lhs,
                 index,

@@ -36,7 +36,7 @@ MACHINE_SYNTAX_HINTS = [
     "The `foreach` iteration variable must be declared before the loop.",
     "Switch/case is NOT supported — use if/else chains.",
     "`const` keyword is NOT supported in P.",
-    "Compound assignment operators `+=`, `-=` are only for collections, NOT for `int`/`float`.",
+    "`+=`, `-=`, `*=`, `/=` and `%=` work on `int` and `float`, and `+=` on `string`: `i += 1;`. There is no `i++`.",
     "The `!` operator with `in` requires parentheses: `!(x in collection)` — NOT `!x in collection`.",
     "`!in` and `not in` are NOT supported.",
     "Formatted strings: `format(\"text {0} {1}\", arg0, arg1)`",

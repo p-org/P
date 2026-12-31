@@ -218,7 +218,7 @@ Here is an INCORRECT example of assignment:
 <assignment_incorrect_example>
 var i: int;
 var requestId;  // a declaration needs a type or a value
-i += 1; // operator += not supported for int
+i++; // write i += 1
 </assignment_incorrect_example>
 </about_assignment>
 

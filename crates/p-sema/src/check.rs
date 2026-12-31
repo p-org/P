@@ -750,7 +750,7 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
-    fn check_assignable(
+    pub(crate) fn check_assignable(
         &mut self,
         expected: &PType,
         actual: &PType,
@@ -1304,6 +1304,11 @@ impl<'a> BodyChecker<'a> {
                     span: *span,
                 })
             }
+            Stmt::OpAssign { op, lhs, rhs, span } => {
+                let hl = self.check_lvalue(lhs)?;
+                let hr = self.check_expr(rhs)?;
+                self.op_assign(*op, hl, hr, *span)
+            }
             Stmt::Insert {
                 lhs,
                 index,
@@ -1347,6 +1352,9 @@ impl<'a> BodyChecker<'a> {
                 let hl = self.check_lvalue(lhs)?;
                 let hv = self.check_expr(value)?;
                 match hl.ty.clone() {
+                    PType::Int | PType::Float | PType::String => {
+                        return self.op_assign(BinOp::Add, hl, hv, *span);
+                    }
                     PType::Set(elem) => {
                         self.check_assignable(&elem, &hv.ty, hv.span)?;
                     }
@@ -1374,6 +1382,9 @@ impl<'a> BodyChecker<'a> {
                 let hl = self.check_lvalue(lhs)?;
                 let hk = self.check_expr(key)?;
                 match hl.ty.clone() {
+                    PType::Int | PType::Float => {
+                        return self.op_assign(BinOp::Sub, hl, hk, *span);
+                    }
                     PType::Seq(_) => {
                         self.check_assignable(&PType::Int, &hk.ty, hk.span)?;
                     }
@@ -4037,7 +4048,7 @@ pub(crate) fn undeclared_send(
     .with_code(codes::E_UNDECLARED_SEND)
 }
 
-fn assign_var(vid: VarId, ty: PType, rhs: HirExpr, name: Span, span: Span) -> HirStmt {
+pub(crate) fn assign_var(vid: VarId, ty: PType, rhs: HirExpr, name: Span, span: Span) -> HirStmt {
     HirStmt::Assign {
         lhs: HirLValue {
             kind: HirLValueKind::Var(vid),

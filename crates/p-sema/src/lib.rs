@@ -3,6 +3,7 @@
 
 pub mod check;
 mod conditions;
+mod desugar;
 pub mod effects;
 pub mod env;
 pub mod hir;

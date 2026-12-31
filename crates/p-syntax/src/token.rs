@@ -184,6 +184,9 @@ pub enum TokenKind {
     Eq,         // =
     PlusEq,     // +=
     MinusEq,    // -=
+    StarEq,     // *=
+    SlashEq,    // /=
+    PercentEq,  // %=
     Plus,       // +
     Minus,      // -
     Star,       // *
@@ -204,6 +207,12 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
+    /// `=`, `+=` and the like.
+    pub fn is_assignment(self) -> bool {
+        use TokenKind::*;
+        matches!(self, Eq | PlusEq | MinusEq | StarEq | SlashEq | PercentEq)
+    }
+
     pub fn keyword(word: &str) -> Option<TokenKind> {
         use TokenKind::*;
         Some(match word {
@@ -343,6 +352,9 @@ impl TokenKind {
                 | Eq
                 | PlusEq
                 | MinusEq
+                | StarEq
+                | SlashEq
+                | PercentEq
                 | Plus
                 | Minus
                 | Star
@@ -486,6 +498,9 @@ impl TokenKind {
             Eq => "'='",
             PlusEq => "'+='",
             MinusEq => "'-='",
+            StarEq => "'*='",
+            SlashEq => "'/='",
+            PercentEq => "'%='",
             Plus => "'+'",
             Minus => "'-'",
             Star => "'*'",

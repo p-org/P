@@ -873,6 +873,8 @@ impl Gen {
     fn assign(&mut self, out: &mut String, indent: usize) {
         let places = self.places_where(|_| true, true);
         let (mut place, mut ty) = self.pick(&places).clone();
+        // `x += e` reads `x`, so what it changes must be there.
+        let reads = self.chance(30);
         // Go into the collections, as long as there is one.
         let mut guard = Vec::new();
         while !ty.is_scalar() && self.chance(60) {
@@ -880,7 +882,7 @@ impl Gen {
                 Ty::Map(k, v) => {
                     let key = self.expr(&k, 1);
                     // Assigning to the last key adds it, so only the ones before must be there.
-                    if v.is_scalar() || self.chance(40) {
+                    if !reads && (v.is_scalar() || self.chance(40)) {
                         place = format!("{place}[{key}]");
                         ty = *v;
                         break;
@@ -892,10 +894,10 @@ impl Gen {
                 }
                 Ty::Seq(t) => {
                     guard.push(format!("sizeof({place}) > 1"));
-                    let index = if self.chance(5) {
-                        self.expr(&Ty::Int, 2)
-                    } else {
-                        self.pick(&["0", "1"]).to_string()
+                    let index = match self.rng.gen_range(20) {
+                        0 => self.expr(&Ty::Int, 2),
+                        1..=6 => self.zero(),
+                        _ => "1".to_string(),
                     };
                     place = format!("{place}[{index}]");
                     ty = *t;
@@ -913,8 +915,25 @@ impl Gen {
                 _ => break,
             }
         }
-        let value = self.expr(&ty, 3);
-        self.guarded(out, indent, &guard, &format!("{place} = {value};"));
+        let stmt = match &ty {
+            Ty::Int | Ty::Float if reads => {
+                let divide = self.chance(20);
+                let (op, value) = match ty {
+                    Ty::Int if divide => (["/", "%"], self.pick(&["2", "-3", "7"]).to_string()),
+                    _ => (["+", "-"], self.expr(&ty, 3)),
+                };
+                let op = if self.chance(10) {
+                    "*"
+                } else {
+                    *self.pick(&op)
+                };
+                format!("{place} {op}= {value};")
+            }
+            // Adding a variable would soon make a text that is too long to print.
+            Ty::Str if reads => format!("{place} += {};", self.literal(&ty, 0)),
+            _ => format!("{place} = {};", self.expr(&ty, 3)),
+        };
+        self.guarded(out, indent, &guard, &stmt);
     }
 
     /// Stores a key in a local, so that it can be tested before it is used.

@@ -382,17 +382,26 @@ pub enum Stmt {
         rhs: Expr,
         span: Span,
     },
+    /// `x += e`, `x *= e`, `x /= e` or `x %= e`.
+    OpAssign {
+        op: BinOp,
+        lhs: LValue,
+        rhs: Expr,
+        span: Span,
+    },
     Insert {
         lhs: LValue,
         index: Expr,
         value: Expr,
         span: Span,
     },
+    /// `x += (e)`: adds to a set, or to a number or string.
     Add {
         lhs: LValue,
         value: Expr,
         span: Span,
     },
+    /// `x -= e`: removes from a collection, or subtracts from a number.
     Remove {
         lhs: LValue,
         key: Expr,
@@ -474,6 +483,7 @@ impl Stmt {
             | Stmt::Break(s)
             | Stmt::Continue(s)
             | Stmt::Assign { span: s, .. }
+            | Stmt::OpAssign { span: s, .. }
             | Stmt::Insert { span: s, .. }
             | Stmt::Add { span: s, .. }
             | Stmt::Remove { span: s, .. }

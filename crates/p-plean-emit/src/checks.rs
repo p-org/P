@@ -511,56 +511,7 @@ impl Checker<'_> {
 }
 
 pub(crate) fn children(e: &HirExpr) -> Vec<&HirExpr> {
-    match &e.kind {
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Choose(Some(expr))
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. }
-        | HirExprKind::NewSends { body: expr, .. }
-        | HirExprKind::Quant { body: expr, .. } => vec![expr],
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => vec![lhs, rhs],
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => es.iter().collect(),
-        HirExprKind::NamedTuple(fs) => fs.iter().map(|(_, x)| x).collect(),
-        HirExprKind::Var(_)
-        | HirExprKind::EnumElem(_, _)
-        | HirExprKind::EventRef(_)
-        | HirExprKind::Bool(_)
-        | HirExprKind::Int(_)
-        | HirExprKind::Float(_)
-        | HirExprKind::Null
-        | HirExprKind::String(_)
-        | HirExprKind::This(_)
-        | HirExprKind::SpecRef(_)
-        | HirExprKind::Nondet
-        | HirExprKind::FairNondet
-        | HirExprKind::Choose(None)
-        | HirExprKind::Default(_)
-        | HirExprKind::Error => Vec::new(),
-    }
+    e.children()
 }
 
 /// `m` for `keys(m)` and `values(m)`, where the order does not matter.

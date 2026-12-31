@@ -273,8 +273,8 @@ SECTION 3: Common Compilation Pitfalls
    CORRECT: var x: int; foreach(x in collection) { total = total + x; }
 
 10. Integer increment:
-    WRONG: i += 1;
-    CORRECT: i = i + 1;  // compound assignment only for collections
+    CORRECT: i += 1;  // also -=, *=, /= and %= on numbers, and += on strings
+    WRONG: i++;
 
 11. Switch/case:
     WRONG: switch(x) { case 1: { goto One; } }

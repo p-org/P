@@ -1000,16 +1000,15 @@ fn fun_declares_var_named(
     name: &str,
     exclude_vid: Option<VarId>,
 ) -> bool {
+    // A `send all` has variables that the program does not see, and they have no place in it.
+    let has_name = |vid: VarId| {
+        let var = &prog.vars[vid.0 as usize];
+        Some(vid) != exclude_vid && var.name == name && !var.span.is_dummy()
+    };
     let f = &prog.funs[fid.0 as usize];
-    for &vid in f
-        .params
-        .iter()
-        .chain(f.locals.iter())
-        .chain(f.ret_var.iter())
-    {
-        if Some(vid) != exclude_vid && prog.vars[vid.0 as usize].name == name {
-            return true;
-        }
+    let mut declared = f.params.iter().chain(&f.locals).chain(&f.ret_var);
+    if declared.any(|&vid| has_name(vid)) {
+        return true;
     }
     let mut qvars = Vec::new();
     for e in f.requires.iter().chain(f.ensures.iter()) {
@@ -1018,9 +1017,7 @@ fn fun_declares_var_named(
     for s in &f.body {
         collect_stmt_quant_binders(s, &mut qvars);
     }
-    qvars
-        .iter()
-        .any(|&vid| Some(vid) != exclude_vid && prog.vars[vid.0 as usize].name == name)
+    qvars.into_iter().any(has_name)
 }
 
 fn collect_nested_receive_funs(prog: &Program, fid: FunId, out: &mut Vec<FunId>) {

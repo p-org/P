@@ -3254,3 +3254,35 @@ Lemma group { invariant inner: forall (m: M) :: m.x < 10; }
         assert_eq!(!result.is_null(), works, "{of} {to}: {result}");
     }
 }
+
+/// `send all` stands for a loop with a variable `target`.
+#[test]
+fn a_variable_can_get_a_name_that_send_all_uses_inside() {
+    let uri = "file:///virtual/p_lsp_ask/send_all.p";
+    let src = "\
+event ePing: int;
+machine Main {
+    var all: seq[machine];
+    entry {
+        var count = 1;
+        var other = 2;
+        send all all, ePing, count + other;
+    }
+    ignore ePing;
+}
+";
+    let rename = |name: &str| {
+        let params = json!({ "position": position(src, "count"), "newName": name });
+        ("textDocument/rename", params)
+    };
+    let names = ["target", "payload"];
+    let requests: Vec<_> = names.into_iter().chain(["other"]).map(rename).collect();
+    let results = ask(uri, src, &requests);
+    for (name, result) in names.iter().zip(&results) {
+        let edits = result.to_string();
+        let new = format!("\"newText\":\"{name}\"");
+        assert_eq!(edits.matches(&new).count(), 2, "{name}: {edits}");
+    }
+    // A name that the program uses is still refused.
+    assert!(results[names.len()].is_null(), "{}", results[names.len()]);
+}

@@ -1132,6 +1132,9 @@ fn a_reduction_without_effect_is_named() {
         assert!(list[0].1.starts_with(reason), "{extra:?}: {}", list[0].1);
     }
     assert_eq!(unused(&pool, &["--dpor", "--no-liveness"]).0, []);
+    let (list, _) = unused(&pool, &["--dpor", "--symmetry", "--no-liveness"]);
+    assert_eq!(list.len(), 2);
+    assert!(list[0].1.starts_with("this form of it helps only if"));
 
     let choice = |used| {
         format!(

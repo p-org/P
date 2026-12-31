@@ -663,7 +663,8 @@ fn reductions_without_effect(
     // A bug ends the search early, so a reduction that did nothing until then is no news.
     let searched = !matches!(out.check.report.verdict, Verdict::Bug | Verdict::NotRun);
     let bag = config.transport_mode == TransportMode::UnorderedBag;
-    let source_sets = config.mode == ExplicitMode::Dfs && !config.check_liveness;
+    let source_sets =
+        config.mode == ExplicitMode::Dfs && !config.check_liveness && !config.enable_symmetry;
     if config.enable_dpor && bag {
         add(
             "dpor",
@@ -677,7 +678,7 @@ fn reductions_without_effect(
             } else {
                 "this form of it helps only if every machine but the main one works alone: it \
                  sends nothing to others, creates nothing, and no spec sees its events. \
-                 `--mode pex --no-liveness` uses a stronger form"
+                 `--mode pex --no-liveness` without `--symmetry` uses a stronger form"
                     .into()
             },
         );

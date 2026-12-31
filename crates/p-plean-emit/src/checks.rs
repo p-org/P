@@ -81,7 +81,9 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
         }
     }
 
-    for (name, ty, span) in (core.funs.iter().map(|f| (&f.name, &f.ret, f.span)))
+    // PLean proves things about the machines, not about a test.
+    let funs = || (core.funs.iter()).filter(|f| f.role != FunRole::TestArguments);
+    for (name, ty, span) in (funs().map(|f| (&f.name, &f.ret, f.span)))
         .chain(core.pures.iter().map(|p| (&p.name, &p.ret, p.span)))
     {
         if unordered_key(ty).is_some() {
@@ -94,7 +96,7 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
 
     let typed = (core.vars.iter().map(|v| (&v.ty, v.span)))
         .chain(core.events.iter().map(|e| (&e.payload, e.span)))
-        .chain(core.funs.iter().map(|f| (&f.ret, f.span)))
+        .chain(funs().map(|f| (&f.ret, f.span)))
         .chain(core.pures.iter().map(|p| (&p.ret, p.span)));
     for (_, span) in typed.filter(|(ty, _)| holds_any(ty)) {
         c.report(
@@ -109,7 +111,7 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
         .filter(|v| !matches!(v.role, VarRole::Param | VarRole::QuantBinder))
         .map(|v| (&v.ty, v.span))
         .chain(core.events.iter().map(|e| (&e.payload, e.span)))
-        .chain(core.funs.iter().map(|f| (&f.ret, f.span)))
+        .chain(funs().map(|f| (&f.ret, f.span)))
         .chain(core.pures.iter().map(|p| (&p.ret, p.span)));
     for (_, span) in held.filter(|(ty, _)| holds_foreign(ty)) {
         c.report(
@@ -130,7 +132,7 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
         }
     }
 
-    for f in &core.funs {
+    for f in funs() {
         if f.owner.is_none() && f.role == FunRole::Method {
             // A global function is either foreign or reported where it is called.
             continue;

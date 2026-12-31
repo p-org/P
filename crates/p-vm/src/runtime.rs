@@ -358,6 +358,8 @@ pub struct Runtime {
     failed_meta: Option<TransitionMeta>,
 }
 
+const INSTRUCTION_BUDGET_EXCEEDED: &str = "instruction budget exceeded";
+
 impl Runtime {
     /// Creates a new [`Runtime`] for `plan_idx` with default [`RuntimeConfig`] and zero tracing overhead.
     pub fn new(
@@ -387,42 +389,13 @@ impl Runtime {
         trace: Option<TraceRecorder>,
         coverage: Option<CoverageTracker>,
     ) -> Result<Self, VmError> {
-        if plan_idx >= code.plans.len() {
-            return Err(VmError::InvalidOperation(format!(
-                "plan index {plan_idx} out of range (code has {} plan(s))",
-                code.plans.len()
-            )));
-        }
+        let mut rt = Self::without_machines(code, plan_idx, registry, config, trace, coverage)?;
 
-        let strings = code.make_interner();
-        let mut rt = Self {
-            code,
-            plan_idx,
-            registry,
-            config,
-            strings,
-            monitors: Vec::new(),
-            machines: Vec::new(),
-            next_instance_id: 0,
-            combined_hash: 0,
-            hash_initialized: false,
-            dirty_monitors: Vec::new(),
-            dirty_machines: Vec::new(),
-            step_count: 0,
-            trace,
-            coverage,
-            failed_meta: None,
-        };
-
-        // 1. Instantiate all spec/scenario monitors in deterministic BTreeMap key order.
-        let monitor_specs: Vec<(u32, Vec<u32>)> = rt.code.plans[plan_idx]
-            .monitor_map
-            .iter()
-            .map(|(&mid, ifaces)| (mid, ifaces.clone()))
-            .collect();
-
-        for (mon_mid, monitored_ifaces) in monitor_specs {
-            let mon_idx = rt.instantiate_monitor(mon_mid, monitored_ifaces)?;
+        // 1. Instantiate all spec/scenario monitors in the order of the plan.
+        let main_args = rt.code.plans[plan_idx].main_args;
+        for monitor in rt.code.plans[plan_idx].monitors.clone() {
+            let args = rt.test_arguments(monitor.machine_id, monitor.args)?;
+            let mon_idx = rt.instantiate_monitor(monitor.machine_id, monitor.interfaces, &args)?;
             rt.run_monitor_start_entry(mon_idx)?;
         }
 
@@ -452,10 +425,62 @@ impl Runtime {
                         .get(main_mid as usize)
                         .and_then(|m| m.implicit_interface)
                 });
-            let _ = rt.instantiate_machine(None, main_mid, main_iface, Value::Null)?;
+            let args = rt.test_arguments(main_mid, main_args)?;
+            let _ = rt.instantiate_machine(None, main_mid, main_iface, args)?;
         }
 
         Ok(rt)
+    }
+
+    /// The arguments that a test gives each of its specs, in the order of the plan, and the strings
+    /// that they refer to.
+    pub fn spec_arguments(
+        code: Arc<Code>,
+        plan_idx: usize,
+        registry: Arc<ForeignRegistry>,
+    ) -> Result<(Vec<Value>, StringInterner), VmError> {
+        let config = RuntimeConfig::default();
+        let mut rt = Self::without_machines(code, plan_idx, registry, config, None, None)?;
+        let monitors = rt.code.plans[plan_idx].monitors.clone();
+        let args = (monitors.iter())
+            .map(|m| rt.test_arguments(m.machine_id, m.args))
+            .collect::<Result<_, _>>()?;
+        Ok((args, rt.strings))
+    }
+
+    fn without_machines(
+        code: Arc<Code>,
+        plan_idx: usize,
+        registry: Arc<ForeignRegistry>,
+        config: RuntimeConfig,
+        trace: Option<TraceRecorder>,
+        coverage: Option<CoverageTracker>,
+    ) -> Result<Self, VmError> {
+        if plan_idx >= code.plans.len() {
+            return Err(VmError::InvalidOperation(format!(
+                "plan index {plan_idx} out of range (code has {} plan(s))",
+                code.plans.len()
+            )));
+        }
+        let strings = code.make_interner();
+        Ok(Self {
+            code,
+            plan_idx,
+            registry,
+            config,
+            strings,
+            monitors: Vec::new(),
+            machines: Vec::new(),
+            next_instance_id: 0,
+            combined_hash: 0,
+            hash_initialized: false,
+            dirty_monitors: Vec::new(),
+            dirty_machines: Vec::new(),
+            step_count: 0,
+            trace,
+            coverage,
+            failed_meta: None,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -684,7 +709,7 @@ impl Runtime {
     /// Returns `true` if `err` means that one step used up its instruction budget. That is a
     /// limit of the checker, not a property of the model.
     pub fn is_instruction_budget_failure(err: &VmError) -> bool {
-        matches!(err, VmError::InvalidOperation(msg) if msg.starts_with("instruction budget exceeded"))
+        matches!(err, VmError::InvalidOperation(msg) if msg.starts_with(INSTRUCTION_BUDGET_EXCEEDED))
     }
 
     // ---- Internal instance & dirty management ----
@@ -820,12 +845,73 @@ impl Runtime {
         Ok(fields)
     }
 
+    /// The arguments that the test gives its driver or a spec, as one named tuple. `func` reads
+    /// nothing but the parameters of the test.
+    fn test_arguments(&mut self, of: u32, func: Option<FuncId>) -> Result<Value, VmError> {
+        let Some(func) = func else {
+            return Ok(Value::Null);
+        };
+        let frame = self.make_frame_with_optional_payload(func, Value::Null, None)?;
+        // Code always runs for some machine or spec, so there is one for a moment.
+        self.monitors.push(MonitorInstance {
+            id: MachineInstanceId(self.next_instance_id),
+            machine_id: 0,
+            monitored_interfaces: Vec::new(),
+            fields: Vec::new(),
+            state: 0,
+            hashed_contrib: None,
+            dirty: false,
+        });
+        let owner = ExecOwner::Monitor(self.monitors.len() - 1);
+        let mut ctx = StepCtx::new(self.config.max_instructions_per_step);
+        let outcome = self.run_frames(owner, vec![frame], TransitionCont::None, &mut ctx);
+        self.monitors.pop();
+        let failed = match (outcome, ctx.returned) {
+            (Ok(_), Some(args)) => return Ok(args),
+            (Ok(_), None) => "there is no value".to_string(),
+            (Err(VmError::InvalidOperation(message)), _)
+                if !message.starts_with(INSTRUCTION_BUDGET_EXCEEDED) =>
+            {
+                message
+            }
+            // The code has no effects and no `assert`, so nothing else can go wrong.
+            (Err(err), _) => return Err(err),
+        };
+        Err(VmError::InvalidOperation(format!(
+            "the test cannot compute the arguments of '{}': {failed}",
+            self.code.machines[of as usize].name
+        )))
+    }
+
+    /// Sets the parameters, which are the first fields, from the arguments of `new` or of the test.
+    fn set_params(
+        &self,
+        machine_id: u32,
+        fields: &mut [Value],
+        args: &Value,
+    ) -> Result<(), VmError> {
+        let mdef = &self.code.machines[machine_id as usize];
+        match args {
+            _ if mdef.param_count == 0 => Ok(()),
+            Value::NamedTuple(args) if args.1.len() == mdef.param_count => {
+                fields[..mdef.param_count].clone_from_slice(&args.1);
+                Ok(())
+            }
+            _ => Err(VmError::InvalidOperation(format!(
+                "'{}' needs {} argument(s)",
+                mdef.name, mdef.param_count
+            ))),
+        }
+    }
+
     fn instantiate_monitor(
         &mut self,
         machine_id: u32,
         monitored_interfaces: Vec<u32>,
+        args: &Value,
     ) -> Result<usize, VmError> {
-        let fields = self.init_fields(machine_id)?;
+        let mut fields = self.init_fields(machine_id)?;
+        self.set_params(machine_id, &mut fields, args)?;
         let start_state = self.code.machines[machine_id as usize].start_state;
         let id = MachineInstanceId(self.next_instance_id);
         self.next_instance_id += 1;
@@ -849,6 +935,7 @@ impl Runtime {
                 TraceEventKind::CreateMonitor {
                     monitor_name: mdef.name.to_string(),
                     monitor_id: id,
+                    payload: args.format_display(&self.strings, &self.code),
                 },
                 Some(mdef.span),
             );
@@ -885,21 +972,10 @@ impl Runtime {
         }
 
         // Parameters have their value from now on, not only once the entry code has run.
-        let param_count = self.code.machines[machine_id as usize].param_count;
-        let payload = if param_count == 0 {
+        self.set_params(machine_id, &mut fields, &payload)?;
+        let payload = if self.code.machines[machine_id as usize].param_count == 0 {
             payload
         } else {
-            match &payload {
-                Value::NamedTuple(args) if args.1.len() == param_count => {
-                    fields[..param_count].clone_from_slice(&args.1);
-                }
-                _ => {
-                    return Err(VmError::InvalidOperation(format!(
-                        "machine '{}' needs {param_count} argument(s)",
-                        self.code.machines[machine_id as usize].name
-                    )));
-                }
-            }
             Value::Null
         };
 
@@ -1628,9 +1704,9 @@ impl Runtime {
             while let Some(frame) = frames.last_mut() {
                 if let Some(rem) = ctx.budget.as_mut() {
                     if *rem == 0 {
-                        return Err(VmError::InvalidOperation(
-                            "instruction budget exceeded in single step".into(),
-                        ));
+                        return Err(VmError::InvalidOperation(format!(
+                            "{INSTRUCTION_BUDGET_EXCEEDED} in single step"
+                        )));
                     }
                     *rem -= 1;
                 }

@@ -191,3 +191,48 @@ fn fa6_12_and_14_cli_hardening_regressions() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn observe_takes_the_arguments_of_specs_from_a_test() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("observe_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("model.p");
+    std::fs::write(
+        &model,
+        "event eNumber: int;
+        spec AtMost(most: int) observes eNumber { on eNumber do (n: int) { assert n <= most; } }
+        machine Driver { entry { announce eNumber, 1; } }
+        test tcLow { system { Driver }; main Driver; check AtMost(5); }
+        test tcHigh { system { Driver }; main Driver; check AtMost(9); }",
+    )
+    .unwrap();
+    let log = dir.join("log.jsonl");
+    std::fs::write(
+        &log,
+        "{\"timestamp_ns\":1,\"event\":\"eNumber\",\"payload\":7}\n",
+    )
+    .unwrap();
+    let observe = |test: &[&str]| {
+        let out = Command::new(p_bin())
+            .args(["observe", "-pf"])
+            .arg(&model)
+            .args(test)
+            .arg("--input")
+            .arg(&log)
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let (code, stdout, stderr) = observe(&["-tc", "tcLow"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("AtMost(most = 5)"), "{stdout}");
+    let (code, stdout, stderr) = observe(&["--testcase", "tcHigh"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+
+    let (code, _, stderr) = observe(&[]);
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("'-tc <test>'"), "{stderr}");
+    let (code, _, stderr) = observe(&["-tc"]);
+    assert_eq!(code, Some(2), "{stderr}");
+}

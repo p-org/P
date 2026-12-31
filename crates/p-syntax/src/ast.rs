@@ -769,6 +769,8 @@ pub enum ParamVal {
 #[derive(Debug, Clone)]
 pub struct ParamBinding {
     pub name: Ident,
+    /// A test with a block declares its parameters. The other form gives values to global ones.
+    pub ty: Option<TypeExpr>,
     pub values: Vec<ParamVal>,
     pub span: Span,
 }
@@ -779,6 +781,8 @@ pub enum TWise {
     Wise(u32),
 }
 
+/// `test T(n: int in [1, 2]) where n > 1 cover 2 { system M; main D(n); check S(n); }`, or the old
+/// form `test param (n in [1, 2]) assume n > 1 pairwise T [main = D]: assert S in M;`.
 #[derive(Debug, Clone)]
 pub struct TestDecl {
     pub name: Ident,
@@ -787,6 +791,49 @@ pub struct TestDecl {
     pub twise: Option<TWise>,
     pub main: Ident,
     pub expr: ModExpr,
+    pub block: Option<TestBlock>,
+    pub span: Span,
+}
+
+/// What only a test with a block has.
+#[derive(Debug, Clone)]
+pub struct TestBlock {
+    /// The machine `TestDecl::main` with its arguments.
+    pub main: TestUse,
+    pub checks: Vec<CheckClause>,
+    /// The words in the order written, for the formatter.
+    pub order: Vec<TestItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestItem {
+    System(Span),
+    Main(Span),
+    /// The next clause of `TestBlock::checks`.
+    Check(Span),
+}
+
+impl TestItem {
+    pub fn span(self) -> Span {
+        match self {
+            TestItem::System(s) | TestItem::Main(s) | TestItem::Check(s) => s,
+        }
+    }
+}
+
+/// `check S(1), T;`
+#[derive(Debug, Clone)]
+pub struct CheckClause {
+    pub specs: Vec<TestUse>,
+    pub span: Span,
+}
+
+/// The driver or a spec of a test, with values for its parameters: all with their names, or none.
+#[derive(Debug, Clone)]
+pub struct TestUse {
+    pub machine: Ident,
+    pub names: Vec<Ident>,
+    pub args: Vec<Expr>,
     pub span: Span,
 }
 

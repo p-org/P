@@ -178,6 +178,8 @@ pub enum VarRole {
     Param,
     Local,
     GlobalParam,
+    /// A parameter of a test with a block.
+    TestParam,
     QuantBinder,
 }
 
@@ -225,6 +227,15 @@ pub struct HirMachine {
 impl HirMachine {
     pub fn is_monitor(&self) -> bool {
         matches!(self.kind, MachineKind::Spec | MachineKind::Scenario)
+    }
+
+    /// The word that declares it.
+    pub fn kind_word(&self) -> &'static str {
+        match self.kind {
+            MachineKind::Machine => "machine",
+            MachineKind::Spec => "spec",
+            MachineKind::Scenario => "scenario",
+        }
     }
 }
 
@@ -319,6 +330,8 @@ pub enum FunRole {
     ActionBody,
     /// The condition of an [`HirAction`].
     ActionCondition,
+    /// Returns the arguments that a test gives its driver or a spec, as one named tuple.
+    TestArguments,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -655,9 +668,26 @@ pub struct HirTestDecl {
     pub id: TestId,
     pub name: SmolStr,
     pub main: Option<MachineId>,
+    /// Computes the arguments of `main`, if it has parameters.
+    pub main_args: Option<FunId>,
+    /// The specs of the `check` clauses. The other form of a test has them in `info`.
+    pub checks: Vec<HirSpecUse>,
     pub info: Option<ModuleInfo>,
+    /// The parameters that a test with a block declares.
+    pub params: Vec<VarId>,
     pub param_assignments: Vec<BTreeMap<VarId, ConstVal>>,
     pub twise: Option<TWise>,
+    pub span: Span,
+}
+
+/// A spec that a test checks. One spec can be there several times, with other arguments.
+#[derive(Debug, Clone)]
+pub struct HirSpecUse {
+    pub spec: MachineId,
+    /// Computes the arguments, if the spec has parameters.
+    pub args: Option<FunId>,
+    /// The spec watches what the machines behind these interfaces send.
+    pub interfaces: Vec<InterfaceId>,
     pub span: Span,
 }
 

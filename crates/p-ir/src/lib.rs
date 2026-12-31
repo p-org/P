@@ -187,6 +187,17 @@ pub struct IrPure {
     pub span: Span,
 }
 
+/// A spec or scenario that a [`SystemPlan`] runs. The same one can be there several times, with
+/// other arguments.
+#[derive(Debug, Clone)]
+pub struct PlanMonitor {
+    pub machine: MachineId,
+    /// Computes the arguments, if it has parameters.
+    pub args: Option<FunId>,
+    /// It watches what the machines behind these interfaces send.
+    pub interfaces: Vec<InterfaceId>,
+}
+
 /// Concrete, module-flattened execution plan for a single test case (or parametric instance).
 #[derive(Debug, Clone)]
 pub struct SystemPlan {
@@ -196,7 +207,10 @@ pub struct SystemPlan {
     pub main_interface: Option<InterfaceId>,
     pub interface_def: BTreeMap<InterfaceId, MachineId>,
     pub link_map: BTreeMap<InterfaceId, BTreeMap<InterfaceId, InterfaceId>>,
-    pub monitor_map: BTreeMap<MachineId, Vec<InterfaceId>>,
+    /// Computes the arguments of `main`, if it has parameters.
+    pub main_args: Option<FunId>,
+    /// In the order in which they see an event.
+    pub monitors: Vec<PlanMonitor>,
     pub private_events: BTreeSet<EventId>,
     pub private_interfaces: BTreeSet<InterfaceId>,
     pub param_values: BTreeMap<VarId, ConstVal>,
@@ -349,7 +363,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
         global_funs: program
             .funs
             .iter()
-            .filter(|f| f.owner.is_none())
+            .filter(|f| f.owner.is_none() && f.role != FunRole::TestArguments)
             .map(|f| f.id)
             .collect(),
         pures: program
@@ -464,6 +478,7 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
         let Some(info) = &t.info else {
             continue;
         };
+        let first_plan = plans.len();
         if t.param_assignments.is_empty() {
             plans.push(plan_from_module_info(
                 prog,
@@ -498,6 +513,19 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
                 ));
             }
         }
+        // The specs of a test with a block, in the same order as those of the other form.
+        let mut checks: Vec<PlanMonitor> = (t.checks.iter())
+            .map(|used| PlanMonitor {
+                machine: used.spec,
+                args: used.args,
+                interfaces: used.interfaces.clone(),
+            })
+            .collect();
+        checks.sort_by_key(|m| m.machine);
+        for plan in &mut plans[first_plan..] {
+            plan.main_args = t.main_args;
+            plan.monitors.extend(checks.iter().cloned());
+        }
     }
 
     // If no explicit `test` declarations exist, lower `implementation` declarations first so
@@ -511,7 +539,7 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
                 plan.main = default_main(prog, &plan.interface_def);
                 plan.main_interface = resolve_main_interface(prog, plan.main, &plan.interface_def);
             }
-            if params_read(prog, plan.main, info).is_empty() {
+            if params_read(prog, plan.main, info, &[]).is_empty() {
                 plans.push(plan);
             }
         }
@@ -536,12 +564,13 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
             }
         }
         for m in &prog.machines {
-            if m.is_monitor() {
+            // Nothing gives a spec with parameters its arguments here.
+            if m.is_monitor() && m.params.is_empty() {
                 info.monitor_map.insert(m.id, bound_ifaces.clone());
             }
         }
         let main = default_main(prog, &info.interface_def);
-        if params_read(prog, main, &info).is_empty() {
+        if params_read(prog, main, &info, &[]).is_empty() {
             plans.push(plan_from_module_info(
                 prog,
                 SmolStr::new_static("Default"),
@@ -574,7 +603,14 @@ fn plan_from_module_info(
         main_interface,
         interface_def: info.interface_def.clone(),
         link_map: info.link_map.clone(),
-        monitor_map: info.monitor_map.clone(),
+        main_args: None,
+        monitors: (info.monitor_map.iter())
+            .map(|(&machine, interfaces)| PlanMonitor {
+                machine,
+                args: None,
+                interfaces: interfaces.clone(),
+            })
+            .collect(),
         private_events: info.private_events.clone(),
         private_interfaces: info.private_interfaces.clone(),
         param_values,
@@ -1503,6 +1539,30 @@ fn collect_reads_expr(e: &HirExpr, reads: &mut FxHashSet<VarId>) {
 mod tests {
     use super::*;
     use p_span::SourceMap;
+
+    #[test]
+    fn the_arguments_of_a_test_are_no_global_function() {
+        let src = "fun Two(): int { return 2; }
+            machine Driver(n: int) { entry {} }
+            test tcA { system { Driver }; main Driver(Two()); }";
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("ir_test.p", src);
+        let parsed = p_syntax::parse(fid, src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let (prog, diag) = p_sema::analyze(&sm, &[parsed.file], true);
+        assert!(!diag.has_errors(), "{:?}", diag.diagnostics);
+        let options = LowerOptions {
+            inline_machine_helpers: true,
+            continue_on_error: true,
+        };
+        let (core, _) = lower(&prog, &options);
+        let names: Vec<&str> = (core.global_funs.iter())
+            .map(|id| core.funs[id.0 as usize].name.as_str())
+            .collect();
+        assert_eq!(names, ["Two"]);
+        let args = core.plans[0].main_args.unwrap();
+        assert_eq!(core.funs[args.0 as usize].role, FunRole::TestArguments);
+    }
 
     #[test]
     fn lowers_ghost_unhashed_and_inlines_machine_helpers() {

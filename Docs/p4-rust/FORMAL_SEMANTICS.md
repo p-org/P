@@ -59,6 +59,8 @@ A machine kind `K` has:
 
 A spec has states, handlers, `ignore`, entry and exit code, and sets `hot` and `cold` of states. Its code contains no `send`, `announce`, `new`, `receive`, `choose`, `assume` or `halt`. `obs(S)` is the set of events it observes and `scope(S)` the set of kinds it watches (B5).
 
+A spec with parameters stands for one spec per use in the test: `check S(1), S(2);` gives two elements of `Spec`, with the same code and states. The arguments are values, computed before the first step, and each use has them in its first store. No statement assigns to a parameter.
+
 ### A3. Configurations
 
 ```

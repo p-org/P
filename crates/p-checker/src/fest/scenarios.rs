@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use p_ir::p_sema::{MachineKind, Temperature};
 use p_vm::TransitionMeta;
-use p_vm::code::Code;
+use p_vm::code::{Code, CodePlanMonitor};
 use p_vm::runtime::Runtime;
 use p_vm::value::Value;
 use rustc_hash::FxHashSet;
@@ -23,10 +23,11 @@ pub fn ensure_scenarios_attached(code: Arc<Code>, plan_idx: usize) -> Arc<Code> 
         return code;
     };
 
+    let attached = |mid: u32| plan.monitors.iter().any(|m| m.machine_id == mid);
     let missing: Vec<u32> = code
         .machines
         .iter()
-        .filter(|m| m.kind == MachineKind::Scenario && !plan.monitor_map.contains_key(&m.id))
+        .filter(|m| m.kind == MachineKind::Scenario && !attached(m.id))
         .map(|m| m.id)
         .collect();
 
@@ -50,10 +51,13 @@ pub fn ensure_scenarios_attached(code: Arc<Code>, plan_idx: usize) -> Arc<Code> 
     let mut cloned = (*code).clone();
     let target_plan = &mut cloned.plans[plan_idx];
     for scenario_mid in missing {
-        target_plan
-            .monitor_map
-            .insert(scenario_mid, iface_list.clone());
+        target_plan.monitors.push(CodePlanMonitor {
+            machine_id: scenario_mid,
+            args: None,
+            interfaces: iface_list.clone(),
+        });
     }
+    target_plan.monitors.sort_by_key(|m| m.machine_id);
     Arc::new(cloned)
 }
 

@@ -303,7 +303,7 @@ machine Main {
 2. The entry function of the start state takes no argument then, because the parameters already hold everything.
 3. Give each argument on its own: `new Client(server, 1, 3)`, NOT `new Client((server = server, id = 1, retries = 3))`. Name all of them or none.
 4. A machine without parameters is written without parentheses after its name: `machine Server { ... }`. It is created with `new Server()`.
-5. A `spec` and the main machine of a test cannot have parameters.
+5. A `spec` can have parameters too. Both a spec and the main machine of a test get their arguments in a `test` block: `main Driver(3);` and `check AtMost(5);`.
 </machine_parameters>
 
 <about_named_functions_with_parameters>

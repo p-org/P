@@ -1139,3 +1139,35 @@ machine M {
         "expected V0101 for set[set[int]] insertion (C5): {errs:?}"
     );
 }
+
+#[test]
+fn the_parameters_of_a_spec_are_unknown_constants_in_a_proof() {
+    let src = |tests: &str| {
+        format!(
+            "event eNumber: int;
+            spec AtMost(most: int, name: string) observes eNumber {{
+                var seen: int;
+                on eNumber do (n: int) {{ assert n <= most; seen = seen + 1; }}
+            }}
+            fun Limit(n: int): int {{ var i: int; while (i < n) {{ i = i + 1; }} return i; }}
+            machine Driver(n: int) {{ entry {{ send this, eNumber, n; }} ignore eNumber; }}
+            init-condition AtMost.most == 7;
+            invariant most: AtMost.most > 0;
+            {tests}"
+        )
+    };
+    let one = src("test tc { system { Driver }; main Driver(1); check AtMost(Limit(7), \"a\"); }");
+    let emitted = emit_with_diagnostics(&one);
+    let errors = error_messages(&emitted);
+    assert!(errors.is_empty(), "{errors:?}");
+    let lean = &emitted.protocol_lean;
+    // A constant, and no state that a step could change.
+    assert!(lean.contains("function AtMost_most : Int"), "{lean}");
+    assert!(lean.contains("type AtMost_State = (seen : Int)"), "{lean}");
+    // The arguments, and the function that only they call, say nothing about a proof.
+    assert!(!lean.contains("Limit"), "{lean}");
+
+    // The proof does not depend on the test's arguments.
+    let other = src("test tc { system { Driver }; main Driver(1); check AtMost(5, \"b\"); }");
+    assert_eq!(emit_with_diagnostics(&other).protocol_lean, *lean);
+}

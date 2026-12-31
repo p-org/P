@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use p_ir::p_sema::hir::{HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction, HirStmt};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, EventId, FunId, MachineId, MachineKind, StateId, Temperature, VarId};
-use p_ir::{CoreProgram, IrMachine};
+use p_ir::{CoreProgram, IrMachine, IrVar};
 use p_span::Span;
 
 use crate::NotCovered;
@@ -47,6 +47,8 @@ pub(crate) struct LoweredSpec {
     state_type: String,
     /// `(field, type)`
     fields: Vec<(String, String)>,
+    /// The constant that stands for each parameter. The proof covers every value.
+    params: BTreeMap<String, String>,
     tracks_state: bool,
     /// The value of every field after the entry code of the start state, if that does anything.
     start: Option<State>,
@@ -90,6 +92,9 @@ fn field_of(start: Option<&State>, field: &str) -> String {
 impl LoweredSpec {
     /// A field at `ghost` (`s.ghost`, or `None` for the state before the first step).
     pub(crate) fn field(&self, ghost: Option<&str>, field: &str) -> String {
+        if let Some(constant) = self.params.get(field) {
+            return constant.clone();
+        }
         let state = match ghost {
             Some(g) => format!("{g}.{}", self.name),
             None => format!("(default : {})", self.state_type),
@@ -175,6 +180,22 @@ impl Specs {
             self.emit_observe(w, core, event);
         }
     }
+}
+
+/// The parameters of a spec with the constants that stand for them.
+pub(crate) fn spec_params<'a>(
+    core: &'a CoreProgram,
+    spec: &'a IrMachine,
+) -> impl Iterator<Item = (&'a IrVar, String)> {
+    let taken = global_names(core);
+    (spec.fields[..spec.param_count].iter()).map(move |vid| {
+        let var = &core.vars[vid.0 as usize];
+        let mut name = sanitize_ident(&format!("{}_{}", spec.name, var.name));
+        while taken.contains_key(&name) {
+            name.push('_');
+        }
+        (var, name)
+    })
 }
 
 /// Translates every spec it can.
@@ -334,12 +355,7 @@ impl<'a> Lowering<'a> {
         if self.start.is_some() {
             fields.push((STARTED.to_string(), "Bool".to_string()));
         }
-        for v in self
-            .spec
-            .fields
-            .iter()
-            .filter_map(|f| self.core.vars.get(f.0 as usize))
-        {
+        for v in self.variables() {
             let field = sanitize_ident(&v.name);
             if fields.iter().any(|(n, _)| *n == field) {
                 return unsupported(format!("PLean needs the name '{field}'"), v.span);
@@ -405,6 +421,9 @@ impl<'a> Lowering<'a> {
             name,
             state_type,
             fields,
+            params: (spec_params(self.core, self.spec))
+                .map(|(v, constant)| (sanitize_ident(&v.name), constant))
+                .collect(),
             tracks_state: self.tracks_state,
             start: self.start,
             handlers,
@@ -412,13 +431,20 @@ impl<'a> Lowering<'a> {
         Ok((lowered, dropped))
     }
 
+    /// The variables that the spec can change, so not its parameters.
+    fn variables(&self) -> impl Iterator<Item = &'a IrVar> + use<'a> {
+        let core = self.core;
+        (self.spec.fields[self.spec.param_count..].iter())
+            .filter_map(move |f| core.vars.get(f.0 as usize))
+    }
+
     fn env(&self, at: StateId) -> Env {
-        let vars = (self.spec.fields.iter())
-            .filter_map(|f| self.core.vars.get(f.0 as usize))
+        let vars = (self.variables())
             .map(|v| {
                 let field = sanitize_ident(&v.name);
                 (v.id, field_of(self.start.as_ref(), &field))
             })
+            .chain(spec_params(self.core, self.spec).map(|(v, constant)| (v.id, constant)))
             .collect();
         Env {
             vars,
@@ -448,12 +474,7 @@ impl<'a> Lowering<'a> {
         if self.tracks_state {
             state.insert(AT.into(), field_of(self.start.as_ref(), AT));
         }
-        for v in self
-            .spec
-            .fields
-            .iter()
-            .filter_map(|f| self.core.vars.get(f.0 as usize))
-        {
+        for v in self.variables() {
             let field = sanitize_ident(&v.name);
             let value = field_of(self.start.as_ref(), &field);
             state.insert(field, value);
@@ -570,12 +591,7 @@ impl<'a> Lowering<'a> {
             };
             next.insert(AT.into(), at);
         }
-        for v in self
-            .spec
-            .fields
-            .iter()
-            .filter_map(|f| self.core.vars.get(f.0 as usize))
-        {
+        for v in self.variables() {
             next.insert(sanitize_ident(&v.name), env.vars[&v.id].clone());
         }
         Ok(Outcome {

@@ -9,6 +9,7 @@ pub mod hir;
 pub mod index;
 pub mod module_algebra;
 pub mod param;
+mod test_block;
 pub mod ty;
 pub mod verif;
 
@@ -78,6 +79,9 @@ fn run_passes(
     // Pass 2B: Function & handler body type-checking (tolerant collecting mode).
     check::check_function_bodies(files, &ast_index, prog, diag)?;
 
+    // Pass 2B for tests: the arguments of the driver and of the specs.
+    test_block::check_test_arguments(files, &ast_index, prog, diag)?;
+
     // Pass 4 (gathering part): Verification declarations (`pure`, `invariant`, `Lemma`/`Theorem`,
     // `axiom`/`paxiom`, `init-holds`, `Proof`, and `ghost` isolation).
     verif::check_verification_and_ghosts(files, &ast_index, prog, diag)?;
@@ -90,7 +94,7 @@ fn run_passes(
 
     // Pass 2C: Capability propagation & `creates` inference.
     check::check_capabilities_and_creates(prog, diag)?;
-    conditions::check_action_conditions(prog, diag)?;
+    conditions::check_code_without_effects(prog, diag)?;
 
     // Pass 2D: What each machine can send, and sends that its `sends` list does not allow.
     effects::infer_send_sets(prog, diag)?;

@@ -1,6 +1,9 @@
 //! The `when` condition of an action reads the machine's own fields and does nothing else. So only
 //! the machine's own steps can make an action possible or impossible, and the checker may evaluate
 //! the condition once each time the machine becomes ready.
+//!
+//! The arguments that a test gives its driver and its specs are computed before anything exists, so
+//! the same rules hold for them.
 
 use std::collections::BTreeSet;
 
@@ -12,18 +15,21 @@ use crate::hir::{
     PureId, VarRole,
 };
 
-/// Reports every `when` condition that does more than read. Run it only on programs without
-/// errors.
-pub fn check_action_conditions(
+/// Reports every `when` condition and every argument of a test that does more than read. Run it only
+/// on programs without errors.
+pub fn check_code_without_effects(
     prog: &Program,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
     for f in &prog.funs {
-        if f.role != FunRole::ActionCondition {
-            continue;
-        }
+        let in_test = match f.role {
+            FunRole::ActionCondition => false,
+            FunRole::TestArguments => true,
+            _ => continue,
+        };
         let mut search = Search {
             prog,
+            in_test,
             seen: BTreeSet::new(),
             seen_pures: BTreeSet::new(),
             found: None,
@@ -32,15 +38,24 @@ pub fn check_action_conditions(
         let Some((span, what)) = search.found else {
             continue;
         };
-        let message =
-            format!("a `when` condition only reads the machine's own fields, but this one {what}");
+        let (message, code) = if in_test {
+            let message = format!(
+                "the arguments in a test only use constants and its parameters, but this {what}"
+            );
+            (message, codes::E_TEST_ARGUMENT)
+        } else {
+            let message = format!(
+                "a `when` condition only reads the machine's own fields, but this one {what}"
+            );
+            (message, codes::E_ACTION_CONDITION)
+        };
         let own = f.span.start <= span.start && span.end <= f.span.end && f.span.file == span.file;
         let d = if own {
             Diagnostic::error(span, message)
         } else {
             Diagnostic::error(f.span, message).with_secondary(span, "here")
         };
-        diag.report(d.with_code(codes::E_ACTION_CONDITION))?;
+        diag.report(d.with_code(code))?;
     }
     Ok(())
 }
@@ -48,6 +63,7 @@ pub fn check_action_conditions(
 /// Looks for the first thing that a condition may not do, in its own code and in what it calls.
 struct Search<'a> {
     prog: &'a Program,
+    in_test: bool,
     seen: BTreeSet<FunId>,
     seen_pures: BTreeSet<PureId>,
     found: Option<(Span, String)>,
@@ -172,7 +188,11 @@ impl Search<'_> {
             HirExprKind::Nondet | HirExprKind::FairNondet | HirExprKind::Choose(_) => {
                 self.note(
                     e.span,
-                    "makes a choice; choose in the body of the action instead",
+                    if self.in_test {
+                        "makes a choice"
+                    } else {
+                        "makes a choice; choose in the body of the action instead"
+                    },
                 );
             }
             HirExprKind::New { .. } => self.note(e.span, "creates a machine"),
@@ -227,8 +247,13 @@ impl Search<'_> {
                 self.expr(a);
                 self.expr(b);
             }
-            HirExprKind::Var(_)
-            | HirExprKind::EnumElem(..)
+            HirExprKind::Var(vid) => {
+                let v = &self.prog.vars[vid.0 as usize];
+                if self.in_test && v.role == VarRole::GlobalParam {
+                    self.note(e.span, format!("reads the global param '{}'", v.name));
+                }
+            }
+            HirExprKind::EnumElem(..)
             | HirExprKind::EventRef(_)
             | HirExprKind::Bool(_)
             | HirExprKind::Int(_)

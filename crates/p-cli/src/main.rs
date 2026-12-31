@@ -248,7 +248,10 @@ fn run_verify(args: &[String], host: &mut NativeHost) -> i32 {
 fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage: p observe [--pproj <path>] [-pf <files...>] [--monitor <name>]... [--input <file>...] [--stdin] [--tcp <addr>] [--max-connections <N>] [--format jsonl|otel|auto] [--sort] [--window-ms <ms>] [--per-key] [-j <workers>] [--fail-fast] [--json]\n\n\
+            "Usage: p observe [--pproj <path>] [-pf <files...>] [--monitor <name>]... [-tc <test>] [--input <file>...] [--stdin] [--tcp <addr>] [--max-connections <N>] [--format jsonl|otel|auto] [--sort] [--window-ms <ms>] [--per-key] [-j <workers>] [--fail-fast] [--json]\n\n\
+             All specs run, or those that --monitor names. -tc runs the specs that a test checks, with\n\
+             the arguments that it gives them; a spec with parameters needs this. The test itself\n\
+             does not run.\n\n\
              Lines are taken to be in the order of their timestamps. --sort sorts the whole log, and\n\
              --window-ms allows each input to be out of order by this much.\n\n\
              The key of an event says that it does not concern events with other keys. This is checked\n\
@@ -300,6 +303,14 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
                     return 2;
                 };
                 cfg.monitor_names.push(v.clone());
+                i += 2;
+            }
+            "--testcase" | "-tc" => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
+                    host.write_stderr("error: -tc/--testcase requires a test name\n");
+                    return 2;
+                };
+                cfg.test = Some(v.clone());
                 i += 2;
             }
             "--input" | "-i" => {

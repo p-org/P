@@ -14,8 +14,8 @@ use rustc_hash::FxHashSet;
 
 use crate::check::{action_span, undeclared_send};
 use crate::hir::{
-    EVENT_HALT, EventId, FunId, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStmt,
-    InterfaceId, MachineId, ModuleInfo, Program, PureId, VarId, VarRole,
+    EVENT_HALT, EventId, FunId, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirSpecUse,
+    HirStmt, InterfaceId, MachineId, ModuleInfo, Program, PureId, VarId, VarRole,
 };
 
 /// Effects of one machine or monitor, over all its states.
@@ -117,11 +117,13 @@ pub fn check_monitor_handlers(prog: &Program, diag: &mut DiagnosticBag) {
 }
 
 /// Global `param`s read by the machines that a run starting with `main` can create, and by the
-/// monitors attached to the module. Each comes with a machine that reads it and the place.
+/// monitors attached to the module or in `checks`. Each comes with a machine that reads it and the
+/// place.
 pub fn params_read(
     prog: &Program,
     main: Option<MachineId>,
     info: &ModuleInfo,
+    checks: &[HirSpecUse],
 ) -> BTreeMap<VarId, (MachineId, Span)> {
     if prog.global_params.is_empty() {
         return BTreeMap::new();
@@ -158,7 +160,7 @@ pub fn params_read(
             }
         }
     }
-    for &mon in info.monitor_map.keys() {
+    for mon in (info.monitor_map.keys().copied()).chain(checks.iter().map(|used| used.spec)) {
         note(mon, &machine_effects(prog, mon, &assigned));
     }
     reads

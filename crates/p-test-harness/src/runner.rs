@@ -38,10 +38,10 @@ use p_vm::runtime::{Runtime, RuntimeConfig};
 use p_vm::{ForeignRegistry, StepAction, VmError, VmStepper};
 use serde_json::{Value, json};
 
-use crate::diff_observe::verify_observe_records_differential;
+use crate::diff_observe::compare_observe;
 use crate::diff_rust::{
-    LockstepCase, LockstepEvent, LockstepVal, sanitize_crate_name, verify_machine_lockstep_cases,
-    verify_monitor_lockstep,
+    LockstepCase, LockstepEvent, LockstepVal, param_types, sanitize_crate_name,
+    verify_machine_lockstep_cases, verify_monitor_lockstep, verify_monitor_lockstep_with_args,
 };
 use crate::directives::{
     DiagExpectKind, DiagExpectation, EngineKind, ExpectVerdict, ExpectedBug, TestDirectives,
@@ -1607,11 +1607,21 @@ fn run_conformance_rust_emit(
     }
 
     // 2. Verify any spec/scenario monitor that observed announced events in 3-way lockstep!
-    for mon in core
-        .machines
-        .iter()
-        .filter(|m| matches!(m.kind, MachineKind::Spec | MachineKind::Scenario))
-    {
+    for (i, spec) in specs_with_args(core, code, plan_idx)?.iter().enumerate() {
+        if !spec.args.is_empty() && !extracted.announced_events.is_empty() {
+            verify_monitor_lockstep_with_args(
+                &format!("{tag}_{}_{i}", spec.machine.name),
+                src,
+                spec.machine.name.as_str(),
+                &spec.args,
+                &extracted.announced_events,
+            )?;
+            verified_any = true;
+        }
+    }
+    for mon in core.machines.iter().filter(|m| {
+        matches!(m.kind, MachineKind::Spec | MachineKind::Scenario) && m.param_count == 0
+    }) {
         if !extracted.announced_events.is_empty() {
             verify_monitor_lockstep(
                 &format!("{tag}_{}", mon.name),
@@ -1666,8 +1676,46 @@ fn run_conformance_observe(
         }
     }
 
-    verify_observe_records_differential(&tag, src, &[], &records)?;
+    // A spec with parameters gets its arguments from the test.
+    let test = (specs_with_args(core, code, plan_idx)?.iter())
+        .any(|spec| !spec.args.is_empty())
+        .then(|| code.plans[plan_idx].name.as_str());
+    compare_observe(&tag, src, test, &[], &records)?;
     Ok(())
+}
+
+/// A spec that a test checks, with the values of its parameters.
+pub(crate) struct SpecWithArgs<'a> {
+    pub machine: &'a p_ir::IrMachine,
+    pub args: Vec<LockstepVal>,
+}
+
+/// The specs of a test, in the order in which they run.
+pub(crate) fn specs_with_args<'a>(
+    core: &'a CoreProgram,
+    code: &Arc<Code>,
+    plan_idx: usize,
+) -> Result<Vec<SpecWithArgs<'a>>, String> {
+    let registry = Arc::new(ForeignRegistry::new());
+    let (args, strings) = Runtime::spec_arguments(Arc::clone(code), plan_idx, registry)
+        .map_err(|e| format!("no arguments for the specs: {e:?}"))?;
+    (code.plans[plan_idx].monitors.iter().zip(&args))
+        .map(|(used, args)| {
+            let machine = &core.machines[used.machine_id as usize];
+            let args = match args {
+                p_vm::value::Value::NamedTuple(args) => {
+                    (args.1.iter().zip(param_types(core, machine)))
+                        .map(|(value, ty)| {
+                            let text = value.format_display(&strings, code);
+                            parse_display_by_type(core, ty, &text, &mut PeerNames::default())
+                        })
+                        .collect::<Result<_, _>>()?
+                }
+                _ => Vec::new(),
+            };
+            Ok(SpecWithArgs { machine, args })
+        })
+        .collect()
 }
 
 struct ExtractedTraceEvents {

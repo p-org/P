@@ -418,6 +418,41 @@ machine Node(id: int, peers: set[machine], // who else
 }
 
 #[test]
+fn formats_test_blocks() {
+    let src = r#"
+spec  AtMost( most:int , names:seq[ string ] ) observes eA { ignore eA; }
+test tcPlain{system{ A,B -> IB };main  Driver ;}
+test tcAll( n :int in [ 1,-2 ],b: bool in[true , false] )where n>1&&( b==true ) cover  2 { // all of them
+check AtMost( most=n+1,names=Names( ) ) , Quiet;
+   // the machines
+  system union M , { Driver };
+
+    main Driver( n,b ); // starts
+check Quiet; }
+"#;
+    let expected = r#"spec AtMost(most: int, names: seq[string]) observes eA {
+    ignore eA;
+}
+
+test tcPlain {
+    system { A, B -> IB };
+    main Driver;
+}
+
+test tcAll(n: int in [1, -2], b: bool in [true, false]) where n > 1 && b == true cover 2 { // all of them
+    check AtMost(most = n + 1, names = Names()), Quiet;
+    // the machines
+    system union M, { Driver };
+
+    main Driver(n, b); // starts
+    check Quiet;
+}
+"#;
+    let formatted = assert_format_invariants("test_blocks", src, &FormatOptions::default());
+    assert_eq!(formatted, expected);
+}
+
+#[test]
 fn formats_module_algebra_strings_and_floats() {
     let src = r#"
 event eA;

@@ -1,0 +1,192 @@
+//! The parameters of a test with a block, and the arguments that it gives its driver and its specs:
+//! `test T(n: int in [1, 2]) { system M; main Driver(n); check S(n); }`.
+
+use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
+use p_span::Span;
+use p_syntax::ast::{Expr, Ident, MachineKind, ProgramFile, TestDecl, TestUse, TopDecl};
+use rustc_hash::FxHashMap;
+use smol_str::SmolStr;
+
+use crate::check::check_test_code;
+use crate::env::{AstIndex, alloc_var, check_global_param_collision, resolve_type_expr};
+use crate::hir::{
+    FunId, FunRole, HirExpr, HirFun, HirSpecUse, HirStmt, MachineId, Program, TestId, VarId,
+    VarRole,
+};
+use crate::ty::{PType, format_type, is_same_type};
+
+type Locals = FxHashMap<SmolStr, VarId>;
+
+pub fn check_test_arguments(
+    files: &[ProgramFile],
+    ast_index: &AstIndex,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    for idx in 0..prog.tests.len() {
+        let Some(&(file, decl)) = ast_index.test_ast.get(&TestId(idx as u32)) else {
+            continue;
+        };
+        let TopDecl::Test(test) = &files[file].decls[decl] else {
+            continue;
+        };
+        let Some(block) = &test.block else {
+            continue;
+        };
+        let locals = declare_params(idx, test, prog, diag)?;
+        if let Some(cond) = &test.assume {
+            check_where(cond, &locals, prog, diag)?;
+        }
+        // A driver or a spec that does not exist is reported with the modules.
+        let driver = find(&block.main.machine, prog);
+        if let Some(mid) = driver.filter(|&m| kind(m, prog) == MachineKind::Machine) {
+            prog.tests[idx].main_args = arguments(mid, &block.main, &locals, prog, diag)?;
+        }
+        for used in block.checks.iter().flat_map(|clause| &clause.specs) {
+            let spec = find(&used.machine, prog);
+            if let Some(spec) = spec.filter(|&m| kind(m, prog) != MachineKind::Machine) {
+                let args = arguments(spec, used, &locals, prog, diag)?;
+                prog.tests[idx].checks.push(HirSpecUse {
+                    spec,
+                    args,
+                    interfaces: Vec::new(),
+                    span: used.span,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find(name: &Ident, prog: &Program) -> Option<MachineId> {
+    prog.machine_by_name.get(&name.name).copied()
+}
+
+fn kind(mid: MachineId, prog: &Program) -> MachineKind {
+    prog.machines[mid.0 as usize].kind
+}
+
+fn declare_params(
+    idx: usize,
+    test: &TestDecl,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<Locals, StrictAbort> {
+    let mut locals = Locals::default();
+    for binding in &test.params {
+        let Some(ty_expr) = &binding.ty else {
+            continue;
+        };
+        let name = &binding.name;
+        let ty = resolve_type_expr(ty_expr, prog, diag)?;
+        if check_global_param_collision(name, "test parameter", prog, diag)? {
+            continue;
+        }
+        let is = |other| is_same_type(&ty, &other, prog);
+        if !ty.is_error() && !is(PType::Bool) && !is(PType::Int) {
+            let message = format!(
+                "a test parameter is a 'bool' or an 'int', not a '{}'",
+                format_type(&ty, prog)
+            );
+            diag.report(
+                Diagnostic::error(ty_expr.span(), message).with_code(codes::E_PARAM_ERROR),
+            )?;
+        }
+        let var = alloc_var(
+            prog,
+            name.name.clone(),
+            ty,
+            false,
+            VarRole::TestParam,
+            None,
+            name.span,
+        );
+        prog.tests[idx].params.push(var);
+        // `param.rs` reports a name that is there twice.
+        locals.entry(name.name.clone()).or_insert(var);
+    }
+    Ok(locals)
+}
+
+fn check_where(
+    cond: &Expr,
+    locals: &Locals,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let fid = add_fun(cond.span(), PType::Bool, prog);
+    let value = check_test_code(fid, locals.clone(), prog, diag, |c| c.check_expr(cond))?;
+    // `param.rs` evaluates the condition; nothing calls this function.
+    prog.funs.pop();
+    if !value.ty.is_error() && !is_same_type(&value.ty, &PType::Bool, prog) {
+        let message = format!(
+            "a `where` condition is a 'bool', but this has type '{}'",
+            format_type(&value.ty, prog)
+        );
+        diag.report(Diagnostic::error(value.span, message).with_code(codes::E_TYPE_MISMATCH))?;
+    }
+    Ok(())
+}
+
+/// The function that computes the arguments of `used`, if the machine or spec has parameters.
+fn arguments(
+    mid: MachineId,
+    used: &TestUse,
+    locals: &Locals,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<Option<FunId>, StrictAbort> {
+    let m = &prog.machines[mid.0 as usize];
+    if m.params.is_empty() {
+        if let Some(first) = used.args.first() {
+            let (word, name) = (m.kind_word(), &m.name);
+            let message = format!("{word} '{name}' has no parameters");
+            let help = format!("declare them after its name: `{word} {name}(n: int)`");
+            diag.report(
+                Diagnostic::error(first.span(), message)
+                    .with_code(codes::E_ARITY_MISMATCH)
+                    .with_help(help),
+            )?;
+        }
+        return Ok(None);
+    }
+    let payload = m.payload.clone();
+    let fid = add_fun(used.span, payload, prog);
+    let value: HirExpr = check_test_code(fid, locals.clone(), prog, diag, |c| {
+        let mut args = Vec::with_capacity(used.args.len());
+        for arg in &used.args {
+            args.push(c.check_expr(arg)?);
+        }
+        c.check_arguments(mid, &used.names, args, used.span)
+    })?;
+    prog.funs[fid.0 as usize].body = vec![HirStmt::Return {
+        value: Some(value),
+        span: used.span,
+    }];
+    Ok(Some(fid))
+}
+
+fn add_fun(span: Span, ret: PType, prog: &mut Program) -> FunId {
+    let id = FunId(prog.funs.len() as u32);
+    prog.funs.push(HirFun {
+        id,
+        name: SmolStr::new(format!("__anon_{}", id.0)),
+        owner: None,
+        role: FunRole::TestArguments,
+        is_anon: true,
+        is_foreign: false,
+        params: Vec::new(),
+        ret,
+        ret_var: None,
+        declared_creates: None,
+        creates: Default::default(),
+        locals: Vec::new(),
+        body: Vec::new(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        caps: Default::default(),
+        callees: Vec::new(),
+        span,
+    });
+    id
+}

@@ -16,9 +16,10 @@ use p_checker::{BufferKind, BugCategory, Verdict};
 use p_observe_core::EventRecord;
 use p_vm::compile::compile_program;
 
-use crate::diff_observe::verify_observe_records_differential;
+use crate::diff_observe::compare_observe;
 use crate::diff_rust::{
-    LockstepEvent, LockstepVal, compile_p_to_core, verify_machine_lockstep, verify_monitor_lockstep,
+    LockstepEvent, LockstepVal, compile_p_to_core, verify_machine_lockstep,
+    verify_monitor_lockstep_with_args,
 };
 use crate::directives::EngineKind;
 use crate::runner::{run_explicit_engine, verify_fmt_invariants, verify_vm_invariants};
@@ -102,6 +103,8 @@ pub struct GeneratedDeterministicMachine {
 pub struct GeneratedDeterministicMonitor {
     pub seed: u64,
     pub monitor_name: String,
+    /// The arguments that the test in `source` gives it, if it has parameters.
+    pub args: Vec<LockstepVal>,
     pub source: String,
     pub lockstep_events: Vec<LockstepEvent>,
     pub partitioned_records: Vec<EventRecord>,
@@ -663,6 +666,7 @@ pub fn generate_deterministic_monitor(seed: u64) -> GeneratedDeterministicMonito
     s.push_str("event eClose: int;\n");
     s.push_str("event eHeartbeat;\n\n");
 
+    let has_params = (seed / 2) % 3 == 1;
     if (seed / 2).is_multiple_of(3) {
         s.push_str("scenario SessionMonitor observes eOpen, eOp, eClose {\n");
         s.push_str("    var sessionId: int;\n");
@@ -701,7 +705,15 @@ pub fn generate_deterministic_monitor(seed: u64) -> GeneratedDeterministicMonito
         s.push_str("    }\n");
         s.push_str("}\n");
     } else {
-        s.push_str("spec SessionMonitor observes eOpen, eOp, eClose {\n");
+        let params = if has_params {
+            "(maxOps: int, name: string, bad: set[int])"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            s,
+            "spec SessionMonitor{params} observes eOpen, eOp, eClose {{"
+        );
         s.push_str("    var sessionId: int;\n");
         s.push_str("    var ops: int;\n");
         s.push_str("    var okFlag: bool;\n");
@@ -715,11 +727,19 @@ pub fn generate_deterministic_monitor(seed: u64) -> GeneratedDeterministicMonito
         s.push_str("    state Open {\n");
         s.push_str("        on eOp do (val: int) {\n");
         s.push_str("            ops = ops + 1;\n");
-        let _ = writeln!(
-            s,
-            "            assert ops <= {max_ops}, \"too many ops in session\";"
-        );
-        s.push_str("            if (val < 0) {\n");
+        let limit = if has_params {
+            "maxOps".to_string()
+        } else {
+            max_ops.to_string()
+        };
+        let message = if has_params {
+            "name"
+        } else {
+            "\"too many ops in session\""
+        };
+        let _ = writeln!(s, "            assert ops <= {limit}, {message};");
+        let negative = if has_params { "val in bad" } else { "val < 0" };
+        let _ = writeln!(s, "            if ({negative}) {{");
         s.push_str("                okFlag = false;\n");
         s.push_str("                assert okFlag, \"negative op payload\";\n");
         s.push_str("            }\n");
@@ -730,6 +750,22 @@ pub fn generate_deterministic_monitor(seed: u64) -> GeneratedDeterministicMonito
         s.push_str("        }\n");
         s.push_str("    }\n");
         s.push_str("}\n");
+    }
+
+    let mut args = Vec::new();
+    if has_params {
+        let name = format!("session {seed}");
+        s.push_str("fun Bad(): set[int] {\n    var bad: set[int];\n    bad += (-1);\n    bad += (-2);\n    return bad;\n}\n\n");
+        s.push_str("machine Sender {\n    entry {\n        announce eOpen, 1;\n        announce eOp, 1;\n        announce eClose, 1;\n    }\n}\n\n");
+        let _ = writeln!(
+            s,
+            "test tcSession {{\n    system {{ Sender }};\n    main Sender;\n    check SessionMonitor(bad = Bad(), maxOps = {max_ops}, name = {name:?});\n}}"
+        );
+        args = vec![
+            LockstepVal::Int(max_ops),
+            LockstepVal::String(name),
+            LockstepVal::Set(vec![LockstepVal::Int(-1), LockstepVal::Int(-2)]),
+        ];
     }
 
     // Build single-stream lockstep events.
@@ -793,6 +829,7 @@ pub fn generate_deterministic_monitor(seed: u64) -> GeneratedDeterministicMonito
     GeneratedDeterministicMonitor {
         seed,
         monitor_name: "SessionMonitor".to_string(),
+        args,
         source: s,
         lockstep_events,
         partitioned_records,
@@ -927,15 +964,17 @@ pub fn run_rust_lockstep_differential_case(seed: u64) -> Result<RustLockstepDiff
         let proto = generate_deterministic_monitor(seed);
         let tag = format!("gen_mon_{seed}");
         verify_fmt_invariants(&tag, &proto.source)?;
-        let rep = verify_monitor_lockstep(
+        let rep = verify_monitor_lockstep_with_args(
             &tag,
             &proto.source,
             &proto.monitor_name,
+            &proto.args,
             &proto.lockstep_events,
         )?;
-        let _obs = verify_observe_records_differential(
+        let _obs = compare_observe(
             &format!("gen_obs_{seed}"),
             &proto.source,
+            (!proto.args.is_empty()).then_some("tcSession"),
             std::slice::from_ref(&proto.monitor_name),
             &proto.partitioned_records,
         )?;

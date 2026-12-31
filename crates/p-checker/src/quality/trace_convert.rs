@@ -595,6 +595,7 @@ fn convert_recorded_events(code: &Code, rt: &Runtime, events: &[TraceEvent]) -> 
             TraceEventKind::CreateMonitor {
                 monitor_name,
                 monitor_id,
+                payload,
             } => TraceStep {
                 step,
                 kind: "create_monitor".to_string(),
@@ -602,7 +603,7 @@ fn convert_recorded_events(code: &Code, rt: &Runtime, events: &[TraceEvent]) -> 
                 state: None,
                 event: None,
                 target: None,
-                payload: None,
+                payload: non_null_payload(payload),
                 detail: None,
             },
             TraceEventKind::CreateMachine {

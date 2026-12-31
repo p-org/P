@@ -17,8 +17,8 @@ use smol_str::SmolStr;
 
 use crate::code::{
     CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeAction, CodeConst, CodeEnum, CodeEvent, CodeField,
-    CodeFun, CodeGlobalParam, CodeInterface, CodeMachine, CodePlan, CodeState, ConstIdx, FuncId,
-    Instr, Pc, RecvCaseCode, Reg, StateActionCode, TypeIdx,
+    CodeFun, CodeGlobalParam, CodeInterface, CodeMachine, CodePlan, CodePlanMonitor, CodeState,
+    ConstIdx, FuncId, Instr, Pc, RecvCaseCode, Reg, StateActionCode, TypeIdx,
 };
 use crate::value::{EMPTY_STR_ID, StrId, StringInterner, Value};
 
@@ -326,7 +326,7 @@ impl<'a> CodeBuilder<'a> {
 
     fn build_global_params(&mut self) {
         for v in &self.core.vars {
-            if v.role != VarRole::GlobalParam {
+            if !matches!(v.role, VarRole::GlobalParam | VarRole::TestParam) {
                 continue;
             }
             let slot = self.global_params.len() as u16;
@@ -737,10 +737,12 @@ impl<'a> CodeBuilder<'a> {
                     (creator.0, inner.iter().map(|(k, v)| (k.0, v.0)).collect())
                 })
                 .collect();
-            let monitor_map = p
-                .monitor_map
-                .iter()
-                .map(|(mon, ifaces)| (mon.0, ifaces.iter().map(|i| i.0).collect()))
+            let monitors = (p.monitors.iter())
+                .map(|m| CodePlanMonitor {
+                    machine_id: m.machine.0,
+                    args: m.args.map(|f| f.0),
+                    interfaces: m.interfaces.iter().map(|i| i.0).collect(),
+                })
                 .collect();
             let private_events = p
                 .private_events
@@ -766,7 +768,8 @@ impl<'a> CodeBuilder<'a> {
                 main_interface: p.main_interface.map(|i| i.0),
                 interface_def,
                 link_map,
-                monitor_map,
+                main_args: p.main_args.map(|f| f.0),
+                monitors,
                 private_events,
                 private_interfaces,
                 param_values,
@@ -964,7 +967,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.emit(Instr::LoadField(dst, slot), span);
                 Ok(dst)
             }
-            VarRole::GlobalParam => {
+            VarRole::GlobalParam | VarRole::TestParam => {
                 let Some(&slot) = self.builder.global_param_slot.get(&vid) else {
                     self.builder.errors.push(
                         Diagnostic::error(
@@ -1036,7 +1039,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 }
                 Ok(())
             }
-            VarRole::GlobalParam | VarRole::QuantBinder => {
+            VarRole::GlobalParam | VarRole::TestParam | VarRole::QuantBinder => {
                 self.builder.errors.push(
                     Diagnostic::error(
                         span,
@@ -1743,9 +1746,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                             Err(())
                         }
                     }
-                    VarRole::Field | VarRole::GlobalParam | VarRole::QuantBinder => {
-                        self.load_var_to_fresh_reg(*vid, span)
-                    }
+                    VarRole::Field
+                    | VarRole::GlobalParam
+                    | VarRole::TestParam
+                    | VarRole::QuantBinder => self.load_var_to_fresh_reg(*vid, span),
                 }
             }
             HirExprKind::EnumElem(eid, elem_id) => {

@@ -44,6 +44,57 @@ Where:
 When a test case is executed, the P checker creates the specified main machine to start the system's execution.
 </test_case_declaration>
 
+<test_blocks>
+A test with a block names its machines, starts the driver with arguments, and lists the specs to check. Prefer it to the form `test tName [main=mName]: ...`:
+
+```p
+spec AnsweredWithin(limit: int) observes eRequest, eResponse {
+  var waiting: int;
+
+  on eRequest do {
+    waiting = waiting + 1;
+    assert waiting <= limit;
+  }
+  on eResponse do {
+    waiting = waiting - 1;
+  }
+}
+
+machine Driver(clients: int) {
+  entry {
+    var i: int;
+    var server: Server;
+    server = new Server();
+    while (i < clients) {
+      new Client(server = server, id = i);
+      i = i + 1;
+    }
+  }
+}
+
+test tcOneClient {
+  system { Server, Client, Driver };
+  main Driver(1);
+  check AnsweredWithin(1), Progress;
+}
+
+// Runs for every pair of values that `where` allows.
+test tcClients(n: int in [2, 3], limit: int in [3, 4]) where n <= limit {
+  system { Server, Client, Driver };
+  main Driver(clients = n);
+  check AnsweredWithin(limit), Progress;
+}
+```
+
+1. `system` takes any module expression, such as `system union Servers, { Client };`. Do not write `assert ... in` there: use `check`.
+2. `main` names one machine. Its arguments are its parameters, all by position or all by name.
+3. `check` lists the specs. A test checks no other specs, so a test without `check` checks only assertions, unhandled events and deadlocks.
+4. The same spec can be checked twice with different arguments: `check AnsweredWithin(1), AnsweredWithin(3);`.
+5. A test's parameters can stand in the arguments of `main` and `check`. Code cannot stand in a test: it belongs in the driver, which is an ordinary machine.
+6. Arguments may call functions that only compute a value. They cannot use `choose`, `$`, `new`, `send` or `assert`.
+7. For many parameters, `cover 2` after `where` runs fewer tests: every pair of values is still in one of them.
+</test_blocks>
+
 <properties_checked>
 ## Properties Checked by the P Checker
 

@@ -443,6 +443,26 @@ pub fn check_capabilities_and_creates(
     Ok(())
 }
 
+/// Checks code that a test contains, with the parameters of the test as `locals`.
+pub(crate) fn check_test_code<T>(
+    fid: FunId,
+    locals: FxHashMap<SmolStr, VarId>,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+    check: impl FnOnce(&mut BodyChecker<'_>) -> Result<T, StrictAbort>,
+) -> Result<T, StrictAbort> {
+    check(&mut BodyChecker {
+        fid,
+        owner: None,
+        locals,
+        loop_depth: 0,
+        verif_mode: false,
+        quant_binders: Vec::new(),
+        prog,
+        diag,
+    })
+}
+
 /// Turns the condition into the body `return cond;`.
 fn check_action_condition(
     fid: FunId,
@@ -687,8 +707,9 @@ impl<'a> BodyChecker<'a> {
             return Ok(());
         }
         let message = format!(
-            "'{}' is a parameter of machine '{}', and a parameter never changes",
+            "'{}' is a parameter of {} '{}', and a parameter never changes",
             ident.as_str(),
+            m.kind_word(),
             m.name
         );
         self.diag.report(
@@ -708,27 +729,41 @@ impl<'a> BodyChecker<'a> {
         span: Span,
     ) -> Result<Vec<HirExpr>, StrictAbort> {
         let interface = &self.prog.interfaces[iid.0 as usize];
+        if let Some(mid) = interface.implicit_machine
+            && !self.prog.machines[mid.0 as usize].params.is_empty()
+        {
+            return Ok(vec![self.check_arguments(mid, names, args, span)?]);
+        }
         let callee = interface.name.clone();
         let payload = interface.payload.clone();
-        let params: Vec<VarId> = (interface.implicit_machine)
-            .map(|mid| self.prog.machines[mid.0 as usize].params.clone())
-            .unwrap_or_default();
-        if params.is_empty() {
-            if let Some(first) = names.first() {
-                let message = format!("'{callee}' has no parameters, so its argument has no name");
-                self.diag.report(
-                    Diagnostic::error(first.span, message)
-                        .with_code(codes::E_ARITY_MISMATCH)
-                        .with_help(format!(
-                            "declare the parameters after the name: `machine {callee}({}: ...)`",
-                            first.as_str()
-                        )),
-                )?;
-            } else {
-                self.validate_payload_types(&payload, &args, span)?;
-            }
-            return Ok(args);
+        if let Some(first) = names.first() {
+            let message = format!("'{callee}' has no parameters, so its argument has no name");
+            self.diag.report(
+                Diagnostic::error(first.span, message)
+                    .with_code(codes::E_ARITY_MISMATCH)
+                    .with_help(format!(
+                        "declare the parameters after the name: `machine {callee}({}: ...)`",
+                        first.as_str()
+                    )),
+            )?;
+        } else {
+            self.validate_payload_types(&payload, &args, span)?;
         }
+        Ok(args)
+    }
+
+    /// Checks one argument for each parameter of a machine or spec. They become one named tuple in
+    /// the order of the parameters.
+    pub(crate) fn check_arguments(
+        &mut self,
+        mid: MachineId,
+        names: &[Ident],
+        args: Vec<HirExpr>,
+        span: Span,
+    ) -> Result<HirExpr, StrictAbort> {
+        let m = &self.prog.machines[mid.0 as usize];
+        let (callee, kind) = (m.name.clone(), m.kind_word());
+        let (params, payload) = (m.params.clone(), m.payload.clone());
         let param = |i: usize| &self.prog.vars[params[i].0 as usize];
         let signature = || {
             let one = |i| {
@@ -739,16 +774,18 @@ impl<'a> BodyChecker<'a> {
                 )
             };
             let all: Vec<String> = (0..params.len()).map(one).collect();
-            format!("machine {callee}({})", all.join(", "))
+            format!("{kind} {callee}({})", all.join(", "))
         };
 
+        // In a test, no argument has an effect (E0412).
+        let in_test = self.prog.funs[self.fid.0 as usize].role == FunRole::TestArguments;
         // The place of each argument among the parameters.
         let mut places = Vec::with_capacity(args.len());
         let mut errors = Vec::new();
         for (i, name) in names.iter().enumerate() {
             let place = (0..params.len()).find(|&p| param(p).name == name.name);
             let Some(place) = place else {
-                let message = format!("machine '{callee}' has no parameter '{}'", name.as_str());
+                let message = format!("{kind} '{callee}' has no parameter '{}'", name.as_str());
                 let candidates = (0..params.len()).map(|p| param(p).name.as_str());
                 errors.push(crate::with_did_you_mean(
                     Diagnostic::error(name.span, message)
@@ -763,7 +800,8 @@ impl<'a> BodyChecker<'a> {
                 let message = format!("'{}' is given twice", name.as_str());
                 errors.push(Diagnostic::error(name.span, message).with_code(codes::E_DUP_DECL));
             }
-            if places.last().is_some_and(|&last| last > place)
+            if !in_test
+                && places.last().is_some_and(|&last| last > place)
                 && args.iter().any(|arg| !only_reads(arg))
             {
                 let message = "these arguments are not in the order of the parameters, and one of \
@@ -793,7 +831,7 @@ impl<'a> BodyChecker<'a> {
                         args.len()
                     )
                 } else {
-                    format!("no value for {} of machine '{callee}'", missing.join(", "))
+                    format!("no value for {} of {kind} '{callee}'", missing.join(", "))
                 };
                 errors.push(
                     Diagnostic::error(span, message)
@@ -810,7 +848,7 @@ impl<'a> BodyChecker<'a> {
             for error in errors {
                 self.diag.report(error)?;
             }
-            return Ok(vec![err_expr(span)]);
+            return Ok(err_expr(span));
         }
 
         let mut fields: Vec<(usize, HirExpr)> = places.into_iter().zip(args).collect();
@@ -821,11 +859,11 @@ impl<'a> BodyChecker<'a> {
         }
         let name = |place: usize| self.prog.vars[params[place].0 as usize].name.clone();
         let fields = fields.into_iter().map(|(p, arg)| (name(p), arg)).collect();
-        Ok(vec![HirExpr {
+        Ok(HirExpr {
             kind: HirExprKind::NamedTuple(fields),
             ty: payload,
             span,
-        }])
+        })
     }
 
     /// Checks a constant event that the machine's own code sends or announces against its `sends`

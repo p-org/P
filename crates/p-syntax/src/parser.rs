@@ -36,6 +36,9 @@ pub fn parse(file: FileId, src: &str) -> ParseOutput {
     }
 }
 
+/// The parameters of a test with a block, its `where` and its `cover`.
+type TestHeader = (Vec<ParamBinding>, Option<Expr>, Option<TWise>);
+
 struct Parser<'a> {
     src: &'a str,
     tokens: Vec<Token>,
@@ -2474,6 +2477,9 @@ impl<'a> Parser<'a> {
 
     fn parse_test_decl(&mut self) -> Result<TestDecl, ()> {
         let start = self.expect(TokenKind::Test)?.span;
+        if self.at(TokenKind::Ident) && self.peek_at(1).kind != TokenKind::LBrack {
+            return self.parse_test_block(start);
+        }
         let params = if self.eat(TokenKind::Param).is_some() {
             self.expect(TokenKind::LParen)?;
             let mut bindings = Vec::new();
@@ -2492,6 +2498,7 @@ impl<'a> Parser<'a> {
                 bindings.push(ParamBinding {
                     span: pname.span.merge(rbrack),
                     name: pname,
+                    ty: None,
                     values: vals,
                 });
                 if self.eat(TokenKind::Comma).is_none() {
@@ -2553,7 +2560,201 @@ impl<'a> Parser<'a> {
             twise,
             main,
             expr,
+            block: None,
             span: start.merge(end),
+        })
+    }
+
+    /// What comes before the `{` in `test T(n: int in [1, 2]) where n > 1 cover 2 { ... }`, after
+    /// the name.
+    fn parse_test_header(&mut self) -> Result<TestHeader, ()> {
+        let mut params = Vec::new();
+        if self.eat(TokenKind::LParen).is_some() {
+            if self.at(TokenKind::RParen) {
+                let span = self.peek().span;
+                let message = "without parameters, there are no parentheses after the name";
+                self.error(span, message);
+                return Err(());
+            }
+            loop {
+                params.push(self.parse_typed_param_binding()?);
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen)?;
+        }
+        let mut assume = None;
+        if self.at_ident_text("where") {
+            self.bump();
+            assume = Some(self.parse_expr()?);
+        }
+        let mut twise = None;
+        if self.at_ident_text("cover") {
+            self.bump();
+            let k = self.expect(TokenKind::IntLit)?;
+            twise = Some(TWise::Wise(self.slice(k.span).parse().unwrap_or(0)));
+        }
+        if !self.at(TokenKind::LBrace) {
+            self.expect(TokenKind::LBrace)?;
+        }
+        Ok((params, assume, twise))
+    }
+
+    /// `n: int in [1, 2]`
+    fn parse_typed_param_binding(&mut self) -> Result<ParamBinding, ()> {
+        let name = self.expect_ident()?;
+        self.expect(TokenKind::Colon)?;
+        let ty = self.parse_type()?;
+        self.expect(TokenKind::In)?;
+        self.expect(TokenKind::LBrack)?;
+        if self.at(TokenKind::RBrack) {
+            let message = format!("list at least one value for '{}'", name.as_str());
+            self.error(self.peek().span, message);
+            return Err(());
+        }
+        let mut values = vec![self.parse_param_val()?];
+        while self.eat(TokenKind::Comma).is_some() {
+            values.push(self.parse_param_val()?);
+        }
+        let end = self.expect(TokenKind::RBrack)?.span;
+        Ok(ParamBinding {
+            span: name.span.merge(end),
+            name,
+            ty: Some(ty),
+            values,
+        })
+    }
+
+    /// The rest of `test T(n: int in [1, 2]) where n > 1 cover 2 { ... }` after `test`.
+    fn parse_test_block(&mut self, start: Span) -> Result<TestDecl, ()> {
+        let name = self.expect_ident()?;
+        let header = self.parse_test_header();
+        if header.is_err() {
+            // The block can still have errors of its own.
+            while !self.at(TokenKind::LBrace) && !self.at_eof() && !self.at_top_decl_start() {
+                self.bump();
+            }
+            if !self.at(TokenKind::LBrace) {
+                return Err(());
+            }
+        }
+
+        self.expect(TokenKind::LBrace)?;
+        let (mut system, mut main, mut checks, mut order) = (None, None, Vec::new(), Vec::new());
+        let errors_before = self.errors.len();
+        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let first = self.peek().span;
+            let item = if self.at_ident_text("system") {
+                self.parse_system_clause().map(|expr| {
+                    order.push(TestItem::System(first.merge(self.prev_span())));
+                    let again = system.is_some();
+                    system.get_or_insert(expr);
+                    again.then_some("system")
+                })
+            } else if self.at(TokenKind::Main) {
+                self.parse_main_clause().map(|driver| {
+                    order.push(TestItem::Main(first.merge(self.prev_span())));
+                    let again = main.is_some();
+                    main.get_or_insert(driver);
+                    again.then_some("main")
+                })
+            } else if self.at_ident_text("check") {
+                self.parse_check_clause().map(|clause| {
+                    order.push(TestItem::Check(clause.span));
+                    checks.push(clause);
+                    None
+                })
+            } else {
+                self.error(
+                    first,
+                    "a test contains only `system`, `main` and `check`; code belongs in the \
+                     machine that `main` names",
+                );
+                Err(())
+            };
+            match item {
+                Ok(None) => {}
+                Ok(Some(word)) => self.error(first, format!("a test has only one `{word}`")),
+                Err(()) => self.sync_member(),
+            }
+        }
+        let end = self.expect(TokenKind::RBrace)?.span;
+        if self.errors.len() == errors_before {
+            let what = match (&system, &main) {
+                (None, _) => {
+                    Some("`system`, which names its machines: `system { Client, Server };`")
+                }
+                (_, None) => Some("`main`, which names the machine that starts: `main Driver;`"),
+                _ => None,
+            };
+            if let Some(what) = what {
+                let message = format!("test '{}' needs {what}", name.as_str());
+                self.error(name.span, message);
+            }
+        }
+        let (params, assume, twise) = header?;
+        let (Some(expr), Some(main)) = (system, main) else {
+            return Err(());
+        };
+        Ok(TestDecl {
+            name,
+            params,
+            assume,
+            twise,
+            main: main.machine.clone(),
+            expr,
+            block: Some(TestBlock {
+                main,
+                checks,
+                order,
+            }),
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_system_clause(&mut self) -> Result<ModExpr, ()> {
+        self.bump();
+        let expr = self.parse_mod_expr()?;
+        self.expect(TokenKind::Semi)?;
+        Ok(expr)
+    }
+
+    fn parse_main_clause(&mut self) -> Result<TestUse, ()> {
+        self.bump();
+        let driver = self.parse_test_use()?;
+        self.expect(TokenKind::Semi)?;
+        Ok(driver)
+    }
+
+    fn parse_check_clause(&mut self) -> Result<CheckClause, ()> {
+        let start = self.bump().span;
+        let mut specs = vec![self.parse_test_use()?];
+        while self.eat(TokenKind::Comma).is_some() {
+            specs.push(self.parse_test_use()?);
+        }
+        let end = self.expect(TokenKind::Semi)?.span;
+        Ok(CheckClause {
+            specs,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_test_use(&mut self) -> Result<TestUse, ()> {
+        let machine = self.expect_ident()?;
+        let (mut names, mut args) = (Vec::new(), Vec::new());
+        if self.at(TokenKind::LParen) {
+            (names, args) = self.parse_new_args()?;
+            if args.is_empty() {
+                let message = "write no parentheses when there are no arguments";
+                self.error(self.prev_span(), message);
+            }
+        }
+        Ok(TestUse {
+            span: machine.span.merge(self.prev_span()),
+            machine,
+            names,
+            args,
         })
     }
 
@@ -2791,7 +2992,7 @@ impl<'a> Parser<'a> {
         }
         let start = self.bump().span;
         let params = if let Some(end) = self.eat(TokenKind::RParen) {
-            let message = "a machine without parameters has no parentheses after its name";
+            let message = "without parameters, there are no parentheses after the name";
             self.error(start.merge(end.span), message);
             return Vec::new();
         } else {
@@ -2807,9 +3008,9 @@ impl<'a> Parser<'a> {
             self.eat(TokenKind::RParen);
             return Vec::new();
         }
-        if owner != MachineKind::Machine {
+        if owner == MachineKind::Scenario {
             let span = start.merge(self.prev_span());
-            self.error(span, "only a machine can have parameters");
+            self.error(span, "a scenario cannot have parameters");
         }
         params.unwrap_or_default()
     }

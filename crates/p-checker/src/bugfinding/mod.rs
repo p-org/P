@@ -161,20 +161,21 @@ pub(crate) fn specs_without_events(
     let (Some(plan), Some(log)) = (code.plans.get(plan_idx), &config.spec_events) else {
         return Vec::new();
     };
-    plan.monitor_map
-        .keys()
-        .filter(|&&mid| !log.received_event(mid))
-        .map(|&mid| &code.machines[mid as usize])
+    let mut names: Vec<String> = (plan.monitors.iter())
+        .filter(|m| !log.received_event(m.machine_id))
+        .map(|m| &code.machines[m.machine_id as usize])
         .filter(|m| m.kind == MachineKind::Spec)
         .map(|m| m.name.to_string())
-        .collect()
+        .collect();
+    names.dedup();
+    names
 }
 
 /// Returns `true` if the plan attaches a `spec` that has a `hot` state.
 pub fn plan_has_hot_spec(code: &Code, plan_idx: usize) -> bool {
     code.plans.get(plan_idx).is_some_and(|plan| {
-        plan.monitor_map.keys().any(|&mid| {
-            code.machines.get(mid as usize).is_some_and(|m| {
+        plan.monitors.iter().any(|m| {
+            code.machines.get(m.machine_id as usize).is_some_and(|m| {
                 m.kind == MachineKind::Spec
                     && m.states.iter().any(|s| s.temperature == Temperature::Hot)
             })

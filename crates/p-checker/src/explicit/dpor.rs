@@ -886,7 +886,7 @@ fn analyze_plan_profile(code: &Code, plan_idx: usize) -> PlanDporProfile {
         return PlanDporProfile::default();
     };
 
-    let main_actor_id = Some(MachineInstanceId(plan.monitor_map.len() as u32));
+    let main_actor_id = Some(MachineInstanceId(plan.monitors.len() as u32));
 
     let mut observed_events: FxHashSet<u32> = FxHashSet::default();
     for m in &code.machines {

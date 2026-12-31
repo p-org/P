@@ -14,6 +14,7 @@ use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{MachineKind, Temperature};
 use p_vm::code::{CODE_EVENT_NULL, Code, CodeConst, FuncId, Instr, Pc, Reg, StateActionCode};
 use p_vm::compile::compile_program;
+use p_vm::runtime::Runtime;
 use p_vm::value::{CANONICAL_NAN_BITS, EMPTY_STR_ID, LINEAR_SCAN_THRESHOLD, StringInterner};
 use p_vm::{ForeignBox, ForeignRegistry, MachineInstanceId, StrId, Value, VmError};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -800,12 +801,18 @@ struct SharedMonitorMeta {
     registry: Arc<ForeignRegistry>,
     event_by_name: FxHashMap<SmolStr, u32>,
     param_values: Vec<CodeConst>,
+    /// Also holds the strings in the arguments of the specs.
+    strings: StringInterner,
     max_instructions_per_event: usize,
 }
 
 #[derive(Debug)]
 struct PerMonitorMeta {
     machine_id: u32,
+    /// Its name, with the arguments if it has parameters: `AtMost(most = 5)`.
+    label: String,
+    /// The values of its parameters, which are its first fields.
+    args: Vec<MonValue>,
     observed_names: FxHashSet<SmolStr>,
 }
 
@@ -826,7 +833,7 @@ impl VmMonitorFactory {
     /// Compiles a [`CoreProgram`] to `p-vm` bytecode and builds a factory for `selected_monitors`.
     ///
     /// If `selected_monitors` is empty, all `spec` and `scenario` monitors declared in the program
-    /// are selected in declaration order.
+    /// are selected in declaration order. One with parameters needs [`Self::from_test`].
     pub fn from_core_program(
         core: &CoreProgram,
         selected_monitors: &[String],
@@ -847,11 +854,6 @@ impl VmMonitorFactory {
         selected_monitors: &[String],
         registry: Arc<ForeignRegistry>,
     ) -> Result<Self, String> {
-        let mut event_by_name = FxHashMap::default();
-        for ev in &code.events {
-            event_by_name.insert(ev.name.clone(), ev.id);
-        }
-
         let param_values = if let Some(first_plan) = code.plans.first() {
             first_plan.param_values.clone()
         } else {
@@ -882,9 +884,97 @@ impl VmMonitorFactory {
             }
         }
 
-        let mut monitors = Vec::with_capacity(selected_ids.len());
-        for mid in selected_ids {
+        let with_params = (selected_ids.iter())
+            .map(|&mid| &code.machines[mid as usize])
+            .find(|m| m.param_count > 0);
+        if let Some(m) = with_params {
+            return Err(format!(
+                "'{}' has parameters: name a test that checks it with '-tc <test>', so that it \
+                 gets the arguments from there",
+                m.name
+            ));
+        }
+        let strings = code.make_interner();
+        let specs = selected_ids.into_iter().map(|mid| (mid, Value::Null));
+        Ok(Self::with_specs(
+            code,
+            registry,
+            param_values,
+            strings,
+            specs,
+        ))
+    }
+
+    /// Builds a factory for the specs that a test checks, with the arguments that it gives them, or
+    /// for those among them that `selected_monitors` names.
+    pub fn from_test(
+        code: Arc<Code>,
+        test: &str,
+        selected_monitors: &[String],
+        registry: Arc<ForeignRegistry>,
+    ) -> Result<Self, String> {
+        let Some((plan_idx, plan)) = code.plan_by_name(test) else {
+            let names: Vec<&str> = (code.plans.iter())
+                .filter(|p| p.base_test.as_deref() == Some(test))
+                .map(|p| p.name.as_str())
+                .collect();
+            return Err(if names.is_empty() {
+                format!("there is no test '{test}'")
+            } else {
+                let names = names.join("', '");
+                format!("test '{test}' has parameters: name one of '{names}'")
+            });
+        };
+        let name = |mid: u32| &code.machines[mid as usize].name;
+        for wanted in selected_monitors {
+            if !(plan.monitors.iter()).any(|m| name(m.machine_id) == wanted) {
+                return Err(format!("test '{test}' does not check '{wanted}'"));
+            }
+        }
+        if plan.monitors.is_empty() {
+            return Err(format!("test '{test}' checks no spec"));
+        }
+        let (args, strings) =
+            Runtime::spec_arguments(Arc::clone(&code), plan_idx, Arc::clone(&registry))
+                .map_err(vm_err_to_string)?;
+        let specs: Vec<(u32, Value)> = (plan.monitors.iter().zip(args))
+            .map(|(m, args)| (m.machine_id, args))
+            .filter(|(mid, _)| {
+                selected_monitors.is_empty() || selected_monitors.iter().any(|s| name(*mid) == s)
+            })
+            .collect();
+        let param_values = plan.param_values.clone();
+        Ok(Self::with_specs(
+            code,
+            registry,
+            param_values,
+            strings,
+            specs,
+        ))
+    }
+
+    fn with_specs(
+        code: Arc<Code>,
+        registry: Arc<ForeignRegistry>,
+        param_values: Vec<CodeConst>,
+        strings: StringInterner,
+        specs: impl IntoIterator<Item = (u32, Value)>,
+    ) -> Self {
+        let mut event_by_name = FxHashMap::default();
+        for ev in &code.events {
+            event_by_name.insert(ev.name.clone(), ev.id);
+        }
+        let mut monitors = Vec::new();
+        for (mid, args) in specs {
             let mdef = &code.machines[mid as usize];
+            let label = match &args {
+                Value::Null => mdef.name.to_string(),
+                args => format!("{}{}", mdef.name, args.format_display(&strings, &code)),
+            };
+            let args = match args {
+                Value::NamedTuple(args) => args.1.iter().map(MonValue::from_vm_value).collect(),
+                _ => Vec::new(),
+            };
             let mut observed_names = FxHashSet::default();
             for &eid in &mdef.observes {
                 if let Some(ev) = code.events.get(eid as usize) {
@@ -893,6 +983,8 @@ impl VmMonitorFactory {
             }
             monitors.push(PerMonitorMeta {
                 machine_id: mid,
+                label,
+                args,
                 observed_names,
             });
         }
@@ -902,13 +994,14 @@ impl VmMonitorFactory {
             registry,
             event_by_name,
             param_values,
+            strings,
             max_instructions_per_event: DEFAULT_MAX_INSTRUCTIONS_PER_EVENT,
         });
 
-        Ok(Self {
+        Self {
             shared,
             monitors: Arc::new(monitors),
-        })
+        }
     }
 
     /// Returns the compiled `Arc<Code>` backing this factory.
@@ -918,14 +1011,7 @@ impl VmMonitorFactory {
 
     /// Returns the names of all monitors instantiated by this factory.
     pub fn monitor_names(&self) -> Vec<String> {
-        self.monitors
-            .iter()
-            .map(|pm| {
-                self.shared.code.machines[pm.machine_id as usize]
-                    .name
-                    .to_string()
-            })
-            .collect()
+        self.monitors.iter().map(|pm| pm.label.clone()).collect()
     }
 
     /// Instantiates a fresh set of [`VmMonitor`] instances, returning an error immediately if any
@@ -1051,8 +1137,10 @@ impl VmMonitor {
                 &shared.registry,
             ));
         }
+        let args = &monitors_meta[meta_idx].args;
+        fields[..args.len()].clone_from_slice(args);
         let start_state = mdef.start_state;
-        let strings = shared.code.make_interner();
+        let strings = shared.strings.clone();
 
         let mut mon = Self {
             shared,
@@ -2274,7 +2362,7 @@ impl VmMonitor {
 
 impl Monitor for VmMonitor {
     fn name(&self) -> &str {
-        self.machine_def().name.as_str()
+        self.monitors_meta[self.meta_idx].label.as_str()
     }
 
     fn is_scenario(&self) -> bool {
@@ -2499,5 +2587,8 @@ fn format_p_string(
 }
 
 fn vm_err_to_string(err: VmError) -> String {
-    format!("{err:?}")
+    match err {
+        VmError::InvalidOperation(message) => message,
+        err => format!("{err:?}"),
+    }
 }

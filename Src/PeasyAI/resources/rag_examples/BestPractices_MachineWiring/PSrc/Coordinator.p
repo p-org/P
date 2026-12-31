@@ -45,9 +45,9 @@ machine Coordinator {
         goto Ready;
     }
 
-    fun HandleRequest(req: (sender: machine, data: int)) {
+    fun HandleRequest(req: (sender: machine, item: int)) {
         // Process request and notify all components
-        BroadcastNotification(req.data);
+        BroadcastNotification(req.item);
     }
 
     fun HandleResponse(resp: (receiver: machine, result: int)) {
@@ -59,7 +59,7 @@ machine Coordinator {
         var i: int;
         i = 0;
         while (i < sizeof(allComponents)) {
-            send allComponents[i], eNotifyAll, (value = value);
+            send allComponents[i], eNotifyAll, (value = value,);
             i = i + 1;
         }
     }

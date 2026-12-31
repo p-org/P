@@ -91,6 +91,17 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
         }
     }
 
+    let typed = (core.vars.iter().map(|v| (&v.ty, v.span)))
+        .chain(core.events.iter().map(|e| (&e.payload, e.span)))
+        .chain(core.funs.iter().map(|f| (&f.ret, f.span)))
+        .chain(core.pures.iter().map(|p| (&p.ret, p.span)));
+    for (_, span) in typed.filter(|(ty, _)| holds_any(ty)) {
+        c.report(
+            span,
+            "PLean has no type for a value of any type ('any', 'data')".into(),
+        );
+    }
+
     // PLean knows no value of a foreign type and cannot decide whether two are equal, so only
     // the parameters of functions and the variables of quantifiers can have one.
     let held = (core.vars.iter())
@@ -357,6 +368,12 @@ impl Checker<'_> {
         match &e.kind {
             HirExprKind::Binary { op, lhs, rhs } => match op {
                 BinOp::Eq | BinOp::Ne => {
+                    if let (HirExprKind::StateOf(a), HirExprKind::StateOf(b)) =
+                        (&lhs.kind, &rhs.kind)
+                    {
+                        self.expr(a);
+                        return self.expr(b);
+                    }
                     let inside = holds_container_inside(&lhs.ty) || holds_container_inside(&rhs.ty);
                     if inside && !is_empty_collection(lhs) && !is_empty_collection(rhs) {
                         self.report(
@@ -410,6 +427,12 @@ impl Checker<'_> {
                 ),
                 Some(_) => {}
             },
+            HirExprKind::StateOf(_) => self.report(
+                e.span,
+                "a state is not a number in PLean: name it, as in 'm is Idle', or compare two \
+                 'stateOf'"
+                    .into(),
+            ),
             HirExprKind::New { .. } if self.in_loop => self.report(
                 e.span,
                 "PLean cannot follow a machine created and stored inside a loop".into(),
@@ -543,6 +566,17 @@ fn holds_container_inside(ty: &PType) -> bool {
         PType::Map(k, v) => holds_container(k) || holds_container(v),
         PType::Tuple(ts) => ts.iter().any(holds_container),
         PType::NamedTuple(fs) => fs.iter().any(|(_, t)| holds_container(t)),
+        _ => false,
+    }
+}
+
+fn holds_any(ty: &PType) -> bool {
+    match ty {
+        PType::Any | PType::Data => true,
+        PType::Set(t) | PType::Seq(t) | PType::Option(t) => holds_any(t),
+        PType::Map(k, v) => holds_any(k) || holds_any(v),
+        PType::Tuple(ts) => ts.iter().any(holds_any),
+        PType::NamedTuple(fs) => fs.iter().any(|(_, t)| holds_any(t)),
         _ => false,
     }
 }

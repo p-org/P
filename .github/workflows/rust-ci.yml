@@ -59,7 +59,7 @@ jobs:
           PATH: "${{ github.workspace }}/target/debug:${{ env.PATH }}"
         run: |
           python3 -m pip install --quiet pytest pydantic
-          python3 -m pytest Src/PeasyAI/tests/test_p4_json_contracts.py Src/PeasyAI/tests/test_error_parsers.py Src/PeasyAI/tests/test_mcp_contracts.py -v
+          python3 -m pytest Src/PeasyAI/tests/test_p4_json_contracts.py Src/PeasyAI/tests/test_error_parsers.py Src/PeasyAI/tests/test_mcp_contracts.py Src/PeasyAI/tests/test_guides.py -v
 
   # ============================================================================
   # Tier 2: Formal PLean & Lockstep Conformance Gate (PLEAN_REQUIRED=1 — zero skips)
@@ -78,7 +78,7 @@ jobs:
         with:
           repository: p-org/PLean
           # The PLean commit this branch generates code for. Raise it together with p-plean-emit.
-          ref: d15e654b5a15dde76715dc7a192b9f44aeebe674
+          ref: 95462dcf378e99ec11c8ebc5d39530745c1187cc
           path: PLean
           # PLean is private: a read-only token for that one repository.
           token: ${{ secrets.PLEAN_READ_TOKEN }}

@@ -27,12 +27,12 @@ v ∈ Val                          numbers, strings, enums, options, tuples, col
 
 Converting a reference to a declared interface type `I` limits it: `(a, P) : I  =  (a, P ∩ accepts(I))`. The types `machine` and `any` limit nothing.
 
-**Expressions** have no effects. `⟦e⟧σ` is a value or `err` (SEMANTICS 10.5). Elaboration first moves calls, choices and `new` out of expressions, from left to right, into assignments to fresh variables. Calls are then expanded or kept as frames of the continuation; the rules below do not depend on which.
+**Expressions** have no effects. `⟦e⟧σ` is a value or `err` (SEMANTICS 10.5). Elaboration first moves calls, choices and `new` out of expressions, from left to right, into assignments to fresh variables. What stands to the left of such a part and could be changed by it is moved out as well, so `x + f()` uses the value that `x` had before `f` ran (SEMANTICS 10.1). Calls are then expanded or kept as frames of the continuation; the rules below do not depend on which.
 
 ### A2. Programs
 
 ```
-s ::= x := e | x := choose e | assert e | assume e | if e then s̄ else s̄ | while e s̄
+s ::= x := e | x := choose e | x := $$ | assert e | assume e | if e then s̄ else s̄ | while e s̄
     | send e, ev, e | announce ev, e | x := new K(e)
     | goto q, e | raise ev, e | halt | receive { (evᵢ(xᵢ) → s̄ᵢ)  [idle → s̄₀] }
 κ ::= s̄                          continuation: the statements still to run
@@ -52,6 +52,8 @@ A machine kind `K` has:
 | `defer(q), ignore(q) ⊆ Event` | disjoint from each other and from `dom on(q)` |
 | `idle(q)`, `restart` | optional code |
 | `act(q)` | a set of `(g, fair?, s̄)`; the guard `g` reads only the machine's own fields |
+
+`$` is `choose {false, true}`. `$$` takes the same steps as `$`, and A6 says how they differ.
 
 `send all e₁, ev, e₂` is shorthand. For a set: evaluate `e₁` to `T` and `e₂` to `v`, then `while T ≠ ∅ { t := choose T; T := T \ {t}; send t, ev, v }`. For a sequence, take the elements in order. So the theorems in Part C cover it.
 
@@ -197,8 +199,9 @@ Dup       insert a copy of such a message somewhere after it in b
 - **Fairness.** Let `a` be quiet at a position if its status is `ready` or `wait`. An infinite run is fair if:
   - a machine with status `enter`, `run` or `put` eventually takes its next step;
   - for each `fair` action and each `Idle` step of `a`: if `a` is quiet infinitely often, and the step is possible at all but finitely many of those positions, it is taken infinitely often;
-  - for each machine and event: if taking that event is possible infinitely often, it is taken infinitely often.
+  - for each message: if taking it is possible infinitely often, it is taken. Equal messages in a buffer are told apart by when they entered it.
 - **Liveness.** A fair infinite run is a bug if some spec is in a `hot` state infinitely often and in a `cold` state only finitely often. The state of a spec is observed after every `⇓`.
+- **Liveness with `$$`.** Each `$$` is a toss of a coin. Its result is independent of all steps before it, and both results have a positive probability. A *scheduler* decides everything else: the next step and the results of `choose` and `$`. It knows the steps so far, but not the results of later tosses. The program is live if, for every scheduler, a run that is a bug as above has probability 0. Without `$$`, each scheduler gives one run, so this is the same as having no such run. In a finite state space, a bug is a set of states that a fair run can go round in for ever, whatever the results of the tosses made there.
 
 ## Part B. Modules
 

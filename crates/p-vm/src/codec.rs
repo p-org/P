@@ -1045,6 +1045,7 @@ pub fn decode_canonical_with(
         max_queue_size,
         max_instructions_per_step,
         transport,
+        spec_events: None,
     };
 
     let mut strings = code.make_interner();

@@ -23,6 +23,7 @@ use p_observe_core::{
     EventRecord, MonitorVerdict, ObserveEngineConfig, ObserveReport, ParallelObserveEngine,
     VmMonitorFactory, parse_jsonl_line,
 };
+use p_rust_emit::RustEmitOptions;
 use p_vm::ForeignRegistry;
 use p_vm::compile::compile_program;
 
@@ -118,7 +119,8 @@ pub fn verify_observe_records_differential(
     let code = compile_program(&core)
         .map_err(|diags| format!("p-vm compile failed for observe '{tag}': {diags:?}"))?;
 
-    // 1. Run `p-vm`-backed `VmMonitorFactory` with `workers: 1`.
+    // 1. Run `p-vm`-backed `VmMonitorFactory` with `workers: 1`. The compiled harness below has
+    //    one instance of each monitor per key and nothing else, so this has too.
     let factory = VmMonitorFactory::from_code(
         Arc::clone(&code),
         monitor_filter,
@@ -126,7 +128,9 @@ pub fn verify_observe_records_differential(
     )?;
     let engine_w1 = ParallelObserveEngine::new(
         || factory.instantiate(),
-        ObserveEngineConfig::default().with_workers(1),
+        ObserveEngineConfig::default()
+            .with_workers(1)
+            .with_per_key(true),
     );
     let vm_report_w1 = engine_w1.observe_slice(&records);
 
@@ -135,6 +139,7 @@ pub fn verify_observe_records_differential(
         || factory.instantiate(),
         ObserveEngineConfig::default()
             .with_workers(4)
+            .with_per_key(true)
             .with_batch_size(2),
     );
     let vm_report_w4 = engine_w4.observe_slice(&records);
@@ -150,7 +155,12 @@ pub fn verify_observe_records_differential(
     let selected_monitors = select_monitors(&core, monitor_filter)?;
     let tmp = TempDirGuard::new(&format!("obs_{tag}"))?;
     let crate_name = sanitize_crate_name(&format!("obs_{tag}"));
-    let (emitted, rlib_path) = emit_and_compile_rust_lib(&core, &crate_name, &tmp.path)?;
+    let opts = RustEmitOptions {
+        crate_name: Some(crate_name),
+        emit_machines: false,
+        ..RustEmitOptions::default()
+    };
+    let (emitted, rlib_path) = emit_and_compile_rust_lib(&core, &opts, &tmp.path)?;
 
     let harness_src = build_observe_rust_harness(
         &core,

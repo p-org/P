@@ -868,6 +868,17 @@ impl<'a> SpecExprCtx<'a> {
         Some(subst_hir_expr(body, &subst))
     }
 
+    /// For an axiom, which PLean rejects if a bound name is one of `state_names`.
+    pub(crate) fn for_axiom(
+        core: &'a CoreProgram,
+        types: &'a TypeRegistry,
+        pures: &'a PureMeta,
+    ) -> Self {
+        let mut sc = Self::new(core, types, pures, None, false);
+        sc.active_names.extend(state_names(core));
+        sc
+    }
+
     pub(crate) fn with_var_renames(mut self, renames: BTreeMap<VarId, String>) -> Self {
         for name in renames.values() {
             self.active_names.insert(name.clone());
@@ -2294,6 +2305,14 @@ impl<'a> HandlerExprCtx<'a> {
         }
         self.emit_payload_arg_expected(args, expected)
     }
+}
+
+/// The names that stand for the state of the system in PLean: `s` and the machines' variables.
+pub(crate) fn state_names(core: &CoreProgram) -> impl Iterator<Item = String> {
+    (core.machines.iter().flat_map(|m| &m.fields))
+        .filter_map(|v| core.vars.get(v.0 as usize))
+        .map(|v| sanitize_ident(&v.name))
+        .chain(["s".to_string()])
 }
 
 /// A handler sees only its own machine, so it cannot check a condition on the whole system.

@@ -15,8 +15,6 @@ pub use crate::fs::ProjectFs;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectManifest {
     pub name: String,
-    pub output_dir: Option<String>,
-    pub target: Option<String>,
     pub input_files: Vec<String>,
     pub include_projects: Vec<String>,
     pub foreign_files: Vec<String>,
@@ -36,8 +34,6 @@ pub struct LoadOptions {
 pub struct ResolvedProject {
     pub name: String,
     pub root_pproj: Option<String>,
-    pub output_dir: Option<String>,
-    pub target: Option<String>,
     pub p_files: Vec<String>,
     pub rust_foreign_files: Vec<String>,
     pub ignored_foreign_files: Vec<String>,
@@ -46,9 +42,9 @@ pub struct ResolvedProject {
 
 /// Parses a `.pproj` XML document from text.
 ///
-/// Supports `<ProjectName>`, `<OutputDir>`, `<Target>`, `<InputFiles>` (`<PFile>` and
-/// `<InputFileName>`), and `<IncludeProject>`, while tolerating unknown legacy tags such as
-/// `<pobserve-package>`.
+/// Supports `<ProjectName>`, `<InputFiles>` (`<PFile>` and `<InputFileName>`), and
+/// `<IncludeProject>`. Other tags are ignored, such as `<OutputDir>`, `<Target>` and
+/// `<pobserve-package>` in P 3 projects.
 pub fn parse_pproj(xml: &str) -> Result<ProjectManifest, Diagnostic> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| {
         Diagnostic::bare_error(format!("invalid .pproj XML: {e}")).with_code(codes::P_INVALID_XML)
@@ -61,20 +57,6 @@ pub fn parse_pproj(xml: &str) -> Result<ProjectManifest, Diagnostic> {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     manifest.name = trimmed.to_string();
-                }
-            }
-            "OutputDir" => {
-                let text = element_text(node);
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    manifest.output_dir = Some(trimmed.to_string());
-                }
-            }
-            "Target" => {
-                let text = element_text(node);
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    manifest.target = Some(trimmed.to_string());
                 }
             }
             "PFile" | "InputFileName" => {
@@ -129,16 +111,11 @@ pub fn load_project(
         return Err(state.errors);
     }
 
-    let (name, output_dir, target) = match root_manifest {
-        Some(m) => (m.name, m.output_dir, m.target),
-        None => (String::new(), None, None),
-    };
+    let name = root_manifest.map(|m| m.name).unwrap_or_default();
 
     Ok(ResolvedProject {
         name,
         root_pproj: Some(root_canon),
-        output_dir,
-        target,
         p_files: state.p_files,
         rust_foreign_files: state.rust_foreign_files,
         ignored_foreign_files: state.ignored_foreign_files,
@@ -169,8 +146,6 @@ pub fn discover_from_paths(
     Ok(ResolvedProject {
         name: "Default".to_string(),
         root_pproj: None,
-        output_dir: None,
-        target: None,
         p_files: state.p_files,
         rust_foreign_files: state.rust_foreign_files,
         ignored_foreign_files: state.ignored_foreign_files,
@@ -634,8 +609,6 @@ mod tests {
 </Project>"#;
         let m = parse_pproj(xml).expect("valid pproj");
         assert_eq!(m.name, "ClientServer");
-        assert_eq!(m.output_dir.as_deref(), Some("./PGenerated/"));
-        assert_eq!(m.target.as_deref(), Some("PVerifier"));
         assert_eq!(m.input_files, vec!["./PSrc/", "./PSrc/Server.p"]);
         assert_eq!(m.foreign_files, vec!["./Foreign/Helper.cs"]);
         assert_eq!(m.include_projects, vec!["../Shared/Shared.pproj"]);
@@ -724,15 +697,11 @@ mod tests {
     <PFile><!-- comment -->./PSrc/</PFile>
     <InputFileName>./PSrc/<!-- nested -->Main.p</InputFileName>
   </InputFiles>
-  <OutputDir><!-- out -->./Out/</OutputDir>
-  <Target><!-- tgt -->PChecker</Target>
   <IncludeProject><!-- inc -->../Shared/Shared.pproj</IncludeProject>
 </Project>"#;
         let m = parse_pproj(xml).expect("valid pproj with comments");
         assert_eq!(m.name, "MyApp");
         assert_eq!(m.input_files, vec!["./PSrc/", "./PSrc/Main.p"]);
-        assert_eq!(m.output_dir.as_deref(), Some("./Out/"));
-        assert_eq!(m.target.as_deref(), Some("PChecker"));
         assert_eq!(m.include_projects, vec!["../Shared/Shared.pproj"]);
     }
 

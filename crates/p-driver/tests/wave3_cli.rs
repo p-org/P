@@ -50,9 +50,9 @@ machine Main {
     );
     assert_eq!(rc_pex, 0, "stderr: {}", host.stderr);
     let val: serde_json::Value = serde_json::from_str(&host.stdout).expect("valid JSON");
-    assert_eq!(val["schema_version"], 2);
+    assert_eq!(val["schema_version"], 3);
     assert_eq!(val["ok"], true);
-    assert_eq!(val["verdict"], "pass");
+    assert_eq!(val["reports"][0]["verdict"], "pass");
 
     // 2. Auto hybrid mode
     host.stdout.clear();
@@ -128,9 +128,10 @@ scenario SawPing observes ePing {
     assert_eq!(rc, 0, "stderr: {}", host.stderr);
     let val: serde_json::Value = serde_json::from_str(&host.stdout).expect("valid JSON");
     assert_eq!(val["ok"], true);
-    assert_eq!(val["scenarios"]["version"], 1);
-    assert_eq!(val["scenarios"]["scenarios"][0]["name"], "SawPing");
-    assert_eq!(val["scenarios"]["scenarios"][0]["satisfied"], true);
+    let scenarios = &val["reports"][0]["scenarios"];
+    assert_eq!(scenarios["version"], 1);
+    assert_eq!(scenarios["scenarios"][0]["name"], "SawPing");
+    assert_eq!(scenarios["scenarios"][0]["satisfied"], true);
 
     // Verify artifact written to MemHost and mergeable via `p merge-scenario-coverage`.
     assert!(
@@ -208,4 +209,84 @@ spec NonNegative observes eInc {
     assert!(host.files["/rust_out/src/lib.rs"].contains("#![forbid(unsafe_code)]"));
     assert!(host.files["/rust_out/src/machines.rs"].contains("pub struct Counter"));
     assert!(host.files["/rust_out/src/monitors.rs"].contains("pub struct NonNegativeMonitor"));
+}
+
+#[test]
+fn cli_export_rust_reports_what_it_cannot_export_and_selects_machines() {
+    let mut host = MemHost::new();
+    host.add_file(
+        "/work/Dice.p",
+        r#"
+event eRoll: int;
+machine Player {
+    var last: int;
+    start state Ready { on eRoll do (n: int) { last = n; } }
+}
+machine Dice {
+    start state Roll { entry { send new Player(), eRoll, choose(5) + 1; } }
+}
+"#,
+    );
+    let mut export = |extra: &[&str]| {
+        host.stdout.clear();
+        host.stderr.clear();
+        host.files.retain(|path, _| !path.starts_with("/out"));
+        let args = ["export", "--rust", "-o", "/out", "-pf", "/work/Dice.p"];
+        let args = args.iter().chain(extra).map(|a| a.to_string());
+        let rc = run_cli(args, &mut host);
+        let machines = host.files.get("/out/src/machines.rs").cloned();
+        (rc, host.stdout.clone(), host.stderr.clone(), machines)
+    };
+
+    // The error is shown with and without `--json`, and nothing is written.
+    let (rc, _, stderr, machines) = export(&[]);
+    assert_eq!(rc, 1);
+    assert!(stderr.contains("R0101"), "{stderr}");
+    assert!(stderr.contains("--machine <name>"), "{stderr}");
+    assert!(machines.is_none());
+    let (rc, stdout, _, _) = export(&["--json"]);
+    assert_eq!(rc, 1);
+    assert!(stdout.contains("R0101"), "{stdout}");
+
+    let (rc, _, stderr, machines) = export(&["--machine", "Player"]);
+    assert_eq!(rc, 0, "{stderr}");
+    let machines = machines.expect("machines.rs");
+    assert!(machines.contains("pub struct Player") && !machines.contains("pub struct Dice"));
+
+    let (rc, _, stderr, _) = export(&["--machine", "Nobody"]);
+    assert_eq!(rc, 1);
+    assert!(stderr.contains("R0102"), "{stderr}");
+}
+
+#[test]
+fn cli_export_rust_warns_about_entry_code_that_loops() {
+    let mut host = MemHost::new();
+    host.add_file(
+        "/work/Loop.p",
+        r#"
+machine Looper {
+    var rounds: int;
+    start state Init { entry { goto Round; } }
+    state Round { entry { rounds = rounds + 1; goto Round; } }
+}
+machine Quiet { start state Init { entry { goto Done; } } state Done {} }
+"#,
+    );
+    let mut export = |extra: &[&str]| {
+        host.stdout.clear();
+        host.stderr.clear();
+        let args = ["export", "--rust", "-o", "/out", "-pf", "/work/Loop.p"];
+        let args = args.iter().chain(extra).map(|a| a.to_string());
+        assert_eq!(run_cli(args, &mut host), 0, "{}", host.stderr);
+        (host.stdout.clone(), host.stderr.clone())
+    };
+    let (_, stderr) = export(&[]);
+    assert_eq!(stderr.matches("W0102").count(), 1, "{stderr}");
+    assert!(stderr.contains("'Round' in machine 'Looper'"), "{stderr}");
+    let (stdout, _) = export(&["--json"]);
+    assert!(stdout.contains("W0102"), "{stdout}");
+    let (_, stderr) = export(&["--machine", "Quiet"]);
+    assert!(!stderr.contains("W0102"), "{stderr}");
+    let (_, stderr) = export(&["--monitors-only"]);
+    assert!(!stderr.contains("W0102"), "{stderr}");
 }

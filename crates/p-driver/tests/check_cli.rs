@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use p_checker::{BugCategory, CHECK_SCHEMA_VERSION, CheckReport, InfiniteRunCheck};
+use p_checker::{
+    BugCategory, CHECK_SCHEMA_VERSION, CheckReport, CheckRunReport, InfiniteRunCheck, Verdict,
+};
 use p_driver::{Host, MemHost, run_cli};
 
 struct FsTestHost {
@@ -78,6 +80,19 @@ fn args(slice: &[&str]) -> Vec<String> {
     slice.iter().map(|s| s.to_string()).collect()
 }
 
+fn all_reports(stdout: &str) -> CheckRunReport {
+    let run: CheckRunReport =
+        serde_json::from_str(stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(run.schema_version, CHECK_SCHEMA_VERSION);
+    run
+}
+
+fn only_report(stdout: &str) -> CheckReport {
+    let mut run = all_reports(stdout);
+    assert_eq!(run.reports.len(), 1);
+    run.reports.remove(0)
+}
+
 #[test]
 fn list_tests_via_memhost_text_and_json() {
     let mut host = MemHost::new();
@@ -142,7 +157,7 @@ fn all_four_report_views_on_buggy_program_via_memhost() {
     assert!(host.stdout.contains("unhandled_event"));
     assert!(host.stdout.contains("Coverage:"));
 
-    // 2. JSON view (Contract 2 CheckReport v2) + `--legacy-output`
+    // 2. JSON view (Contract 2 CheckReport) + `--legacy-output`
     let mut host = MemHost::new();
     host.add_file("/work/Bug.p", src);
     let rc = run_cli(
@@ -162,7 +177,7 @@ fn all_four_report_views_on_buggy_program_via_memhost() {
         &mut host,
     );
     assert_eq!(rc, 1);
-    let report: CheckReport = serde_json::from_str(&host.stdout).expect("valid CheckReport v2");
+    let report = only_report(&host.stdout);
     assert_eq!(report.schema_version, CHECK_SCHEMA_VERSION);
     assert!(!report.ok);
     assert_eq!(report.test_case, "tcBug");
@@ -268,7 +283,7 @@ fn cli_exit_codes_for_usage_error_and_compile_error() {
     host.add_file("/work/Bad.p", "machine Broken { invalid syntax !!! }");
     let rc_compile = run_cli(args(&["check", "--json", "-pf", "/work/Bad.p"]), &mut host);
     assert_eq!(rc_compile, 1);
-    let rep: CheckReport = serde_json::from_str(&host.stdout).expect("valid JSON on compile error");
+    let rep = only_report(&host.stdout);
     assert!(!rep.ok);
     assert!(!rep.lints.is_empty());
 }
@@ -298,7 +313,7 @@ fn tutorial_1_client_server_single_passes_and_abstract_finds_bug() {
         &mut host,
     );
     assert_eq!(rc_ok, 0, "stderr: {}\nstdout: {}", host.stderr, host.stdout);
-    let rep_ok: CheckReport = serde_json::from_str(&host.stdout).expect("valid CheckReport");
+    let rep_ok = only_report(&host.stdout);
     assert!(rep_ok.ok);
     assert_eq!(rep_ok.bugs_found, 0);
     assert_eq!(rep_ok.schedules_explored, 20);
@@ -321,7 +336,7 @@ fn tutorial_1_client_server_single_passes_and_abstract_finds_bug() {
         &mut host,
     );
     assert_eq!(rc_bug, 1, "expected tcAbstractServer to find bug");
-    let rep_bug: CheckReport = serde_json::from_str(&host.stdout).expect("valid CheckReport");
+    let rep_bug = only_report(&host.stdout);
     assert!(!rep_bug.ok);
     assert_eq!(rep_bug.bugs_found, 1);
     let bug = rep_bug.bug.as_ref().expect("bug summary");
@@ -364,7 +379,7 @@ fn tutorial_6_raft_runs_cleanly_without_internal_vm_errors() {
         &mut host,
     );
     assert_eq!(rc, 0, "stderr: {}\nstdout: {}", host.stderr, host.stdout);
-    let rep: CheckReport = serde_json::from_str(&host.stdout).expect("valid CheckReport");
+    let rep = only_report(&host.stdout);
     assert!(rep.ok);
     assert_eq!(rep.bugs_found, 0);
     assert_eq!(rep.schedules_explored, 5);
@@ -545,7 +560,7 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
             "--strict-lints must fail for {extra:?}: {}",
             host.stdout
         );
-        let rep: CheckReport = serde_json::from_str(&host.stdout).expect("check json");
+        let rep = only_report(&host.stdout);
         assert!(!rep.ok);
         assert!(!rep.lints.is_empty());
     }
@@ -575,7 +590,7 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
             "--expect-bug should return 0 when bug reproduced for {mode_args:?}: {}",
             host.stdout
         );
-        let rep: CheckReport = serde_json::from_str(&host.stdout).expect("check json");
+        let rep = only_report(&host.stdout);
         assert!(rep.ok);
         assert!(rep.bugs_found >= 1);
     }
@@ -583,11 +598,13 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
     // 5. `--no-liveness` turns the search for hot cycles off, and the report says so.
     let hot_src = r#"
         event eNever;
+        event eStop;
         event eTick;
         machine Main {
             start state S {
                 entry { send this, eTick; }
                 on eTick do { send this, eTick; }
+                on eStop do { announce eNever; }
             }
         }
         spec HotMon observes eNever {
@@ -627,7 +644,7 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
         "--dpor --no-liveness must not look for hot cycles: {}",
         host.stdout
     );
-    let rep: CheckReport = serde_json::from_str(&host.stdout).expect("check json");
+    let rep = only_report(&host.stdout);
     let liveness = rep.liveness.expect("the model has a hot state");
     assert_eq!(liveness.infinite_runs, InfiniteRunCheck::NotChecked);
     assert!(
@@ -710,21 +727,6 @@ fn fa6_10_to_14_cli_driver_hardening_regressions() {
         assert_eq!(rc, 2, "--json + --ndjson must exit 2");
     }
 
-    // FA6-11: Multi-plan `p check --json` without `-tc` MUST NOT silently skip tcTwo and pass!
-    {
-        let mut host = MemHost::new();
-        host.add_file("/work/Multi.p", multi_src);
-        let rc = run_cli(
-            args(&["check", "-pf", "/work/Multi.p", "--json"]),
-            &mut host,
-        );
-        assert_eq!(
-            rc, 2,
-            "multi-plan --json without -tc must exit 2 rather than silently skipping tcTwo"
-        );
-        assert!(host.stderr.contains("-tc") || host.stderr.contains("--ndjson"));
-    }
-
     // FA6-13: Mermaid sanitization neutralizes `%%`, HTML tags, colons, and declares System for empty machine.
     let sanitized = p_driver::sanitize_mermaid_label("a%%{init}%%<b>x:y</b>\u{2028}z");
     assert!(!sanitized.contains("%%"), "got: {sanitized}");
@@ -783,8 +785,470 @@ fn fa6_10_to_14_cli_driver_hardening_regressions() {
         );
         assert!(rc == 0 || rc == 1, "unexpected rc={rc}");
         let v: serde_json::Value =
-            serde_json::from_str(&host.stdout).expect("valid MutationReportJson");
-        assert_eq!(v["schema_version"], p_checker::CHECK_SCHEMA_VERSION);
-        assert!(v["ok"].is_boolean());
+            serde_json::from_str(&host.stdout).expect("valid mutation report");
+        assert_eq!(v["schema_version"], CHECK_SCHEMA_VERSION);
+        assert_eq!(v["ok"], rc == 0);
+        assert!(v["reports"][0]["total_mutants"].is_u64());
     }
+}
+
+#[test]
+fn param_without_a_test_is_not_run() {
+    // Only a test gives a `param` a value. Without one the model compiles but cannot be checked.
+    let model = |system: &str| {
+        format!(
+            "param n: int;\n\
+             machine Main {{ start state S {{ entry {{ assert n > 0; }} }} }}\n\
+             machine Idle {{ start state S {{}} }}\n{system}"
+        )
+    };
+    for (system, has_plan) in [
+        ("", false),
+        ("implementation Impl [main=Main]: { Main, Idle };", false),
+        // Main is not part of what runs.
+        ("implementation Impl [main=Idle]: { Main, Idle };", true),
+    ] {
+        let mut host = MemHost::new();
+        host.add_file("/app/Main.p", model(system));
+        assert_eq!(
+            run_cli(args(&["compile", "-pf", "/app/Main.p"]), &mut host),
+            0
+        );
+        let mut host = MemHost::new();
+        host.add_file("/app/Main.p", model(system));
+        let code = run_cli(args(&["check", "-pf", "/app/Main.p", "-s", "2"]), &mut host);
+        assert_eq!(
+            code == 0,
+            has_plan,
+            "{system}: {}{}",
+            host.stdout,
+            host.stderr
+        );
+        assert_eq!(
+            host.stdout.starts_with("[NOTHING CHECKED]"),
+            !has_plan,
+            "{}",
+            host.stdout
+        );
+    }
+}
+
+const THREE_TESTS: &str = r#"
+    param n: int;
+    machine Good { start state S { entry {} } }
+    machine Bad { start state S { entry { assert false, "bug in the second test"; } } }
+    machine Sized { start state S { entry { assert n < 3, "too large"; } } }
+    test tcGood [main=Good]: { Good };
+    test tcBad [main=Bad]: { Bad };
+    test param (n in [1, 2, 3]) tcSized [main=Sized]: { Sized };
+"#;
+
+/// Runs `p check` on [`THREE_TESTS`].
+fn check_three_tests(extra: &[&str]) -> (i32, MemHost) {
+    let mut host = MemHost::new();
+    host.add_file("/work/Three.p", THREE_TESTS);
+    let argv = [&["check", "-pf", "/work/Three.p"], extra].concat();
+    let rc = run_cli(args(&argv), &mut host);
+    (rc, host)
+}
+
+#[test]
+fn json_reports_every_selected_test() {
+    for mode in [
+        &[][..],
+        &["--mode", "pex"],
+        &["--mode", "auto"],
+        &["--sch-feedbackpct"],
+    ] {
+        let (rc, host) = check_three_tests(&[&["--json"], mode].concat());
+        let run = all_reports(&host.stdout);
+        assert_eq!((rc, run.ok), (1, false), "{mode:?}");
+        let verdicts: Vec<_> = run
+            .reports
+            .iter()
+            .map(|r| (r.test_case.as_str(), r.verdict))
+            .collect();
+        assert_eq!(
+            verdicts,
+            [
+                ("tcGood", Verdict::Pass),
+                ("tcBad", Verdict::Bug),
+                ("tcSized_n_1", Verdict::Pass),
+                ("tcSized_n_2", Verdict::Pass),
+                ("tcSized_n_3", Verdict::Bug),
+            ],
+            "{mode:?}"
+        );
+
+        // The name of a parametric test selects all its variants, any other name one test.
+        let (rc, host) = check_three_tests(&[&["--json", "-tc", "tcSized"], mode].concat());
+        let run = all_reports(&host.stdout);
+        assert_eq!((rc, run.ok, run.reports.len()), (1, false, 3), "{mode:?}");
+        let (rc, host) = check_three_tests(&[&["--json", "-tc", "tcGood"], mode].concat());
+        assert_eq!((rc, only_report(&host.stdout).ok), (0, true), "{mode:?}");
+    }
+}
+
+#[test]
+fn mermaid_draws_a_diagram_for_every_selected_test() {
+    let (rc, host) = check_three_tests(&["--mermaid"]);
+    assert_eq!(rc, 1);
+    let sections: Vec<&str> = host.stdout.split("## ").skip(1).collect();
+    assert_eq!(sections.len(), 5, "{}", host.stdout);
+    for section in &sections {
+        assert!(
+            section.contains("\n```mermaid\nsequenceDiagram\n"),
+            "{section}"
+        );
+        assert!(section.trim_end().ends_with("\n```"), "{section}");
+    }
+    assert!(sections[1].starts_with("tcBad\n"), "{}", sections[1]);
+    assert!(
+        sections[1].contains("bug in the second test"),
+        "{}",
+        sections[1]
+    );
+
+    // One test gives a plain Mermaid file, in every mode.
+    for mode in [&[][..], &["--sch-feedbackpct"], &["--mode", "pex"]] {
+        let (rc, host) = check_three_tests(&[&["--mermaid", "-tc", "tcBad"], mode].concat());
+        assert_eq!(rc, 1, "{mode:?}");
+        assert!(
+            host.stdout.starts_with("sequenceDiagram\n"),
+            "{}",
+            host.stdout
+        );
+    }
+}
+
+#[test]
+fn mutation_json_reports_every_selected_test() {
+    let (rc, host) = check_three_tests(&["--mutation", "--json"]);
+    let run: serde_json::Value = serde_json::from_str(&host.stdout).expect("one JSON document");
+    assert_eq!(run["ok"], rc == 0);
+    let names: Vec<_> = run["reports"]
+        .as_array()
+        .expect("a list of reports")
+        .iter()
+        .map(|r| r["test_case"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 5, "{names:?}");
+    assert_eq!(names[1], "tcBad");
+}
+
+fn check_model(src: &str, extra: &[&str]) -> (i32, MemHost) {
+    let mut host = MemHost::new();
+    host.add_file("/work/Model.p", src);
+    let mut all = args(&["check", "-pf", "/work/Model.p", "-s", "5"]);
+    all.extend(args(extra));
+    let rc = run_cli(all, &mut host);
+    (rc, host)
+}
+
+#[test]
+fn a_model_without_tests_is_not_a_pass() {
+    // Without a test, only a machine `Main` without a parameter says what to run.
+    let worker = "machine Worker { start state S { entry { assert false; } } }";
+    let main_with_parameter = "machine Main { start state S { entry (n: int) {} } }";
+    let no_named_main = "machine Main { start state S {} } implementation I: { Worker };";
+    for extra in ["", main_with_parameter, "implementation I: { Worker };"] {
+        let src = format!("{worker} {extra}");
+        for mode in ["bugfinding", "pex", "feedbackpct"] {
+            let (rc, host) = check_model(&src, &["--mode", mode]);
+            assert_eq!(rc, 3, "{src} {mode}: {}", host.stdout);
+            assert!(
+                host.stdout
+                    .starts_with("[NOTHING CHECKED] The model declares no `test`")
+            );
+
+            let (rc, host) = check_model(&src, &["--mode", mode, "--json"]);
+            assert_eq!(rc, 3);
+            let run = all_reports(&host.stdout);
+            assert!(!run.ok);
+            let report = only_report(&host.stdout);
+            assert_eq!((report.ok, report.verdict), (false, Verdict::NoTests));
+            assert_eq!(
+                (report.schedules_explored, report.exploration.states),
+                (0, None)
+            );
+        }
+        let (rc, host) = check_model(&src, &["--list-tests", "--json"]);
+        assert_eq!(rc, 0);
+        assert!(host.stdout.contains("\"tests\": []"), "{}", host.stdout);
+        let (rc, host) = check_model(&src, &["-tc", "Default"]);
+        assert_eq!((rc, host.stdout.as_str()), (1, ""));
+        assert!(host.stderr.contains("the model declares no test"));
+    }
+    let (rc, _) = check_model(&format!("{worker} {no_named_main}"), &[]);
+    assert_eq!(rc, 3, "`Main` is not part of the implementation");
+
+    // A machine `Main` is run as before, and so is every declared test.
+    let main = "machine Main { start state S { entry { new Worker(); } } }";
+    for (test, name) in [
+        ("", "Default"),
+        ("test tc [main=Main]: { Main, Worker };", "tc"),
+    ] {
+        let (rc, host) = check_model(&format!("{worker} {main} {test}"), &["--json"]);
+        assert_eq!(rc, 1);
+        let report = only_report(&host.stdout);
+        assert_eq!(
+            (report.test_case.as_str(), report.verdict),
+            (name, Verdict::Bug)
+        );
+    }
+}
+
+#[test]
+fn declarations_that_are_not_evaluated_are_counted() {
+    let decls = "init-condition true; axiom true; axiom 1 < 2; \
+                 invariant wrong: forall (m: Main) :: m.n < 3; \
+                 Lemma l { invariant a: true; invariant b: true; }";
+    let note = "Not evaluated: 3 `invariant`, 1 `init-condition`, 2 `axiom` declaration(s).";
+    let machine = |cond| {
+        format!(
+            "machine Main {{ var n: int; start state S {{ entry {{ n = 5; assert {cond}; }} }} }}"
+        )
+    };
+    let no_test = "machine Other { start state S {} }".to_string();
+    for (model, rc) in [(machine("true"), 0), (machine("false"), 1), (no_test, 3)] {
+        let decls = if rc == 3 {
+            decls.replace("(m: Main) :: m.n < 3", "(m: Other) :: true")
+        } else {
+            decls.to_string()
+        };
+        for mode in ["bugfinding", "pex", "bfs", "auto", "feedbackpct"] {
+            let src = format!("{model} {decls}");
+            let (code, host) = check_model(&src, &["--mode", mode]);
+            assert_eq!(code, rc, "{mode}: {} {}", host.stdout, host.stderr);
+            assert!(host.stdout.contains(note), "{mode}: {}", host.stdout);
+
+            let (_, host) = check_model(&src, &["--mode", mode, "--json"]);
+            let counts = only_report(&host.stdout).not_evaluated;
+            assert_eq!(
+                (counts.invariants, counts.init_conditions, counts.axioms),
+                (3, 1, 2)
+            );
+        }
+        let (_, host) = check_model(&model, &["--json"]);
+        assert!(!host.stdout.contains("not_evaluated"));
+    }
+}
+
+#[test]
+fn a_spec_that_saw_no_event_is_named_but_passes() {
+    // `eRare` is sent only if all choices are true, which most random schedules do not do.
+    let src = r#"
+        event eGo; event eRead: int; event eRare; event eUnseen;
+        machine Main { var n: int; start state S {
+            entry { send this, eGo; }
+            on eGo do {
+                if (false) { announce eRead, 7; }
+                if ($) { n = n + 1; if (n == 5) { announce eRare; } else { send this, eGo; } }
+            }
+        } }
+        spec Reads observes eRead { start state S { on eRead do (x: int) { assert x == 0; } } }
+        spec Rare observes eRare { start state S { ignore eRare; } }
+        scenario Unseen observes eUnseen {
+            start cold state S { on eUnseen goto Seen; } hot state Seen {} }
+        test tcBoth [main=Main]: assert Reads, Rare in { Main };
+        test tcNone [main=Main]: { Main };
+    "#;
+    for mode in [
+        &["-s", "300"][..],
+        &["-s", "300", "--jobs", "3"],
+        &["-s", "300", "--transport", "bag"],
+        &["-s", "300", "--mode", "feedbackpct"],
+        &["--mode", "pex"],
+        &["--mode", "pex", "--transport", "bag"],
+        &["--mode", "bfs"],
+        &["--mode", "bfs", "--jobs", "3"],
+        &["--mode", "pex", "--jobs", "3", "--no-liveness"],
+        &["--mode", "iddfs"],
+        &["--mode", "pex", "--dpor"],
+        &["--mode", "pex", "--dpor", "--no-liveness"],
+        &["--mode", "pex", "--symmetry", "--scalarset"],
+        &["--mode", "auto"],
+        &["--mode", "auto", "--max-depth", "2", "-s", "400"],
+    ] {
+        let mut extra = mode.to_vec();
+        extra.push("--json");
+        let (_, host) = check_model(src, &extra);
+        let run = all_reports(&host.stdout);
+        let names: Vec<_> = run
+            .reports
+            .iter()
+            .map(|r| &r.specs_without_events)
+            .collect();
+        assert_eq!(names, [&vec!["Reads".to_string()], &vec![]], "{mode:?}");
+        assert_eq!(run.ok, !mode.contains(&"--max-depth"), "{mode:?}");
+    }
+    let (rc, host) = check_model(src, &["--mode", "pex"]);
+    assert_eq!(rc, 0);
+    let note = "No event reached spec Reads in any run, so this check says nothing about it.";
+    assert_eq!(host.stdout.matches(note).count(), 1, "{}", host.stdout);
+
+    // One schedule is not enough for `Rare`.
+    let (_, host) = check_model(src, &["-s", "1", "-tc", "tcBoth", "--json"]);
+    assert_eq!(
+        only_report(&host.stdout).specs_without_events,
+        ["Reads", "Rare"]
+    );
+
+    // A bug ends the check early, so that nothing can be said about the specs.
+    let buggy = src.replace("if (false)", "assert false; if (false)");
+    let (rc, host) = check_model(&buggy, &["-tc", "tcBoth", "--json"]);
+    assert_eq!(rc, 1);
+    assert!(only_report(&host.stdout).specs_without_events.is_empty());
+}
+
+#[test]
+fn a_reduction_without_effect_is_named() {
+    let unused = |src: &str, extra: &[&str]| {
+        let mut extra = extra.to_vec();
+        extra.push("--json");
+        let (_, host) = check_model(src, &extra);
+        let report = only_report(&host.stdout);
+        let list = report.reductions_without_effect.into_iter();
+        let list: Vec<(String, String)> = list.map(|r| (r.reduction, r.reason)).collect();
+        let size = (report.exploration.states, report.exploration.transitions);
+        (list, size)
+    };
+
+    // The workers can be exchanged, although a number that came with a worker is compared.
+    let pool = include_str!("../../../Tst/runtime/scalarset_numbers_next_to_machines.p")
+        .replace("assert m.round >= last", "assert m.round > 0");
+    let (_, all_states) = unused(&pool, &["--mode", "pex"]);
+    for bag in [
+        &[][..],
+        &["--transport", "bag"],
+        &["--exact-state"],
+        &["--mode", "auto"],
+    ] {
+        let (list, states) = unused(&pool, &[bag, &["--scalarset"]].concat());
+        assert_eq!(list, [], "{bag:?}");
+        assert!(states < all_states, "{bag:?}: {states:?} {all_states:?}");
+    }
+
+    // Source sets must not make this search larger, and they say that they do not help.
+    let (_, exchanged) = unused(&pool, &["--mode", "pex", "--scalarset"]);
+    let (list, both) = unused(&pool, &["--scalarset", "--dpor", "--no-liveness"]);
+    assert!(both <= exchanged, "{both:?} {exchanged:?}");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].1, "`--scalarset` leaves it nothing to skip");
+
+    // Here every worker has a number of its own.
+    let numbered = pool
+        .replace("new Worker(this);", "new Worker((this, i));")
+        .replace(
+            "entry (x: machine) {",
+            "entry (y: (machine, int)) { var x: machine;",
+        )
+        .replace("boss = x;", "x = y.0; boss = x; round = 10 * y.1;");
+    let (list, states) = unused(&numbered, &["--scalarset"]);
+    assert_eq!(list.len(), 1);
+    assert!(
+        list[0]
+            .1
+            .starts_with("no two states differed only in which machine")
+    );
+    assert_eq!(states, unused(&numbered, &["--mode", "pex"]).1);
+    let (list, _) = unused(&numbered, &["--scalarset", "--dpor", "--no-liveness"]);
+    let last = list.last().expect("the option is named");
+    assert!(
+        last.1
+            .ends_with("It also leaves `--dpor` hardly any step to skip")
+    );
+
+    // Here the program can tell the workers apart.
+    let text = pool.replace("last = m.round;", "text = format(\"{0}\", m.from);");
+    let text = text.replace("var last: int;", "var last: int; var text: string;");
+    let (list, _) = unused(&(text + "fun f(s: string) {}"), &["--scalarset"]);
+    let why = "cannot be exchanged, because the program uses text made from one";
+    assert_eq!(list[0].0, "scalarset");
+    assert_eq!(list[0].1, format!("Worker, Main {why}"));
+
+    // Ordinary machines send to each other, so only source sets skip steps.
+    for (extra, reason) in [
+        (&["--dpor"][..], "this form of it helps only if"),
+        (
+            &["--dpor", "--transport", "bag"],
+            "it relies on messages that arrive in order",
+        ),
+        (
+            &["--dpor", "--mode", "bugfinding"],
+            "only an exhaustive search uses it",
+        ),
+        (
+            &["--dpor", "--mode", "feedbackpct"],
+            "only an exhaustive search uses it",
+        ),
+    ] {
+        let (list, _) = unused(&pool, extra);
+        assert_eq!(list.len(), 1, "{extra:?}");
+        assert_eq!(list[0].0, "dpor");
+        assert!(list[0].1.starts_with(reason), "{extra:?}: {}", list[0].1);
+    }
+    assert_eq!(unused(&pool, &["--dpor", "--no-liveness"]).0, []);
+    let (list, _) = unused(&pool, &["--dpor", "--symmetry", "--no-liveness"]);
+    assert_eq!(list.len(), 2);
+    assert!(list[0].1.starts_with("this form of it helps only if"));
+
+    let choice = |used| {
+        format!(
+            "machine Main {{ var n: int; start state S {{ entry {{ var b: bool; b = $; \
+             if ({used}) {{ n = 1; }} }} }} }}"
+        )
+    };
+    for mode in [
+        &[][..],
+        &["--dpor"],
+        &["--scalarset"],
+        &["--transport", "bag"],
+    ] {
+        let extra = [mode, &["--symmetry"]].concat();
+        let names = |src: &str| {
+            let (list, _) = unused(src, &extra);
+            list.into_iter().any(|(name, _)| name == "symmetry")
+        };
+        assert!(names(&choice("b")), "{mode:?}");
+        assert!(!names(&choice("true")), "{mode:?}");
+    }
+
+    // The text report says it too, and nothing is said about reductions that nobody asked for.
+    let (_, host) = check_model(&numbered, &["--scalarset"]);
+    assert!(
+        host.stdout
+            .contains("--scalarset had no effect: no two states")
+    );
+    let (_, host) = check_model(&numbered, &["--mode", "pex"]);
+    assert!(!host.stdout.contains("had no effect"));
+}
+
+/// The liveness spec of the Client Server tutorial says that every request is answered. A correct
+/// bank that serves a client forever must satisfy it, and one that stops answering must not.
+#[test]
+fn the_client_server_tutorial_accepts_a_bank_that_serves_forever() {
+    let tutorial = include_str!("../../../Tutorial/1_ClientServer/PSpec/BankBalanceCorrect.p");
+    let start = tutorial.find("spec GuaranteedWithDrawProgress");
+    let spec = &tutorial[start.expect("the tutorial has this spec")..];
+    let model = |answers: &str| {
+        format!(
+            "type tWithDrawReq = (source: machine, rId: int);
+             type tWithDrawResp = (rId: int);
+             event eWithDrawReq: tWithDrawReq;
+             event eWithDrawResp: tWithDrawResp;
+             machine Bank {{ start state S {{ on eWithDrawReq do (r: tWithDrawReq) {{
+                if ({answers}) {{ send r.source, eWithDrawResp, (rId = r.rId,); }} }} }} }}
+             machine Main {{ var bank: machine; start state S {{
+                entry {{ bank = new Bank(); send bank, eWithDrawReq, (source = this, rId = 1); }}
+                on eWithDrawResp do (r: tWithDrawResp) {{
+                    send bank, eWithDrawReq, (source = this, rId = 1); }} }} }}
+             {spec}
+             test tc [main=Main]: assert GuaranteedWithDrawProgress in {{ Main, Bank }};"
+        )
+    };
+    let (code, host) = check_model(&model("true"), &["--mode", "pex"]);
+    assert_eq!(code, 0, "{}", host.stdout);
+    let (code, host) = check_model(&model("false"), &["--mode", "pex"]);
+    assert_eq!(code, 1, "{}", host.stdout);
 }

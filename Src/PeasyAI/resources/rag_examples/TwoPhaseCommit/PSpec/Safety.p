@@ -75,7 +75,7 @@ spec Atomicity observes ePrepareResp, eCommitTrans, eAbortTrans {
 spec Progress observes eWriteTransReq, eWriteTransResp {
     var pendingTransactions: set[int];
     
-    start state NoPendingTransactions {
+    start cold state NoPendingTransactions {
         on eWriteTransReq goto PendingTransactions with HandleWriteRequest;
     }
     

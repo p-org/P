@@ -1,5 +1,7 @@
 //@ mode: check
 //@ transport: fifo=pass, bag=bug(AssertionFailure)
+//@ verify-replay: true
+//@ verify-shrink: true
 
 event eFirst;
 event eSecond;

@@ -25,7 +25,7 @@ machine TestSetup {
 
             // STEP 1: Create the Coordinator first (with just config).
             // Can't pass allComponents yet — Workers don't exist.
-            coordinator = new Coordinator((numWorkers = 3));
+            coordinator = new Coordinator((numWorkers = 3,));
             allComponents += (0, coordinator);
 
             // STEP 2: Create Workers (they get the Coordinator reference at creation).
@@ -43,17 +43,19 @@ machine TestSetup {
             send coordinator, eSetupComponentList, allComponents;
 
             // STEP 4: Trigger the actual test scenario.
-            send coordinator, eRequest, (sender = coordinator, data = 42);
+            send coordinator, eRequest, (sender = coordinator, item = 42);
         }
     }
 }
+
+test tcMachineWiring [main=TestSetup]: { TestSetup, Coordinator, Worker };
 
 // ============================================================================
 // ANTI-PATTERN: What NOT to do
 // ============================================================================
 //
 // DON'T do this:
-//   send coordinator, eNotifyAll, (value = 0);  // Misusing protocol event for setup!
+//   send coordinator, eNotifyAll, (value = 0,);  // Misusing protocol event for setup!
 //
 // The eNotifyAll event is a protocol event meant for broadcasting during operation.
 // Using it to pass initialization data is a SEMANTIC MISMATCH that causes:

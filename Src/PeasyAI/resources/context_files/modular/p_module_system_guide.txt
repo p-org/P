@@ -49,7 +49,7 @@ A named module declaration simply assigns a name to a module expression.
 Where `mName` is the assigned name for the module and `modExpr` is any valid module expression.
 
 **Example**:
-```kotlin
+```p
 module serverModule = { Server, Timer };
 ```
 
@@ -66,14 +66,14 @@ Where `bindExpr` is either:
 - A mapping `mName -> replaceName` that binds a machine `mName` to replace a machine name `replaceName`
 
 **Example 1**: Simple machine collection
-```kotlin
+```p
 // Define modules for client and server components
 module client = { Client };
 module server = { Server, Timer };
 ```
 
 **Example 2**: Module with machine bindings
-```kotlin
+```p
 // Replace Server with AbstractServer when this module is used
 module serverAbs = { AbstractServer -> Server, Timer };
 ```
@@ -89,7 +89,7 @@ Union modules combine multiple modules to create larger, more complex modules.
 Where `modExpr` is any P module expression.
 
 **Example**:
-```kotlin
+```p
 // Combine client and server modules
 module system = (union client, server);
 
@@ -108,8 +108,8 @@ Assert monitors modules attach specification monitors to a module to verify that
 Where `idenList` is a comma-separated list of monitor (spec machine) names, and `modExpr` is the module whose executions are being monitored.
 
 **Example**:
-```kotlin
-assert AtomicitySpec, EventualResponse in TwoPhaseCommit
+```p
+module checkedTwoPhaseCommit = (assert AtomicitySpec, EventualResponse in TwoPhaseCommit);
 ```
 
 This module asserts that all executions of the `TwoPhaseCommit` module satisfy the properties specified by the monitors `AtomicitySpec` and `EventualResponse`.
@@ -131,7 +131,7 @@ These are primarily used for more advanced compositional reasoning techniques.
 
 In complex distributed systems, you might structure modules as:
 
-```kotlin
+```p
 // Basic components
 module clientImpl = { Client, ClientLogger };
 module serverImpl = { Server, Timer, Cache };
@@ -145,30 +145,29 @@ module abstractNetwork = { AbstractNetwork -> NetworkProxy };
 module testSystem = (union clientImpl, serverImpl, abstractNetwork);
 
 // Attach safety and liveness specs
-assert SafetySpec, LivenessSpec in fullSystem
+module checkedSystem = (assert SafetySpec, LivenessSpec in fullSystem);
 ```
 
 This structure allows testing components independently or together, while also enabling formal verification of system properties.
 </advanced_usage>
 
-<p_module_syntax_rules>>
-WRONG - Interface mapping syntax:
-module MultiClientSystem = { Client -> Client1, Client -> Client2 };
+<p_module_syntax_rules>
+A module lists the machines that it consists of:
+```p
+module multiClientSystem = { Client, Coordinator, Participant };
+```
 
-WRONG - Test declarations in module files:
-test testMain = TestConfig;  // WRONG! Test declarations are not allowed in module files
-
-CORRECT - List machines directly:
-module MultiClientSystem = { Client1, Client2, Coordinator, Participant };
+A test declaration needs the name of its main machine and a module that contains this machine:
+```p incorrect
+test testMain = TestConfig;
+```
 
 Key Rules:
-1. Modules list machine names, not mappings
-2. Use comma-separated machine names only
-3. No -> arrows in module definitions
-4. Only reference machines that are actually defined/declared
-5. Check what machines are available before creating modules
-6. Use only the machine names that appear in your PSrc files
-7. NO test declarations allowed in module files
+1. A module lists machine names, separated by commas
+2. Use an arrow `Impl -> Name` only to create the machine Impl where the code says `new Name(...)`
+3. Only reference machines that are actually defined/declared
+4. Use only the machine names that appear in your PSrc files
+5. Put module declarations into PSrc/Modules.p and test declarations into PTst/TestScript.p
 </p_module_syntax_rules>
 
 </P_module_system_guide>

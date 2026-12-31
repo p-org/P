@@ -10,7 +10,7 @@ pub mod observe;
 pub mod report;
 pub mod verify;
 
-pub use crate::check::{CheckCliOptions, parse_check_args, run_check_cmd};
+pub use crate::check::{CheckCliOptions, parse_check_args, run_check_cmd, select_plans};
 pub use crate::compile::{
     CompileOptions, CompileOutput, CompileReport, build_compile_report,
     build_compile_report_with_lints, compile, compile_report_json, compile_report_json_with_lints,
@@ -72,7 +72,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
 pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage: p export --rust [--pproj <path>] [-pf <files...>] [-o <dir>] [--crate-name <name>] [--machines-only | --monitors-only] [--with-observe <path>] [--json]\n",
+            "Usage: p export --rust [--pproj <path>] [-pf <files...>] [-o <dir>] [--crate-name <name>] [--machine <Name>]... [--machines-only | --monitors-only] [--with-observe <path>] [--json]\n",
         );
         return 0;
     }
@@ -98,6 +98,17 @@ pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 rust_opts.emit_machines = true;
                 rust_opts.emit_monitors = false;
                 i += 1;
+            }
+            "--machine" => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
+                    host.write_stderr("error: --machine requires a machine name\n");
+                    return 2;
+                };
+                rust_opts
+                    .machines
+                    .get_or_insert_with(Vec::new)
+                    .push(v.clone());
+                i += 2;
             }
             "--monitors-only" => {
                 rust_opts.emit_machines = false;
@@ -220,13 +231,17 @@ pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     }
 
     if json {
-        let mut all_diags = compiled.diagnostics;
-        all_diags.extend(emitted.warnings);
         host.write_stdout(&format!(
             "{}\n",
-            compile_report_json(&compiled.source_map, &all_diags)
+            compile_report_json(
+                &compiled.source_map,
+                &[compiled.diagnostics, emitted.warnings].concat()
+            )
         ));
     } else {
+        for d in &emitted.warnings {
+            host.write_stderr(&d.render_pretty(&compiled.source_map));
+        }
         host.write_stdout(&format!(
             "Exported Sans-I/O Rust crate '{}' to {}\n",
             emitted.crate_name, out_dir

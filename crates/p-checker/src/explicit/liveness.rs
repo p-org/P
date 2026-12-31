@@ -229,9 +229,7 @@ pub struct LivenessCheckResult {
 /// Extracts the executing actor from a [`StepAction`].
 #[inline]
 pub fn action_actor(action: StepAction) -> MachineInstanceId {
-    match action {
-        StepAction::RunActor(actor) | StepAction::Choose { actor, .. } => actor,
-    }
+    action.actor()
 }
 
 /// Runs iterative Tarjan's Strongly Connected Components algorithm on the subgraph induced

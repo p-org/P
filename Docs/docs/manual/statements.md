@@ -20,7 +20,7 @@ P supports common imperative programming language statement constructs like whil
     | iden ( rvalueList? ) ;				            # FunCallStmt
     | raise expr (, rvalue)? ;			                # RaiseStmt
     | send expr, expr (, rvalue)? ;	                    # SendStmt
-    | annouce expr (, rvalue)? ;				        # AnnounceStmt
+    | announce expr (, rvalue)? ;				        # AnnounceStmt
     | goto iden (, rvalue)? ;				            # GotoStmt
     | receive { recvCase+ }						        # ReceiveStmt
     ;
@@ -291,8 +291,8 @@ Note that because of value semantics assignment in P copies the value of the `rv
     b += (0, "b");
     a = b; // copy value
     a += (1, "a");
-    print a; // will print ["b", "a"]
-    print b; // will print ["b"]
+    print format("{0}", a); // will print [b, a]
+    print format("{0}", b); // will print [b]
     ```
 
 === "Assignments .."
@@ -314,7 +314,8 @@ Insert statement is used to insert or add an element into a collection.
 
     ``` kotlin
     var sq : seq[T];
-    var x: T, i : int;
+    var x: T;
+    var i: int;
 
     // add x into the sequence sq at index i
     sq += (i, x);
@@ -328,7 +329,8 @@ Insert statement is used to insert or add an element into a collection.
 
     ``` kotlin
     var mp : map[K,V];
-    var x: K, y: V;
+    var x: K;
+    var y: V;
 
     // adds (x, y) into the map
     mp += (x, y);
@@ -430,11 +432,11 @@ an exception which terminates the execution of the function stack and must be im
         entry (req: tRequest)
         {
             // ohh, this is a Add request and I have a event handler for it
-            if(req.type == "Add")
+            if(req.kind == "Add")
                 raise eAddOperation, req.Transaction; // terminates function
             .....
             .....
-            assert req.type != "Add"; // valid
+            assert req.kind != "Add"; // valid
         }
 
         on eAddOperation do (trans: tTransaction) { ... }
@@ -496,7 +498,7 @@ then it is synchronously delivered to the monitor.
 Announce can be used to publish an event to all the monitors that are observing that event.
 The [Two phase commit](../tutorial/twophasecommit.md) example provides an use case for announce.
 
-**Syntax**: `annouce expr (, rvalue)? ;`
+**Syntax**: `announce expr (, rvalue)? ;`
 
 === "Announce event"
 
@@ -578,7 +580,7 @@ and resumes executing the next statement after receive.
         receive {
             case eLockGranted: (result: tResponse) { /* case handler */ }
         }
-        print "Lock Acquired!"
+        print "Lock Acquired!";
     }
     ```
     Note that when executing the AcquireLock function the state machine blocks at the receive statement,
@@ -596,7 +598,7 @@ and resumes executing the next statement after receive.
             case eTimeOut: { success = true; }
             case eStartTimerFailed: { success = false; }
         }
-        if (success) print "Successfully waited!"
+        if (success) print "Successfully waited!";
     }
     ```
     Note that when executing the WaitForTime function the state machine blocks at the receive statement,

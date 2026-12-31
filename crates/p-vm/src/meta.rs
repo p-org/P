@@ -67,6 +67,25 @@ pub enum StepAction {
         actor: MachineInstanceId,
         choice: usize,
     },
+    /// Takes the message at `queue_index` out of the actor's buffer. Only
+    /// [`TransportMode::UnorderedBag`](crate::TransportMode::UnorderedBag) has this action; a FIFO
+    /// queue leaves no choice, so there [`StepAction::RunActor`] takes the oldest message.
+    Deliver {
+        actor: MachineInstanceId,
+        queue_index: usize,
+    },
+}
+
+impl StepAction {
+    /// The machine that takes the step.
+    #[inline]
+    pub fn actor(self) -> MachineInstanceId {
+        match self {
+            Self::RunActor(actor) | Self::Choose { actor, .. } | Self::Deliver { actor, .. } => {
+                actor
+            }
+        }
+    }
 }
 
 /// Temperature summary across all active spec/scenario monitors.

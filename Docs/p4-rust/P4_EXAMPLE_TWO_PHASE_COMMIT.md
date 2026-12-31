@@ -290,6 +290,7 @@ test tcParametric(clients: int in [2, 3], participants: int in [3, 4, 5],
 ## What differs from the original, besides syntax
 
 - **The participant needs `[buffer = perSender]`.** With the new default, a bag, an abort can overtake its prepare. The original asserts that this never happens.
+- **`Progress` counts the open requests.** This works because the clients send finitely many. With clients that never stop, the count may never reach 0 although every request is answered.
 - **Timeouts are `fair action`s**, so there is no `Timer` machine to start, cancel or ignore.
 - **The client waits for its read in a state, not in `receive`,** and may give up. In the original it waits forever if the chosen participant has failed.
 - **The client accepts a newer value than its own.** The original's check is wrong with two clients that write the same key. The tutorial leaves both of these client problems in on purpose, as exercises.

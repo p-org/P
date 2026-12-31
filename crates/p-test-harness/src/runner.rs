@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 
 use crate::diff_observe::verify_observe_records_differential;
 use crate::diff_rust::{
-    LockstepEvent, LockstepVal, sanitize_crate_name, verify_machine_lockstep,
+    LockstepCase, LockstepEvent, LockstepVal, sanitize_crate_name, verify_machine_lockstep_cases,
     verify_monitor_lockstep,
 };
 use crate::directives::{
@@ -751,7 +751,7 @@ fn run_check_or_conformance_mode(
     let core = compiled.core_ir.as_ref().expect("core_ir checked");
     let code = compile_program(core)
         .map_err(|diags| format!("p-vm compile failed for '{name}': {diags:?}"))?;
-    if code.plans.is_empty() {
+    if code.plans.iter().all(|p| p.main.is_none()) {
         return Err(format!(
             "{} test '{name}' has no executable test plan or Main machine",
             dirs.mode.as_str()
@@ -774,8 +774,7 @@ fn run_check_or_conformance_mode(
         ));
     }
 
-    let default_fifo_engines = vec![EngineKind::BugFinding, EngineKind::Pex];
-    let default_bag_engines = vec![EngineKind::Pex];
+    let default_engines = vec![EngineKind::BugFinding, EngineKind::Pex];
 
     for plan_idx in 0..code.plans.len() {
         // Verify `hash_incremental == hash_full` and `decode(encode(s)) == s` codec round-trip.
@@ -787,10 +786,7 @@ fn run_check_or_conformance_mode(
 
         for &(transport, expected_verdict) in &transport_matrix {
             let engines: Vec<EngineKind> = if dirs.engines.is_empty() {
-                match transport {
-                    TransportMode::ReceiverFifo => default_fifo_engines.clone(),
-                    TransportMode::UnorderedBag => default_bag_engines.clone(),
-                }
+                default_engines.clone()
             } else {
                 dirs.engines.clone()
             };
@@ -815,10 +811,6 @@ fn run_check_or_conformance_mode(
                         }
                     }
                     EngineKind::BugFinding => {
-                        if transport == TransportMode::UnorderedBag {
-                            // BugFindingEngine runs ReceiverFifo; skip under bag transport.
-                            continue;
-                        }
                         let strategy = Strategy::Random;
                         let bf_cfg = CheckConfig {
                             schedules: dirs.schedules.max(20),
@@ -826,6 +818,7 @@ fn run_check_or_conformance_mode(
                             seed: 0x5034_5445_5354,
                             strategy: strategy.clone(),
                             workers: 1,
+                            transport,
                             run_lints: false,
                             shrink_bug_trace: dirs.verify_shrink,
                             ..CheckConfig::default()
@@ -901,9 +894,8 @@ fn run_check_or_conformance_mode(
                 }
             }
 
-            // Replay & shrink verification for buggy FIFO tests.
-            if transport == TransportMode::ReceiverFifo
-                && let ExpectVerdict::Bug(expected_bug) = expected_verdict
+            // Replay & shrink verification for buggy tests.
+            if let ExpectVerdict::Bug(expected_bug) = expected_verdict
                 && (dirs.verify_replay || dirs.verify_shrink)
             {
                 verify_bug_replay_and_shrink(
@@ -912,6 +904,7 @@ fn run_check_or_conformance_mode(
                     plan_idx,
                     expected_bug,
                     dirs,
+                    transport,
                     winning_bf_seed.as_ref(),
                     report,
                 )?;
@@ -1226,15 +1219,21 @@ struct CapturedBugTrace {
     vm_error: Option<VmError>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_bug_replay_and_shrink(
     name: &str,
     code: &Arc<Code>,
     plan_idx: usize,
     expected_bug: ExpectedBug,
     dirs: &TestDirectives,
+    transport: TransportMode,
     winning_bf_seed: Option<&(Strategy, u64)>,
     report: &mut TestRunReport,
 ) -> Result<(), String> {
+    let runtime_config = RuntimeConfig {
+        transport,
+        ..RuntimeConfig::default()
+    };
     let reg = Arc::new(ForeignRegistry::new());
     let liveness_threshold = if dirs.max_steps >= 100 {
         (dirs.max_steps / 2).min(1000)
@@ -1250,6 +1249,7 @@ fn verify_bug_replay_and_shrink(
         target_cat,
         dirs.max_steps,
         liveness_threshold,
+        &runtime_config,
         winning_bf_seed,
     )
     .ok_or_else(|| {
@@ -1259,10 +1259,11 @@ fn verify_bug_replay_and_shrink(
     })?;
 
     if dirs.verify_replay {
-        let (_trace, _cov, replay_res) = ReplayDriver::replay(
+        let (_trace, _cov, replay_res) = ReplayDriver::replay_with_config(
             Arc::clone(code),
             plan_idx,
             Arc::clone(&reg),
+            runtime_config.clone(),
             &captured.actions,
         );
         match (&captured.vm_error, replay_res) {
@@ -1289,7 +1290,7 @@ fn verify_bug_replay_and_shrink(
                     Arc::clone(code),
                     plan_idx,
                     Arc::clone(&reg),
-                    RuntimeConfig::default(),
+                    runtime_config.clone(),
                 )
                 .map_err(|e| format!("verify-replay init failed: {e:?}"))?;
                 let mut liveness = LivenessTracker::new(&rt);
@@ -1327,7 +1328,7 @@ fn verify_bug_replay_and_shrink(
             Arc::clone(code),
             plan_idx,
             Arc::clone(&reg),
-            RuntimeConfig::default(),
+            runtime_config.clone(),
             liveness_threshold,
             &captured.actions,
             target_cat,
@@ -1346,7 +1347,7 @@ fn verify_bug_replay_and_shrink(
             Arc::clone(code),
             plan_idx,
             Arc::clone(&reg),
-            RuntimeConfig::default(),
+            runtime_config.clone(),
         ) {
             Ok(rt) => rt,
             Err(err) => {
@@ -1414,6 +1415,7 @@ fn verify_bug_replay_and_shrink(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_failing_actions(
     code: &Arc<Code>,
     plan_idx: usize,
@@ -1421,6 +1423,7 @@ fn capture_failing_actions(
     target_cat: BugCategory,
     max_steps: usize,
     liveness_threshold: usize,
+    runtime_config: &RuntimeConfig,
     winning_bf_seed: Option<&(Strategy, u64)>,
 ) -> Option<CapturedBugTrace> {
     // 1. Try the exact winning BugFinding seed first if available.
@@ -1434,6 +1437,7 @@ fn capture_failing_actions(
             target_cat,
             max_steps,
             liveness_threshold,
+            runtime_config,
         )
     {
         return Some(cap);
@@ -1451,13 +1455,14 @@ fn capture_failing_actions(
             target_cat,
             max_steps,
             liveness_threshold,
+            runtime_config,
         ) {
             return Some(cap);
         }
     }
 
     // 3. Bounded BFS fallback for rare corner-case safety/deadlock bugs.
-    bfs_capture_actions(code, plan_idx, reg, target_cat, 4_000)
+    bfs_capture_actions(code, plan_idx, reg, target_cat, 4_000, runtime_config)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1470,12 +1475,13 @@ fn run_scheduled_capture(
     target_cat: BugCategory,
     max_steps: usize,
     liveness_threshold: usize,
+    runtime_config: &RuntimeConfig,
 ) -> Option<CapturedBugTrace> {
     let mut rt = match Runtime::new_with_config(
         Arc::clone(code),
         plan_idx,
         Arc::clone(reg),
-        RuntimeConfig::default(),
+        runtime_config.clone(),
     ) {
         Ok(rt) => rt,
         Err(err) => {
@@ -1543,12 +1549,13 @@ fn bfs_capture_actions(
     reg: &Arc<ForeignRegistry>,
     target_cat: BugCategory,
     max_states: usize,
+    runtime_config: &RuntimeConfig,
 ) -> Option<CapturedBugTrace> {
     let mut root = Runtime::new_with_config(
         Arc::clone(code),
         plan_idx,
         Arc::clone(reg),
-        RuntimeConfig::default(),
+        runtime_config.clone(),
     )
     .ok()?;
     let mut visited = std::collections::HashSet::new();
@@ -1616,11 +1623,9 @@ fn run_conformance_rust_emit(
     let mut verified_any = false;
 
     // 1. Verify any non-Main deterministic machine that received events in lockstep!
-    for (mach_name, events) in &extracted.machine_events {
-        if !events.is_empty() {
-            verify_machine_lockstep(&format!("{tag}_{mach_name}"), src, mach_name, events)?;
-            verified_any = true;
-        }
+    if !extracted.machine_cases.is_empty() {
+        verify_machine_lockstep_cases(&tag, src, &extracted.machine_cases)?;
+        verified_any = true;
     }
 
     // 2. Verify any spec/scenario monitor that observed announced events in 3-way lockstep!
@@ -1688,8 +1693,29 @@ fn run_conformance_observe(
 }
 
 struct ExtractedTraceEvents {
-    machine_events: BTreeMap<String, Vec<LockstepEvent>>,
+    /// One case for each machine instance other than `Main` that got a message from another one.
+    machine_cases: Vec<LockstepCase>,
     announced_events: Vec<LockstepEvent>,
+}
+
+/// Turns the machine ids in a trace into the machine values of one lockstep case.
+#[derive(Default)]
+struct PeerNames {
+    target: Option<u32>,
+    peers: Vec<u32>,
+}
+
+impl PeerNames {
+    fn name(&mut self, id: u32) -> LockstepVal {
+        if self.target == Some(id) {
+            return LockstepVal::MachineSelf;
+        }
+        let idx = self.peers.iter().position(|p| *p == id).unwrap_or_else(|| {
+            self.peers.push(id);
+            self.peers.len() - 1
+        });
+        LockstepVal::MachinePeer(idx)
+    }
 }
 
 fn extract_deterministic_trace_events(
@@ -1718,9 +1744,9 @@ fn extract_deterministic_trace_events(
         }
     }
 
-    let mut machine_events: BTreeMap<String, Vec<LockstepEvent>> = BTreeMap::new();
+    let mut machines: BTreeMap<u32, (PeerNames, LockstepCase)> = BTreeMap::new();
     let mut announced_events: Vec<LockstepEvent> = Vec::new();
-    let mut first_instance_of_kind: BTreeMap<String, p_vm::MachineInstanceId> = BTreeMap::new();
+    let mut announced_names = PeerNames::default();
 
     if let Some(trace) = rt.trace() {
         for ev in trace.events() {
@@ -1728,27 +1754,36 @@ fn extract_deterministic_trace_events(
                 TraceEventKind::CreateMachine {
                     machine_name,
                     machine_id,
+                    payload,
                     ..
-                } => {
-                    first_instance_of_kind
-                        .entry(machine_name.clone())
-                        .or_insert(*machine_id);
+                } if machine_name != "Main" => {
+                    let mut names = PeerNames {
+                        target: Some(machine_id.0),
+                        peers: Vec::new(),
+                    };
+                    let arg_ty = core
+                        .machines
+                        .iter()
+                        .find(|m| m.name == machine_name.as_str())
+                        .map_or(PType::Null, |m| m.payload.clone());
+                    let arg = parse_display_by_type(core, &arg_ty, payload, &mut names)?;
+                    let case = LockstepCase {
+                        machine: machine_name.clone(),
+                        arg,
+                        events: Vec::new(),
+                    };
+                    machines.insert(machine_id.0, (names, case));
                 }
                 TraceEventKind::SendEvent {
+                    sender,
                     target,
-                    target_name,
                     event_name,
                     payload,
                     ..
-                } => {
-                    if target_name == "Main" {
-                        continue;
-                    }
-                    if first_instance_of_kind.get(target_name) == Some(target) {
-                        let val = parse_display_payload(core, event_name, payload)?;
-                        machine_events
-                            .entry(target_name.clone())
-                            .or_default()
+                } if sender != target => {
+                    if let Some((names, case)) = machines.get_mut(&target.0) {
+                        let val = parse_display_payload(core, event_name, payload, names)?;
+                        case.events
                             .push(LockstepEvent::with_payload(event_name.clone(), val));
                     }
                 }
@@ -1757,7 +1792,8 @@ fn extract_deterministic_trace_events(
                     payload,
                     ..
                 } => {
-                    let val = parse_display_payload(core, event_name, payload)?;
+                    let val =
+                        parse_display_payload(core, event_name, payload, &mut announced_names)?;
                     announced_events.push(LockstepEvent::with_payload(event_name.clone(), val));
                 }
                 _ => {}
@@ -1766,7 +1802,11 @@ fn extract_deterministic_trace_events(
     }
 
     Ok(ExtractedTraceEvents {
-        machine_events,
+        machine_cases: machines
+            .into_values()
+            .map(|(_, case)| case)
+            .filter(|case| !case.events.is_empty())
+            .collect(),
         announced_events,
     })
 }
@@ -1775,6 +1815,7 @@ fn parse_display_payload(
     core: &CoreProgram,
     event_name: &str,
     raw: &str,
+    names: &mut PeerNames,
 ) -> Result<LockstepVal, String> {
     if event_name == "halt" {
         return Ok(LockstepVal::Unit);
@@ -1784,11 +1825,25 @@ fn parse_display_payload(
         .iter()
         .find(|e| e.name == event_name)
         .ok_or_else(|| format!("event '{event_name}' not found in CoreProgram"))?;
-    parse_display_by_type(core, &ir_ev.payload, raw)
+    parse_display_by_type(core, &ir_ev.payload, raw, names)
 }
 
-fn parse_display_by_type(core: &CoreProgram, ty: &PType, raw: &str) -> Result<LockstepVal, String> {
+/// Reads a value back from the text that a trace shows for it. A string that contains brackets or
+/// commas inside a collection cannot be read back. Inside `any` the text decides the type.
+fn parse_display_by_type(
+    core: &CoreProgram,
+    ty: &PType,
+    raw: &str,
+    names: &mut PeerNames,
+) -> Result<LockstepVal, String> {
     let trimmed = raw.trim();
+    let items = |open: char, close: char| -> Result<Vec<&str>, String> {
+        trimmed
+            .strip_prefix(open)
+            .and_then(|s| s.strip_suffix(close))
+            .map(split_top_level_csv)
+            .ok_or_else(|| format!("expected {open}...{close}, got '{trimmed}'"))
+    };
     match ty {
         PType::Null => Ok(LockstepVal::Unit),
         PType::Bool => trimmed
@@ -1799,6 +1854,10 @@ fn parse_display_by_type(core: &CoreProgram, ty: &PType, raw: &str) -> Result<Lo
             .parse::<i64>()
             .map(LockstepVal::Int)
             .map_err(|e| format!("bad int display '{trimmed}': {e}")),
+        PType::Float => trimmed
+            .parse::<f64>()
+            .map(|f| LockstepVal::Float(f.to_bits()))
+            .map_err(|e| format!("bad float display '{trimmed}': {e}")),
         PType::String => Ok(LockstepVal::String(raw.to_string())),
         PType::Enum(eid) => {
             let en = core
@@ -1810,15 +1869,87 @@ fn parse_display_by_type(core: &CoreProgram, ty: &PType, raw: &str) -> Result<Lo
                 variant: trimmed.to_string(),
             })
         }
+        PType::Option(_)
+        | PType::Machine
+        | PType::NamedMachine(_)
+        | PType::Interface(_)
+        | PType::EventSet(_)
+        | PType::Event
+        | PType::EventInstance(_)
+        | PType::Any
+        | PType::Data
+            if trimmed == "null" =>
+        {
+            Ok(LockstepVal::Unit)
+        }
+        PType::Option(inner) => parse_display_by_type(core, inner, raw, names),
         PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
-            Ok(LockstepVal::MachineSink)
+            let id = trimmed
+                .strip_prefix("machine(")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(|| format!("bad machine display '{trimmed}'"))?;
+            Ok(names.name(id))
+        }
+        PType::Event | PType::EventInstance(_) => Ok(LockstepVal::Event(trimmed.to_string())),
+        PType::Any | PType::Data => {
+            for ty in [PType::Bool, PType::Int, PType::Float, PType::Machine] {
+                if let Ok(val) = parse_display_by_type(core, &ty, raw, names) {
+                    return Ok(val);
+                }
+            }
+            if core.events.iter().any(|e| e.name == trimmed) {
+                return Ok(LockstepVal::Event(trimmed.to_string()));
+            }
+            for en in &core.enums {
+                if en.elements.iter().any(|(n, _)| n == trimmed) {
+                    return parse_display_by_type(core, &PType::Enum(en.id), raw, names);
+                }
+            }
+            // The trace does not say which type a collection or a tuple has.
+            if trimmed.starts_with(['(', '[', '{']) {
+                return Err(format!(
+                    "cannot send '{trimmed}' inside 'any' again: build it in the machine under test"
+                ));
+            }
+            Ok(LockstepVal::String(raw.to_string()))
+        }
+        PType::Seq(t) => items('[', ']')?
+            .into_iter()
+            .map(|part| parse_display_by_type(core, t, part, names))
+            .collect::<Result<_, _>>()
+            .map(LockstepVal::Seq),
+        PType::Set(t) => items('{', '}')?
+            .into_iter()
+            .map(|part| parse_display_by_type(core, t, part, names))
+            .collect::<Result<_, _>>()
+            .map(LockstepVal::Set),
+        PType::Map(k, v) => {
+            let mut out = Vec::new();
+            for part in items('{', '}')? {
+                let (key, value) = part
+                    .split_once(": ")
+                    .ok_or_else(|| format!("bad map entry display '{part}'"))?;
+                out.push((
+                    parse_display_by_type(core, k, key, names)?,
+                    parse_display_by_type(core, v, value, names)?,
+                ));
+            }
+            Ok(LockstepVal::Map(out))
+        }
+        PType::Tuple(ts) => {
+            let parts = items('(', ')')?;
+            if parts.len() != ts.len() {
+                return Err(format!("tuple size mismatch for '{trimmed}'"));
+            }
+            ts.iter()
+                .zip(parts)
+                .map(|(t, part)| parse_display_by_type(core, t, part, names))
+                .collect::<Result<_, _>>()
+                .map(LockstepVal::Tuple)
         }
         PType::NamedTuple(fields) => {
-            let inner = trimmed
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-                .unwrap_or(trimmed);
-            let parts = split_top_level_csv(inner);
+            let parts = items('(', ')')?;
             if parts.len() != fields.len() {
                 return Err(format!(
                     "named tuple field count mismatch for '{trimmed}': expected {}, got {}",
@@ -1827,13 +1958,20 @@ fn parse_display_by_type(core: &CoreProgram, ty: &PType, raw: &str) -> Result<Lo
                 ));
             }
             let mut out = Vec::with_capacity(fields.len());
-            for ((fname, fty), part) in fields.iter().zip(parts.iter()) {
-                out.push((fname.to_string(), parse_display_by_type(core, fty, part)?));
+            for ((fname, fty), part) in fields.iter().zip(parts) {
+                let value = part
+                    .strip_prefix(fname.as_str())
+                    .and_then(|s| s.strip_prefix(" = "))
+                    .unwrap_or(part);
+                out.push((
+                    fname.to_string(),
+                    parse_display_by_type(core, fty, value, names)?,
+                ));
             }
             Ok(LockstepVal::NamedTuple(out))
         }
-        other => Err(format!(
-            "unsupported display payload type {other:?} for conformance extraction ('{trimmed}')"
+        PType::Foreign(_) | PType::Error => Err(format!(
+            "unsupported display payload type {ty:?} for conformance extraction ('{trimmed}')"
         )),
     }
 }

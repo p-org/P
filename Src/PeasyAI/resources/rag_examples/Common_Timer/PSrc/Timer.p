@@ -24,7 +24,7 @@ machine Timer {
   state WaitForTimerRequests {
     on eStartTimer goto TimerStarted with {
       numDelays = 0;
-    };
+    }
 
     ignore eCancelTimer, eDelayedTimeOut;
   }

@@ -12,7 +12,7 @@ spec ReliableFailureDetector observes eNotifyNodesDown, eShutDown {
 
   // State where all the nodes that are shutdown by failure injector
   // have been detected by the failure detector
-  start state AllShutdownNodesAreDetected {
+  start cold state AllShutdownNodesAreDetected {
     on eNotifyNodesDown do (nodes: set[Node])
     {
       var i: int;

@@ -1,17 +1,23 @@
-//! Canonical `CheckReport` and `ExecutionTrace` IR (Contract 2, `schema_version = 2`).
+//! Canonical `CheckReport` and `ExecutionTrace` IR (Contract 2, `schema_version = 3`).
 //!
 //! Single data model rendered by 4 pure views (text, `--json`/`--ndjson`, Mermaid, `--legacy-output`).
 
 use p_diag::{JsonDiagnostic, JsonSpan};
+use p_ir::CoreProgram;
+use p_vm::TransportMode;
 use serde::{Deserialize, Serialize};
 
 use crate::limits::LimitHit;
 
 /// Version of the `CheckReport` JSON shape.
 ///
+/// Version 3 put the reports of all selected tests into one [`CheckRunReport`]. The report of one
+/// test, which is also what an NDJSON result line holds, got the verdict `no_tests` and the
+/// optional fields `not_evaluated`, `specs_without_events` and `reductions_without_effect`.
+///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
-pub const CHECK_SCHEMA_VERSION: u32 = 2;
+pub const CHECK_SCHEMA_VERSION: u32 = 3;
 
 /// Exact bug categories aligned with `Src/PeasyAI` (no regex scraping).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +103,8 @@ pub enum Verdict {
     ExpectedBugNotFound,
     /// The check did not run: compile error, unknown test, or blocking lints (see `lints`).
     NotRun,
+    /// The model compiles but declares no test, so nothing was checked.
+    NoTests,
 }
 
 /// How much a check covered. Counts that an engine does not have are left out.
@@ -142,6 +150,54 @@ pub struct LivenessSummary {
     pub reason: Option<String>,
 }
 
+/// Declarations about the reachable states that `p check` does not look at, whatever its verdict
+/// says. `p verify` uses them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotEvaluated {
+    pub invariants: usize,
+    pub init_conditions: usize,
+    pub axioms: usize,
+}
+
+impl NotEvaluated {
+    pub fn of(core: &CoreProgram) -> Self {
+        Self {
+            invariants: core.verif.invariants.len(),
+            init_conditions: core.verif.inits.len(),
+            axioms: core.verif.axioms.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn note(&self) -> String {
+        let counts = [
+            (self.invariants, "`invariant`"),
+            (self.init_conditions, "`init-condition`"),
+            (self.axioms, "`axiom`"),
+        ];
+        let counts: Vec<String> = counts
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+        format!(
+            "Not evaluated: {} declaration(s). `p check` ignores them; `p verify` does not.",
+            counts.join(", ")
+        )
+    }
+}
+
+/// A reduction that was asked for but made the search no smaller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReductionWithoutEffect {
+    /// The command-line option without its dashes: `dpor`, `symmetry` or `scalarset`.
+    pub reduction: String,
+    pub reason: String,
+}
+
 impl CheckReport {
     /// One sentence per thing that the reader must know to judge the verdict: what was covered,
     /// what was not, and why. Used by the text views.
@@ -168,6 +224,12 @@ impl CheckReport {
             Verdict::Bug if self.ok => {
                 notes.push("A bug was expected (--expect-bug) and found.".to_string());
             }
+            Verdict::NoTests => notes.push(
+                "The model declares no `test`, so nothing was checked. Without a test, only a \
+                 machine `Main` can be run, and only if it takes no parameter and the system reads \
+                 no global `param`."
+                    .to_string(),
+            ),
             Verdict::Bug | Verdict::NotRun => {}
         }
         for hit in &self.limits {
@@ -209,6 +271,21 @@ impl CheckReport {
                 live.reason.as_deref().unwrap_or("not supported here")
             ));
         }
+        for unused in &self.reductions_without_effect {
+            notes.push(format!(
+                "--{} had no effect: {}.",
+                unused.reduction, unused.reason
+            ));
+        }
+        if !self.specs_without_events.is_empty() {
+            notes.push(format!(
+                "No event reached spec {} in any run, so this check says nothing about it.",
+                self.specs_without_events.join(", ")
+            ));
+        }
+        if !self.not_evaluated.is_empty() {
+            notes.push(self.not_evaluated.note());
+        }
         notes
     }
 }
@@ -239,6 +316,14 @@ impl LivenessSummary {
     }
 }
 
+/// The name of `mode` in reports: with a bag transport, `-bag` is added.
+pub(crate) fn mode_with_transport(mode: &str, transport: TransportMode) -> String {
+    match transport {
+        TransportMode::ReceiverFifo => mode.to_string(),
+        TransportMode::UnorderedBag => format!("{mode}-bag"),
+    }
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)] // signature required by serde
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -251,6 +336,7 @@ pub struct CheckReport {
     pub ok: bool,
     pub verdict: Verdict,
     pub test_case: String,
+    /// The engine that ran; a mode that ends in `-bag` took messages from bags, not queues.
     pub mode: String,
     /// Random schedules run; 0 (and absent from JSON) if the mode has no schedules.
     #[serde(skip_serializing_if = "is_zero", default)]
@@ -262,10 +348,20 @@ pub struct CheckReport {
     pub exploration: Exploration,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub liveness: Option<LivenessSummary>,
+    /// Attached specs that received no event in any run, so that the check says nothing about them.
+    /// Left out, like an empty list, if a bug ended the check early.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub specs_without_events: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub reductions_without_effect: Vec<ReductionWithoutEffect>,
+    /// Left out if the model has no such declarations.
+    #[serde(skip_serializing_if = "NotEvaluated::is_empty", default)]
+    pub not_evaluated: NotEvaluated,
     pub bugs_found: usize,
     pub lints: Vec<JsonDiagnostic>,
     pub bug: Option<BugSummary>,
-    /// Value for `--strategy` that runs the failing schedule again, given the same limits.
+    /// Value for `--strategy` that runs the failing schedule again, given the same limits and the
+    /// same `--transport`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub replay: Option<String>,
     /// `None` if this engine did not measure coverage.
@@ -286,6 +382,9 @@ impl CheckReport {
             limits: Vec::new(),
             exploration: Exploration::default(),
             liveness: None,
+            specs_without_events: Vec::new(),
+            reductions_without_effect: Vec::new(),
+            not_evaluated: NotEvaluated::default(),
             bugs_found: 0,
             lints: Vec::new(),
             bug: None,
@@ -316,6 +415,15 @@ impl CheckReport {
         }
     }
 
+    /// The report for a model without tests. It has no test case to name.
+    pub fn no_tests(mode: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            verdict: Verdict::NoTests,
+            ..Self::new("", mode)
+        }
+    }
+
     /// Sets `verdict` and `ok` from what was found, in order of what the user must know first:
     /// a bug stands even if the search was cut short; nothing else counts if it was.
     #[must_use]
@@ -330,6 +438,9 @@ impl CheckReport {
             Verdict::Pass
         };
         self.ok = self.verdict == Verdict::Pass;
+        if self.verdict == Verdict::Bug {
+            self.specs_without_events.clear();
+        }
         self
     }
 
@@ -348,7 +459,27 @@ impl CheckReport {
             Verdict::Incomplete
             | Verdict::AllRunsDiscarded
             | Verdict::ExpectedBugNotFound
-            | Verdict::NotRun => {}
+            | Verdict::NotRun
+            | Verdict::NoTests => {}
+        }
+    }
+}
+
+/// What `p check --json` prints: the reports of all selected tests, in the order they ran.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckRunReport {
+    pub schema_version: u32,
+    /// `true` if every report is ok.
+    pub ok: bool,
+    pub reports: Vec<CheckReport>,
+}
+
+impl CheckRunReport {
+    pub fn new(reports: Vec<CheckReport>) -> Self {
+        Self {
+            schema_version: CHECK_SCHEMA_VERSION,
+            ok: reports.iter().all(|r| r.ok),
+            reports,
         }
     }
 }
@@ -356,7 +487,8 @@ impl CheckReport {
 /// Exit code of `p check` for a finished set of reports.
 ///
 /// `0`: every report is ok. `1`: a bug, an expected bug that is missing, or a check that did not
-/// run. `3`: none of these, but at least one check did not finish or checked nothing.
+/// run. `3`: none of these, but at least one check did not finish or checked nothing, or the model
+/// has no tests.
 pub fn exit_code_for<'a>(reports: impl IntoIterator<Item = &'a CheckReport>) -> i32 {
     let mut code = 0;
     for report in reports {
@@ -364,7 +496,9 @@ pub fn exit_code_for<'a>(reports: impl IntoIterator<Item = &'a CheckReport>) -> 
             continue;
         }
         match report.verdict {
-            Verdict::Incomplete | Verdict::AllRunsDiscarded => code = EXIT_INCONCLUSIVE,
+            Verdict::Incomplete | Verdict::AllRunsDiscarded | Verdict::NoTests => {
+                code = EXIT_INCONCLUSIVE;
+            }
             _ => return 1,
         }
     }

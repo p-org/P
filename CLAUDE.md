@@ -41,7 +41,7 @@ cargo run -p p-cli -- check --help                     # strategies, --mode pex,
 cargo run -p p-cli -- fmt --check Tst/ui/contextual_forall_exists.p
 ```
 
-Exit codes: `0` pass, `1` bug found or compile error, `2` CLI usage error.
+Exit codes: `0` pass, `1` bug found or compile error, `2` CLI usage error, `3` inconclusive (`p check` did not explore enough to say, or `p observe` got a log that leaves the result open).
 
 PeasyAI (Python MCP server over `p --json` in `Src/PeasyAI/`; it never calls a language model), needed only when touching that directory or the `--json` report shapes:
 
@@ -80,7 +80,7 @@ Backends all consume `CoreProgram`:
 
 - **`p-vm`**: compiles IR to register bytecode and executes it without threads; owns the transport model (receiver FIFO, opt-in unordered bag), incremental state hashing, canonical state codec and replay.
 - **`p-checker`**: every checking mode drives `p-vm`. `bugfinding/` is randomized scheduling (random, PCT, POS, ...), `explicit/` is exhaustive PEx search (DFS/BFS/IDDFS, DPOR, symmetry, liveness), `fest/` is scenario coverage, `quality/` is mutation testing and trace shrinking.
-- **`p-observe-core`** (pure engine) and **`p-observe-io`** (JSONL/OTel/stdin/TCP ingestion): runtime log monitoring by running spec monitors on `p-vm`. `p-emit` is the small standalone crate services use to emit those logs.
+- **`p-observe-core`** (pure engine) and **`p-observe-io`** (JSONL/OTel/stdin/TCP ingestion): runtime log monitoring by running spec monitors on `p-vm`. The verdict is `pass` only if every line was understood and the log fixes the order of the events that each spec observes; otherwise it is `inconclusive` (exit code 3). Compiled monitors must decode and judge logs alike (`observe_vm_vs_compiled` in `p-test-harness`). `p-emit` is the small standalone crate services use to emit those logs.
 - **`p-rust-emit`**: pure text emitter producing runtime-free Rust state machines and compiled monitors (`p export --rust`). Rust is the only codegen target; C, C# and Java codegen and foreign code are permanently dropped.
 - **`p-plean-emit`** (pure) and **`p-backend-plean`** (runs `lake`): emit `Protocol.lean` and run Lean verification (`p export --lean`, `p verify`). Specs become PLean `ghost` state, updated and checked by `observe` items each time an observed event leaves its sender's outbox (`specs.rs`). The emitted file must never contain `#gen_module M`, so users' companion proof files are not clobbered. `choose(n)` on an integer includes `n`, in P 4 and in PLean (P 3 excluded it).
 - **`p-lsp`**: language server built on `SemanticIndex`, `p-lint` and the formatter. `p-foreign-abi`: Rust-only foreign functions and the `--allow-foreign` runner.

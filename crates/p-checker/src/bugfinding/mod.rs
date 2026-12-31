@@ -13,8 +13,8 @@ use p_ir::p_sema::{MachineKind, Temperature};
 use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
-use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig};
-use p_vm::{ForeignRegistry, StepAction, VmStepper};
+use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
+use p_vm::{ForeignRegistry, StepAction, TransportMode, VmStepper};
 use serde::{Deserialize, Serialize};
 
 use crate::bugfinding::prng::mix64;
@@ -30,7 +30,9 @@ use crate::quality::trace_convert::{
     deadlock_message, find_hot_monitor_info, format_instance, format_vm_error,
     instance_state_and_span, limit_detail, replay_for_bug_report, stuck_hot_message,
 };
-use crate::report::{BugCategory, CheckReport, ExecutionTrace, Exploration, LivenessSummary};
+use crate::report::{
+    BugCategory, CheckReport, ExecutionTrace, Exploration, LivenessSummary, mode_with_transport,
+};
 
 /// Maximum number of exploration schedules on which structural coverage is sampled so large
 /// schedule counts (`-s 10000`) run at peak native Rust speed with zero hot-path overhead.
@@ -50,6 +52,8 @@ pub struct CheckConfig {
     pub workers: usize,
     pub timeout_ms: Option<u64>,
     pub max_queue_size: Option<usize>,
+    /// How machine buffers deliver messages. With a bag, the schedule also picks the message.
+    pub transport: TransportMode,
     pub liveness_temperature_threshold: Option<usize>,
     pub run_lints: bool,
     pub fail_on_blocking_lints: bool,
@@ -69,6 +73,7 @@ impl Default for CheckConfig {
             workers: 1,
             timeout_ms: None,
             max_queue_size: None,
+            transport: TransportMode::default(),
             liveness_temperature_threshold: None,
             run_lints: true,
             fail_on_blocking_lints: false,
@@ -113,6 +118,10 @@ impl CheckConfig {
         }
     }
 
+    fn mode_name(&self) -> String {
+        mode_with_transport("bugfinding", self.transport)
+    }
+
     /// What this configuration checks about hot specs, or `None` if the plan has none.
     fn liveness_summary(&self, code: &Code, plan_idx: usize) -> Option<LivenessSummary> {
         if !plan_has_hot_spec(code, plan_idx) {
@@ -138,9 +147,28 @@ impl CheckConfig {
     pub fn runtime_config(&self) -> RuntimeConfig {
         RuntimeConfig {
             max_queue_size: self.max_queue_size,
+            transport: self.transport,
             ..RuntimeConfig::default()
         }
     }
+}
+
+/// The names of the plan's specs that received no event in any run made with `config`.
+pub(crate) fn specs_without_events(
+    code: &Code,
+    plan_idx: usize,
+    config: &RuntimeConfig,
+) -> Vec<String> {
+    let (Some(plan), Some(log)) = (code.plans.get(plan_idx), &config.spec_events) else {
+        return Vec::new();
+    };
+    plan.monitor_map
+        .keys()
+        .filter(|&&mid| !log.received_event(mid))
+        .map(|&mid| &code.machines[mid as usize])
+        .filter(|m| m.kind == MachineKind::Spec)
+        .map(|m| m.name.to_string())
+        .collect()
 }
 
 /// Returns `true` if the plan attaches a `spec` that has a `hot` state.
@@ -283,7 +311,7 @@ impl BugFindingEngine {
         }
 
         if blocked_by_lints {
-            let report = CheckReport::not_run(&test_case, "bugfinding", lint_json);
+            let report = CheckReport::not_run(&test_case, config.mode_name(), lint_json);
             return CheckOutcome {
                 report,
                 trace: None,
@@ -306,7 +334,10 @@ impl BugFindingEngine {
             .timeout_ms
             .map(|ms| start_time + Duration::from_millis(ms));
         let liveness_threshold = config.enforced_liveness_threshold();
-        let runtime_config = config.runtime_config();
+        let runtime_config = RuntimeConfig {
+            spec_events: Some(SpecEventLog::new(&code)),
+            ..config.runtime_config()
+        };
 
         // 2. Run exploration (single-threaded fast path vs `std::thread::scope` multi-core).
         let mut totals = if workers == 1 {
@@ -339,6 +370,8 @@ impl BugFindingEngine {
                 &mut on_progress,
             )
         };
+
+        let specs_without_events = specs_without_events(&code, plan_idx, &runtime_config);
 
         // 3. Post-bug shrinking + single traced replay to build canonical `ExecutionTrace` & `BugSummary`.
         let mut replay = None;
@@ -409,11 +442,12 @@ impl BugFindingEngine {
                 ..Exploration::default()
             },
             liveness: config.liveness_summary(&code, plan_idx),
+            specs_without_events,
             lints: lint_json,
             bug: bug_summary,
             replay,
             coverage,
-            ..CheckReport::new(test_case, "bugfinding")
+            ..CheckReport::new(test_case, config.mode_name())
         }
         .settle(totals.explored > 0 && totals.pruned == totals.explored);
 

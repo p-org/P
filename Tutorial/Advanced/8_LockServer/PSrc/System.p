@@ -10,6 +10,7 @@ pure lock_server(): machine;
 init-condition forall (m: machine) :: m is Server == (m == lock_server());
 init-condition forall (n: Node) :: n.server == lock_server() && !n.has_lock;
 init-condition forall (m: Server) :: m.has_lock;
+init-condition forall (c: Client) :: c.node is Node;
 
 machine Server {
     var has_lock: bool;
@@ -51,7 +52,32 @@ machine Node {
     }
 }
 
+// Asks 'node' to acquire or to release the lock. Any number of these exist, each with values of
+// its own, so the proof covers any sequence of requests.
+machine Client {
+    var node: Node;
+    var acquire: bool;
+
+    start state Ask {
+        entry {
+            if (acquire) {
+                send node, eAquire;
+            } else {
+                send node, eRelease;
+            }
+        }
+    }
+}
+
 Lemma system_config {
+    invariant client_node: forall (c: Client) :: c.node is Node;
+    invariant none_to_client: forall (c: Client) ::
+        (forall (e: eAquire) :: e targets c ==> !inflight e) &&
+        (forall (e: eRelease) :: e targets c ==> !inflight e) &&
+        (forall (e: eGrant) :: e targets c ==> !inflight e) &&
+        (forall (e: eLock) :: e targets c ==> !inflight e) &&
+        (forall (e: eUnlock) :: e targets c ==> !inflight e);
+
     invariant aquire_to_node: forall (e: eAquire, m: machine) :: e targets m && m is Server ==> !inflight e;
     invariant release_to_node: forall (e: eRelease, m: machine) :: e targets m && m is Server ==>!inflight e;
     invariant grant_to_node: forall (e: eGrant, m: machine) :: e targets m && m is Server ==> !inflight e;

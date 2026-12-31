@@ -4,11 +4,11 @@
 pub mod runner;
 pub mod sdk;
 
-pub use p_checker::EXIT_INCONCLUSIVE;
 pub use p_checker::{
-    BugCategory, BugFindingEngine, CheckConfig, CheckOutcome, CheckReport, ExplicitConfig,
-    ExplicitMode, ExplicitOutcome, StateKeyMode,
+    BugCategory, BugFindingEngine, CheckConfig, CheckOutcome, CheckReport, CheckRunReport,
+    ExplicitConfig, ExplicitMode, ExplicitOutcome, StateKeyMode, Verdict,
 };
+pub use p_checker::{EXIT_INCONCLUSIVE, exit_code_for};
 pub use p_vm::value::StringInterner;
 pub use p_vm::{ForeignRegistry, ForeignType, PForeignValue, Value, VmError};
 pub use serde_json;

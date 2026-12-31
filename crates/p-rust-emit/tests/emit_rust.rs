@@ -327,6 +327,7 @@ scenario GrantThenRelease observes eLockResp {
         &RustEmitOptions {
             crate_name: Some("lock_server_gen".to_string()),
             emit_machines: true,
+            machines: None,
             emit_monitors: true,
             p_observe_core_path: Some("../p-observe-core".to_string()),
         },
@@ -409,7 +410,8 @@ fn main() {
     let err = srv
         .step(Event::EUnlock(MachineId(20)))
         .expect_err("wrong owner must fail assertion");
-    assert!(matches!(err, StepError::AssertionFailed(_)));
+    assert!(matches!(err.error, StepError::AssertionFailed(_)));
+    assert!(err.effects.is_empty());
 
     // Client 10 unlocks -> raises eInternalDone -> goto Free -> automatically drains deferred client 20!
     let fx3 = srv
@@ -527,6 +529,7 @@ fn tutorial_distributed_lock_emits_compiles_and_runs() {
         &RustEmitOptions {
             crate_name: Some("distributed_lock".to_string()),
             emit_machines: true,
+            machines: None,
             emit_monitors: true,
             p_observe_core_path: None,
         },
@@ -536,7 +539,6 @@ fn tutorial_distributed_lock_emits_compiles_and_runs() {
     // Verification constructs (`Theorem`, `Proof`, `init-condition`) must be completely stripped
     assert!(!emitted.types_rs.contains("unique_holder"));
     assert!(!emitted.machines_rs.contains("inflight"));
-    assert!(emitted.warnings.is_empty());
 
     let harness = r#"
 use distributed_lock::machines::{Node, NodeState};
@@ -594,6 +596,8 @@ fn tutorial_client_server_monitors_and_machines_compile_and_run() {
         &RustEmitOptions {
             crate_name: Some("client_server".to_string()),
             emit_machines: true,
+            // The other machines use `choose` and `receive`.
+            machines: Some(vec!["Database".to_string()]),
             emit_monitors: true,
             p_observe_core_path: None,
         },
@@ -611,12 +615,6 @@ fn tutorial_client_server_monitors_and_machines_compile_and_run() {
             .monitors_rs
             .contains("pub struct GuaranteedWithDrawProgressMonitor")
     );
-    // Non-deterministic `choose` in Client and blocking `receive` in ReadBankBalance emit warnings
-    assert!(
-        !emitted.warnings.is_empty(),
-        "expected warnings for choose/receive in 1_ClientServer"
-    );
-
     let harness = r#"
 use std::collections::BTreeMap;
 use client_server::machines::Database;
@@ -790,6 +788,7 @@ machine Accumulator {
         &RustEmitOptions {
             crate_name: Some("accumulator_gen".to_string()),
             emit_machines: true,
+            machines: None,
             emit_monitors: false,
             p_observe_core_path: None,
         },
@@ -800,49 +799,44 @@ machine Accumulator {
 
     let harness = r#"
 use accumulator_gen::machines::{Accumulator, AccumulatorState};
-use accumulator_gen::types::{Effect, Event, MachineId};
+use accumulator_gen::types::{Effect, Event, MachineId, NewMachine};
 
 fn main() {
+    let mut new_id = || MachineId(12);
     let mut acc = Accumulator::new(MachineId(7));
-    acc.start(None).unwrap();
+    acc.start(None, &mut new_id).unwrap();
     assert_eq!(acc.state, AccumulatorState::Idle);
 
     // sumPositive([10, -5, 20, 999, 100]) = 10 + 20 + 2 (while loop) = 32
-    let fx = acc.step(Event::ESum(vec![10, -5, 20, 999, 100])).unwrap();
+    let fx = acc.step(Event::ESum(vec![10, -5, 20, 999, 100]), &mut new_id).unwrap();
     assert_eq!(acc.total, 32);
     assert!((acc.ratio - 16.0).abs() < 1e-9);
     assert_eq!(fx.len(), 3);
-    let created_id = match &fx[0] {
+    assert_eq!(
+        fx[0],
         Effect::Create {
-            id,
-            machine_type,
-            payload,
-        } => {
-            assert_ne!(*id, MachineId(0), "new Worker() must allocate non-zero MachineId");
-            assert_eq!(*machine_type, "Worker");
-            assert_eq!(*payload, None);
-            *id
+            id: MachineId(12),
+            machine: NewMachine::Worker,
         }
-        other => panic!("expected Effect::Create, got {other:?}"),
-    };
+    );
     assert_eq!(fx[1], Effect::Print("total=32".to_string()));
     assert_eq!(
         fx[2],
         Effect::Send {
-            target: created_id,
+            target: MachineId(12),
             event: Event::EResult(32),
         }
     );
 
     // on eJump goto Active with (pair: (int, string)) runs exit of Idle once, then transition fn, then enters Active
-    acc.step(Event::EJump((8, "ok".to_string()))).unwrap();
+    acc.step(Event::EJump((8, "ok".to_string())), &mut new_id).unwrap();
     assert_eq!(acc.state, AccumulatorState::Active);
     assert_eq!(acc.exitCount, 1);
     assert_eq!(acc.total, 40);
     assert_eq!(acc.lastTag, "ok");
 
     // In Active, eSum executes `goto Bonus, sumPositive([3])` -> bonus = 3 + 2 = 5 -> total = 45
-    acc.step(Event::ESum(vec![3])).unwrap();
+    acc.step(Event::ESum(vec![3]), &mut new_id).unwrap();
     assert_eq!(acc.state, AccumulatorState::Bonus);
     assert_eq!(acc.total, 45);
 }
@@ -942,6 +936,7 @@ spec FailingInitSpec observes eStep {
         &RustEmitOptions {
             crate_name: Some("flow_and_maps_gen".to_string()),
             emit_machines: true,
+            machines: None,
             emit_monitors: true,
             p_observe_core_path: None,
         },
@@ -1005,7 +1000,7 @@ fn main() {
     let dup_err = m3
         .step(Event::EMapInsert((10, 200)))
         .expect_err("duplicate map += must fail");
-    assert!(matches!(dup_err, StepError::InvalidOperation(_)));
+    assert!(matches!(dup_err.error, StepError::InvalidOperation(_)));
     m3.step(Event::EMapRemove(999))
         .expect("missing map -= must be a silent no-op");
     assert_eq!(m3.mp.get(&10), Some(&100));
@@ -1086,6 +1081,7 @@ machine InfiniteNull {
         &RustEmitOptions {
             crate_name: Some("on_null_gen".to_string()),
             emit_machines: true,
+            machines: None,
             emit_monitors: false,
             p_observe_core_path: None,
         },
@@ -1109,7 +1105,7 @@ fn main() {
         .start(None)
         .expect_err("unbounded on null loop must hit MAX_NULL_STEPS guard");
     assert!(
-        matches!(err, StepError::InvalidOperation(ref s) if s.contains("1024")),
+        matches!(err.error, StepError::InvalidOperation(ref s) if s.contains("1024")),
         "unexpected error: {err:?}"
     );
 }
@@ -1119,12 +1115,11 @@ fn main() {
 }
 
 #[test]
-fn ghost_asserts_wrapping_int_arithmetic_and_choose_zero_compile_and_run() {
+fn ghost_asserts_and_wrapping_int_arithmetic_compile_and_run() {
     let src = r#"
 event eRun: (a: int, b: int);
 event eCheckGhostMsg: int;
 event eDivZero: int;
-event eChoose: int;
 
 machine ArithAndGhost {
     ghost var gCount: int;
@@ -1134,7 +1129,6 @@ machine ArithAndGhost {
     var wrapAdd: int;
     var wrapSub: int;
     var wrapMul: int;
-    var chosen: int;
 
     start state Ready {
         on eRun do (p: (a: int, b: int)) {
@@ -1157,10 +1151,6 @@ machine ArithAndGhost {
         on eDivZero do (x: int) {
             q = x / 0;
         }
-
-        on eChoose do (n: int) {
-            chosen = choose(n);
-        }
     }
 }
 "#;
@@ -1171,6 +1161,7 @@ machine ArithAndGhost {
         &RustEmitOptions {
             crate_name: Some("arith_ghost_gen".to_string()),
             emit_machines: true,
+            machines: None,
             emit_monitors: false,
             p_observe_core_path: None,
         },
@@ -1199,21 +1190,13 @@ fn main() {
     let aerr = m
         .step(Event::ECheckGhostMsg(0))
         .expect_err("non-ghost assert false must fail");
-    assert!(matches!(aerr, StepError::AssertionFailed(_)));
+    assert!(matches!(aerr.error, StepError::AssertionFailed(_)));
 
     // Division by zero still returns StepError::InvalidOperation.
     let derr = m
         .step(Event::EDivZero(10))
         .expect_err("div by zero must return InvalidOperation");
-    assert!(matches!(derr, StepError::InvalidOperation(_)));
-
-    // choose(0) returns 0i64; choose(-1) fails with InvalidOperation.
-    m.step(Event::EChoose(0)).unwrap();
-    assert_eq!(m.chosen, 0);
-    let cerr = m
-        .step(Event::EChoose(-1))
-        .expect_err("choose(-1) must return InvalidOperation");
-    assert!(matches!(cerr, StepError::InvalidOperation(_)));
+    assert!(matches!(derr.error, StepError::InvalidOperation(_)));
 }
 "#;
 
@@ -1332,6 +1315,7 @@ machine DynamicTypes {
         &RustEmitOptions {
             crate_name: Some("dynamic_types_gen".to_string()),
             emit_machines: true,
+            machines: None,
             emit_monitors: false,
             p_observe_core_path: None,
         },
@@ -1366,16 +1350,16 @@ fn main() {
 
     // Checked `as` downcast must return InvalidOperation on mismatch (never silently 0).
     let bad_cast = m.step(Event::EBadCast).expect_err("string as int must error");
-    assert!(matches!(bad_cast, StepError::InvalidOperation(_)));
+    assert!(matches!(bad_cast.error, StepError::InvalidOperation(_)));
 
     // `data` cast must reject machines directly or inside tuples.
     let bad_data = m.step(Event::EBadData).expect_err("machine as data must error");
-    assert!(matches!(bad_data, StepError::InvalidOperation(_)));
+    assert!(matches!(bad_data.error, StepError::InvalidOperation(_)));
 
     let bad_nested = m
         .step(Event::EBadNestedData)
         .expect_err("(1, this) as data must error");
-    assert!(matches!(bad_nested, StepError::InvalidOperation(_)));
+    assert!(matches!(bad_nested.error, StepError::InvalidOperation(_)));
 }
 "#;
 
@@ -1498,6 +1482,7 @@ machine NeedsPayload {
         &RustEmitOptions {
             crate_name: Some("lifecycle_gen".to_string()),
             emit_machines: true,
+            machines: None,
             emit_monitors: false,
             p_observe_core_path: None,
         },
@@ -1506,14 +1491,16 @@ machine NeedsPayload {
 
     let harness = r#"
 use lifecycle_gen::machines::{Lifecycle, LifecycleState, NeedsPayload};
-use lifecycle_gen::types::{Effect, Event, MachineId, Priority, StepError};
+use lifecycle_gen::types::{Effect, Event, MachineId, NewMachine, Priority, StepError, StepFailure};
 
 fn main() {
     // 1. Unit-payload machine auto-starts on first step() if start() was not called,
     //    and double-start() fails with InvalidOperation.
+    let mut ids = 100..;
+    let mut new_id = || MachineId(ids.next().unwrap());
     let mut m = Lifecycle::new(MachineId(3));
     assert!(!m.started);
-    let fx = m.step(Event::EDynSend(99)).unwrap();
+    let fx = m.step(Event::EDynSend(99), &mut new_id).unwrap();
     assert!(m.started);
     assert!(!m.defEvIsHalt, "default(event) must be Event::Null, never Event::Halt");
     assert_eq!(Event::default(), Event::Null);
@@ -1526,45 +1513,48 @@ fn main() {
             event: Event::EVal(99),
         }]
     );
-    let dbl = m.start(None).expect_err("double start() must fail");
-    assert!(matches!(dbl, StepError::InvalidOperation(_)));
+    let dbl = m.start(None, &mut new_id).expect_err("double start() must fail");
+    assert!(matches!(dbl.error, StepError::InvalidOperation(_)));
 
     // 2. Payload-requiring machine rejects step() before start(Some(payload)).
     let mut np = NeedsPayload::new(MachineId(9));
     let pre = np
         .step(Event::EVal(1))
         .expect_err("payload-requiring machine must reject step() before start()");
-    assert!(matches!(pre, StepError::InvalidOperation(_)));
+    assert!(matches!(pre.error, StepError::InvalidOperation(_)));
     np.start(Some(10)).unwrap();
     np.step(Event::EVal(5)).unwrap();
     assert_eq!(np.v, 15);
 
     // 3. Reject Event::Null in step, send, raise, announce.
-    assert!(matches!(m.step(Event::Null), Err(StepError::InvalidOperation(_))));
-    assert!(matches!(m.step(Event::ESendNull), Err(StepError::InvalidOperation(_))));
-    assert!(matches!(m.step(Event::ERaiseNull), Err(StepError::InvalidOperation(_))));
-    assert!(matches!(m.step(Event::EAnnounceNull), Err(StepError::InvalidOperation(_))));
+    assert!(matches!(m.step(Event::Null, &mut new_id), Err(StepFailure { error: StepError::InvalidOperation(_), .. })));
+    assert!(matches!(m.step(Event::ESendNull, &mut new_id), Err(StepFailure { error: StepError::InvalidOperation(_), .. })));
+    assert!(matches!(m.step(Event::ERaiseNull, &mut new_id), Err(StepFailure { error: StepError::InvalidOperation(_), .. })));
+    assert!(matches!(m.step(Event::EAnnounceNull, &mut new_id), Err(StepFailure { error: StepError::InvalidOperation(_), .. })));
 
-    // 4. `new Worker()` produces distinct non-zero MachineIds matching Effect::Create.
-    let spawn_fx = m.step(Event::ESpawnTwo).unwrap();
+    // 4. `new Worker()` uses the ids that the host gives out.
+    let spawn_fx = m.step(Event::ESpawnTwo, &mut new_id).unwrap();
     assert_eq!(spawn_fx.len(), 2);
-    assert_ne!(m.spawn1, MachineId(0));
-    assert_ne!(m.spawn2, MachineId(0));
-    assert_ne!(m.spawn1, m.spawn2);
-    assert!(matches!(spawn_fx[0], Effect::Create { id, machine_type: "Worker", .. } if id == m.spawn1));
-    assert!(matches!(spawn_fx[1], Effect::Create { id, machine_type: "Worker", .. } if id == m.spawn2));
+    assert_eq!((m.spawn1, m.spawn2), (MachineId(100), MachineId(101)));
+    assert_eq!(
+        spawn_fx,
+        vec![
+            Effect::Create { id: MachineId(100), machine: NewMachine::Worker },
+            Effect::Create { id: MachineId(101), machine: NewMachine::Worker },
+        ]
+    );
 
     // 5. `raise` of deferred event fails, while external `step(EDeferred)` defers cleanly.
-    assert!(matches!(m.step(Event::ERaiseDeferred), Err(StepError::InvalidOperation(_))));
-    m.step(Event::EDeferred).unwrap();
+    assert!(matches!(m.step(Event::ERaiseDeferred, &mut new_id), Err(StepFailure { error: StepError::InvalidOperation(_), .. })));
+    m.step(Event::EDeferred, &mut new_id).unwrap();
     assert_eq!(m.state, LifecycleState::Ready);
 
     // 6. 1-tuple unpacking on `on eOneTuple do (x: int)`
-    m.step(Event::EOneTuple((77,))).unwrap();
+    m.step(Event::EOneTuple((77,)), &mut new_id).unwrap();
     assert_eq!(m.seenUnpacked, 77);
 
     // 7. `on eVal goto Target with (a: any)` + `Target::entry(v: any)` + deferred drain in Target!
-    m.step(Event::EVal(23)).unwrap();
+    m.step(Event::EVal(23), &mut new_id).unwrap();
     assert_eq!(m.state, LifecycleState::Target);
     assert_eq!(m.tfSeen, 23);
     assert_eq!(m.entrySeen, 23);
@@ -1572,10 +1562,10 @@ fn main() {
 
     // 8. Unhandled `Event::Halt` runs exit handler and clears deferred queue.
     let mut mh = Lifecycle::new(MachineId(4));
-    mh.start(None).unwrap();
-    mh.step(Event::EDeferred).unwrap();
+    mh.start(None, &mut new_id).unwrap();
+    mh.step(Event::EDeferred, &mut new_id).unwrap();
     assert_eq!(mh.exitRuns, 0);
-    let hfx = mh.step(Event::Halt).unwrap();
+    let hfx = mh.step(Event::Halt, &mut new_id).unwrap();
     assert!(mh.halted);
     assert_eq!(mh.exitRuns, 1, "unhandled Event::Halt must invoke current state's exit handler");
     assert_eq!(hfx, vec![Effect::Halt]);
@@ -1639,6 +1629,7 @@ spec BadFlowSpec observes eTfJump, eExitJump {
         &RustEmitOptions {
             crate_name: Some("bad_flow_gen".to_string()),
             emit_machines: true,
+            machines: None,
             emit_monitors: true,
             p_observe_core_path: None,
         },
@@ -1648,17 +1639,17 @@ spec BadFlowSpec observes eTfJump, eExitJump {
     let bad_harness = r#"
 use bad_flow_gen::machines::BadFlowMachine;
 use bad_flow_gen::monitors::BadFlowSpecMonitor;
-use bad_flow_gen::types::{Event, MachineId, StepError};
+use bad_flow_gen::types::{Event, MachineId, StepError, StepFailure};
 
 fn main() {
     let mut m_tf = BadFlowMachine::new(MachineId(1));
     m_tf.start(None).unwrap();
-    assert!(matches!(m_tf.step(Event::ETfJump), Err(StepError::InvalidOperation(_))));
+    assert!(matches!(m_tf.step(Event::ETfJump), Err(StepFailure { error: StepError::InvalidOperation(_), .. })));
 
     let mut m_ex = BadFlowMachine::new(MachineId(2));
     m_ex.start(None).unwrap();
     m_ex.step(Event::EExitJump).unwrap();
-    assert!(matches!(m_ex.step(Event::EExitJump), Err(StepError::InvalidOperation(_))));
+    assert!(matches!(m_ex.step(Event::EExitJump), Err(StepFailure { error: StepError::InvalidOperation(_), .. })));
 
     let mut s_tf = BadFlowSpecMonitor::try_new().unwrap();
     assert!(matches!(s_tf.on_event(&Event::ETfJump), Err(StepError::InvalidOperation(_))));
@@ -1726,6 +1717,7 @@ spec InitFailSpec observes eCheck, eRec {
         &RustEmitOptions {
             crate_name: Some("hygiene_gen".to_string()),
             emit_machines: true,
+            machines: None,
             emit_monitors: true,
             p_observe_core_path: Some("crates/p-observe-core".to_string()),
         },
@@ -1754,8 +1746,8 @@ spec InitFailSpec observes eCheck, eRec {
         "expected from_map_key_str in types.rs"
     );
     assert!(
-        emitted.types_rs.contains("if h == 0 { 1 } else { h }"),
-        "expected non-zero FNV-1a machine hash guard in types.rs"
+        emitted.types_rs.contains("MachineId(h | (1u64 << 63))"),
+        "expected machine names above the high bit, apart from null and numbers, in types.rs"
     );
     assert!(
         emitted
@@ -1803,4 +1795,230 @@ fn main() {
 "#;
 
     compile_and_run_generated("hygiene", &emitted, Some(harness));
+}
+
+fn emit_only(core: &CoreProgram, machines: &[&str]) -> Result<EmittedRust, Vec<String>> {
+    emit_rust(
+        core,
+        &RustEmitOptions {
+            crate_name: Some("selected_gen".to_string()),
+            machines: Some(machines.iter().map(|m| m.to_string()).collect()),
+            ..RustEmitOptions::default()
+        },
+    )
+    .map_err(|diags| {
+        diags
+            .into_iter()
+            .map(|d| format!("{}: {}", d.code.unwrap_or_default(), d.message))
+            .collect()
+    })
+}
+
+/// A construct that generated Rust cannot run makes the export fail, if an exported machine
+/// uses it, directly or through a function.
+#[test]
+fn unsupported_constructs_are_errors_in_the_machines_that_use_them() {
+    let src = r#"
+event eGo;
+event eReply: int;
+
+fun waitForReply() : int {
+    var got: int;
+    receive { case eReply: (x: int) { got = x; } }
+    return got;
+}
+
+fun waitTwice() : int { return waitForReply() + waitForReply(); }
+
+fun clock() : int;
+
+pure limit(x: int) : int;
+
+machine Chooses {
+    start state S { entry { var x: int; x = choose(3); } }
+}
+
+machine Flips {
+    start state S { entry { if ($) { goto S; } } }
+}
+
+machine Waits {
+    start state S { entry { var x: int; x = waitTwice(); } }
+}
+
+machine CallsForeign {
+    start state S { entry { var x: int; x = clock(); } }
+}
+
+machine CallsPureWithoutBody {
+    start state S { entry { var x: int; x = limit(2); } }
+}
+
+machine Fine {
+    var n: int;
+    start state S { on eGo do { n = n + 1; } }
+}
+"#;
+    let core = compile_source("Unsupported.p", src);
+    for (machine, what) in [
+        ("Chooses", "the choice `choose`"),
+        ("Flips", "the choice `$`"),
+        ("Waits", "`receive`, which waits inside a handler"),
+        ("CallsForeign", "the foreign function 'clock'"),
+        (
+            "CallsPureWithoutBody",
+            "'limit', a `pure` function without a body",
+        ),
+    ] {
+        assert_eq!(
+            emit_only(&core, &[machine, "Fine"]).unwrap_err(),
+            vec![format!("R0101: generated Rust cannot run {what}")],
+            "for {machine}"
+        );
+    }
+
+    let errors = emit_rust(&core, &RustEmitOptions::default()).unwrap_err();
+    assert_eq!(errors.len(), 5, "one error per construct: {errors:?}");
+
+    let fine = emit_only(&core, &["Fine"]).expect("a machine that uses none of them");
+    compile_and_run_generated("selected", &fine, None);
+
+    assert_eq!(
+        emit_only(&core, &["Fine", "Missing"]).unwrap_err(),
+        vec!["R0102: there is no machine 'Missing'".to_string()]
+    );
+}
+
+/// A monitor of a running system cannot discard the run, and an error would look like a violation.
+#[test]
+fn an_assume_that_a_spec_can_reach_is_an_error() {
+    let program = |in_handler: &str, in_function: &str| {
+        let src = format!(
+            r#"
+event eStep: int;
+
+fun check(n: int) {{ {in_function} }}
+fun checkTwice(n: int) {{ check(n); check(n + 1); }}
+
+machine Worker {{
+    start state S {{ on eStep do (n: int) {{ checkTwice(n); assume n < 100; }} }}
+}}
+
+spec Grows observes eStep {{
+    start state S {{ on eStep do (n: int) {{ checkTwice(n); {in_handler} }} }}
+}}
+"#
+        );
+        compile_source("AssumeInSpec.p", &src)
+    };
+    let export = |core: &CoreProgram, emit_monitors: bool| {
+        let opts = RustEmitOptions {
+            emit_monitors,
+            ..RustEmitOptions::default()
+        };
+        emit_rust(core, &opts).map_err(|errors| {
+            errors
+                .iter()
+                .map(|e| format!("{}: {}", e.code.unwrap_or("none"), e.message))
+                .collect::<Vec<_>>()
+        })
+    };
+    let refused = vec!["R0101: generated Rust cannot run `assume` in a spec".to_string()];
+
+    export(&program("", "assert n > 0;"), true).expect("only the machine has an `assume`");
+    for core in [
+        program("assume n > 0;", "assert n > 0;"),
+        program("", "assume n > 0;"),
+    ] {
+        assert_eq!(export(&core, true).unwrap_err(), refused);
+        export(&core, false).expect("a machine can use the same functions");
+    }
+}
+
+#[test]
+fn a_failed_step_returns_its_effects_and_new_machines_get_their_id_from_the_host() {
+    let src = r#"
+event eJob: (id: int, reply: machine);
+event eGo: machine;
+
+machine Worker {
+    start state S {
+        entry (job: (id: int, reply: machine)) { send job.reply, eJob, job; }
+        ignore eJob;
+    }
+}
+
+machine Boss {
+    var worker: Worker;
+    start state S {
+        on eGo do (client: machine) {
+            worker = new Worker((id = 7, reply = client));
+            send worker, eJob, (id = 8, reply = this);
+            assert false, "stop here";
+        }
+    }
+}
+"#;
+    let core = compile_source("Boss.p", src);
+    let emitted = emit_rust(
+        &core,
+        &RustEmitOptions {
+            crate_name: Some("boss_gen".to_string()),
+            ..RustEmitOptions::default()
+        },
+    )
+    .expect("emit Boss");
+
+    let harness = r#"
+use boss_gen::machines::{Boss, Worker};
+use boss_gen::types::{EJobPayload, Effect, Event, MachineId, NewMachine, StepError};
+
+fn main() {
+    let mut boss = Boss::new(MachineId(1));
+    let mut new_id = || MachineId(40);
+    boss.start(None, &mut new_id).unwrap();
+    let failure = boss.step(Event::EGo(MachineId(2)), &mut new_id).unwrap_err();
+    assert_eq!(failure.error, StepError::AssertionFailed("stop here".to_string()));
+    assert_eq!(failure.to_string(), "assertion failed: stop here");
+    assert_eq!(boss.worker, MachineId(40));
+    let mut effects = failure.effects.into_iter();
+
+    // The argument is a value of the type that the constructor takes.
+    let Some(Effect::Create { id, machine: NewMachine::Worker(arg) }) = effects.next() else {
+        panic!("expected the new worker first");
+    };
+    assert_eq!(id, MachineId(40));
+    let mut worker = Worker::new(id);
+    let started = worker.start(Some(arg)).unwrap();
+    assert_eq!(
+        started,
+        vec![Effect::Send {
+            target: MachineId(2),
+            event: Event::EJob(EJobPayload { id: 7, reply: MachineId(2) }),
+        }]
+    );
+
+    assert_eq!(
+        effects.next(),
+        Some(Effect::Send {
+            target: MachineId(40),
+            event: Event::EJob(EJobPayload { id: 8, reply: MachineId(1) }),
+        })
+    );
+    assert_eq!(effects.next(), None);
+
+    // 0 is `null`, so it cannot be the id of a machine.
+    let mut other = Boss::new(MachineId(3));
+    let mut no_id = || MachineId(0);
+    other.start(None, &mut no_id).unwrap();
+    let failure = other.step(Event::EGo(MachineId(2)), &mut no_id).unwrap_err();
+    assert!(matches!(failure.error, StepError::InvalidOperation(_)));
+    assert!(failure.effects.is_empty());
+
+    // A machine that needs an argument does not start without one.
+    let failure = Worker::new(MachineId(4)).start(None).unwrap_err();
+    assert!(matches!(failure.error, StepError::InvalidOperation(_)));
+}
+"#;
+    compile_and_run_generated("boss", &emitted, Some(harness));
 }

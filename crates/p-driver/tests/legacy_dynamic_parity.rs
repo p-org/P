@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
-//! Legacy Dynamic (276/276) + PortfolioTests (16+2) + Fest Eval Scenario Suites CI Parity.
+//! Legacy Dynamic (271/271) + PortfolioTests (16+2) + Fest Eval Scenario Suites CI Parity.
 //!
 //! Closes the CI blind spot where static compilation alone was tested on `Tst/RegressionTests/`:
-//! 1. All **276 dynamic (`DynamicError` + `Correct`)** cases in `Tst/RegressionTests/`:
-//!    - **138/138 `DynamicError`** caught by `BugFindingEngine`,
-//!    - **134/134 valid `Correct`** pass with 0 bugs across every plan,
+//! 1. All **271 dynamic (`DynamicError` + `Correct`)** cases in `Tst/RegressionTests/` that P 4
+//!    accepts (`p4_reason` in `golden_424.json` says why it rejects 5 more):
+//!    - **136/136 `DynamicError`** caught by `BugFindingEngine`,
+//!    - **131/131 valid `Correct`** pass with 0 bugs across every plan,
 //!    - **3/3 quarantined legacy-broken `Correct`** (`Feature5ModuleSystem/Correct/{Elevator,ElevatorMod,OSR}`)
 //!      verified to compile and reproduce their documented dynamic failure (matching legacy `.NET` `rc=1`).
 //! 2. All **16 valid distributed protocols** in `Tst/PortfolioTests/` plus the 2 valid `.pproj`
@@ -21,7 +22,7 @@ use std::time::Instant;
 
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
 use p_checker::{
-    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, LimitKind, SCENARIO_COVERAGE_VERSION,
+    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, SCENARIO_COVERAGE_VERSION,
     ScenarioCoverageReport, Strategy, TimelineRepr, Verdict,
 };
 use p_driver::{CompileOptions, Host, HostProjectFs, compile};
@@ -107,10 +108,10 @@ const QUARANTINED_LEGACY_BROKEN_CORRECT: &[&str] = &[
     "Tst/RegressionTests/Feature5ModuleSystem/Correct/OSR",
 ];
 
-/// Fixtures whose failure is an endless loop inside one step. The checker cannot tell an endless
-/// loop from a long one, so it cuts the step at the instruction budget and reports `incomplete`
-/// rather than a bug.
-const ENDLESS_LOOP_IN_ONE_STEP: &[&str] =
+/// Fixtures whose failure in P 3 is a machine that goes round through its entry code for ever. In
+/// P 4 every round is a step of its own, so this is an endless run, which is no bug by itself. The
+/// compiler warns about it (`W0102`).
+const ENDLESS_ENTRY_LOOP: &[&str] =
     &["Tst/RegressionTests/Liveness/DynamicError/InfiniteLoopInAtomicBlock"];
 
 /// Fixtures that rely on a meaning P 4 changed on purpose, so a bug is expected. `chooseExpr1`
@@ -144,25 +145,20 @@ fn format_diags(out: &p_driver::CompileOutput) -> Vec<String> {
 }
 
 /// Whether some plan of the fixture fails the way it is known to fail: with a bug, or, for the
-/// [`ENDLESS_LOOP_IN_ONE_STEP`] fixtures, at the instruction budget.
+/// [`ENDLESS_ENTRY_LOOP`] fixtures, with schedules that are still running at the step bound.
 fn any_plan_fails_as_expected(
     test_dir: &str,
     code: &Arc<p_vm::code::Code>,
     registry: &Arc<ForeignRegistry>,
     cfg: &CheckConfig,
 ) -> bool {
-    let endless_loop = ENDLESS_LOOP_IN_ONE_STEP.contains(&test_dir);
+    let endless_loop = ENDLESS_ENTRY_LOOP.contains(&test_dir);
     for plan_idx in 0..code.plans.len() {
         let outcome =
             BugFindingEngine::check_plan(Arc::clone(code), plan_idx, Arc::clone(registry), cfg);
         let failed = if endless_loop {
-            outcome.report.bug.is_none()
-                && outcome.report.verdict == Verdict::Incomplete
-                && outcome
-                    .report
-                    .limits
-                    .iter()
-                    .any(|hit| hit.limit == LimitKind::Instructions)
+            outcome.report.verdict == Verdict::Pass
+                && outcome.report.exploration.schedules_cut_at_step_bound > 0
         } else {
             outcome.report.bugs_found > 0
         };
@@ -174,7 +170,7 @@ fn any_plan_fails_as_expected(
 }
 
 #[test]
-fn legacy_276_dynamic_regression_parity() {
+fn legacy_dynamic_regression_parity() {
     let start = Instant::now();
     let root = repo_root();
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden_424.json");
@@ -186,8 +182,8 @@ fn legacy_276_dynamic_regression_parity() {
         manifest.cases.iter().filter(|c| c.expected_ok).collect();
     assert_eq!(
         dynamic_cases.len(),
-        276,
-        "expected exactly 276 expected_ok cases (138 DynamicError + 138 Correct)"
+        271,
+        "expected exactly 271 expected_ok cases (136 DynamicError + 135 Correct)"
     );
 
     let mut total_dyn_err = 0usize;
@@ -210,8 +206,8 @@ fn legacy_276_dynamic_regression_parity() {
         }
     }
 
-    assert_eq!(total_dyn_err, 138, "expected 138 DynamicError cases");
-    assert_eq!(total_correct, 138, "expected 138 Correct cases");
+    assert_eq!(total_dyn_err, 136, "expected 136 DynamicError cases");
+    assert_eq!(total_correct, 135, "expected 135 Correct cases");
     assert_eq!(
         quarantined_count, 4,
         "expected 3 legacy-broken Correct fixtures and 1 whose meaning P 4 changed"
@@ -315,6 +311,17 @@ fn legacy_276_dynamic_regression_parity() {
                         ));
                         continue;
                     }
+                    if ENDLESS_ENTRY_LOOP.contains(&case.test_dir.as_str())
+                        && !compiled
+                            .lints
+                            .iter()
+                            .any(|d| d.code == Some(p_diag::codes::W_ENTRY_LOOP))
+                    {
+                        failures
+                            .lock()
+                            .unwrap()
+                            .push(format!("{}: no warning about the endless loop", case.test_dir));
+                    }
                     let code = match compile_program(compiled.core_ir.as_ref().unwrap()) {
                         Ok(c) => c,
                         Err(diags) => {
@@ -393,18 +400,18 @@ fn legacy_276_dynamic_regression_parity() {
     let elapsed = start.elapsed().as_secs_f64();
 
     eprintln!(
-        "[legacy_276_dynamic_regression_parity] DynamicError={caught}/138, Correct={passed}/134, ExpectedToFail={quarantined}/4 (total={}/276, workers={worker_count}) in {elapsed:.2}s",
+        "[legacy_dynamic_regression_parity] DynamicError={caught}/136, Correct={passed}/131, ExpectedToFail={quarantined}/4 (total={}/271, workers={worker_count}) in {elapsed:.2}s",
         caught + passed + quarantined
     );
 
     assert!(
         failures.is_empty(),
-        "Legacy 276 dynamic regression parity failed on {} case(s) (DynamicError={caught}/138, Correct={passed}/134, ExpectedToFail={quarantined}/4):\n{}",
+        "Legacy 271 dynamic regression parity failed on {} case(s) (DynamicError={caught}/136, Correct={passed}/131, ExpectedToFail={quarantined}/4):\n{}",
         failures.len(),
         failures.join("\n")
     );
-    assert_eq!(caught, 138, "expected 138/138 DynamicError caught");
-    assert_eq!(passed, 134, "expected 134/134 valid Correct passing");
+    assert_eq!(caught, 136, "expected 136/136 DynamicError caught");
+    assert_eq!(passed, 131, "expected 131/131 valid Correct passing");
     assert_eq!(
         quarantined, 4,
         "expected all 4 Correct fixtures that must fail to fail"
@@ -717,7 +724,7 @@ fn fest_eval_scenario_suites_compile_and_exercise_feedback_pct() {
         priority_switch_points: 3,
         timeline_repr: TimelineRepr::Hybrid,
         steering_weight: 2.0,
-        max_queue_size: None,
+        ..FeedbackPctConfig::default()
     };
 
     let mut summary_parts = Vec::with_capacity(suites.len());

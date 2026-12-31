@@ -26,6 +26,7 @@ machine TestDriver {
         var acceptor: machine;
         var proposer: machine;
         var client: machine;
+        var learners: seq[machine];
 
         numAcceptors = config.acceptors;
         numProposers = config.proposers;
@@ -34,11 +35,12 @@ machine TestDriver {
         // We can't pass allComponents yet because Proposers/Clients don't exist.
         learner = new Learner((acceptors = numAcceptors,));
         allComponents += (sizeof(allComponents), learner);
+        learners += (0, learner);
 
         // STEP 2: Create Acceptors (they need the Learner reference).
         i = 0;
         while (i < numAcceptors) {
-            acceptor = new Acceptor((learnerSet = default(seq[machine]),));
+            acceptor = new Acceptor((learnerSet = learners,));
             acceptors += (i, acceptor);
             allComponents += (sizeof(allComponents), acceptor);
             i = i + 1;

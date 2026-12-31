@@ -313,9 +313,11 @@ fn parse_test_case_3_line(line: &str) -> Vec<EventRecord> {
         },
         "RESPONSE" => {
             let result = kv.get("Result").copied().unwrap_or("");
+            // Some failed releases have no lock status. `tLockStatus` has no element for that, so
+            // the parser has to pick one; the spec does not look at it.
             let lock_status = match kv.get("LockStatus").copied().unwrap_or("null") {
-                "null" => serde_json::Value::Null,
-                s => serde_json::Value::String(s.to_string()),
+                "null" => "LOCKED",
+                s => s,
             };
             match transaction_type {
                 "LOCK" => {
@@ -609,9 +611,12 @@ fn run_fixture_entry(
     };
     let file_count = files.len();
 
+    // The expected results are those of one monitor per key, as each account, lock or number
+    // sequence has its own.
     let cfg = ObserveEngineConfig::default()
         .with_workers(workers)
-        .with_sort_all(is_unsorted);
+        .with_sort_all(is_unsorted)
+        .with_per_key(true);
     let engine = ParallelObserveEngine::new(|| factory.instantiate(), cfg);
 
     let report = if !is_unsorted && files.len() > 1 {
@@ -700,9 +705,10 @@ fn all_279_observe_fixtures_pass_100_percent() {
             let (report, fcount) = run_fixture_entry(tc, &entry, &factory, 4);
             assert!(
                 report.ok && report.errors.is_empty(),
-                "happy fixture {} failed unexpectedly: {:?}",
+                "happy fixture {} failed unexpectedly: {:?} {:?}",
                 entry.display(),
-                report.errors
+                report.errors,
+                report.problems
             );
             assert!(
                 report.events_processed > 0,

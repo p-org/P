@@ -15,7 +15,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use p_checker::explicit::engine::ExplicitEngine;
-use p_checker::{BugFindingEngine, CheckConfig, CheckOutcome, ExplicitConfig, ExplicitOutcome};
+use p_checker::{
+    BugFindingEngine, CheckConfig, CheckOutcome, CheckReport, ExplicitConfig, ExplicitOutcome,
+    NotEvaluated,
+};
 use p_diag::Severity;
 use p_driver::{CompileOptions, CompileOutput, Host, MemHost, compile};
 use p_ir::CoreProgram;
@@ -974,8 +977,8 @@ impl ForeignCheckHarness {
 
     /// Resolves a test case name (or defaults to plan 0 when `None`).
     pub fn resolve_plan_index(&self, test_case: Option<&str>) -> Result<usize, String> {
-        if self.code.plans.is_empty() {
-            return Err("compiled P project contains no test plans".to_string());
+        if self.code.plans.iter().all(|p| p.main.is_none()) {
+            return Err("compiled P project declares no test".to_string());
         }
         match test_case {
             None => Ok(0),
@@ -1018,9 +1021,17 @@ impl ForeignCheckHarness {
         ))
     }
 
-    /// Runs [`BugFindingEngine`] across every compiled test plan in order.
-    pub fn check_all_bugfinding(&self, config: &CheckConfig) -> Vec<CheckOutcome> {
-        (0..self.code.plans.len())
+    /// Runs [`BugFindingEngine`] on the plans that `p check -tc <test_case>` selects: the test of
+    /// that name, all variants of a parametric test, or every test if `None`. A model without tests
+    /// gives one report that says so.
+    pub fn check_selected_bugfinding(
+        &self,
+        test_case: Option<&str>,
+        config: &CheckConfig,
+    ) -> Result<Vec<CheckReport>, String> {
+        let plans = p_driver::select_plans(&self.code, test_case)?;
+        let mut reports: Vec<CheckReport> = plans
+            .into_iter()
             .map(|plan_idx| {
                 BugFindingEngine::check_with_context(
                     Arc::clone(&self.code),
@@ -1031,8 +1042,16 @@ impl ForeignCheckHarness {
                     config,
                     None,
                 )
+                .report
             })
-            .collect()
+            .collect();
+        if reports.is_empty() {
+            reports.push(CheckReport::no_tests("bugfinding"));
+        }
+        for report in &mut reports {
+            report.not_evaluated = NotEvaluated::of(self.core_ir());
+        }
+        Ok(reports)
     }
 
     /// Runs unified `PEx` [`ExplicitEngine`] on `test_case` (or plan 0 if `None`).

@@ -192,6 +192,10 @@ fn bug_category_liveness_violation_at_termination_and_threshold() {
                 entry {
                     announce eStart;
                 }
+                // Main never gets an eStart, so eDone never comes.
+                on eStart do {
+                    announce eDone;
+                }
             }
         }
         test tcLive [main=Main]: assert Live in { Main };

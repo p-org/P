@@ -47,7 +47,7 @@ If a segment fails, a checker that skips switches may report that failure instea
 - **3.1** Each machine has a `bag` (the default), `perSender` or `queue` buffer. **[D]**
 - **3.2 What can be taken.** Only a ready or waiting machine takes messages. Skip messages the machine cannot take now: deferred ones or, in `receive`, those that match no case and are not `halt`. Then `bag` offers any message, `perSender` the oldest from each sender, and `queue` the oldest. "Oldest" follows the order of entering the buffer. `halt` is a message like any other, so in a `bag` it can overtake messages sent before it. **[D]**
 - **3.3** Taking a message with no handler is an error, except `halt`.
-- **3.4 Each kind allows more than the one before:** `queue`, then `perSender`, then `bag`. This covers machine states, messages, errors, deadlocks and what specs see. It says nothing about liveness. **Tested.**
+- **3.4 Each kind allows more than the one before:** `queue`, then `perSender`, then `bag`. This covers machine states, messages, errors, deadlocks and what specs see. **Tested.** For liveness: with any of the three, a message that can be taken again and again is taken (8.3), so a fair run with `queue` or `perSender` is also a fair run with a `bag`. A liveness property that holds with a `bag` therefore holds with all three. This is argued, not proved or tested.
 - **3.5 `on idle`** and `case idle` start only if no message can be taken. A message may arrive after it starts, before its first visible operation.
 
 ## 4. Actions
@@ -88,8 +88,8 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 
 - **8.1 When a step counts as available.** For taking messages, `on idle`, `case idle` and `fair action`, look only at moments when the machine is ready or waiting, and only if there are infinitely many. Finishing a segment and entry code are judged at every moment. Otherwise a machine that pauses in a handler would switch off its own actions for an instant, and a `fair action` might never have to fire.
 - **8.2 Weak fairness:** a step that is available at almost all of those moments is eventually taken. **Strong fairness:** a step that is available infinitely often is eventually taken.
-- **8.3 Weak:** finishing a segment, entry code, `on idle`, `case idle`, and each `fair action` counted separately. **Strong:** taking each message, unless a property names something weaker. **[D]** **None:** plain actions.
-- **8.4** `$` and `choose` promise nothing: the same result may come up forever. `$$`, if reached infinitely often, gives each result infinitely often.
+- **8.3 Weak:** finishing a segment, entry code, `on idle`, `case idle`, and each `fair action` counted separately. **Strong:** taking each message, counted one by one and not per kind of event, unless a property names something weaker. **[D]** **None:** plain actions.
+- **8.4** `$` and `choose` promise nothing: the same result may come up forever. `$$` is a coin: each toss is independent of everything before it. A liveness property must hold with probability 1, whatever the scheduler does. It would not be enough to say that each result comes up infinitely often. Then a run in which `$$` loses every message to one server and none to the other would count, although the coin never does that.
 - **8.5 A liveness bug** is a fair infinite run in which a spec is hot infinitely often and cold only finitely often, or a run that ends with a hot spec. **[P3]** Random testing may report the first kind only under a fair scheduler.
 
 ## 9. End of a run
@@ -119,6 +119,7 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 - Every invariant is proved to hold also while events wait. An invariant that is true only between handlers has to say so, with `unsent e` (6.3). The report claims an invariant that reads a spec only for the times that 6.1 names.
 - Without specs, nothing changes: the handler is one step, as 6.4 allows.
 - Not covered, and reported so: specs with loops, `announce` in a loop, sends of events held in variables, and spec assertions that quantify over machines or messages.
+- A proof starts without messages. So an event that no machine sends never occurs in it, and neither does what follows from that event. The report names the handled events that can never occur. To cover them, add a machine that sends the first message.
 - Not possible to say in an invariant: which machine sent an event. If two events of one handler wait and a spec needs them in order, the proof may need that.
 
 The outbox below is the full plan. `assume` is not in PLean yet.
@@ -142,8 +143,29 @@ PLean must reach the same states, errors and spec event orders as sections 2 to 
 
 A handler returns all its effects at once, in order. A service that must survive a crash stores the machine's state, its still-deferred messages and the effects not yet released together, before it releases any effect. After a restart it releases the rest. If a handler fails, it returns the effects so far along with the error.
 
+The host gives out the ids of new machines. Code that generated Rust cannot run is refused when it is exported: `$`, `choose` and `receive`, among others. Entry code that can lead back to its own state (2.5b) runs all its rounds in one call, so a loop that never ends never returns. `p export --rust` warns about such code.
+
+## 14. Monitoring a log
+
+The project owner has not confirmed this section yet, and `FORMAL_SEMANTICS.md` does not cover it. It says what `p observe` claims about the log of a running system.
+
+- **14.1 What a log says.** Timestamps order the events. Where they are equal or missing, the `seq` numbers order the events of one host, or else the order of its lines does. For events of different hosts, the order is then open. A log stands for every order of its events that fits.
+- **14.2 Verdicts.** One instance of a spec sees the whole log, as in a model. The log **passes** if it is complete for the events that the spec observes and the spec holds in every such order. It is a **violation** if the spec fails in every such order, whatever may be missing. Otherwise it is **inconclusive**. So is a log that ends with a hot spec, because what the spec waits for may come later, and a log without any event that a spec observes.
+- **14.3 The tool is stricter than 14.2.** It does not try the orders. If it cannot tell the order of two neighbouring observed events, it says `inconclusive`, even if the spec gives the same result either way. It also says so if there is any line that it does not understand, because it cannot know what that line hides. Only a violation before those places still counts.
+- **14.4 Timestamps of different hosts are trusted.** If their clocks differ, the tool may see the events in a wrong order, and then a pass or a violation can be wrong.
+- **14.5 Keys.** The key of an event, such as an account or a lock, says that the event does not concern events with other keys. The tool checks this: it also runs one instance of each spec per key, and if the results differ, it says `inconclusive`. `--per-key` states that every spec is meant to have one instance per key. The tool then leaves out the run over the whole log, so a violation that takes events of two keys does not show.
+
+**Example.** A spec says that a lock has at most one holder. Host A logs that client 1 gets the lock at time 10 and releases it at time 20. Host B logs that client 2 gets it.
+
+| Time on host B | Orders that fit | Verdict |
+|---|---|---|
+| 25 | get, release, get | pass |
+| 15 | get, get, release | violation |
+| 20 | both of these | inconclusive |
+
 ## Not settled
 
 - How a Lean proof talks about messages still in an outbox.
 - Fairness was tested on one small family of programs only.
+- `assume` in a spec. `FORMAL_SEMANTICS.md` (A2) has none, but the compiler accepts it. There the checker discards the run, and `p observe` skips the `assume`.
 - Section 12 was tested by simulation on a few hand-written systems. The ModP proofs would have to be redone for these rules.

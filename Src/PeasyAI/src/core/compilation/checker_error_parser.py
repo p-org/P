@@ -13,21 +13,35 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
-# Version 2 added the verdict, the limits that were reached and what was explored. Version 1 is
-# still read, because old reports stay on disk under `.peasyai/last_check/`.
-CHECK_REPORT_SCHEMA_VERSIONS = (1, 2)
+# Version 2 added the verdict, the limits that were reached and what was explored. Since version 3
+# `p check --json` prints the reports of all selected tests in one document; the report of one test
+# did not change. The old versions are still read, because old reports stay on disk under
+# `.peasyai/last_check/`.
+CHECK_REPORT_SCHEMA_VERSIONS = (1, 2, 3)
 
 # Verdicts of a check that found no bug and is no pass either.
-INCONCLUSIVE_VERDICTS = ("incomplete", "all_runs_discarded")
+INCONCLUSIVE_VERDICTS = ("incomplete", "all_runs_discarded", "no_tests")
 
 
 def is_check_report(data: Any) -> bool:
-    """Whether ``data`` is a ``p check --json`` report that this module can read."""
+    """Whether ``data`` is the report of one checked test that this module can read."""
     return (
         isinstance(data, dict)
         and data.get("schema_version") in CHECK_REPORT_SCHEMA_VERSIONS
         and "ok" in data
+        and "reports" not in data
     )
+
+
+def check_reports(data: Any) -> List[Dict[str, Any]]:
+    """The report of each test in a ``p check --json`` document; empty if it is no such document."""
+    if is_check_report(data):
+        return [data]
+    if isinstance(data, dict) and data.get("schema_version") in CHECK_REPORT_SCHEMA_VERSIONS:
+        reports = data.get("reports")
+        if isinstance(reports, list) and all(is_check_report(r) for r in reports):
+            return reports
+    return []
 
 
 def describe_inconclusive(data: Any) -> Optional[str]:
@@ -39,6 +53,8 @@ def describe_inconclusive(data: Any) -> Optional[str]:
             "The check is inconclusive: every run was discarded by a false `assume`, "
             "so nothing was checked. Weaken the assumptions of the model."
         )
+    if data["verdict"] == "no_tests":
+        return "Nothing was checked: the model declares no `test`."
     reached = []
     for hit in data.get("limits") or []:
         text = str(hit.get("limit"))
@@ -51,6 +67,29 @@ def describe_inconclusive(data: Any) -> Optional[str]:
         "The check is inconclusive: no bug was found, but the check stopped at a limit before it "
         f"was finished [{'; '.join(reached) or 'unknown limit'}]. Raise the limit or make the model smaller."
     )
+
+
+def describe_unchecked(data: Any) -> List[str]:
+    """What a report says nothing about, whatever its verdict; one sentence for each thing."""
+    if not is_check_report(data):
+        return []
+    notes = [
+        f"No event reached spec {name} in any run, so the check says nothing about it."
+        for name in data.get("specs_without_events") or []
+    ]
+    notes.extend(
+        f"--{unused.get('reduction')} had no effect: {unused.get('reason')}."
+        for unused in data.get("reductions_without_effect") or []
+    )
+    ignored = data.get("not_evaluated") or {}
+    counts = [
+        f"{ignored[key]} `{keyword}`"
+        for key, keyword in (("invariants", "invariant"), ("init_conditions", "init-condition"), ("axioms", "axiom"))
+        if ignored.get(key)
+    ]
+    if counts:
+        notes.append(f"`p check` did not evaluate {', '.join(counts)} declaration(s); only `p verify` uses them.")
+    return notes
 
 
 class CheckerErrorCategory(Enum):
@@ -256,7 +295,7 @@ class TraceAnalysis:
 
 @dataclass
 class CheckReport:
-    """Structured representation of a P 4.0 ``CheckReport`` JSON payload (v2, or an old v1)."""
+    """Structured representation of a P 4.0 ``CheckReport`` JSON payload (v3, or an old v1 or v2)."""
 
     schema_version: int
     ok: bool
@@ -269,12 +308,15 @@ class CheckReport:
     analysis: Optional[TraceAnalysis] = None
     coverage: Optional[CoverageSummary] = None
     scenarios: Optional[Any] = None
-    # "pass", "bug", "incomplete", "all_runs_discarded", "expected_bug_not_found" or "not_run".
+    # "pass", "bug", "incomplete", "all_runs_discarded", "expected_bug_not_found", "not_run" or
+    # "no_tests".
     verdict: str = ""
     limits: List[Dict[str, Any]] = field(default_factory=list)
     exploration: Dict[str, Any] = field(default_factory=dict)
     liveness: Optional[Dict[str, Any]] = None
     replay: Optional[str] = None
+    # What the report says nothing about, in words.
+    unchecked: List[str] = field(default_factory=list)
 
     @property
     def inconclusive(self) -> bool:
@@ -291,6 +333,7 @@ class CheckReport:
             "limits": self.limits,
             "exploration": self.exploration,
             "liveness": self.liveness,
+            "unchecked": self.unchecked,
             "schedules_explored": self.schedules_explored,
             "bugs_found": self.bugs_found,
             "lints": self.lints,
@@ -312,15 +355,16 @@ class PCheckerErrorParser:
 
     @staticmethod
     def _decode_json(payload: Union[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        if isinstance(payload, dict):
-            return payload
+        data: Any = payload
         if isinstance(payload, str) and payload.strip().startswith("{"):
             try:
                 data = json.loads(payload)
-                return data if isinstance(data, dict) else None
             except json.JSONDecodeError:
                 return None
-        return None
+        if not isinstance(data, dict):
+            return None
+        reports = check_reports(data)
+        return reports[0] if len(reports) == 1 else data
 
     @staticmethod
     def _is_test_driver_machine(machine_type: Optional[str], project_files: Dict[str, str]) -> bool:
@@ -402,10 +446,13 @@ class PCheckerErrorParser:
             error.root_cause, error.suggested_fixes = guidance[error.category]
 
     def parse_report(self, report: Union[str, Dict[str, Any]], project_files: Optional[Dict[str, str]] = None) -> CheckReport:
-        """Parse a P 4.0 ``CheckReport`` JSON string or dict."""
+        """Parse the P 4.0 ``CheckReport`` of one test from a JSON string or dict.
+
+        Use ``check_reports`` first to split a document that holds the reports of several tests.
+        """
         data = self._decode_json(report)
         if data is None or not is_check_report(data):
-            raise ValueError("Input is not a valid P 4.0 CheckReport JSON document (v1 or v2)")
+            raise ValueError("Input is not the P 4.0 CheckReport JSON (v1 to v3) of one test")
 
         coverage = CoverageSummary.from_dict(data.get("coverage"))
         bug_dict = data.get("bug")
@@ -462,6 +509,7 @@ class PCheckerErrorParser:
             exploration=dict(data.get("exploration") or {}),
             liveness=data.get("liveness"),
             replay=data.get("replay"),
+            unchecked=describe_unchecked(data),
         )
 
     @staticmethod

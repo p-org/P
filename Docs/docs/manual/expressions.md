@@ -138,8 +138,8 @@ A tuple or named tuple value can be created using the following expressions:
 ``` java
 // named tuple value of type (reqId: int,)
 (reqId = 10,)
-// named tuple value of type (h: string, (w: string, a: string))
-(h = "Hello", (w = "World", a = "!"))
+// named tuple value of type (h: string, rest: (w: string, a: string))
+(h = "Hello", rest = (w = "World", a = "!"))
 // assume x: int and y: string
 // named tuple value of type (a:int, b:string)
 (a = x, b = y)

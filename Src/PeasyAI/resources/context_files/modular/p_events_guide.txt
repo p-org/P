@@ -3,12 +3,11 @@ Here is the P events guide:
 1. A P program is a collection of state machines communicating with each other by exchanging events.
 2. An event in P has two parts: an event name and a payload value (optional) that can be sent along with the event.
 3. Event name in P should be unique and different from Enum and Type names.
-4. There should EXIST a user defined type for EACH event payload and that declared type should be used in the event declaration. 
-5. IMPORTANT: Declaring events with named tuple payloads is INCORRECT.
+4. Declare a user defined type for each event payload that has several fields, and use that type in the event declaration. P also accepts a named tuple type in the event declaration itself, but then the handlers must repeat it.
 
 When declaring P events with payloads, always follow this EXACT syntax:
 First, declare a user defined type for the payload:
-type payloadTypeName = ((fieldName: typeName)*);
+type payloadTypeName = (fieldName: typeName (, fieldName: typeName)*);
 Then, declare the event using the declared payload type payloadTypeName:
 event eventName: payloadTypeName;
 

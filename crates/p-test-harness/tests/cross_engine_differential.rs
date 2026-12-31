@@ -198,7 +198,7 @@ fn oracle_a_machine_lockstep_assertion_failure_and_unhandled_event() {
             .expect("assertion failure machine lockstep must match 100%");
     assert_eq!(
         rep_assert.ended_with_error.as_deref(),
-        Some("AssertionFailed")
+        Some("AssertionFailed: accumulator exceeded limit")
     );
 
     // 2. Mid-stream unhandled event.

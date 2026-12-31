@@ -7,8 +7,8 @@ use std::time::Instant;
 use p_emit::JsonlEmitter;
 use p_ir::LowerOptions;
 use p_observe_core::{
-    EventRecord, Monitor, MonitorError, MonitorVerdict, ObserveEngineConfig, ParallelObserveEngine,
-    VmMonitorFactory, parse_jsonl_line,
+    EventRecord, Monitor, MonitorError, MonitorVerdict, ObserveEngineConfig, ObserveVerdict,
+    ParallelObserveEngine, ProblemKind, VmMonitorFactory, parse_jsonl_line,
 };
 use p_span::SourceMap;
 use p_vm::ForeignRegistry;
@@ -231,9 +231,12 @@ fn parallel_engine_4_workers_10k_events_32_shards_exact_fault_isolation() {
     }
 
     let start = Instant::now();
+    // `MonotonicSpec` is about one counter, and each key is a counter of its own.
     let vm_engine = ParallelObserveEngine::new(
         || factory.instantiate(),
-        ObserveEngineConfig::default().with_workers(4),
+        ObserveEngineConfig::default()
+            .with_workers(4)
+            .with_per_key(true),
     );
     let vm_report = vm_engine.observe_slice(&events);
     let elapsed = start.elapsed();
@@ -253,7 +256,9 @@ fn parallel_engine_4_workers_10k_events_32_shards_exact_fault_isolation() {
     // Run the EXACT SAME 10,000 events through a compiled native Rust `Monitor` impl!
     let native_engine = ParallelObserveEngine::new(
         || vec![Box::new(NativeStrictMonotonicMonitor::new()) as Box<dyn Monitor>],
-        ObserveEngineConfig::default().with_workers(4),
+        ObserveEngineConfig::default()
+            .with_workers(4)
+            .with_per_key(true),
     );
     let native_report = native_engine.observe_slice(&events);
     assert!(!native_report.ok);
@@ -277,7 +282,9 @@ fn parallel_engine_4_workers_10k_events_32_shards_exact_fault_isolation() {
     // Ensure determinism: 1-worker and 4-worker reports match identically.
     let single_report = ParallelObserveEngine::new(
         || factory.instantiate(),
-        ObserveEngineConfig::default().with_workers(1),
+        ObserveEngineConfig::default()
+            .with_workers(1)
+            .with_per_key(true),
     )
     .observe_slice(&events);
     assert_eq!(single_report, vm_report);
@@ -602,13 +609,18 @@ fn none_key_and_empty_string_key_are_distinct_partitions() {
             || factory.instantiate(),
             ObserveEngineConfig::default()
                 .with_workers(workers)
+                .with_per_key(true)
                 .with_batch_size(1),
         )
         .observe_slice(&events);
         assert!(
-            report.ok,
+            report.errors.is_empty() && report.unconfirmed.is_empty(),
             "key=None and key=Some(\"\") must not collide (workers={workers}): {report:?}"
         );
+        // An event without a key may belong to any key, so this is not a pass either.
+        assert_eq!(report.verdict, ObserveVerdict::Inconclusive);
+        let kinds: Vec<ProblemKind> = report.problems.iter().map(|p| p.kind).collect();
+        assert_eq!(kinds, vec![ProblemKind::MissingKey]);
         assert_eq!(report.partitions, 2);
         assert_eq!(report.events_processed, 2);
     }

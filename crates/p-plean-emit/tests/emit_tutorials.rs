@@ -431,7 +431,7 @@ Proof {
 
 #[test]
 fn synthesizes_auto_machine_kind_invariants_and_avoids_duplicates() {
-    // 1. DistributedLock lacks `grant_to_node` -> auto-synthesized!
+    // 1. DistributedLock says nothing about `eAccept.source`, but it does about `eGrant.node`.
     let (_name, sm, core) =
         compile_pproj("Tutorial/Advanced/6_DistributedLock/DistributedLock.pproj");
     let emitted_on = emit_protocol_lean(
@@ -444,13 +444,7 @@ fn synthesizes_auto_machine_kind_invariants_and_avoids_duplicates() {
         },
     );
     assert_common_invariants("DistributedLock", &emitted_on);
-    assert!(
-        emitted_on.protocol_lean.contains(
-            "invariant auto_kind_eGrant_node : ∀ e : eGrant, inflight e s → is_Node e.node s"
-        ),
-        "expected auto_kind_eGrant_node in:\n{}",
-        emitted_on.protocol_lean
-    );
+    assert!(!emitted_on.protocol_lean.contains("auto_kind_eGrant_node"));
     assert!(
         emitted_on.protocol_lean.contains(
             "invariant auto_kind_eAccept_source : ∀ e : eAccept, inflight e s → is_Node e.source s"
@@ -675,10 +669,11 @@ fn inlines_world_reading_pure_functions_in_sharded_kv() {
         lean.contains("(((k ∈ n1.kv) ∧ (k ∈ n2.kv)) → (n1 = n2))"),
         "expected inlined unique_owner body in:\n{lean}"
     );
-    // Default field initialization synthesized since ShardedKV has no explicit `init-condition`.
+    // An `init-condition` reads `kv`, through `owns`, and another says nothing about `shard`.
+    assert!(!lean.contains("(m.kv = PMap.empty)"));
     assert!(
-        lean.contains("init-holds (∀ (m : Node), (m.kv = PMap.empty))"),
-        "expected default init-holds for Node.kv in:\n{lean}"
+        lean.contains("init-holds (∀ (m : Client), (m.shard = (0 : Int)))"),
+        "expected the default of Client.shard in:\n{lean}"
     );
 }
 
@@ -830,6 +825,52 @@ Proof { prove T using A; prove A; prove B; prove T using B; }
     assert_eq!(emitted.protocol_lean.matches("prove T").count(), 1);
 }
 
+/// PLean starts without messages, so what no machine sends never happens in the proof.
+#[test]
+fn events_that_cannot_occur_are_reported() {
+    let never = |src: &str| -> Vec<String> {
+        (emit_with_diagnostics(src).not_covered.into_iter())
+            .map(|n| n.what)
+            .filter(|w| w.starts_with("no machine that can run sends"))
+            .collect()
+    };
+    let server = "event eAsk; event eReply; event eMore;
+machine Server { var c: machine; start state S {
+  on eAsk do { send c, eReply; }
+  on eReply goto T;
+  ignore eMore;
+}
+state T { entry { send c, eMore; } on eMore do { raise eAsk; } on eAsk do { } } }
+";
+    // Without `eAsk` there is no `eReply`, so `T` and its `eMore` are out of reach.
+    assert_eq!(
+        never(server),
+        [
+            "no machine that can run sends 'eAsk', 'eReply', 'eMore', so the proof only covers \
+          runs without them"
+        ]
+    );
+    let client = "machine Client { var s: machine; start state A { entry { ask(); } }
+fun ask() { send s, eAsk; } }
+";
+    assert!(never(&format!("{server}{client}")).is_empty());
+
+    // A `receive` counts, and so does an event that a machine raises itself.
+    let waits = "event a; event b;
+machine M { start state S { entry { receive { case a: { raise b; } } } on b do { } } }
+";
+    assert_eq!(never(waits).len(), 1);
+    assert!(never(waits)[0].contains("'a', 'b'"));
+    let raises = "event b; machine M { start state S { entry { raise b; } on b do { } } }";
+    assert!(never(raises).is_empty());
+    // The event is a variable: it could be any.
+    let unknown = "event a; machine M { var e: event; var m: machine;
+start state S { entry { send m, e; } on a do { } } }";
+    assert!(never(unknown).is_empty());
+    // An event that is only ignored has no code that the proof would miss.
+    assert!(never("event a; machine M { start state S { ignore a; } }").is_empty());
+}
+
 #[test]
 fn constructs_the_proof_would_skip_are_reported() {
     let spec_state = emit_with_diagnostics(
@@ -845,6 +886,17 @@ invariant w: W.n == 0;
     assert_eq!(spec_state.not_covered.len(), 1);
     assert!(!spec_state.not_covered[0].blocks_pass);
     assert!(spec_state.not_covered[0].what.contains("('w')"));
+
+    let one_node = emit_with_diagnostics(
+        "event e;
+machine M { start state S { entry { send this, e; } ignore e; } }
+init-condition forall (a: M, b: M) :: a == b;
+",
+    );
+    assert!(
+        (one_node.not_covered.iter())
+            .any(|n| !n.blocks_pass && n.what.contains("the init condition says"))
+    );
 
     let looping_spec = emit_with_diagnostics(
         "event e;
@@ -873,12 +925,17 @@ machine M { start state S { } }
             .iter()
             .any(|n| n.what.contains("requires"))
     );
-    assert!(
-        foreign
-            .not_covered
-            .iter()
-            .any(|n| !n.blocks_pass && n.what.contains("ensures"))
+    // `ensures` is an assumption about each call, unless it reads other machines.
+    assert!(foreign.not_covered.is_empty());
+    assert_eq!(foreign.axioms, ["f_ensures"]);
+    assert!(foreign.protocol_lean.contains("(x > 0)"));
+    let about_system = emit_with_diagnostics(
+        "event e; fun f(x: int) return (r: int); ensures forall (m: M) :: m.n < r;
+machine M { var n: int; start state S { } }
+",
     );
+    assert!(about_system.axioms.is_empty());
+    assert!((about_system.not_covered.iter()).any(|n| n.what.contains("ensures")));
 
     let looping = emit_with_diagnostics(
         "event e;

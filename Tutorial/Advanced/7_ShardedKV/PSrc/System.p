@@ -28,7 +28,35 @@ machine Node {
     }
 }
 
-Theorem Safety {        
+// Asks the node 'owner' to move a key to the node 'next'. Any number of these exist, each with
+// values of its own, so the proof covers any sequence of requests.
+machine Client {
+    var owner: Node;
+    var next: Node;
+    var shard: tKey;
+
+    start state Ask {
+        entry {
+            send owner, eReshard, (reshard_key=shard, reshard_to=next);
+        }
+    }
+}
+
+init-condition forall (c: Client) :: c.owner is Node && c.next is Node;
+// The keys can be spread over the nodes in any way at the start.
+init-condition forall (k: tKey, n1: Node, n2: Node) :: owns(n1, k) && owns(n2, k) ==> n1 == n2;
+
+Lemma requests {
+    invariant client_nodes: forall (c: Client) :: c.owner is Node && c.next is Node;
+    invariant reshard_next: forall (e: eReshard) :: inflight e ==> e.reshard_to is Node;
+    invariant reshard_to_node: forall (e: eReshard, c: Client) :: e targets c ==> !inflight e;
+    invariant transfer_to_node: forall (e: eTransfer, c: Client) :: e targets c ==> !inflight e;
+}
+Proof {
+    prove requests;
+}
+
+Theorem Safety {
     invariant transfer_means_no_owner:
         forall (e1: eTransfer, n: Node) ::
             inflight e1 ==> !owns(n, e1.key);
@@ -42,6 +70,6 @@ Theorem Safety {
             owns(n1, k) && owns(n2, k) ==> n1 == n2;
 }
 Proof of_Safety {
-    prove Safety;
-    prove default;
+    prove Safety using requests;
+    prove default using requests;
 }

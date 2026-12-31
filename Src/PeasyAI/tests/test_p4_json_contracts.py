@@ -2,7 +2,7 @@
 Verification tests for P 4.0 JSON CLI contracts and zero-.NET environment detection.
 
 Covers:
-1. All 4 frozen v1 JSON fixtures (compile_ok, compile_err, check_bug, check_ok).
+1. The frozen JSON fixtures: v1 of `p compile --json`, v3 of `p check --json`.
 2. Zero-.NET EnvironmentDetector with a mock Rust `p` binary on a sanitized PATH
    (asserting `is_valid == True` and `dotnet_path is None` even when host dotnet exists).
 3. CompilationService and checker_utils consuming `--json` reports.
@@ -43,6 +43,7 @@ from core.compilation.checker_error_parser import (
     CheckerErrorCategory,
     PCheckerErrorParser,
     describe_inconclusive,
+    check_reports,
     parse_check_report,
 )
 from core.services.compilation import CompilationService
@@ -107,7 +108,7 @@ class TestFrozenFixtures:
         raw = (FIXTURES_DIR / "check_ok.json").read_text(encoding="utf-8")
         report = parse_check_report(raw)
         assert isinstance(report, CheckReport)
-        assert report.schema_version == 2
+        assert report.schema_version == 3
         assert report.ok is True
         assert report.verdict == "pass"
         assert not report.inconclusive
@@ -132,12 +133,17 @@ class TestFrozenFixtures:
         assert report.bug is None
         assert report.limits == [{"limit": "depth", "bound": 500}]
         assert report.exploration["states"] == 501
-        reason = describe_inconclusive(json.loads(raw))
+        assert report.unchecked == []
+        payload = json.loads(raw)["reports"][0]
+        payload["reductions_without_effect"] = [{"reduction": "dpor", "reason": "a bag has no order"}]
+        assert parse_check_report(payload).unchecked == ["--dpor had no effect: a bag has no order."]
+        reason = describe_inconclusive(json.loads(raw)["reports"][0])
         assert "depth (500)" in reason and "inconclusive" in reason
 
-    def test_v1_check_reports_on_disk_are_still_read(self):
+    @pytest.mark.parametrize("version", [1, 2])
+    def test_old_check_reports_on_disk_are_still_read(self, version):
         payload = {
-            "schema_version": 1, "ok": True, "test_case": "tcOld", "mode": "bugfinding",
+            "schema_version": version, "ok": True, "test_case": "tcOld", "mode": "bugfinding",
             "schedules_explored": 10, "bugs_found": 0, "lints": [], "bug": None,
             "coverage": None, "scenarios": None,
         }
@@ -145,7 +151,18 @@ class TestFrozenFixtures:
         assert report.verdict == "pass"
         assert not report.inconclusive
         with pytest.raises(ValueError):
-            parse_check_report({**payload, "schema_version": 3})
+            parse_check_report({**payload, "schema_version": 4})
+
+    def test_a_document_with_several_reports_is_split(self):
+        ok, bug = (
+            json.loads((FIXTURES_DIR / f).read_text(encoding="utf-8"))["reports"][0]
+            for f in ("check_ok.json", "check_bug.json")
+        )
+        document = {"schema_version": 3, "ok": False, "reports": [ok, bug]}
+        assert [r["test_case"] for r in check_reports(document)] == ["tcSingleClient", "tcMultipleClients"]
+        # A caller that expects one report must not get only the first of them.
+        with pytest.raises(ValueError):
+            parse_check_report(document)
 
     def test_inconclusive_checks_are_reported_but_are_not_bugs(self, tmp_path, monkeypatch):
         from utils import checker_utils
@@ -180,7 +197,7 @@ class TestFrozenFixtures:
     def test_check_bug_fixture(self):
         raw = (FIXTURES_DIR / "check_bug.json").read_text(encoding="utf-8")
         report = parse_check_report(raw)
-        assert report.schema_version == 2
+        assert report.schema_version == 3
         assert report.ok is False
         assert report.verdict == "bug"
         assert report.replay == "replay:42:random"
@@ -318,7 +335,7 @@ class TestJsonCliWiring:
 
         assert results == {"tcSingleClient": True, "tcMultipleClients": False}
         assert "tcSingleClient" not in trace_dicts
-        assert trace_dicts["tcMultipleClients"]["schema_version"] == 2
+        assert trace_dicts["tcMultipleClients"]["schema_version"] == 3
         assert trace_dicts["tcMultipleClients"]["bug"]["category"] == "unhandled_event"
         parsed = PCheckerErrorParser().parse_report(trace_logs["tcMultipleClients"])
         assert parsed.ok is False
@@ -474,9 +491,9 @@ test tcPassB [main=DriverB]: union { Worker }, { DriverB };
         assert check_res.test_results == {"tcPassA": True}
         assert check_res.passed_tests == ["tcPassA"]
         assert check_res.failed_tests == []
-        # Passing CheckReport v2 and coverage must be populated
+        # Passing CheckReport v3 and coverage must be populated
         assert "tcPassA" in check_res.reports
-        assert check_res.reports["tcPassA"]["schema_version"] == 2
+        assert check_res.reports["tcPassA"]["schema_version"] == 3
         assert check_res.reports["tcPassA"]["ok"] is True
         assert "tcPassA" in check_res.coverage
         assert check_res.coverage["tcPassA"]["statements_pct"] > 0.0
@@ -485,9 +502,109 @@ test tcPassB [main=DriverB]: union { Worker }, { DriverB };
         persisted = proj / ".peasyai" / "last_check" / "tcPassA.report.json"
         assert persisted.is_file()
         persisted_data = json.loads(persisted.read_text(encoding="utf-8"))
-        assert persisted_data["schema_version"] == 2
+        assert persisted_data["schema_version"] == 3
         assert persisted_data["ok"] is True
         assert persisted_data["test_case"] == "tcPassA"
+
+    def test_live_rust_p_check_reports_every_variant_of_a_parametric_test(self, tmp_path):
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        proj = tmp_path / "Param"
+        proj.mkdir()
+        (proj / "Param.pproj").write_text(
+            "<Project><ProjectName>Param</ProjectName><InputFiles><PFile>./</PFile></InputFiles></Project>",
+            encoding="utf-8",
+        )
+        (proj / "Param.p").write_text(
+            """param n: int;
+machine Sized { start state S { entry { assert n < 2, "too large"; } } }
+test param (n in [1, 2]) tcSized [main=Sized]: { Sized };
+""",
+            encoding="utf-8",
+        )
+
+        with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
+            res = CompilationService().run_checker(str(proj), schedules=5, test_name="tcSized")
+
+        assert res.success is False
+        assert res.test_results == {"tcSized_n_1": True, "tcSized_n_2": False}
+        assert res.failed_tests == ["tcSized_n_2"]
+        assert list(res.trace_logs) == ["tcSized_n_2"]
+        last_check = proj / ".peasyai" / "last_check"
+        assert {f.name for f in last_check.iterdir()} == {"tcSized_n_1.report.json", "tcSized_n_2.report.json"}
+
+    def test_live_rust_p_check_of_a_model_without_tests_is_no_pass(self, tmp_path):
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        (tmp_path / "NoTests.pproj").write_text(
+            "<Project><ProjectName>NoTests</ProjectName><InputFiles><PFile>./</PFile></InputFiles></Project>",
+            encoding="utf-8",
+        )
+        (tmp_path / "NoTests.p").write_text("machine Worker { start state S { } }\n", encoding="utf-8")
+
+        with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
+            res = CompilationService().run_checker(str(tmp_path), schedules=5)
+        assert res.success is False
+        assert res.test_results == {} and res.passed_tests == []
+        assert "No test cases found" in res.error
+
+        run = subprocess.run([str(rust_p), "check", "--json"], cwd=tmp_path, capture_output=True, text=True)
+        assert run.returncode == 3
+        report = parse_check_report(run.stdout)
+        assert (report.ok, report.verdict, report.inconclusive) == (False, "no_tests", True)
+        assert "no `test`" in describe_inconclusive(json.loads(run.stdout)["reports"][0])
+
+    def test_live_rust_p_check_says_what_a_pass_does_not_cover(self, tmp_path):
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        (tmp_path / "Gaps.pproj").write_text(
+            "<Project><ProjectName>Gaps</ProjectName><InputFiles><PFile>./</PFile></InputFiles></Project>",
+            encoding="utf-8",
+        )
+        (tmp_path / "Gaps.p").write_text(
+            """event eRead;
+machine Main { var n: int; start state S { entry { n = 5; if (n < 5) { announce eRead; } } } }
+spec Reads observes eRead { start state S { on eRead do { assert false; } } }
+invariant wrong: forall (m: Main) :: m.n < 3;
+test tc [main=Main]: assert Reads in { Main };
+""",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
+            res = CompilationService().run_checker(str(tmp_path), schedules=5)
+        assert res.success is True and res.passed_tests == ["tc"]
+        assert res.reports["tc"]["not_evaluated"] == {"invariants": 1, "init_conditions": 0, "axioms": 0}
+        assert res.reports["tc"]["specs_without_events"] == ["Reads"]
+        assert res.unchecked == {
+            "tc": [
+                "No event reached spec Reads in any run, so the check says nothing about it.",
+                "`p check` did not evaluate 1 `invariant` declaration(s); only `p verify` uses them.",
+            ]
+        }
+
+    def test_live_rust_p_check_of_a_broken_model_names_the_compile_error(self, tmp_path):
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        (tmp_path / "Broken.pproj").write_text(
+            "<Project><ProjectName>Broken</ProjectName><InputFiles><PFile>./</PFile></InputFiles></Project>",
+            encoding="utf-8",
+        )
+        (tmp_path / "Broken.p").write_text(
+            "machine Main { start state S { entry { x = 1; } } }\ntest tc [main=Main]: { Main };\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
+            res = CompilationService().run_checker(str(tmp_path), schedules=5)
+        assert res.success is False
+        assert res.error == "The model does not compile: undefined variable 'x'"
 
     def test_live_rust_p_check_failing_project_returns_the_bug(self, tmp_path):
         from ui.mcp.contracts import with_metadata
@@ -567,7 +684,7 @@ test tcUnhandledCancel [main=Client]: union { Server }, { Client };
             persisted = proj / ".peasyai" / "last_check" / "tcUnhandledCancel.report.json"
             assert persisted.is_file()
             report_json = json.loads(persisted.read_text(encoding="utf-8"))
-            assert report_json["schema_version"] == 2
+            assert report_json["schema_version"] == 3
             assert report_json["ok"] is False
             assert report_json["bug"]["category"] == "unhandled_event"
 

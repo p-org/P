@@ -14,12 +14,11 @@ The underlying model of computation is similar to that of Gul Agha's Actor-model
 
 
 Do NOT leave a machine empty.
-Do NOT explicitly initialize a machine to null.
 Do NOT access functions contained inside of other machines.
 
 
 <machine_file_example>
-```
+```p
 // Machine definitions - no events/types/enums (they come from Enums_Types_Events.p)
 machine TaskManager {
   var workers: seq[machine];  // receive from constructor or config event
@@ -38,7 +37,7 @@ machine TaskManager {
   }
 
   // Entry function receives the constructor payload
-  fun InitEntry(config: (workers: seq[machine],)) {
+  fun InitEntry(config: (workers: seq[machine])) {
     workers = config.workers;
   }
 
@@ -70,7 +69,7 @@ machineEntry
 varDecl : var iden : type ;
 
 # State Declaration in P
-stateDecl : start? (hot | cold)? state name { stateBody* }
+stateDecl : start? state name { stateBody* }
 
 # State Body
 stateBody:
@@ -93,9 +92,10 @@ A state machine in P is declared using the 'machine' keyword followed by the mac
 Syntax:: machine MachineName { machineBody }
 
 Example:
-```
+```p
 machine TaskManager {
-  // Machine declarations (variables, states, functions)
+  start state Init {}
+  // More declarations (variables, states, functions)
 }
 ```
 
@@ -113,7 +113,7 @@ Syntax: `var iden : type ;`
 Where `iden` is the name of the variable and `type` is the variable datatype.
 
 Example:
-```
+```p
 var server: BankServer;
 var accountId: int;
 var nextReqId: int;
@@ -123,15 +123,16 @@ var currentBalance: int;
 
 <about_state_in_machine>
 A state can be declared in a machine with a name and a stateBody.
-Syntax:: start? (hot | cold)? state name { stateBody* }
+Syntax:: start? state name { stateBody* }
 1. A single state in each machine should be marked as the start state to identify this state as the starting state on machine creation.
 2. A machine should contain at least the start state.
 3. Each state in the machine SHOULD have a UNIQUE name.
 
 State annotations:
 - start: The initial state when a machine is created
-- hot: A state where an unhandled event is treated as an error
-- cold: A state where an unhandled event is silently discarded (default if not specified)
+- hot, cold: Only for the states of specification monitors, where they express liveness. A machine cannot have them.
+
+In every state of a machine, an event that the state neither handles nor defers nor ignores is an error.
 
 The state body can contain:
 1. Entry function declaration (optional)
@@ -205,7 +206,7 @@ fun FunctionName(param1: Type1, param2: Type2, ...): ReturnType {
 
 Examples:
 
-```
+```p
 // Event handler function that takes a task parameter
 fun HandleNewTask(task: Task) {
   print format("Processing task with id: {0}", task.id);
@@ -242,7 +243,7 @@ fun TransferFunds(sourceAcct: int, destAcct: int, amount: int): bool {
 
 When these functions are used in event handlers, they receive the payload from the event:
 
-```
+```p
 state WaitingForRequests {
   // The ProcessWithdrawRequest function receives the payload from the eWithDrawReq event
   on eWithDrawReq do ProcessWithdrawRequest;
@@ -253,7 +254,8 @@ state WaitingForRequests {
 
 // This function will be called with the payload from the eTransferFundsReq event
 fun HandleTransferRequest(req: tTransferReq) {
-  var result = TransferFunds(req.sourceAcct, req.destAcct, req.amount);
+  var result: bool;
+  result = TransferFunds(req.sourceAcct, req.destAcct, req.amount);
   send req.source, eTransferResp, (success = result, rId = req.rId);
 }
 ```
@@ -269,7 +271,7 @@ Entry Function:
 
 Syntax:
 ```
-entry FunctionName;  // Reference to a separately defined function that can take parameters
+entry FunctionName;  // Reference to a separately defined function that can take one parameter
 ```
 
 Exit Function:
@@ -282,7 +284,7 @@ exit FunctionName;   // Reference to a separately defined function
 ```
 
 Examples:
-```
+```p
 // State with entry and exit function references
 state Processing {
   entry ProcessingEntry;
@@ -314,12 +316,15 @@ Defining entry and exit functions for a state is optional. By default, each func
 <about_machine_creation>
 Machines can be created dynamically using the 'new' keyword. When creating a new machine, you can pass parameters to its start state's entry function:
 
-Syntax:: new MachineName(parameters);
+Syntax:: new MachineName(payload);
+The payload is a single value. Use a named tuple to pass several values.
 
 Example:
-```
+```p
+var database: Database;
+
 // Create a new database machine and pass initialization parameters
-var database = new Database((server = this, initialBalance = initialBalance));
+database = new Database((server = this, initialBalance = initialBalance));
 ```
 
 The created machine starts executing from its start state, passing the provided parameters to the entry function.
@@ -350,7 +355,7 @@ state WaitForRelease {
 </event_handler_example>
 
 Event handlers with functions that take parameters:
-```
+```p
 state WaitForWithdrawRequests {
   // ProcessWithdrawRequest will receive the event payload
   on eWithDrawReq do ProcessWithdrawRequest;
@@ -361,10 +366,9 @@ state WaitForWithdrawRequests {
 
 fun ProcessWithdrawRequest(req: tWithDrawReq) {
   // Access the request parameters
-  var accountId = req.accountId;
-  var amount = req.amount;
-  var requestId = req.rId;
-  
+  var newBalance: int;
+  newBalance = bankBalance[req.accountId] - req.amount;
+
   // Process the request
   // ...
 }
@@ -376,7 +380,7 @@ fun HandleErrorResponse(error: tErrorDetail) {
 ```
 
 Event handlers can also be grouped for multiple events:
-```
+```p
 // Multiple events handled the same way
 on eTimeout, eError, eCancel goto CleanupState;
 ```
@@ -428,6 +432,8 @@ Machines communicate by sending events asynchronously to other machines using th
 Syntax:: send target, event, payload;
 
 <about_send_statements_example>
+var newWorker: WorkerMachine;
+
 // Send event without payload
 send client, eAcknowledge;
 
@@ -439,7 +445,7 @@ send req.source, eWithDrawResp, (status = WITHDRAW_SUCCESS, accountId = req.acco
                                balance = bankBalance[req.accountId], rId = req.rId);
 
 // Send to dynamically created machine
-var newWorker = new WorkerMachine();
+newWorker = new WorkerMachine();
 send newWorker, eStartWork, (taskId = currentTask, priority = HIGH_PRIORITY);
 </about_send_statements_example>
 

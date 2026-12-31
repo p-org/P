@@ -8,9 +8,11 @@
 
 use std::time::Instant;
 
+use p_test_harness::diff_rust::{verify_machine_lockstep_cases, verify_monitor_vm_and_rust};
 use p_test_harness::generator::{
     fuzz_case_counts, run_multi_actor_differential_case, run_rust_lockstep_differential_case,
 };
+use p_test_harness::machine_generator::{generate_machines, generate_spec};
 
 #[test]
 fn structured_random_multi_actor_seven_way_pex_differential() {
@@ -89,5 +91,46 @@ fn structured_random_deterministic_rust_emit_and_observe_lockstep() {
     println!(
         "Structured deterministic Rust-emit + PObserve differential: {rust_cases} protocols ({total_steps} lockstep transitions, {errors_seen} error-terminating) verified via live rustc -D warnings in {:.2}s",
         start.elapsed().as_secs_f64()
+    );
+}
+
+/// Random machines and specs that use most of the language, each run in the VM and as generated
+/// Rust.
+#[test]
+fn random_machines_and_specs_do_the_same_in_the_vm_and_in_generated_rust() {
+    let (_, rust_cases) = fuzz_case_counts();
+    let start = Instant::now();
+    let mut steps = 0usize;
+    let mut failed_runs = 0usize;
+    let mut runs = 0usize;
+    for i in 0..rust_cases as u64 {
+        let program = generate_machines(i, 4);
+        let mut reports =
+            verify_machine_lockstep_cases(&format!("random_{i}"), &program.source, &program.cases)
+                .unwrap_or_else(|e| panic!("program {i}:\n{}\n{e}", program.source));
+        let spec = generate_spec(i);
+        reports.push(
+            verify_monitor_vm_and_rust(
+                &format!("random_spec_{i}"),
+                &spec.source,
+                &spec.name,
+                &spec.events,
+            )
+            .unwrap_or_else(|e| panic!("spec {i}:\n{}\n{e}", spec.source)),
+        );
+        runs += reports.len();
+        steps += reports.iter().map(|r| r.steps_compared).sum::<usize>();
+        failed_runs += reports
+            .iter()
+            .filter(|r| r.ended_with_error.is_some())
+            .count();
+    }
+    println!(
+        "Random machines and specs: {rust_cases} programs of each, {runs} runs, {steps} steps, {failed_runs} runs ended with an error, {:.2}s",
+        start.elapsed().as_secs_f64()
+    );
+    assert!(
+        steps > runs * 2,
+        "most runs should last for some steps: {steps} steps in {runs} runs"
     );
 }

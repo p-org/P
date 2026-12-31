@@ -13,7 +13,8 @@ use crate::ty::PType;
 
 impl BodyChecker<'_> {
     /// The enums with a value called `name`.
-    fn enums_with(&self, name: &SmolStr) -> Vec<(EnumId, EnumElemId)> {
+    fn enums_with(&self, name: &Ident) -> Vec<(EnumId, EnumElemId)> {
+        let name = &self.prog.full_name(name);
         let first = self.prog.enum_elem_by_name.get(name);
         let others = self.prog.shared_enum_elems.get(name);
         (first.into_iter())
@@ -28,7 +29,10 @@ impl BodyChecker<'_> {
         let Expr::Ident(id) = e else {
             return false;
         };
-        self.prog.shared_enum_elems.contains_key(&id.name) && self.find_var(&id.name).is_none()
+        self.prog
+            .shared_enum_elems
+            .contains_key(&self.prog.full_name(id))
+            && self.find_var(id).is_none()
     }
 
     /// Whether the type of `e` can depend on the place where it stands.
@@ -90,7 +94,7 @@ impl BodyChecker<'_> {
         name: &Ident,
         expected: Option<&PType>,
     ) -> Result<HirExpr, StrictAbort> {
-        let found = self.enums_with(&name.name);
+        let found = self.enums_with(name);
         let of_expected = |&&(eid, _): &&(EnumId, EnumElemId)| Some(&PType::Enum(eid)) == expected;
         if let Some(&value) = found.iter().find(of_expected).or(match &found[..] {
             [only] => Some(only),
@@ -120,10 +124,10 @@ impl BodyChecker<'_> {
         let Expr::Ident(name) = base else {
             return Ok(None);
         };
-        let Some(&eid) = self.prog.enum_by_name.get(&name.name) else {
+        let Some(&eid) = self.prog.enum_by_name.get(&self.prog.full_name(name)) else {
             return Ok(None);
         };
-        if self.find_var(&name.name).is_some() {
+        if self.find_var(name).is_some() {
             return Ok(None);
         }
         self.prog.index.record_ref(SymbolRef::Enum(eid), name.span);

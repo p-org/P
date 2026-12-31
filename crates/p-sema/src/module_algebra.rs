@@ -170,7 +170,7 @@ fn check_main_machine(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<Option<crate::hir::MachineId>, StrictAbort> {
-    let Some(&mid) = prog.machine_by_name.get(&main_ident.name) else {
+    let Some(&mid) = prog.machine_by_name.get(&prog.full_name(main_ident)) else {
         diag.report(crate::with_did_you_mean(
             Diagnostic::error(
                 main_ident.span,
@@ -238,7 +238,7 @@ pub(crate) fn find_spec(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<Option<MachineId>, StrictAbort> {
-    let Some(&mid) = prog.machine_by_name.get(&mon.name) else {
+    let Some(&mid) = prog.machine_by_name.get(&prog.full_name(mon)) else {
         diag.report(crate::with_did_you_mean(
             Diagnostic::error(
                 mon.span,
@@ -308,7 +308,7 @@ fn find_machine(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<Option<MachineId>, StrictAbort> {
-    let Some(&mid) = prog.machine_by_name.get(&name.name) else {
+    let Some(&mid) = prog.machine_by_name.get(&prog.full_name(name)) else {
         diag.report(crate::with_did_you_mean(
             Diagnostic::error(name.span, format!("undefined machine '{}'", name.as_str()))
                 .with_code(codes::E_UNDEF_MACHINE),
@@ -423,7 +423,7 @@ fn replace_machine(
     diag: &mut DiagnosticBag,
 ) -> Result<Option<ModuleInfo>, StrictAbort> {
     let name = |iid: &InterfaceId| prog.interfaces[iid.0 as usize].name.as_str();
-    let old_iid = (prog.interface_by_name.get(&old.name)).copied();
+    let old_iid = (prog.interface_by_name.get(&prog.full_name(old))).copied();
     let Some(iid) = old_iid.filter(|iid| info.interface_def.contains_key(iid)) else {
         let message = format!("the module has no machine '{}' to replace", old.as_str());
         diag.report(crate::with_did_you_mean(
@@ -433,13 +433,13 @@ fn replace_machine(
         ))?;
         return Ok(None);
     };
-    let Some(&old_mid) = prog.machine_by_name.get(&old.name) else {
+    let Some(&old_mid) = prog.machine_by_name.get(&prog.full_name(old)) else {
         let message = format!("'{}' is no machine", old.as_str());
         diag.report(Diagnostic::error(old.span, message).with_code(codes::E_UNDEF_MACHINE))?;
         return Ok(None);
     };
     prog.index.record_ref(SymbolRef::Machine(old_mid), old.span);
-    if let Some(&spec) = prog.machine_by_name.get(&new.name)
+    if let Some(&spec) = prog.machine_by_name.get(&prog.full_name(new))
         && prog.machines[spec.0 as usize].is_monitor()
     {
         let message = format!("'{}' is a spec, not a machine", new.as_str());
@@ -561,7 +561,8 @@ fn eval_mod_expr(
                 };
                 let iid = match &b.interface {
                     Some(iface_ident) => {
-                        let Some(&id) = prog.interface_by_name.get(&iface_ident.name) else {
+                        let Some(&id) = prog.interface_by_name.get(&prog.full_name(iface_ident))
+                        else {
                             diag.report(crate::with_did_you_mean(
                                 Diagnostic::error(
                                     iface_ident.span,
@@ -618,7 +619,7 @@ fn eval_mod_expr(
             Ok(Some(info))
         }
         ModExpr::Named(ident) => {
-            let Some(&mod_id) = prog.module_by_name.get(&ident.name) else {
+            let Some(&mod_id) = prog.module_by_name.get(&prog.full_name(ident)) else {
                 diag.report(crate::with_did_you_mean(
                     Diagnostic::error(ident.span, format!("undefined module '{}'", ident.as_str()))
                         .with_code(codes::E_UNDEF_MODULE),
@@ -746,7 +747,7 @@ fn eval_mod_expr(
                 return Ok(None);
             };
             for id in ifaces {
-                let Some(&iid) = prog.interface_by_name.get(&id.name) else {
+                let Some(&iid) = prog.interface_by_name.get(&prog.full_name(id)) else {
                     diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             id.span,
@@ -828,7 +829,7 @@ fn eval_mod_expr(
             else {
                 return Ok(None);
             };
-            let Some(&old_iid) = prog.interface_by_name.get(&old.name) else {
+            let Some(&old_iid) = prog.interface_by_name.get(&prog.full_name(old)) else {
                 diag.report(crate::with_did_you_mean(
                     Diagnostic::error(
                         old.span,
@@ -843,7 +844,7 @@ fn eval_mod_expr(
             prog.index
                 .record_ref(SymbolRef::Interface(old_iid), old.span);
 
-            let Some(&new_iid) = prog.interface_by_name.get(&new.name) else {
+            let Some(&new_iid) = prog.interface_by_name.get(&prog.full_name(new)) else {
                 diag.report(crate::with_did_you_mean(
                     Diagnostic::error(
                         new.span,

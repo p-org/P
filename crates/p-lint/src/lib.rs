@@ -31,6 +31,10 @@ pub fn lint_program(core: &CoreProgram) -> Vec<Diagnostic> {
     reachability::check(core, &mut diags);
     scenario::check(core, &mut diags);
     diags.extend(core.unassigned.iter().cloned());
+    diags.retain(|d| {
+        let place = d.primary_span().map(|span| span.file);
+        place.is_none_or(|file| !core.files_of_others.contains(&file))
+    });
     diags
 }
 

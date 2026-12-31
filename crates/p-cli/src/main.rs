@@ -224,7 +224,7 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
             "Usage: p observe [PROJECT | FILE.p... | -pf <files...>] [--monitor <name>]... [-tc <test>] [--input <file>...] [--stdin] [--tcp <addr>] [--max-connections <N>] [--format jsonl|otel|auto] [--sort] [--window-ms <ms>] [--per-key] [-j <workers>] [--fail-fast] [--json]\n\n\
-             All specs run, or those that --monitor names. -tc runs the specs that a test checks, with\n\
+             All specs of the project run, or those that --monitor names. -tc runs the specs that a test checks, with\n\
              the arguments that it gives them; a spec with parameters needs this. The test itself\n\
              does not run.\n\n\
              Lines are taken to be in the order of their timestamps. --sort sorts the whole log, and\n\

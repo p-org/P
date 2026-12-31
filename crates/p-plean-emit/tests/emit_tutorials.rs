@@ -1113,6 +1113,20 @@ machine M { var n: int; start state S { entry {
 }
 
 /// A range loop is a `while` loop with what Lean needs to know about its hidden counter.
+/// The emitter once ran in circles, because it tried to say `$` in a comment.
+#[test]
+fn an_assume_in_a_handler_is_left_out_with_a_warning() {
+    let emitted = emit_with_diagnostics(
+        "machine Main { start state S { entry { assume $ && !$; assume 1 < 2; } } }
+         test tc { system { Main }; main Main; }",
+    );
+    let warnings = emitted.diagnostics.iter().map(|d| d.message.as_str());
+    let expected = "handler `assume` statement is ignored by PLean: the proof also covers the runs \
+                    it would discard";
+    assert_eq!(warnings.collect::<Vec<_>>(), [expected, expected]);
+    assert!(!emitted.protocol_lean.contains("1 < 2"));
+}
+
 #[test]
 fn a_range_loop_brings_its_own_invariants() {
     let emitted = |body: &str| {

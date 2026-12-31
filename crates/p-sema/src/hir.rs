@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_span::Span;
 use p_syntax::ast::{
-    BinOp, BufferKind, CastKind, InvariantGroupKind, MachineKind, QuantKind, TWise, Temperature,
-    UnaryOp,
+    BinOp, BufferKind, CastKind, Ident, InvariantGroupKind, MachineKind, QuantKind, TWise,
+    Temperature, UnaryOp,
 };
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
 use crate::assigned::UnassignedVar;
 use crate::index::SemanticIndex;
+use crate::projects::Projects;
 use crate::ty::{PType, PermissionProvider, TypeArena};
 
 macro_rules! define_id {
@@ -76,6 +77,9 @@ pub struct Program {
 
     pub verif: HirVerif,
 
+    /// Which project each file belongs to.
+    pub projects: Projects,
+
     /// Variables that the program may read before they have a value.
     pub unassigned: Vec<UnassignedVar>,
 
@@ -103,6 +107,11 @@ pub struct Program {
 }
 
 impl Program {
+    /// The name in the tables below for what `name` stands for where it is written.
+    pub fn full_name(&self, name: &Ident) -> SmolStr {
+        self.projects.full_name(name)
+    }
+
     /// How a handler names this event.
     pub(crate) fn handled_name(&self, event: EventId) -> &str {
         match event {
@@ -112,7 +121,8 @@ impl Program {
     }
 
     /// Where the constant with this name is declared, with or without a value.
-    pub(crate) fn span_of_const(&self, name: &SmolStr) -> Option<Span> {
+    pub(crate) fn span_of_const(&self, name: &Ident) -> Option<Span> {
+        let name = &self.full_name(name);
         let open = self.open_const_by_name.get(name);
         (self.const_by_name.get(name))
             .map(|id| self.consts[id.0 as usize].span)

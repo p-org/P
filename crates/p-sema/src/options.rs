@@ -32,10 +32,10 @@ impl BodyChecker<'_> {
     /// Whether `e` is the empty option, and not something that the model declares.
     pub(crate) fn is_none(&self, e: &Expr) -> bool {
         matches!(e, Expr::Ident(name) if name.as_str() == "none"
-            && self.find_var(&name.name).is_none()
-            && !self.prog.enum_elem_by_name.contains_key(&name.name)
-            && self.prog.span_of_const(&name.name).is_none()
-            && !self.prog.event_by_name.contains_key(&name.name))
+            && self.find_var(name).is_none()
+            && !self.prog.enum_elem_by_name.contains_key(&self.prog.full_name(name))
+            && self.prog.span_of_const(name).is_none()
+            && !self.prog.event_by_name.contains_key(&self.prog.full_name(name)))
     }
 
     pub(crate) fn none_value(

@@ -124,21 +124,24 @@ fn defined_name(
 ) -> Result<Option<PureId>, StrictAbort> {
     let name = d.name.as_str();
     let error = |text: String, code| Diagnostic::error(d.name.span, text).with_code(code);
-    let function = prog.pure_by_name.get(&d.name.name);
-    let constant = prog.open_const_by_name.get(&d.name.name);
+    let function = prog.pure_by_name.get(&prog.full_name(&d.name));
+    let constant = prog.open_const_by_name.get(&prog.full_name(&d.name));
     let found = match d.params {
         Some(_) => function.or(constant),
         None => constant.or(function),
     };
     let Some(&pure) = found else {
-        let problem = if let Some(id) = prog.const_by_name.get(&d.name.name) {
+        let problem = if let Some(id) = prog.const_by_name.get(&prog.full_name(&d.name)) {
             let first = prog.consts[id.0 as usize].span;
             error(format!("'{name}' has a value already"), codes::E_DEFINITION)
                 .with_secondary(first, "here")
                 .with_help(format!(
                     "declare it as `const {name}: <type>;` if each test gives it a value"
                 ))
-        } else if prog.global_fun_by_name.contains_key(&d.name.name) {
+        } else if prog
+            .global_fun_by_name
+            .contains_key(&prog.full_name(&d.name))
+        {
             let text = format!("'{name}' is a `fun`; only `pure` functions can be defined here");
             error(text, codes::E_DEFINITION)
         } else {

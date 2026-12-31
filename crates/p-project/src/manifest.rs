@@ -4,6 +4,9 @@
 //! [project]
 //! name = "two_phase_commit"
 //!
+//! [dependencies]       # other projects, whose names are `common.Timer` here
+//! common = { path = "../common" }
+//!
 //! [check]              # defaults for the options of `p check`
 //! schedules = 1000
 //!
@@ -27,9 +30,19 @@ pub const PROJECT_FILE: &str = "p.toml";
 pub struct ProjectFile {
     /// The name of the project. A file without one only lists other projects.
     pub name: Option<Text>,
+    pub dependencies: Vec<Dependency>,
     pub check: CheckSettings,
     /// The folders of the projects that belong to this workspace. `*` stands for any folder.
     pub workspace: Option<Vec<Text>>,
+}
+
+/// One line of `[dependencies]`: `common = { path = "../common" }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependency {
+    /// The name of the other project, which P code writes in front of its names.
+    pub name: Text,
+    /// Its folder, seen from the folder of this file.
+    pub path: Text,
 }
 
 /// A text with its place in the file.
@@ -163,28 +176,36 @@ impl Reader {
 
     fn root(&mut self, root: &DeTable<'_>) -> ProjectFile {
         let mut read = ProjectFile::default();
-        let mut check = None;
+        let mut needs_project = Vec::new();
         for (key, value) in root {
             match key.get_ref().as_ref() {
                 "project" => read.name = self.project(key, value),
+                "dependencies" => {
+                    needs_project.push(key);
+                    read.dependencies = self.dependencies(value);
+                }
                 "check" => {
-                    check = Some(key);
+                    needs_project.push(key);
                     read.check = self.check(value);
                 }
                 "workspace" => read.workspace = self.workspace(key, value),
-                _ => self.unknown(key, "table", &["project", "check", "workspace"]),
+                _ => {
+                    let known = ["project", "dependencies", "check", "workspace"];
+                    self.unknown(key, "table", &known);
+                }
             }
         }
         if root.is_empty() {
             let text = format!("an empty {PROJECT_FILE} describes nothing");
             let error = invalid(self.span(0..0), text);
             self.errors.push(error.with_help(EXAMPLE));
-        } else if let Some(key) = check
-            && !root.iter().any(|(key, _)| key.get_ref() == "project")
-        {
-            let error = invalid(self.span(key.span()), "[check] needs a [project]");
-            let help = "a workspace has no settings of its own; each project has its own";
-            self.errors.push(error.with_help(help));
+        } else if !root.iter().any(|(key, _)| key.get_ref() == "project") {
+            for key in needs_project {
+                let text = format!("[{}] needs a [project]", key.get_ref());
+                let help = "it is about one project; a workspace only lists projects";
+                let error = invalid(self.span(key.span()), text);
+                self.errors.push(error.with_help(help));
+            }
         }
         read
     }
@@ -215,6 +236,36 @@ impl Reader {
                     `name.Machine`";
         self.errors.push(invalid(name.span, text).with_help(help));
         None
+    }
+
+    fn dependencies(&mut self, value: &Value<'_>) -> Vec<Dependency> {
+        let mut read = Vec::new();
+        for (key, value) in self.table("dependencies", value).into_iter().flatten() {
+            let name = Text {
+                text: key.get_ref().to_string(),
+                span: self.span(key.span()),
+            };
+            let (before, mut path) = (self.errors.len(), None);
+            if let DeValue::Table(table) = value.get_ref() {
+                for (key, value) in table {
+                    match key.get_ref().as_ref() {
+                        "path" => path = self.text("path", value),
+                        _ => self.unknown(key, "key", &["path"]),
+                    }
+                }
+            }
+            match path {
+                Some(path) => read.push(Dependency { name, path }),
+                None if self.errors.len() == before => {
+                    let text = format!("the project '{}' needs a path", name.text);
+                    let help = format!("write `{0} = {{ path = \"../{0}\" }}`", name.text);
+                    let error = invalid(self.span(value.span()), text);
+                    self.errors.push(error.with_help(help));
+                }
+                None => {}
+            }
+        }
+        read
     }
 
     fn check(&mut self, value: &Value<'_>) -> CheckSettings {

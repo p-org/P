@@ -5,7 +5,7 @@ use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
 use p_syntax::ast::{Expr, ProgramFile, ProofPremises, ProofTarget, TopDecl};
 use rustc_hash::{FxHashMap, FxHashSet};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 
 use crate::check::BodyChecker;
 use crate::env::AstIndex;
@@ -16,6 +16,7 @@ use crate::hir::{
     ReachableId, TestId, VarId,
 };
 use crate::index::SymbolRef;
+use crate::projects::split_project;
 use crate::ty::{PType, format_type, is_assignable_from, is_same_type};
 
 /// Runs Pass 4: type-checks verification declarations and enforces `ghost` isolation.
@@ -97,8 +98,10 @@ pub fn check_verification_and_ghosts(
         for inv in &grp.invariants {
             let hb = check_bool_verif_expr(&inv.body, "invariant", prog, diag)?;
             let iid = InvariantId(prog.verif.invariants.len() as u32);
-            let under_name = SmolStr::new(format!("{}_{}", grp.name.as_str(), inv.name.as_str()));
-            let dot_name = SmolStr::new(format!("{}.{}", grp.name.as_str(), inv.name.as_str()));
+            // Both names start with the project, if it is another one: `common.L.safe`.
+            let (_, short) = split_project(&inv.name.name);
+            let under_name = format_smolstr!("{}_{short}", grp.name.name);
+            let dot_name = format_smolstr!("{}.{short}", grp.name.name);
             known_verif_names.insert(inv.name.name.clone());
             known_verif_names.insert(under_name.clone());
             known_verif_names.insert(dot_name.clone());
@@ -397,7 +400,7 @@ fn validate_proof_exprs(
 ) -> Result<Vec<SmolStr>, StrictAbort> {
     let mut out = Vec::with_capacity(exprs.len());
     for e in exprs {
-        if let Some(name) = extract_proof_name(e) {
+        if let Some(name) = extract_proof_name(e, prog) {
             if !known_verif_names.contains(&name) {
                 diag.report(crate::with_did_you_mean(
                     Diagnostic::error(
@@ -433,13 +436,13 @@ fn record_proof_expr_refs(
 ) {
     match e {
         Expr::Ident(id) => {
-            if let Some(&sym) = sym_by_name.get(&id.name) {
+            if let Some(&sym) = sym_by_name.get(&prog.full_name(id)) {
                 prog.index.record_ref(sym, id.span);
             }
         }
         Expr::FieldAccess { base, field, .. } => {
             if let Expr::Ident(base_id) = base.as_ref()
-                && let Some(&bsym) = sym_by_name.get(&base_id.name)
+                && let Some(&bsym) = sym_by_name.get(&prog.full_name(base_id))
             {
                 prog.index.record_ref(bsym, base_id.span);
             }
@@ -550,11 +553,11 @@ fn state_read(e: &HirExpr, prog: &Program, seen: &mut FxHashSet<PureId>) -> Opti
     }
 }
 
-fn extract_proof_name(e: &Expr) -> Option<SmolStr> {
+fn extract_proof_name(e: &Expr, prog: &Program) -> Option<SmolStr> {
     match e {
-        Expr::Ident(id) => Some(id.name.clone()),
+        Expr::Ident(id) => Some(prog.full_name(id)),
         Expr::FieldAccess { base, field, .. } => {
-            extract_proof_name(base).map(|b| SmolStr::new(format!("{b}.{}", field.as_str())))
+            extract_proof_name(base, prog).map(|b| SmolStr::new(format!("{b}.{}", field.as_str())))
         }
         _ => None,
     }

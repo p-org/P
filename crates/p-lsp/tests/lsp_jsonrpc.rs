@@ -3784,30 +3784,7 @@ fn typo_fixes_know_a_reachable_in_a_test() {
 /// The messages in an editor that opens the file `open` of a project on disk with `text`, each
 /// behind the name of its file.
 fn messages_in_project(name: &str, files: &[(&str, &str)], open: &str, text: &str) -> Vec<String> {
-    let root = std::env::temp_dir().join(format!("p4-lsp-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    for (file, content) in files {
-        let path = root.join(file);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, content).unwrap();
-    }
-    let uri = path_to_uri(&root.join(open).to_string_lossy());
-    let responses = run_session(&[
-        json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": { "rootUri": path_to_uri(&root.to_string_lossy()), "capabilities": {} }
-        }),
-        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
-        json!({
-            "jsonrpc": "2.0", "method": "textDocument/didOpen",
-            "params": { "textDocument": {
-                "uri": uri, "languageId": "p", "version": 1, "text": text
-            } }
-        }),
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
-        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
-    ]);
-    let _ = std::fs::remove_dir_all(&root);
+    let (_, responses) = ask_in_project(name, files, open, text, &[]);
     let mut messages = Vec::new();
     for response in &responses {
         if response["method"] == "textDocument/publishDiagnostics" {
@@ -3819,6 +3796,51 @@ fn messages_in_project(name: &str, files: &[(&str, &str)], open: &str, text: &st
         }
     }
     messages
+}
+
+/// Opens the file `open` with the content `text` in a folder with `files`, and sends requests about
+/// it, with the ids 10, 11, ... Also gives the address of the folder.
+fn ask_in_project(
+    name: &str,
+    files: &[(&str, &str)],
+    open: &str,
+    text: &str,
+    requests: &[(&str, Value)],
+) -> (String, Vec<Value>) {
+    let root = std::env::temp_dir().join(format!("p4-lsp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (file, content) in files {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let folder = path_to_uri(&root.to_string_lossy());
+    let uri = path_to_uri(&root.join(open).to_string_lossy());
+    let mut messages = vec![
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "rootUri": folder, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": {
+                "uri": uri, "languageId": "p", "version": 1, "text": text
+            } }
+        }),
+    ];
+    for (i, (method, params)) in requests.iter().enumerate() {
+        let mut params = params.clone();
+        params["textDocument"] = json!({ "uri": uri });
+        messages.push(json!({
+            "jsonrpc": "2.0", "id": 10 + i, "method": method, "params": params
+        }));
+    }
+    messages.push(json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }));
+    messages.push(json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
+    let responses = run_session(&messages);
+    let _ = std::fs::remove_dir_all(&root);
+    (folder, responses)
 }
 
 #[test]
@@ -3858,4 +3880,394 @@ fn a_file_belongs_to_the_project_of_its_p_toml() {
     let broken = [("p.toml", "[project]\nname = 5"), shared];
     let expected = ["p.toml: 'name' has to be a text in quotes"];
     assert_eq!(open("toml-broken", &broken, "src/Uses.p"), expected);
+}
+
+const APP_TOML: &str = "\
+[project]
+name = \"app\"
+[dependencies]
+common = { path = \"../common\" }
+";
+
+/// `common` uses `util`, which `app` does not list.
+const PROJECTS: [(&str, &str); 6] = [
+    ("app/p.toml", APP_TOML),
+    ("app/src/Own.p", "event eOwn: common.Row;\n"),
+    (
+        "common/p.toml",
+        "[project]\nname = \"common\"\n[dependencies]\nutil = { path = \"../util\" }\n",
+    ),
+    (
+        "common/src/Timer.p",
+        "enum Color { RED, BLUE }
+type Row = (n: int, t: util.Tag);
+event eTimeout: Row;
+event eNobody;
+const LIMIT = 5;
+fun Next(n: int): int { return n + LIMIT; }
+pure double(n: int): int = n + n;
+machine Timer {
+    var user: machine;
+    start state S { on eNobody do { } }
+}
+lemma L { invariant positive: LIMIT > 0; }
+test tcTimer { system { Timer }; main Timer; }
+",
+    ),
+    ("util/p.toml", "[project]\nname = \"util\"\n"),
+    (
+        "util/src/Tag.p",
+        "type Tag = int;\nmachine Deep { start state S { } }\n",
+    ),
+];
+
+fn labels(result: &Value) -> Vec<&str> {
+    let items = result.as_array().expect("a list of completions");
+    items
+        .iter()
+        .map(|item| item["label"].as_str().unwrap())
+        .collect()
+}
+
+/// Completion works in the middle of typing, when the file has mistakes.
+#[test]
+fn names_of_another_project_are_completed() {
+    let complete = |text: &str| -> Value {
+        let (before, after) = text.split_once('|').expect("a `|` at the cursor");
+        let line = before.matches('\n').count();
+        let column = before.len() - before.rfind('\n').map_or(0, |i| i + 1);
+        let request = json!({ "position": { "line": line, "character": column } });
+        let text = format!("{before}{after}");
+        let requests = [("textDocument/completion", request)];
+        let (_, responses) =
+            ask_in_project("complete", &PROJECTS, "app/src/Main.p", &text, &requests);
+        find_response(&responses, 10)["result"].clone()
+    };
+    let common = [
+        "BLUE", "Color", "L", "LIMIT", "Next", "RED", "Row", "Timer", "double", "eNobody",
+        "eTimeout", "positive",
+    ];
+    for text in [
+        "machine M { var t: common.|",
+        "machine M { var t: common.Ti|",
+        "machine M { start state S { entry { send this, common.| } } }",
+        "import common.{|",
+        "import common.{Timer, |};",
+        "import common.{Ti|};\nmachine M { }",
+        "import common.|",
+    ] {
+        assert_eq!(labels(&complete(text)), common, "{text}");
+    }
+    let items = complete("event eA: common.|;");
+    let detail = |label: &str| {
+        let items = items.as_array().unwrap();
+        let item = items.iter().find(|i| i["label"] == label).unwrap();
+        (
+            item["kind"].as_u64().unwrap(),
+            item["detail"].as_str().unwrap(),
+        )
+    };
+    assert_eq!(detail("Timer"), (7, "machine of common"));
+    assert_eq!(detail("RED"), (20, "value of Color of common"));
+    assert_eq!(detail("positive"), (10, "invariant of common"));
+
+    assert_eq!(labels(&complete("import |")), ["common"]);
+    for text in [
+        // Here, `common` is a field, and the import has ended.
+        "machine M { start state S { entry { x = r.common.| } } }",
+        "import common.{Timer}; machine M { start state S { | } }",
+        // It is used by `common`, and not by `app`.
+        "machine M { var t: util.| }",
+    ] {
+        let found = complete(text);
+        assert!(labels(&found).contains(&"while"), "{text}: {found}");
+        assert!(!labels(&found).contains(&"Color"), "{text}: {found}");
+        assert!(!labels(&found).contains(&"Tag"), "{text}: {found}");
+    }
+
+    // Everywhere else, they have their full names, and the short ones that the file imports.
+    let found =
+        complete("import common.{Timer, RED};\nmachine M { start state S { entry { | } } }");
+    let found = labels(&found);
+    for name in [
+        "common",
+        "import",
+        "eOwn",
+        "common.Timer",
+        "Timer",
+        "common.Color",
+        "common.RED",
+        "RED",
+        "common.BLUE",
+        "common.eTimeout",
+        "common.Next",
+        "common.double",
+        "common.LIMIT",
+        "common.Row",
+    ] {
+        assert!(found.contains(&name), "{name} is missing: {found:?}");
+    }
+    for name in [
+        "BLUE",
+        "Color",
+        "eTimeout",
+        "Next",
+        "LIMIT",
+        "Row",
+        "util",
+        "util.Tag",
+        "util.Deep",
+        "tcTimer",
+        "common.tcTimer",
+    ] {
+        assert!(!found.contains(&name), "{name} is not usable: {found:?}");
+    }
+}
+
+/// Two projects have a `Thing`, and the short name is only for the one that is imported.
+#[test]
+fn completes_the_short_name_of_what_is_imported() {
+    let app = "[project]\nname = \"app\"\n[dependencies]\none = { path = \"../one\" }\n\
+               two = { path = \"../two\" }\n";
+    let files = [
+        ("one/p.toml", "[project]\nname = \"one\"\n"),
+        ("one/src/One.p", "event Thing;\n"),
+        ("two/p.toml", "[project]\nname = \"two\"\n"),
+        ("two/src/Two.p", "machine Thing { start state S { } }\n"),
+        ("app/p.toml", app),
+    ];
+    let text = "import two.{Thing};\nmachine M { start state S { } }\n";
+    let position = json!({ "position": { "line": 1, "character": 27 } });
+    let requests = [("textDocument/completion", position)];
+    let (_, responses) = ask_in_project("short_names", &files, "app/src/Main.p", text, &requests);
+    let items = find_response(&responses, 10)["result"].clone();
+    let mut things: Vec<(&str, u64)> = (items.as_array().unwrap().iter())
+        .map(|i| (i["label"].as_str().unwrap(), i["kind"].as_u64().unwrap()))
+        .filter(|(label, _)| label.ends_with("Thing"))
+        .collect();
+    things.sort_unstable();
+    assert_eq!(things, [("Thing", 7), ("one.Thing", 23), ("two.Thing", 7)]);
+}
+
+/// Tests can use other projects too.
+#[test]
+fn completes_names_of_another_project_in_a_test_file() {
+    let text = "machine Driver { var t: common.";
+    let position = json!({ "position": { "line": 0, "character": text.len() } });
+    let requests = [("textDocument/completion", position)];
+    let (_, responses) = ask_in_project("test_file", &PROJECTS, "app/test/T.p", text, &requests);
+    let found = find_response(&responses, 10)["result"].clone();
+    assert!(labels(&found).contains(&"Timer"), "{found}");
+    assert!(!labels(&found).contains(&"while"), "{found}");
+}
+
+const USES: &str = "\
+import common.{Timer, RED};
+event eMine: int;
+machine M {
+    var t: common.Timer;
+    var c: common.Color;
+    start state S {
+        entry {
+            t = new Timer();
+            c = RED;
+            assert common.Next(1) == 6;
+            send this, eMine, common.LIMIT;
+        }
+        on eMine do (n: int) { }
+    }
+}
+test tc { system { M, common.Timer }; main M; }
+";
+
+#[test]
+fn names_of_another_project_have_hover_definition_and_references() {
+    let hover = |needle: &str| {
+        let position = json!({ "position": position(USES, needle) });
+        ("textDocument/hover", position)
+    };
+    let definition = |needle: &str| {
+        let position = json!({ "position": position(USES, needle) });
+        ("textDocument/definition", position)
+    };
+    let mut references = json!({ "position": position(USES, "Timer, RED") });
+    references["context"] = json!({ "includeDeclaration": true });
+    let requests = [
+        hover("common.Timer;"),
+        hover("Timer, RED"),
+        hover("common.LIMIT"),
+        definition("Timer;"),
+        definition("Timer, RED"),
+        definition("Timer()"),
+        definition("RED};"),
+        definition("common.Next"),
+        ("textDocument/references", references),
+    ];
+    let (folder, responses) = ask_in_project("hover", &PROJECTS, "app/src/Main.p", USES, &requests);
+    let result = |i: i64| &find_response(&responses, 10 + i)["result"];
+    for i in [0, 1] {
+        let text = result(i)["contents"]["value"].as_str().unwrap();
+        assert!(text.contains("machine common.Timer"), "{text}");
+    }
+    let text = result(2)["contents"]["value"].as_str().unwrap();
+    assert!(text.contains("common.LIMIT"), "{text}");
+
+    let place = |found: &Value| {
+        let file = found["uri"].as_str().unwrap().strip_prefix(&folder);
+        let file = file.expect("a file of the test").to_string();
+        let start = &found["range"]["start"];
+        let (line, column) = (start["line"].as_u64(), start["character"].as_u64());
+        (file, line.unwrap(), column.unwrap())
+    };
+    let timer = "/common/src/Timer.p".to_string();
+    for i in [3, 4, 5] {
+        assert_eq!(place(result(i)), (timer.clone(), 7, 8), "{i}");
+    }
+    assert_eq!(place(result(6)), (timer.clone(), 0, 13));
+    assert_eq!(place(result(7)), (timer.clone(), 5, 4));
+
+    let own = "/app/src/Main.p".to_string();
+    let mut found: Vec<_> = result(8).as_array().unwrap().iter().map(place).collect();
+    found.sort();
+    let expected = [
+        (own.clone(), 0, 15),
+        (own.clone(), 3, 11),
+        (own.clone(), 7, 20),
+        (own, 15, 22),
+        (timer, 7, 8),
+    ];
+    assert_eq!(found, expected);
+}
+
+/// The tests of `common`, which are not read here, can use its names as well.
+#[test]
+fn names_of_another_project_are_renamed_there() {
+    let rename = |needle: &str, new_name: &str| {
+        let params = json!({ "position": position(USES, needle), "newName": new_name });
+        ("textDocument/rename", params)
+    };
+    let prepare = |needle: &str| {
+        let position = json!({ "position": position(USES, needle) });
+        ("textDocument/prepareRename", position)
+    };
+    let requests = [
+        rename("common.Timer;", "Clock"),
+        rename("Timer()", "Clock"),
+        rename("common.LIMIT", "MAX"),
+        rename("eMine", "common"),
+        rename("M {", "Timer"),
+        rename("eMine", "eYours"),
+        prepare("common.Timer;"),
+        prepare("Timer, RED"),
+        prepare("eMine"),
+    ];
+    let (_, responses) = ask_in_project("rename", &PROJECTS, "app/src/Main.p", USES, &requests);
+    let error = |i: i64| find_response(&responses, 10 + i)["error"]["message"].clone();
+    let there = "this belongs to the project 'common'; rename it there";
+    for i in [0, 1, 2] {
+        assert_eq!(error(i), there, "{i}");
+    }
+    assert_eq!(error(3), "'common' is the name of a project");
+    assert_eq!(error(4), "a file imports 'common.Timer'");
+    let expected = [
+        "event [eMine]: int;",
+        "send this, [eMine], common.LIMIT;",
+        "on [eMine] do (n: int) { }",
+    ];
+    assert_eq!(
+        renamed(USES, &find_response(&responses, 15)["result"]),
+        expected
+    );
+    assert_eq!(find_response(&responses, 16)["result"], Value::Null);
+    assert_eq!(find_response(&responses, 17)["result"], Value::Null);
+    assert_eq!(
+        find_response(&responses, 18)["result"]["placeholder"],
+        "eMine"
+    );
+}
+
+#[test]
+fn messages_and_fixes_know_other_projects() {
+    let open = |text: &str, files: &[(&str, &str)], requests: &[(&str, Value)]| {
+        ask_in_project("fixes", files, "app/src/Main.p", text, requests).1
+    };
+    // What is needed for a fix: the full name, or a similar one.
+    for (text, wrong, right) in [
+        ("machine M { var t: Timer; }", "Timer", "common.Timer"),
+        (
+            "machine M { var t: common.Tmer; }",
+            "common.Tmer",
+            "common.Timer",
+        ),
+        (
+            "machine M { var t: comon.Timer; }",
+            "comon.Timer",
+            "common.Timer",
+        ),
+    ] {
+        let start = position(text, wrong);
+        let context = json!({ "diagnostics": [] });
+        let request = json!({ "range": { "start": start, "end": start }, "context": context });
+        let responses = open(text, &PROJECTS, &[("textDocument/codeAction", request)]);
+        let actions = &find_response(&responses, 10)["result"];
+        let title = format!("Replace '{wrong}' with '{right}'");
+        assert_eq!(actions[0]["title"], title, "{text}: {actions}");
+        assert_eq!(actions.as_array().unwrap().len(), 1, "{actions}");
+    }
+
+    // A cast to a type of another project keeps its meaning.
+    let text = "fun F(x: any): common.Row {\nreturn x as common.Row;\n}\n";
+    let request = json!({ "options": { "tabSize": 4, "insertSpaces": true } });
+    let responses = open(
+        text,
+        &PROJECTS,
+        &[("textDocument/formatting", request.clone())],
+    );
+    let edits = &find_response(&responses, 10)["result"];
+    let expected = "fun F(x: any): common.Row {\n    return x as common.Row;\n}\n";
+    assert_eq!(edits[0]["newText"], expected, "{edits}");
+    // Without a usable `p.toml`, nobody knows what it means.
+    let broken = [("app/p.toml", "[project]\nname = 5")];
+    let responses = open(text, &broken, &[("textDocument/formatting", request)]);
+    assert_eq!(find_response(&responses, 10)["result"], json!([]));
+
+    // The handler for `eNobody` in `common` is no concern of `app`, but a mistake there is.
+    let published = |files: &[(&str, &str)], text: &str| {
+        let responses = open(text, files, &[]);
+        let shown = responses
+            .iter()
+            .filter(|r| r["method"] == "textDocument/publishDiagnostics");
+        let mut out = Vec::new();
+        for shown in shown {
+            let file = shown["params"]["uri"].as_str().unwrap();
+            let file = file.rsplit('/').next().unwrap().to_string();
+            for message in shown["params"]["diagnostics"].as_array().unwrap() {
+                out.push((
+                    file.clone(),
+                    message["message"].as_str().unwrap().to_string(),
+                ));
+            }
+        }
+        out
+    };
+    let own = "event eGo;
+machine Main { start state S { entry { new common.Timer(); } on eGo do { } } }
+test tc { system { common.Timer }; main Main; }
+";
+    let found = published(&PROJECTS, own);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].0 == "Main.p" && found[0].1.contains("'eGo'"),
+        "{found:?}"
+    );
+    let mut files = PROJECTS;
+    files[3].1 = "machine Timer { var x: Nothing; }\n";
+    files[1].1 = "event eOwn;\n";
+    let found = published(&files, "event eGo;");
+    let messages: Vec<&str> = found.iter().map(|(_, m)| m.as_str()).collect();
+    assert!(found.iter().any(|(file, _)| file == "Timer.p"), "{found:?}");
+    assert!(
+        messages.iter().any(|m| m.contains("'Nothing'")),
+        "{found:?}"
+    );
 }

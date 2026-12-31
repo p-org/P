@@ -44,7 +44,7 @@ impl BodyChecker<'_> {
     /// For a call of an unknown function.
     pub(crate) fn hint_for_call(&self, name: &Ident) -> Option<String> {
         let word = name.as_str();
-        if let Some(event) = self.prog.event_by_name.get(&name.name) {
+        if let Some(event) = self.prog.event_by_name.get(&self.prog.full_name(name)) {
             let payload = match self.prog.events[event.0 as usize].payload {
                 PType::Null => "",
                 _ => ", ..",
@@ -53,7 +53,11 @@ impl BodyChecker<'_> {
                 "write `send target, {word}{payload};` or `raise {word}{payload};`"
             ));
         }
-        if self.prog.machine_by_name.contains_key(&name.name) {
+        if self
+            .prog
+            .machine_by_name
+            .contains_key(&self.prog.full_name(name))
+        {
             return Some(format!("write `new {word}(..)`"));
         }
         let hint = match word {
@@ -89,9 +93,16 @@ impl BodyChecker<'_> {
     }
 
     /// For `target.name(..)`, where `target` is a machine.
-    pub(crate) fn hint_for_machine_call(&self, name: &str) -> String {
-        match self.prog.event_by_name.contains_key(name) {
-            true => format!("write `send target, {name};`, with the payload after another comma"),
+    pub(crate) fn hint_for_machine_call(&self, name: &Ident) -> String {
+        match self
+            .prog
+            .event_by_name
+            .contains_key(&self.prog.full_name(name))
+        {
+            true => format!(
+                "write `send target, {};`, with the payload after another comma",
+                name.name
+            ),
             false => {
                 "a machine cannot call a function of another one; send it an event".to_string()
             }

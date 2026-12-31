@@ -23,6 +23,8 @@ pub const P_UNSUPPORTED_FOREIGN: &str = "P0004";
 pub const P_INVALID_TOML: &str = "P0005";
 /// A `.p` file next to `p.toml`, outside of the folders of the project.
 pub const P_FILE_OUTSIDE: &str = "P0006";
+/// A project cannot use another one that it lists.
+pub const P_DEPENDENCY: &str = "P0007";
 
 // ---- E0100–E0149: p-sema (Name resolution & declarations) ----
 pub const E_DUP_DECL: &str = "E0101";
@@ -36,6 +38,8 @@ pub const E_UNDEF_INTERFACE: &str = "E0108";
 pub const E_UNDEF_MODULE: &str = "E0109";
 pub const E_CYCLIC_TYPEDEF: &str = "E0110";
 pub const E_DUP_ENUM_VALUE: &str = "E0111";
+/// Code outside of `test/` uses something that is declared there.
+pub const E_NAME_IN_TEST: &str = "E0112";
 
 // ---- E0200–E0299: p-sema (Types, expressions & statements) ----
 pub const E_TYPE_MISMATCH: &str = "E0201";

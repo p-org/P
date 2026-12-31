@@ -17,6 +17,7 @@ mod methods;
 pub mod module_algebra;
 mod options;
 pub mod param;
+pub mod projects;
 mod queries;
 mod send;
 mod slips;
@@ -27,7 +28,7 @@ pub mod ty;
 mod values;
 pub mod verif;
 
-use p_diag::{Diagnostic, DiagnosticBag};
+use p_diag::{Diagnostic, DiagnosticBag, Severity};
 use p_span::SourceMap;
 use p_syntax::ast::ProgramFile;
 
@@ -53,6 +54,7 @@ pub use crate::hir::{
     VarId,
 };
 pub use crate::index::{SemanticIndex, SymbolRef};
+pub use crate::projects::Projects;
 pub use crate::ty::{PType, TypeId};
 pub use p_syntax::ast::{
     BinOp, BufferKind, CastKind, InvariantGroupKind, MachineKind, QuantKind, TWise, Temperature,
@@ -65,18 +67,40 @@ pub use p_syntax::ast::{
 ///   suppression and per-item isolation.
 /// - `continue_on_error = false`: `--strict-errors` (`-se`) mode, aborting on the first error.
 pub fn analyze(
-    _sm: &SourceMap,
+    sm: &SourceMap,
     files: &[ProgramFile],
     continue_on_error: bool,
 ) -> (Program, DiagnosticBag) {
+    analyze_projects(sm, files.to_vec(), Projects::default(), continue_on_error)
+}
+
+/// Like [`analyze`], for the files of several projects, each with its own names.
+pub fn analyze_projects(
+    sm: &SourceMap,
+    mut files: Vec<ProgramFile>,
+    mut projects: Projects,
+    continue_on_error: bool,
+) -> (Program, DiagnosticBag) {
     let mut diag = DiagnosticBag::new(continue_on_error);
+    let entered = projects.enter(&mut files, &mut diag);
     let mut prog = Program {
         files: files.len(),
+        projects,
         ..Default::default()
     };
-
-    let _ = run_passes(files, &mut prog, &mut diag);
+    if entered.is_ok() {
+        let _ = run_passes(&files, &mut prog, &mut diag);
+    }
+    projects::record_imports(&mut prog);
     prog.index.finalize();
+    let _ = projects::check_use_of_tests(&prog, &mut diag);
+    prog.projects.explain(sm, &mut diag.diagnostics);
+    // The users of a project cannot do anything about a warning in it.
+    diag.diagnostics.retain(|d| {
+        let place = d.primary_span().map(|span| span.file);
+        let is_in_other = place.is_some_and(|file| prog.projects.is_of_other_project(file));
+        d.severity == Severity::Error || !is_in_other
+    });
     (prog, diag)
 }
 

@@ -5,6 +5,7 @@
 
 pub mod fs;
 mod manifest;
+mod package;
 mod workspace;
 
 use std::collections::BTreeSet;
@@ -14,8 +15,10 @@ use p_span::SourceMap;
 
 pub use crate::fs::ProjectFs;
 pub use crate::manifest::{
-    CheckSettings, PROJECT_FILE, ProjectFile, Setting, Text, is_project_name, setting_names,
+    CheckSettings, Dependency, PROJECT_FILE, ProjectFile, Setting, Text, is_project_name,
+    setting_names,
 };
+pub use crate::package::Package;
 pub use crate::workspace::{Workspace, find_workspace};
 
 /// Parsed representation of a single `.pproj` XML manifest (no filesystem I/O).
@@ -36,9 +39,7 @@ pub struct LoadOptions {
     pub ignore_foreign_files: bool,
 }
 
-/// The folders with the P code of a project with a `p.toml`, in the order in which they are read.
-pub const SOURCE_FOLDERS: [&str; 3] = ["src", "spec", "test"];
-/// The folder with its Rust code.
+/// The folder with the Rust code of a project with a `p.toml`.
 pub const FOREIGN_FOLDER: &str = "foreign";
 
 /// A project with the paths of all its files.
@@ -47,14 +48,33 @@ pub struct ResolvedProject {
     pub name: String,
     /// The `p.toml` or `.pproj`. A list of `.p` files has none.
     pub root_file: Option<String>,
-    /// What the `p.toml` says, if there is one.
-    pub manifest: Option<Manifest>,
+    /// The project itself, followed by those that it depends on. Empty without a `p.toml`: then
+    /// all files share their names.
+    pub packages: Vec<Package>,
     /// Things to tell the user that are no errors.
     pub warnings: Vec<Diagnostic>,
+    /// The files of all packages.
     pub p_files: Vec<String>,
     pub rust_foreign_files: Vec<String>,
     pub ignored_foreign_files: Vec<String>,
     pub included_projects: Vec<String>,
+}
+
+impl ResolvedProject {
+    /// All files, each with the package that it belongs to and whether only the files of that
+    /// package can use what it declares.
+    pub fn files(&self) -> Vec<(&str, Option<&Package>, bool)> {
+        if self.packages.is_empty() {
+            return self.p_files.iter().map(|f| (&**f, None, false)).collect();
+        }
+        let mut files = Vec::with_capacity(self.p_files.len());
+        for package in &self.packages {
+            for (list, is_test) in [(&package.shared_files, false), (&package.test_files, true)] {
+                files.extend(list.iter().map(|f| (&**f, Some(package), is_test)));
+            }
+        }
+        files
+    }
 }
 
 /// A `p.toml` that was read, with its text, which the places of its settings refer to.
@@ -151,6 +171,20 @@ pub fn find_project(fs: &dyn ProjectFs) -> Result<Option<String>, Diagnostic> {
     Ok(folders.find_map(|dir| existing_file(fs, &join_lexical(dir, PROJECT_FILE))))
 }
 
+/// The `p.toml` of the nearest folder that contains this file and has one, if the file is in one of
+/// its folders.
+pub fn find_project_of(fs: &dyn ProjectFs, file: &str) -> Option<String> {
+    let file = fs.canonicalize(file).unwrap_or_else(|_| file.to_string());
+    let root_file =
+        folders_above(&file).find_map(|dir| existing_file(fs, &join_lexical(dir, PROJECT_FILE)))?;
+    let folder = parent_dir(&root_file)?;
+    let mut folders = package::SHARED_FOLDERS
+        .iter()
+        .chain([&package::TEST_FOLDER]);
+    let is_inside = folders.any(|name| file.starts_with(&(join_lexical(folder, name) + "/")));
+    is_inside.then_some(root_file)
+}
+
 /// The folders that contain `dir`, the nearest one first.
 fn folders_above(dir: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(parent_dir(dir), |dir| match *dir {
@@ -198,7 +232,7 @@ pub fn load_project(
         })?;
     }
     if basename(&root_canon) == PROJECT_FILE {
-        return state.load_toml(fs, root_canon);
+        return load_toml(fs, root_canon, opts);
     }
     if !has_ext_ignore_case(&root_canon, ".pproj") {
         let text = format!("'{path}' is no project: name a {PROJECT_FILE}, its folder or a .pproj");
@@ -217,12 +251,54 @@ pub fn load_project(
     Ok(ResolvedProject {
         name,
         root_file: Some(root_canon),
-        manifest: None,
+        packages: Vec::new(),
         warnings: Vec::new(),
         p_files: state.p_files,
         rust_foreign_files: state.rust_foreign_files,
         ignored_foreign_files: state.ignored_foreign_files,
         included_projects: state.included_projects,
+    })
+}
+
+/// Loads the project of a `p.toml` with the ones that it depends on.
+fn load_toml(
+    fs: &dyn ProjectFs,
+    path: String,
+    opts: &LoadOptions,
+) -> Result<ResolvedProject, LoadError> {
+    let packages = package::load_packages(fs, path, opts)?;
+    let own = &packages[0];
+    let dir = parent_dir(&own.root_file).unwrap_or(".");
+    let folders = "src/, spec/ or test/";
+    let mut outside = fs.read_dir(dir).unwrap_or_default();
+    outside.retain(|p| has_ext_ignore_case(p, ".p") && !is_hidden_basename(p) && !fs.is_dir(p));
+    outside.sort();
+    if own.shared_files.is_empty() && own.test_files.is_empty() {
+        let text = format!("the project '{}' has no .p file in {folders}", own.name);
+        let error = Diagnostic::bare_error(text).with_code(codes::P_MISSING_PATH);
+        return Err(match outside.first() {
+            Some(file) => error.with_help(format!("move '{}' there", basename(file))),
+            None => error,
+        }
+        .into());
+    }
+    let warnings = (outside.iter())
+        .map(|file| {
+            let text =
+                format!("'{file}' is not in {folders}, so it does not belong to the project");
+            Diagnostic::bare_warning(text).with_code(codes::P_FILE_OUTSIDE)
+        })
+        .collect();
+    let files = |package: &Package| [&package.shared_files[..], &package.test_files].concat();
+    Ok(ResolvedProject {
+        name: own.name.clone(),
+        root_file: Some(own.root_file.clone()),
+        warnings,
+        p_files: packages.iter().flat_map(files).collect(),
+        rust_foreign_files: own.rust_foreign_files.clone(),
+        ignored_foreign_files: own.ignored_foreign_files.clone(),
+        included_projects: Vec::new(),
+        packages,
     })
 }
 
@@ -249,7 +325,7 @@ pub fn discover_from_paths(
     Ok(ResolvedProject {
         name: "Default".to_string(),
         root_file: None,
-        manifest: None,
+        packages: Vec::new(),
         warnings: Vec::new(),
         p_files: state.p_files,
         rust_foreign_files: state.rust_foreign_files,
@@ -291,55 +367,15 @@ impl<'a> LoaderState<'a> {
         }
     }
 
-    /// Loads the project of a `p.toml`: all files in its folders. Nobody has to list them.
-    fn load_toml(mut self, fs: &dyn ProjectFs, path: String) -> Result<ResolvedProject, LoadError> {
-        let manifest = read_manifest(fs, &path)?;
-        let dir = parent_dir(&path).unwrap_or(".");
-        let Some(name) = &manifest.file.name else {
-            let text = format!("'{path}' only lists other projects");
-            let error = Diagnostic::bare_error(text).with_code(codes::P_MISSING_PATH);
-            let help = "check them all with `p check --all`, or name the folder of one of them";
-            return Err(error.with_help(help).into());
-        };
-        for folder in SOURCE_FOLDERS.iter().chain([&FOREIGN_FOLDER]) {
+    /// Finds all files in these folders of a project. Nobody has to list them, and no folder has to
+    /// exist.
+    fn collect_folders(&mut self, fs: &dyn ProjectFs, dir: &str, folders: &[&str]) {
+        for folder in folders {
             let folder = join_lexical(dir, folder);
             if fs.is_dir(&folder) {
                 self.collect_entry(fs, &folder, true);
             }
         }
-        if !self.errors.is_empty() {
-            return Err(self.errors.into());
-        }
-        let folders = "src/, spec/ or test/";
-        let mut outside = fs.read_dir(dir).unwrap_or_default();
-        outside.retain(|p| has_ext_ignore_case(p, ".p") && !is_hidden_basename(p) && !fs.is_dir(p));
-        outside.sort();
-        if self.p_files.is_empty() {
-            let text = format!("the project '{}' has no .p file in {folders}", name.text);
-            let error = Diagnostic::bare_error(text).with_code(codes::P_MISSING_PATH);
-            return Err(match outside.first() {
-                Some(file) => error.with_help(format!("move '{}' there", basename(file))),
-                None => error,
-            }
-            .into());
-        }
-        let warnings = (outside.iter())
-            .map(|file| {
-                let text =
-                    format!("'{file}' is not in {folders}, so it does not belong to the project");
-                Diagnostic::bare_warning(text).with_code(codes::P_FILE_OUTSIDE)
-            })
-            .collect();
-        Ok(ResolvedProject {
-            name: name.text.clone(),
-            root_file: Some(path),
-            manifest: Some(manifest),
-            warnings,
-            p_files: self.p_files,
-            rust_foreign_files: self.rust_foreign_files,
-            ignored_foreign_files: self.ignored_foreign_files,
-            included_projects: Vec::new(),
-        })
     }
 
     fn visit_pproj(&mut self, fs: &dyn ProjectFs, canon_pproj: &str) -> Option<ProjectManifest> {

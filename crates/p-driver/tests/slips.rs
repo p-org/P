@@ -68,8 +68,7 @@ const NO_EXCEPTIONS: &str = "there are no exceptions; `assert` says what must ho
 const NO_GUARDS: &str = "a handler has no condition of its own; put an `if` into its body";
 const NO_LAMBDAS: &str =
     "there are no functions without a name; `[x + 1 for x in s]` builds a collection";
-const NO_IMPORTS: &str =
-    "all files of a project see each other, so there is nothing to include or import";
+const NO_IMPORTS: &str = "all files of a project see each other; another project has to be in the [dependencies] of the p.toml";
 const PRINT: &str = "write `print \"..\";` or `print f\"x is {x}\";`";
 const TEXT: &str = "write `f\"{x}\"` to get the text of a value";
 const NONE: &str = "write `none`, in a variable of a type such as `option[int]`";

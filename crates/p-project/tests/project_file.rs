@@ -1,7 +1,7 @@
 //! What a `p.toml` may say, and what is reported for one that says something else.
 
 use p_diag::{Diagnostic, codes};
-use p_project::{ProjectFile, Setting, is_project_name, setting_names};
+use p_project::{ProjectFile, Setting, Text, is_project_name, setting_names};
 use p_span::SourceMap;
 
 fn parse(text: &str) -> Result<ProjectFile, Vec<Diagnostic>> {
@@ -175,7 +175,7 @@ fn says_what_is_wrong_with_the_tables() {
         "[check]\nseed = 1",
         "check",
         "[check] needs a [project]",
-        "a workspace has no settings of its own; each project has its own",
+        "it is about one project; a workspace only lists projects",
     );
     let project = "[project]\nname = \"a\"\n";
     assert_mistake(
@@ -185,10 +185,10 @@ fn says_what_is_wrong_with_the_tables() {
         "did you mean 'check'?",
     );
     assert_mistake(
-        &format!("{project}[dependencies]"),
-        "dependencies",
-        "unknown table 'dependencies'",
-        "known here: project, check, workspace",
+        &format!("{project}[features]"),
+        "features",
+        "unknown table 'features'",
+        "known here: project, dependencies, check, workspace",
     );
     assert_mistake(
         &format!("{project}version = 1"),
@@ -225,6 +225,61 @@ fn says_what_is_wrong_with_the_tables() {
         "members",
         "unknown key 'members'",
         "known here: projects",
+    );
+}
+
+#[test]
+fn reads_the_other_projects() {
+    let project = "[project]\nname = \"a\"\n[dependencies]\n";
+    assert_eq!(parse(project).unwrap().dependencies, []);
+    let two = format!("{project}b = {{ path = \"../b\" }}\n[dependencies.c]\npath = \"c\"");
+    let read = parse(&two).unwrap().dependencies;
+    let texts: Vec<_> = (read.iter().map(|d| [&d.name, &d.path]))
+        .map(|both| both.map(|text| text.text.as_str()))
+        .collect();
+    assert_eq!(texts, [["b", "../b"], ["c", "c"]]);
+    // Both have their place in the file.
+    let place = |text: &Text| &two[text.span.start as usize..text.span.end as usize];
+    assert_eq!(
+        [place(&read[0].name), place(&read[0].path)],
+        ["b", "\"../b\""]
+    );
+
+    let help = "write `b = { path = \"../b\" }`";
+    for (line, at, message, help) in [
+        ("b = {}", "{}", "the project 'b' needs a path", help),
+        (
+            "b = \"../b\"",
+            "\"../b\"",
+            "the project 'b' needs a path",
+            help,
+        ),
+        (
+            "b = { path = 5 }",
+            "5",
+            "'path' has to be a text in quotes",
+            "",
+        ),
+        (
+            "b = { version = \"1\" }",
+            "version",
+            "unknown key 'version'",
+            "known here: path",
+        ),
+    ] {
+        assert_mistake(&format!("{project}{line}"), at, message, help);
+    }
+    assert_mistake(
+        "dependencies = 1\n[project]\nname = \"a\"",
+        "1",
+        "'dependencies' has to be a table: `[dependencies]`",
+        "",
+    );
+    assert_mistake(
+        "[workspace]\nprojects = [\"a\"]\n[dependencies]\nb = { path = \"b\" }",
+        "dependencies",
+        "[dependencies] needs a [project]",
+        "it is about one project; a workspace only lists projects",
     );
 }
 
@@ -338,14 +393,19 @@ fn the_guide_shows_valid_files_and_all_settings() {
     let examples: Vec<&str> = (guide.split("```toml\n").skip(1))
         .map(|rest| rest.split("```").next().unwrap())
         .collect();
-    assert_eq!(examples.len(), 2);
+    let examples: [&str; 3] = examples.try_into().unwrap();
     let project = parse(examples[0]).unwrap();
     assert_eq!(project.name.as_ref().unwrap().text, "lock");
     let settings = args(project.check.with_profile(Some("ci")).unwrap());
     let base = ["--invariants", "--schedules", "1000"];
     let profile = ["--max-steps", "5000,50000", "--schedules", "100000"];
     assert_eq!(settings, [&base[..], &profile].concat());
-    let workspace = parse(examples[1]).unwrap().workspace.unwrap();
+    let others = parse(examples[1]).unwrap().dependencies;
+    let others: Vec<_> = (others.iter())
+        .map(|other| (&*other.name.text, &*other.path.text))
+        .collect();
+    assert_eq!(others, [("common", "../common")]);
+    let workspace = parse(examples[2]).unwrap().workspace.unwrap();
     let folders: Vec<&str> = workspace.iter().map(|text| text.text.as_str()).collect();
     assert_eq!(folders, ["common", "tutorial/*"]);
 

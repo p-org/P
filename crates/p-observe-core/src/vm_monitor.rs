@@ -842,8 +842,8 @@ const _: () = {
 impl VmMonitorFactory {
     /// Compiles a [`CoreProgram`] to `p-vm` bytecode and builds a factory for `selected_monitors`.
     ///
-    /// If `selected_monitors` is empty, all `spec` and `scenario` monitors declared in the program
-    /// are selected in declaration order. One with parameters needs [`Self::from_test`].
+    /// If `selected_monitors` is empty, all `spec` and `scenario` monitors of the project itself are
+    /// selected in declaration order. One with parameters needs [`Self::from_test`].
     pub fn from_core_program(
         core: &CoreProgram,
         selected_monitors: &[String],
@@ -872,11 +872,17 @@ impl VmMonitorFactory {
 
         let mut selected_ids = Vec::new();
         if selected_monitors.is_empty() {
-            for m in &code.machines {
-                if m.is_monitor() {
-                    selected_ids.push(m.id);
-                }
+            // `common.Rising` belongs to another project.
+            let specs = code.machines.iter().filter(|m| m.is_monitor());
+            let (others, own): (Vec<_>, Vec<_>) = specs.partition(|m| m.name.contains('.'));
+            if let ([], [other, ..]) = (&own[..], &others[..]) {
+                return Err(format!(
+                    "the project has no spec of its own: name one of another project with \
+                     `--monitor {}`",
+                    other.name
+                ));
             }
+            selected_ids.extend(own.iter().map(|m| m.id));
         } else {
             let mut seen = FxHashSet::default();
             for name in selected_monitors {

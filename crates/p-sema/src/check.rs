@@ -731,7 +731,11 @@ impl<'a> BodyChecker<'a> {
         names: &[Ident],
         args: &[Expr],
     ) -> Result<Vec<HirExpr>, StrictAbort> {
-        let Some(id) = self.prog.interface_by_name.get(&interface.name) else {
+        let Some(id) = self
+            .prog
+            .interface_by_name
+            .get(&self.prog.full_name(interface))
+        else {
             return self.check_payload(args, Some(&PType::Error));
         };
         let interface = &self.prog.interfaces[id.0 as usize];
@@ -777,12 +781,14 @@ impl<'a> BodyChecker<'a> {
             let funs = &self.prog.machines[mid.0 as usize].fun_by_name;
             funs.get(&name.name)
         });
-        let params = match self.prog.pure_by_name.get(&name.name) {
+        let params = match self.prog.pure_by_name.get(&self.prog.full_name(name)) {
             Some(pure) => &self.prog.pures[pure.0 as usize].params,
-            None => match own.or_else(|| self.prog.global_fun_by_name.get(&name.name)) {
-                Some(fun) => &self.prog.funs[fun.0 as usize].params,
-                None => &Vec::new(),
-            },
+            None => {
+                match own.or_else(|| self.prog.global_fun_by_name.get(&self.prog.full_name(name))) {
+                    Some(fun) => &self.prog.funs[fun.0 as usize].params,
+                    None => &Vec::new(),
+                }
+            }
         };
         let types: Vec<PType> = (params.iter())
             .map(|v| self.prog.vars[v.0 as usize].ty.clone())
@@ -1029,34 +1035,37 @@ impl<'a> BodyChecker<'a> {
     }
 
     fn lookup_var(&mut self, ident: &Ident) -> Option<VarId> {
-        let vid = self.find_var(&ident.name)?;
+        let vid = self.find_var(ident)?;
         self.prog.index.record_ref(SymbolRef::Var(vid), ident.span);
         Some(vid)
     }
 
-    pub(crate) fn find_var(&self, name: &SmolStr) -> Option<VarId> {
+    pub(crate) fn find_var(&self, ident: &Ident) -> Option<VarId> {
+        let name = &ident.name;
         let field = || {
             let mid = self.owner?;
             self.prog.machines[mid.0 as usize].var_by_name.get(name)
         };
+        let global = self.prog.full_name(ident);
         (self.quant_binders.iter().rev())
             .find_map(|frame| frame.get(name))
             .or_else(|| self.locals.get(name))
             .or_else(field)
-            .or_else(|| self.prog.global_param_by_name.get(name))
+            .or_else(|| self.prog.global_param_by_name.get(&global))
             .copied()
     }
 
     /// What else has this name: an event, an enum value or a global param.
-    pub(crate) fn taken_by_constant(&self, name: &SmolStr) -> Option<(&'static str, Span)> {
+    pub(crate) fn taken_by_constant(&self, ident: &Ident) -> Option<(&'static str, Span)> {
         let prog = &*self.prog;
+        let name = &prog.full_name(ident);
         if let Some(vid) = prog.global_param_by_name.get(name) {
             return Some(("a global param", prog.vars[vid.0 as usize].span));
         }
         if let Some(eid) = prog.event_by_name.get(name) {
             return Some(("an event", prog.events[eid.0 as usize].span));
         }
-        if let Some(span) = prog.span_of_const(name) {
+        if let Some(span) = prog.span_of_const(ident) {
             return Some(("a constant", span));
         }
         let (eid, elem) = prog.enum_elem_by_name.get(name)?;
@@ -1109,7 +1118,7 @@ impl<'a> BodyChecker<'a> {
                 };
                 Some((what, v.span))
             }
-            None => self.taken_by_constant(&name.name),
+            None => self.taken_by_constant(name),
         };
         match taken {
             Some((what, span)) => self.report_taken(name, what, span),
@@ -1197,7 +1206,11 @@ impl<'a> BodyChecker<'a> {
             self.prog.index.record_ref(SymbolRef::Fun(fid), ident.span);
             return Some(fid);
         }
-        if let Some(&fid) = self.prog.global_fun_by_name.get(&ident.name) {
+        if let Some(&fid) = self
+            .prog
+            .global_fun_by_name
+            .get(&self.prog.full_name(ident))
+        {
             self.prog.index.record_ref(SymbolRef::Fun(fid), ident.span);
             return Some(fid);
         }
@@ -1209,10 +1222,11 @@ impl<'a> BodyChecker<'a> {
         let prog = &self.prog;
         let of_machine =
             (self.owner).and_then(|mid| prog.machines[mid.0 as usize].fun_by_name.get(&name.name));
-        let params = match prog.pure_by_name.get(&name.name) {
+        let params = match prog.pure_by_name.get(&prog.full_name(name)) {
             Some(pure) => &prog.pures[pure.0 as usize].params,
             None => {
-                let fun = of_machine.or_else(|| prog.global_fun_by_name.get(&name.name))?;
+                let fun =
+                    of_machine.or_else(|| prog.global_fun_by_name.get(&prog.full_name(name)))?;
                 &prog.funs[fun.0 as usize].params
             }
         };
@@ -1229,7 +1243,7 @@ impl<'a> BodyChecker<'a> {
     ) -> Diagnostic {
         let error = Diagnostic::error(name.span, format!("undefined function '{}'", name.as_str()))
             .with_code(codes::E_UNDEF_FUN);
-        if self.prog.span_of_const(&name.name).is_some() {
+        if self.prog.span_of_const(name).is_some() {
             return error.with_help("this is a constant; write it without parentheses");
         }
         if let Some(hint) = self.hint_for_call(name) {
@@ -1696,7 +1710,11 @@ impl<'a> BodyChecker<'a> {
                         .with_code(codes::E_SPEC_PURITY),
                     )?;
                 }
-                let Some(&iid) = self.prog.interface_by_name.get(&interface.name) else {
+                let Some(&iid) = self
+                    .prog
+                    .interface_by_name
+                    .get(&self.prog.full_name(interface))
+                else {
                     self.diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             interface.span,
@@ -1722,7 +1740,10 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::FunCall { name, args, span } => {
                 let gives_value = self.built_in_function(name, args, *span)?.is_some()
-                    || self.prog.pure_by_name.contains_key(&name.name);
+                    || self
+                        .prog
+                        .pure_by_name
+                        .contains_key(&self.prog.full_name(name));
                 if gives_value {
                     let text = format!("nothing uses the value that '{}' gives", name.as_str());
                     let error = Diagnostic::error(name.span, text);
@@ -2112,7 +2133,7 @@ impl<'a> BodyChecker<'a> {
                         span: ident.span,
                     })
                 }
-                None if self.taken_by_constant(&ident.name).is_some() => {
+                None if self.taken_by_constant(ident).is_some() => {
                     let text = format!("cannot assign to constant '{}'", ident.as_str());
                     self.diag.report(
                         Diagnostic::error(ident.span, text).with_code(codes::E_INVALID_LVALUE),
@@ -2348,13 +2369,21 @@ impl<'a> BodyChecker<'a> {
                         span: ident.span,
                     });
                 }
-                if self.prog.enum_elem_by_name.contains_key(&ident.name) {
+                if self
+                    .prog
+                    .enum_elem_by_name
+                    .contains_key(&self.prog.full_name(ident))
+                {
                     return self.enum_value(ident, expected);
                 }
-                if let Some(&id) = self.prog.const_by_name.get(&ident.name) {
+                if let Some(&id) = self.prog.const_by_name.get(&self.prog.full_name(ident)) {
                     return Ok(self.constant(id, ident.span));
                 }
-                if let Some(&pure) = self.prog.open_const_by_name.get(&ident.name) {
+                if let Some(&pure) = self
+                    .prog
+                    .open_const_by_name
+                    .get(&self.prog.full_name(ident))
+                {
                     self.prog
                         .index
                         .record_ref(SymbolRef::Pure(pure), ident.span);
@@ -2367,7 +2396,7 @@ impl<'a> BodyChecker<'a> {
                         span: ident.span,
                     });
                 }
-                if let Some(&evid) = self.prog.event_by_name.get(&ident.name) {
+                if let Some(&evid) = self.prog.event_by_name.get(&self.prog.full_name(ident)) {
                     self.prog
                         .index
                         .record_ref(SymbolRef::Event(evid), ident.span);
@@ -2381,7 +2410,7 @@ impl<'a> BodyChecker<'a> {
                     return self.none_value(ident.span, expected);
                 }
                 if self.verif_mode
-                    && let Some(&mid) = self.prog.machine_by_name.get(&ident.name)
+                    && let Some(&mid) = self.prog.machine_by_name.get(&self.prog.full_name(ident))
                 {
                     self.prog
                         .index
@@ -3005,7 +3034,11 @@ impl<'a> BodyChecker<'a> {
                         .with_code(codes::E_SPEC_PURITY),
                     )?;
                 }
-                let Some(&iid) = self.prog.interface_by_name.get(&interface.name) else {
+                let Some(&iid) = self
+                    .prog
+                    .interface_by_name
+                    .get(&self.prog.full_name(interface))
+                else {
                     self.diag.report(crate::with_did_you_mean(
                         Diagnostic::error(
                             interface.span,
@@ -3541,7 +3574,8 @@ impl<'a> BodyChecker<'a> {
                 }
                 let target = match &he.ty {
                     PType::Event | PType::EventInstance(_) => {
-                        if let Some(&evid) = self.prog.event_by_name.get(&kind.name) {
+                        if let Some(&evid) = self.prog.event_by_name.get(&self.prog.full_name(kind))
+                        {
                             self.prog
                                 .index
                                 .record_ref(SymbolRef::Event(evid), kind.span);
@@ -3567,12 +3601,15 @@ impl<'a> BodyChecker<'a> {
                                 .index
                                 .record_ref(SymbolRef::State(mid, sid), kind.span);
                             crate::hir::IsTarget::State(mid, sid)
-                        } else if let Some(&m2) = self.prog.machine_by_name.get(&kind.name) {
+                        } else if let Some(&m2) =
+                            self.prog.machine_by_name.get(&self.prog.full_name(kind))
+                        {
                             self.prog
                                 .index
                                 .record_ref(SymbolRef::Machine(m2), kind.span);
                             crate::hir::IsTarget::Machine(m2)
-                        } else if let Some(&iid) = self.prog.interface_by_name.get(&kind.name)
+                        } else if let Some(&iid) =
+                            self.prog.interface_by_name.get(&self.prog.full_name(kind))
                             && let Some(m2) = self.prog.interfaces[iid.0 as usize].implicit_machine
                         {
                             self.prog
@@ -3596,12 +3633,15 @@ impl<'a> BodyChecker<'a> {
                         }
                     }
                     PType::Machine | PType::Interface(_) => {
-                        if let Some(&mid) = self.prog.machine_by_name.get(&kind.name) {
+                        if let Some(&mid) =
+                            self.prog.machine_by_name.get(&self.prog.full_name(kind))
+                        {
                             self.prog
                                 .index
                                 .record_ref(SymbolRef::Machine(mid), kind.span);
                             crate::hir::IsTarget::Machine(mid)
-                        } else if let Some(&iid) = self.prog.interface_by_name.get(&kind.name)
+                        } else if let Some(&iid) =
+                            self.prog.interface_by_name.get(&self.prog.full_name(kind))
                             && let Some(mid) = self.prog.interfaces[iid.0 as usize].implicit_machine
                         {
                             self.prog
@@ -4067,7 +4107,7 @@ impl<'a> BodyChecker<'a> {
         }
         // FunCallArgErrors rule: ALWAYS visit args BEFORE lookup!
         let hargs = self.check_call_values(name, args)?;
-        if let Some(&pid) = self.prog.pure_by_name.get(&name.name) {
+        if let Some(&pid) = self.prog.pure_by_name.get(&self.prog.full_name(name)) {
             self.prog.index.record_ref(SymbolRef::Pure(pid), name.span);
             let params = self.prog.pures[pid.0 as usize].params.clone();
             let ret = self.prog.pures[pid.0 as usize].ret.clone();

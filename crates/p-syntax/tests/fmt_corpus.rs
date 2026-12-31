@@ -274,6 +274,45 @@ machine TuplesAndPrec {
     assert!(formatted.contains("b = true && forall (x: int) :: x > 0;"));
 }
 
+/// The new names of specifications stay as they are written, and so do the old ones.
+#[test]
+fn formats_the_words_of_a_specification() {
+    let formatted = "init forall (n: Node) :: n.count == 0;
+
+lemma messages {
+    invariant from_node: forall (e: ePing) :: sent e ==> !(e /* one */ sentBy /* who */ owner(e));
+    invariant not_done: forall (n: Node) :: !(n is Done) && !(n is Init || n is Done);
+    invariant order: forall (a: ePing, b: ePing) :: a before /* why */ b || !(a before b);
+    invariant target: forall (e: ePing, n: Node) :: !(e targets n) || !sent e;
+}
+
+theorem /* named */ main_one {
+    invariant fine: true;
+}
+
+proof {
+    prove messages;
+}
+
+Theorem old {
+    invariant old_one: true;
+}
+
+Proof {
+    prove old;
+}
+";
+    let messy = formatted
+        .replace("    ", " ")
+        .replace(" ==> ", "==>")
+        .replace("proof {", "proof{")
+        .replace("Proof {", "Proof{");
+    for src in [formatted, &messy] {
+        let out = assert_format_invariants("words", src, &FormatOptions::default());
+        assert_eq!(out, formatted);
+    }
+}
+
 #[test]
 fn formats_plean_verification_and_ghost_constructs() {
     let src = r#"

@@ -273,6 +273,7 @@ impl<'a> Search<'a> {
                 ..
             } => self.note(e.span, "reads the state of another machine or of a spec"),
             HirExprKind::Targets { .. }
+            | HirExprKind::SentBy { .. }
             | HirExprKind::Inflight(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_)

@@ -426,8 +426,8 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
             if let Some(gid) = inv.group {
                 let g = &prog.verif.groups[gid.0 as usize];
                 let gk = match g.kind {
-                    InvariantGroupKind::Lemma => "Lemma",
-                    InvariantGroupKind::Theorem => "Theorem",
+                    InvariantGroupKind::Lemma => "lemma",
+                    InvariantGroupKind::Theorem => "theorem",
                 };
                 extra.push(format!("in {gk} `{}`", g.name));
             }
@@ -436,8 +436,8 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
         SymbolRef::Group(gid) => {
             let g = &prog.verif.groups[gid.0 as usize];
             let gk = match g.kind {
-                InvariantGroupKind::Lemma => "Lemma",
-                InvariantGroupKind::Theorem => "Theorem",
+                InvariantGroupKind::Lemma => "lemma",
+                InvariantGroupKind::Theorem => "theorem",
             };
             format_md_block(&format!("{gk} {}", g.name), &[])
         }
@@ -2687,8 +2687,8 @@ pub fn document_symbols(snap: &AnalysisSnapshot, uri: &str) -> Vec<DocumentSymbo
             }
             TopDecl::InvariantGroup(g) => {
                 let kind_lbl = match g.kind {
-                    InvariantGroupKind::Lemma => "Lemma",
-                    InvariantGroupKind::Theorem => "Theorem",
+                    InvariantGroupKind::Lemma => "lemma",
+                    InvariantGroupKind::Theorem => "theorem",
                 };
                 let children: Vec<DocumentSymbol> = g
                     .invariants
@@ -2897,6 +2897,8 @@ const P_KEYWORDS: &[&str] = &[
     "as",
     "assert",
     "assume",
+    "axiom",
+    "before",
     "bool",
     "break",
     "case",
@@ -2936,10 +2938,12 @@ const P_KEYWORDS: &[&str] = &[
     "ignore",
     "implementation",
     "in",
+    "init",
     "int",
     "interface",
     "invariant",
     "keys",
+    "lemma",
     "machine",
     "main",
     "map",
@@ -2952,6 +2956,8 @@ const P_KEYWORDS: &[&str] = &[
     "option",
     "param",
     "print",
+    "proof",
+    "prove",
     "pure",
     "raise",
     "reachable",
@@ -2962,6 +2968,7 @@ const P_KEYWORDS: &[&str] = &[
     "scenario",
     "send",
     "sends",
+    "sentBy",
     "seq",
     "set",
     "sizeof",
@@ -2972,7 +2979,9 @@ const P_KEYWORDS: &[&str] = &[
     "string",
     "switch",
     "system",
+    "targets",
     "test",
+    "theorem",
     "this",
     "true",
     "type",

@@ -3315,6 +3315,72 @@ Lemma group { invariant inner: forall (m: M) :: m.x < 10; }
     }
 }
 
+/// The words of a specification are not reserved, so they are offered and can also be names.
+#[test]
+fn specifications_have_new_names() {
+    let uri = "file:///virtual/p_lsp_ask/spec_names.p";
+    let src = "\
+event ePing;
+machine Main { var count: int; start state S { entry { send this, ePing; } ignore ePing; } }
+init forall (m: Main) :: m.count == 0;
+lemma small { invariant inner: forall (m: Main) :: m.count == 0; }
+theorem big { invariant whose: forall (e: ePing) :: sent e ==> exists (m: Main) :: e sentBy m; }
+proof done { prove small; prove big using small; }
+";
+    let at = |needle| json!({ "position": position(src, needle) });
+    let rename = |to| {
+        let params = json!({ "position": position(src, "count: int"), "newName": to });
+        ("textDocument/rename", params)
+    };
+    let results = ask(
+        uri,
+        src,
+        &[
+            ("textDocument/hover", at("small; prove")),
+            ("textDocument/hover", at("big using")),
+            ("textDocument/hover", at("inner")),
+            ("textDocument/documentSymbol", json!({})),
+            ("textDocument/completion", at("sent e ==>")),
+            ("textDocument/definition", at("m; }")),
+            rename("before"),
+            rename("theorem"),
+        ],
+    );
+    assert!(
+        results[0].to_string().contains("lemma small"),
+        "{}",
+        results[0]
+    );
+    assert!(
+        results[1].to_string().contains("theorem big"),
+        "{}",
+        results[1]
+    );
+    assert!(
+        results[2].to_string().contains("in lemma `small`"),
+        "{}",
+        results[2]
+    );
+    let symbols = results[3].as_array().unwrap().iter();
+    let symbols: Vec<_> = (symbols.map(|s| (s["name"].as_str(), s["detail"].as_str()))).collect();
+    for expected in [("small", "lemma"), ("big", "theorem")] {
+        let (name, detail) = expected;
+        assert!(symbols.contains(&(Some(name), Some(detail))), "{symbols:?}");
+    }
+    let words = results[4].as_array().unwrap().iter();
+    let words: Vec<_> = words.filter_map(|w| w["label"].as_str()).collect();
+    for word in [
+        "axiom", "before", "init", "lemma", "proof", "prove", "sentBy", "targets", "theorem",
+    ] {
+        assert!(words.contains(&word), "{word}: {words:?}");
+    }
+    assert_eq!(results[5]["range"]["start"]["line"], 4, "{}", results[5]);
+    for result in &results[6..] {
+        let edits = result["changes"][uri].as_array().map_or(0, Vec::len);
+        assert_eq!(edits, 3, "{result}");
+    }
+}
+
 /// `send all` stands for a loop with a variable `target`.
 #[test]
 fn a_variable_can_get_a_name_that_send_all_uses_inside() {

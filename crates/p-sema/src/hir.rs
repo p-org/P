@@ -805,6 +805,10 @@ impl HirExpr {
             | HirExprKind::Targets {
                 expr: lhs,
                 target: rhs,
+            }
+            | HirExprKind::SentBy {
+                expr: lhs,
+                sender: rhs,
             } => vec![lhs, rhs],
             HirExprKind::Tuple(es)
             | HirExprKind::Format { args: es, .. }
@@ -862,6 +866,10 @@ impl HirExpr {
             | HirExprKind::Targets {
                 expr: lhs,
                 target: rhs,
+            }
+            | HirExprKind::SentBy {
+                expr: lhs,
+                sender: rhs,
             } => vec![lhs, rhs],
             HirExprKind::Tuple(es)
             | HirExprKind::Format { args: es, .. }
@@ -979,6 +987,10 @@ pub enum HirExprKind {
     Targets {
         expr: Box<HirExpr>,
         target: Box<HirExpr>,
+    },
+    SentBy {
+        expr: Box<HirExpr>,
+        sender: Box<HirExpr>,
     },
     Inflight(Box<HirExpr>),
     Sent(Box<HirExpr>),

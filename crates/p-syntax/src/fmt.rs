@@ -2828,16 +2828,16 @@ impl<'a> Formatter<'a> {
                 };
                 self.out.push_str(op_str);
                 self.flush_inline_comments(expr.span().start, Some(span.start + 1), true, false);
-                // Keep `-(-x)` readable and unambiguous.
-                if *op == UnaryOp::Neg
-                    && matches!(
-                        expr.as_ref(),
-                        Expr::Unary {
-                            op: UnaryOp::Neg,
-                            ..
-                        }
-                    )
-                {
+                // Without parentheses, `-(-x)` and `!(m is S)` are harder to read.
+                let is_unclear = match (op, expr.as_ref()) {
+                    (UnaryOp::Neg, Expr::Unary { op, .. }) => *op == UnaryOp::Neg,
+                    (UnaryOp::Not, e) => matches!(
+                        e,
+                        Expr::Is { .. } | Expr::Targets { .. } | Expr::SentBy { .. }
+                    ),
+                    _ => false,
+                };
+                if is_unclear {
                     self.out.push('(');
                     self.format_expr(expr, 0, true);
                     self.out.push(')');
@@ -2892,18 +2892,31 @@ impl<'a> Formatter<'a> {
                 self.flush_inline_comments(kind.span.start, is_tok.map(|s| s.end), true, false);
                 self.out.push_str(kind.as_str());
             }
-            Expr::Targets { expr, target, .. } => {
-                self.format_expr(expr, 85, false);
+            Expr::Targets {
+                expr: message,
+                target: machine,
+                ..
+            }
+            | Expr::SentBy {
+                expr: message,
+                sender: machine,
+                ..
+            } => {
+                let (word, kind) = match expr {
+                    Expr::Targets { .. } => ("targets ", TokenKind::Targets),
+                    _ => ("sentBy ", TokenKind::Ident),
+                };
+                self.format_expr(message, 85, false);
                 let tok = self
-                    .find_token_in_range(TokenKind::Targets, expr.span().end, target.span().start)
+                    .find_token_in_range(kind, message.span().end, machine.span().start)
                     .map(|t| t.span);
                 if let Some(tt) = tok {
-                    self.flush_inline_comments(tt.start, Some(expr.span().end), false, false);
+                    self.flush_inline_comments(tt.start, Some(message.span().end), false, false);
                 }
                 self.push_space_unless_line_indent();
-                self.out.push_str("targets ");
-                self.flush_inline_comments(target.span().start, tok.map(|s| s.end), true, false);
-                self.format_expr(target, 86, allow_open_binder);
+                self.out.push_str(word);
+                self.flush_inline_comments(machine.span().start, tok.map(|s| s.end), true, false);
+                self.format_expr(machine, 86, allow_open_binder);
             }
             Expr::Inflight(inner, sp) => {
                 self.out.push_str("inflight ");
@@ -3753,10 +3766,13 @@ impl<'a> Formatter<'a> {
 
     fn format_invariant_group(&mut self, d: &InvariantGroupDecl) {
         self.write_indent();
-        self.out.push_str(match d.kind {
-            InvariantGroupKind::Lemma => "Lemma ",
-            InvariantGroupKind::Theorem => "Theorem ",
-        });
+        // `Lemma` and `Theorem` are the old names.
+        let keyword = match d.kind {
+            InvariantGroupKind::Lemma => &self.src[d.span.start as usize..][..5],
+            InvariantGroupKind::Theorem => &self.src[d.span.start as usize..][..7],
+        };
+        self.out.push_str(keyword);
+        self.out.push(' ');
         self.flush_inline_comments(d.name.span.start, Some(d.span.start), true, false);
         self.out.push_str(d.name.as_str());
 
@@ -3836,8 +3852,10 @@ impl<'a> Formatter<'a> {
         let src_start = &self.src[(d.span.start as usize)..];
         let kw = if src_start.starts_with("init-holds") {
             "init-holds"
-        } else {
+        } else if src_start.starts_with("init-condition") {
             "init-condition"
+        } else {
+            "init"
         };
         self.out.push_str(kw);
         self.out.push(' ');
@@ -3854,7 +3872,8 @@ impl<'a> Formatter<'a> {
 
     fn format_proof_block(&mut self, d: &ProofBlockDecl) {
         self.write_indent();
-        self.out.push_str("Proof");
+        self.out
+            .push_str(&self.src[d.span.start as usize..][.."proof".len()]);
         let mut header_end = d.span.start + 5;
         if let Some(name) = &d.name {
             self.out.push(' ');
@@ -4083,8 +4102,10 @@ impl<'a> Formatter<'a> {
         let (l_bp, r_bp) = binop_bp(op);
         self.format_expr(lhs, l_bp, false);
 
-        let op_tok = if self.has_trivia_before(rhs.span().start) || op == BinOp::Precedes {
-            self.find_token_in_range(binop_token_kind(op), lhs.span().end, rhs.span().start)
+        let (start, end) = (lhs.span().end, rhs.span().start);
+        let op_tok = if self.has_trivia_before(end) || op == BinOp::Precedes {
+            self.find_token_in_range(binop_token_kind(op), start, end)
+                .or_else(|| self.find_token_in_range(TokenKind::Ident, start, end))
         } else {
             None
         };
@@ -4094,15 +4115,7 @@ impl<'a> Formatter<'a> {
         }
 
         let op_str = match op {
-            BinOp::Precedes => {
-                if let Some(ot) = op_tok
-                    && self.slice(ot.span) == "<~"
-                {
-                    "<~"
-                } else {
-                    "≺"
-                }
-            }
+            BinOp::Precedes => op_tok.map_or("before", |t| self.slice(t.span)),
             _ if is_not => "!in",
             _ => binop_str(op),
         };
@@ -4309,7 +4322,7 @@ fn expr_bp(expr: &Expr) -> u8 {
         Expr::Binary { op, .. } => binop_bp(*op).0,
         Expr::Cast { .. } => 50,
         Expr::Unary { .. } => 80,
-        Expr::Targets { .. } => 85,
+        Expr::Targets { .. } | Expr::SentBy { .. } => 85,
         Expr::Inflight(_, _) | Expr::Sent(_, _) | Expr::Unsent(_, _) => 90,
         Expr::FieldAccess { .. }
         | Expr::MethodCall { .. }
@@ -4332,7 +4345,9 @@ fn expr_ends_with_received(expr: &Expr) -> bool {
         | Expr::If { other: expr, .. }
         | Expr::Quant { body: expr, .. } => expr_ends_with_received(expr),
         Expr::Binary { rhs, .. } => expr_ends_with_received(rhs),
-        Expr::Targets { target, .. } => expr_ends_with_received(target),
+        Expr::Targets { target: e, .. } | Expr::SentBy { sender: e, .. } => {
+            expr_ends_with_received(e)
+        }
         _ => false,
     }
 }

@@ -2430,6 +2430,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             | HirExprKind::EventPayloadAccess { .. }
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
+            | HirExprKind::SentBy { .. }
             | HirExprKind::Inflight(_)
             | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
@@ -2475,6 +2476,7 @@ fn contains_verif_only_expr(expr: &HirExpr, verif_only_pures: &FxHashSet<PureId>
         | HirExprKind::EventPayloadAccess { .. }
         | HirExprKind::Is { .. }
         | HirExprKind::Targets { .. }
+        | HirExprKind::SentBy { .. }
         | HirExprKind::Inflight(_)
         | HirExprKind::Unsent(_)
         | HirExprKind::Sent(_)

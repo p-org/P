@@ -1849,3 +1849,30 @@ fn definitions_do_not_change_a_proof() {
     );
     assert_eq!(with, without);
 }
+
+#[test]
+fn questions_about_messages() {
+    let emitted = emit_with_diagnostics(
+        "event eGo: int;
+        machine Main {
+            var nodes: set[machine];
+            start state S {
+                entry { nodes = {this}; send all nodes, eGo, 1; }
+                ignore eGo;
+            }
+        }
+        init forall (m: Main) :: m.nodes == {};
+        lemma one { invariant from: forall (e: eGo, m: Main) :: sent e && e sentBy m ==> e targets m; }
+        theorem two { invariant order: forall (a: eGo, b: eGo) :: a before b ==> !(b before a); }
+        proof { prove one; prove two using one; }",
+    );
+    assert_eq!(error_messages(&emitted), Vec::<&str>::new());
+    let text = &emitted.protocol_lean;
+    let has = |line: &str| assert!(text.contains(line), "{line}\n{text}");
+    has("PLean.Msg.src e = m.ref");
+    has("e targets m.ref");
+    has("a ≺ b");
+    has("¬ ((b ≺ a))");
+    // What the loop of `send all` has sent.
+    has("PLean.Msg.src sent = this.ref");
+}

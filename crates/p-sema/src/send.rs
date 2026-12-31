@@ -240,8 +240,8 @@ impl BodyChecker<'_> {
         block(out, span)
     }
 
-    /// What a proof needs to know about the messages of the loop: which event they are, to whom
-    /// they go, and what they carry.
+    /// What a proof needs to know about the messages of the loop: which event they are, who sends
+    /// them, to whom they go, and what they carry.
     fn sent_so_far(
         &mut self,
         event: EventId,
@@ -285,6 +285,15 @@ impl BodyChecker<'_> {
         let to_targets = forall(sent, true, forall(to, false, to_targets));
 
         let mut found = vec![is_event, to_targets];
+        // A function outside of the machines does not know who runs it.
+        if let Some(this) = self.owner {
+            let sent = bind("sent", PType::Event);
+            let from_this = bool_expr(HirExprKind::SentBy {
+                expr: Box::new(var(sent, PType::Event)),
+                sender: Box::new(expr(HirExprKind::This(this), PType::NamedMachine(this))),
+            });
+            found.push(forall(sent, true, from_this));
+        }
         let payload = self.prog.events[event.0 as usize].payload.clone();
         let carried: Vec<(&str, PType, HirExpr)> = match (args, &payload) {
             ([arg], PType::NamedTuple(types)) => (types.iter().enumerate())

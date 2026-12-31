@@ -199,6 +199,7 @@ fn part(eval: &Eval, ex: &Ex) -> String {
         | Ex::InState(..)
         | Ex::SpecInState(..)
         | Ex::Targets(..)
+        | Ex::SentBy(..)
         | Ex::Sent(_)
         | Ex::Unsent(_)
         | Ex::Inflight(_)
@@ -306,7 +307,7 @@ pub(super) fn text(eval: &Eval, ex: &Ex) -> String {
         Ex::Neg(a) => format!("-{}", part(a)),
         Ex::Bin(op, a, b) => format!("{} {} {}", part(a), symbol(*op), part(b)),
         Ex::SameMessage(a, b) => format!("{} == {}", text(a), text(b)),
-        Ex::Before(a, b) => format!("{} ≺ {}", text(a), text(b)),
+        Ex::Before(a, b) => format!("{} before {}", text(a), text(b)),
         Ex::SameState(a, b) => format!("stateOf({}) == stateOf({})", text(a), text(b)),
         Ex::Cast(a, CastKind::As, _) => format!("({} as ..)", text(a)),
         Ex::Cast(a, CastKind::To, _) => format!("({} to ..)", text(a)),
@@ -321,6 +322,7 @@ pub(super) fn text(eval: &Eval, ex: &Ex) -> String {
             )
         }
         Ex::Targets(a, b) => format!("{} targets {}", text(a), text(b)),
+        Ex::SentBy(a, b) => format!("{} sentBy {}", text(a), text(b)),
         Ex::Sent(a) => format!("sent {}", text(a)),
         Ex::Unsent(a) => format!("unsent {}", text(a)),
         Ex::Inflight(a) => format!("inflight {}", text(a)),
@@ -369,7 +371,7 @@ fn symbol(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Ge => ">=",
         BinOp::In => "in",
-        BinOp::Precedes => "≺",
+        BinOp::Precedes => "before",
         BinOp::Eq => "==",
         BinOp::Ne => "!=",
         BinOp::And => "&&",

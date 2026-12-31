@@ -100,6 +100,7 @@ pub enum F {
     Inflight(Box<F>),
     Received(Box<F>),
     Targets(Box<F>, Box<F>),
+    SentBy(Box<F>, Box<F>),
     Call(&'static str, Vec<F>),
     Quant(bool, Vec<(String, Ty)>, Box<F>),
     Query(Box<Query>),
@@ -263,6 +264,7 @@ impl F {
             F::Inflight(a) => format!("(inflight {})", a.source()),
             F::Received(a) => format!("(received {})", a.source()),
             F::Targets(a, b) => format!("({} targets {})", a.source(), b.source()),
+            F::SentBy(a, b) => format!("({} sentBy {})", a.source(), b.source()),
             F::Call(f, args) => format!("{f}({})", list(args)),
             F::Quant(all, vars, body) => {
                 let vars: Vec<String> = (vars.iter())
@@ -681,9 +683,9 @@ impl Gen<'_> {
         let (x, y) = (var("m1"), var("m2"));
         let related = match self.rng.gen_range(4) {
             0 => op("==", x, y),
-            1 => op("<~", x, y),
-            2 => op("==>", op("<~", y.clone(), x), F::Received(b(y))),
-            _ => op("==>", op("<~", y.clone(), x), F::Inflight(b(y))),
+            1 => op("before", x, y),
+            2 => op("==>", op("before", y.clone(), x), F::Received(b(y))),
+            _ => op("==>", op("before", y.clone(), x), F::Inflight(b(y))),
         };
         let vars = vec![("m1".to_string(), ty), ("m2".to_string(), ty)];
         F::Quant(true, vars, b(op("==>", both, related)))
@@ -1142,13 +1144,14 @@ impl Gen<'_> {
                     self.message().map(|e| state(b(e)))
                 }
                 10 => {
-                    let to = self.node(0);
-                    self.message().map(|e| F::Targets(b(e), b(to)))
+                    let node = self.node(0);
+                    let end = self.pick(&[F::Targets as fn(_, _) -> _, F::SentBy]);
+                    self.message().map(|e| end(b(e), b(node)))
                 }
                 11 | 12 => {
                     let ty = self.pick(&[Ty::Ask, Ty::Num, Ty::Tick, Ty::AnyMessage]);
-                    let o = self.pick(&["<~", "<~", "==", "!="]);
-                    let other = if o == "<~" {
+                    let o = self.pick(&["before", "before", "==", "!="]);
+                    let other = if o == "before" {
                         self.message()
                     } else {
                         self.var(ty)
@@ -1592,7 +1595,7 @@ impl<'a> Oracle<'a> {
             | F::Received(x)
             | F::Quant(_, _, x) => self.reads_peer(x, v),
             F::Query(q) => q.parts().any(|x| self.reads_peer(x, v)),
-            F::Op(_, x, y) | F::At(x, y) | F::Targets(x, y) => {
+            F::Op(_, x, y) | F::At(x, y) | F::Targets(x, y) | F::SentBy(x, y) => {
                 self.reads_peer(x, v) || self.reads_peer(y, v)
             }
             F::Method(_, x, parts) => {
@@ -1732,7 +1735,7 @@ impl<'a> Oracle<'a> {
                 match (*o, x, y) {
                     ("==" | "<==>", x, y) => V::Bool(x == y),
                     ("!=", x, y) => V::Bool(x != y),
-                    ("<~", V::Message(x), V::Message(y)) => V::Bool(x < y),
+                    ("before", V::Message(x), V::Message(y)) => V::Bool(x < y),
                     ("in", x, V::List(all)) => V::Bool(all.contains(&x)),
                     ("in", x, V::Set(all)) => V::Bool(all.contains(&x)),
                     ("in", x, V::Map(all)) => V::Bool(all.contains_key(&x)),
@@ -1882,6 +1885,10 @@ impl<'a> Oracle<'a> {
             F::Targets(m, to) => {
                 let target = self.message(m, env)?.target;
                 V::Bool(V::Machine(target) == self.value(to, env)?)
+            }
+            F::SentBy(m, by) => {
+                let sender = self.message(m, env)?.sender;
+                V::Bool(V::Machine(sender) == self.value(by, env)?)
             }
             F::Call(name, args) => {
                 let pure = self.pures.iter().find(|p| p.name == *name).unwrap();

@@ -363,8 +363,15 @@ impl<'a> Parser<'a> {
             || self.at_init_condition_start()
             || self.at_spec_group()
             || self.at_const()
-            // Not a reserved word, so this can also be the name of something in a broken line.
-            || (self.at_ident_text("reachable") && Self::is_ident_kind(self.peek_at(1).kind))
+            // Not reserved words, so these can also be names in a broken line.
+            || (self.at(TokenKind::Ident)
+                && Self::is_ident_kind(self.peek_at(1).kind)
+                && matches!(
+                    self.slice(self.peek().span),
+                    "reachable" | "lemma" | "theorem" | "proof"
+                ))
+            || (self.at_ident_text("init")
+                && (matches!(self.peek_at(1).kind, TokenKind::Forall | TokenKind::Exists)))
     }
 
     fn at_const(&self) -> bool {
@@ -473,6 +480,22 @@ impl<'a> Parser<'a> {
         }
         if self.at_init_condition_start() {
             return self.parse_init_condition().map(TopDecl::InitCondition);
+        }
+        if self.at_ident_text("init") {
+            let start = self.bump().span;
+            return self.parse_init(start).map(TopDecl::InitCondition);
+        }
+        for (word, kind) in [
+            ("lemma", InvariantGroupKind::Lemma),
+            ("theorem", InvariantGroupKind::Theorem),
+        ] {
+            if self.at_ident_text(word) {
+                let group = self.parse_invariant_group(kind)?;
+                return Ok(TopDecl::InvariantGroup(group));
+            }
+        }
+        if self.at_ident_text("proof") {
+            return self.parse_proof_block().map(TopDecl::ProofBlock);
         }
         if self.at_ident_text("specs") {
             return self.parse_spec_group().map(TopDecl::SpecGroup);
@@ -2315,6 +2338,16 @@ impl<'a> Parser<'a> {
                 lhs = self.parse_targets_step(lhs)?;
                 continue;
             }
+            if min_bp <= 85 && self.at_ident_text("sentBy") {
+                self.bump();
+                let sender = self.parse_expr_bp(86)?;
+                lhs = Expr::SentBy {
+                    span: lhs.span().merge(sender.span()),
+                    expr: Box::new(lhs),
+                    sender: Box::new(sender),
+                };
+                continue;
+            }
 
             // Cast operators (`as`, `to`) sit between `+`/`-` (bp 60) and `<`/`>`/`in` (bp 40)
             if min_bp <= 50 && matches!(self.peek_kind(), TokenKind::As | TokenKind::To) {
@@ -2331,6 +2364,8 @@ impl<'a> Parser<'a> {
                 self.at(TokenKind::Bang) && self.peek_at(1).kind == TokenKind::In || is_word_not;
             let operator = if is_not_in {
                 TokenKind::In
+            } else if self.at_ident_text("before") {
+                TokenKind::Precedes
             } else {
                 self.peek_kind()
             };
@@ -3698,11 +3733,17 @@ impl<'a> Parser<'a> {
         kind: InvariantGroupKind,
     ) -> Result<InvariantGroupDecl, ()> {
         let start = self.bump().span;
-        let name = self.expect_ident()?;
+        let Ok(name) = self.expect_ident() else {
+            self.sync_member();
+            return Err(());
+        };
         self.expect(TokenKind::LBrace)?;
         let mut invariants = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            invariants.push(self.parse_invariant()?);
+            match self.parse_invariant() {
+                Ok(invariant) => invariants.push(invariant),
+                Err(()) => self.sync_member(),
+            }
         }
         let end = self.expect(TokenKind::RBrace)?.span;
         Ok(InvariantGroupDecl {
@@ -3720,14 +3761,13 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::Axiom)?.span
         };
         // Support both PLean named `paxiom name : prop;` and legacy `axiom prop;`.
-        let name =
-            if Self::is_ident_kind(self.peek_kind()) && self.peek_at(1).kind == TokenKind::Colon {
-                let id = self.expect_ident()?;
-                self.expect(TokenKind::Colon)?;
-                Some(id)
-            } else {
-                None
-            };
+        let name = if self.peek_at(1).kind == TokenKind::Colon {
+            let id = self.expect_ident()?;
+            self.expect(TokenKind::Colon)?;
+            Some(id)
+        } else {
+            None
+        };
         let body = self.parse_expr()?;
         let end = self.expect(TokenKind::Semi)?.span;
         Ok(AxiomDecl {
@@ -3748,6 +3788,11 @@ impl<'a> Parser<'a> {
         } else {
             self.expect(TokenKind::InitCondition)?.span
         };
+        self.parse_init(start)
+    }
+
+    /// The rest of `init e;`.
+    fn parse_init(&mut self, start: Span) -> Result<InitConditionDecl, ()> {
         let body = self.parse_expr()?;
         let end = self.expect(TokenKind::Semi)?.span;
         Ok(InitConditionDecl {
@@ -3757,7 +3802,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_proof_block(&mut self) -> Result<ProofBlockDecl, ()> {
-        let start = self.expect(TokenKind::Proof)?.span;
+        let start = self.bump().span;
         let name = if Self::is_ident_kind(self.peek_kind()) {
             Some(self.expect_ident()?)
         } else {
@@ -3766,62 +3811,70 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LBrace)?;
         let mut items = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            let pstart = self.expect(TokenKind::Prove)?.span;
-            let targets = if self.eat(TokenKind::Star).is_some() {
-                ProofTarget::All
-            } else if self.eat(TokenKind::Default).is_some() {
-                ProofTarget::Default
-            } else {
-                let mut exprs = Vec::new();
-                loop {
-                    exprs.push(self.parse_expr()?);
-                    if self.eat(TokenKind::Comma).is_none() {
-                        break;
-                    }
-                }
-                ProofTarget::Exprs(exprs)
-            };
-            let premises = if self.eat(TokenKind::Using).is_some() {
-                if self.eat(TokenKind::Star).is_some() {
-                    Some(ProofPremises::All)
-                } else {
-                    let mut exprs = Vec::new();
-                    loop {
-                        exprs.push(self.parse_expr()?);
-                        if self.eat(TokenKind::Comma).is_none() {
-                            break;
-                        }
-                    }
-                    Some(ProofPremises::Exprs(exprs))
-                }
-            } else {
-                None
-            };
-            let excludes = if self.eat(TokenKind::Except).is_some() {
-                let mut exprs = Vec::new();
-                loop {
-                    exprs.push(self.parse_expr()?);
-                    if self.eat(TokenKind::Comma).is_none() {
-                        break;
-                    }
-                }
-                exprs
-            } else {
-                Vec::new()
-            };
-            let pend = self.expect(TokenKind::Semi)?.span;
-            items.push(ProofItem {
-                targets,
-                premises,
-                excludes,
-                span: pstart.merge(pend),
-            });
+            match self.parse_proof_item() {
+                Ok(item) => items.push(item),
+                Err(()) => self.sync_member(),
+            }
         }
         let end = self.expect(TokenKind::RBrace)?.span;
         Ok(ProofBlockDecl {
             name,
             items,
             span: start.merge(end),
+        })
+    }
+
+    /// `prove a, b using c except d;`
+    fn parse_proof_item(&mut self) -> Result<ProofItem, ()> {
+        let pstart = self.expect(TokenKind::Prove)?.span;
+        let targets = if self.eat(TokenKind::Star).is_some() {
+            ProofTarget::All
+        } else if self.eat(TokenKind::Default).is_some() {
+            ProofTarget::Default
+        } else {
+            let mut exprs = Vec::new();
+            loop {
+                exprs.push(self.parse_expr()?);
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            ProofTarget::Exprs(exprs)
+        };
+        let premises = if self.eat(TokenKind::Using).is_some() {
+            if self.eat(TokenKind::Star).is_some() {
+                Some(ProofPremises::All)
+            } else {
+                let mut exprs = Vec::new();
+                loop {
+                    exprs.push(self.parse_expr()?);
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
+                }
+                Some(ProofPremises::Exprs(exprs))
+            }
+        } else {
+            None
+        };
+        let excludes = if self.eat(TokenKind::Except).is_some() {
+            let mut exprs = Vec::new();
+            loop {
+                exprs.push(self.parse_expr()?);
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            exprs
+        } else {
+            Vec::new()
+        };
+        let pend = self.expect(TokenKind::Semi)?.span;
+        Ok(ProofItem {
+            targets,
+            premises,
+            excludes,
+            span: pstart.merge(pend),
         })
     }
 

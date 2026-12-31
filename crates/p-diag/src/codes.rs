@@ -83,6 +83,7 @@ pub const E_VERIF_TYPE: &str = "E0451";
 pub const E_GHOST_ISOLATION: &str = "E0452";
 pub const E_PURE_ERROR: &str = "E0453";
 pub const E_PROOF_ERROR: &str = "E0454";
+pub const E_STATE_IN_AXIOM: &str = "E0455";
 
 // ---- E0500–E0599: p-ir (Core IR lowering) ----
 pub const E_IR_LOWERING: &str = "E0501";

@@ -14,8 +14,8 @@ fun helper() {
     define weight(n) 3; //~ ERROR E0010: expected '=', found integer literal
     define top; //~ ERROR E0010: expected '=', found ';'
     define weight(n): int = 3; //~ ERROR E0010: the declaration of 'weight' says what type it has; remove this one
-    define weight(n) = 3
-} //~ ERROR E0011: expected ';', found '}'
+    define weight(n) = 3 //~ ERROR E0011: expected ';' at the end of this line
+}
 
 machine M {
     define top = 3; //~ ERROR E0010: `define` goes in a test or in the code of its driver

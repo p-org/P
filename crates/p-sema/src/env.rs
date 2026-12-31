@@ -21,6 +21,7 @@ use crate::hir::{
 };
 use crate::index::SymbolRef;
 use crate::options::invalid_option;
+use crate::slips::hint_for_type_name;
 use crate::ty::{PType, is_same_type};
 
 /// Maps AST function/handler/decl locations to allocated HIR IDs so Pass 2–4 can lower bodies.
@@ -1019,12 +1020,12 @@ fn resolve_named_type_ready(
             "int", "bool", "float", "string", "any", "data", "event", "machine", "seq", "set",
             "map", "option",
         ]);
-    diag.report(crate::with_did_you_mean(
-        Diagnostic::error(ident.span, format!("undefined type '{}'", ident.as_str()))
-            .with_code(codes::E_UNDEF_TYPE),
-        ident.as_str(),
-        type_cands,
-    ))?;
+    let error = Diagnostic::error(ident.span, format!("undefined type '{}'", ident.as_str()))
+        .with_code(codes::E_UNDEF_TYPE);
+    diag.report(match hint_for_type_name(ident.as_str()) {
+        Some(hint) => error.with_help(hint),
+        None => crate::with_did_you_mean(error, ident.as_str(), type_cands),
+    })?;
     Ok(PType::Error)
 }
 

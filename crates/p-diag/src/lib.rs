@@ -134,6 +134,14 @@ impl Diagnostic {
         self
     }
 
+    /// `with_help`, if there is something to say.
+    pub fn with_hint(self, hint: Option<impl Into<String>>) -> Self {
+        match hint {
+            Some(hint) => self.with_help(hint),
+            None => self,
+        }
+    }
+
     pub fn primary_span(&self) -> Option<Span> {
         self.labels
             .iter()

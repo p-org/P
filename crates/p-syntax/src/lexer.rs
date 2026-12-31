@@ -230,24 +230,75 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 self.push(TokenKind::Colon, start);
             }
-            _ => {
-                let ch = self.src[self.pos..].chars().next().unwrap();
-                self.pos += ch.len_utf8();
-                if ch == '≺' {
-                    self.push(TokenKind::Precedes, start);
-                } else {
-                    let mut error = Diagnostic::error(
-                        Span::new(self.file, start as u32, self.pos as u32),
-                        format!("unexpected character '{ch}'"),
-                    )
-                    .with_code("E0001");
-                    if ch == '?' {
-                        error = error.with_help("write `if (c) a else b` for `c ? a : b`");
-                    }
-                    self.errors.push(error);
-                }
+            b'?' => {
+                self.pos += 1;
+                self.push(TokenKind::Question, start);
             }
+            _ => self.lex_other(),
         }
+    }
+
+    /// A character that P does not use. If it is clear what was meant, the lexer says so and goes
+    /// on with it, so that the parser does not report the same mistake again.
+    fn lex_other(&mut self) {
+        let start = self.pos;
+        let ch = self.src[start..].chars().next().unwrap();
+        self.pos += ch.len_utf8();
+        if ch == '≺' {
+            return self.push(TokenKind::Precedes, start);
+        }
+        let rest = &self.src[self.pos..self.end_of_line(self.pos)];
+        let quote = match ch {
+            '\'' => Some('\''),
+            '“' | '”' => Some('”'),
+            '‘' | '’' => Some('’'),
+            _ => None,
+        };
+        let (help, token) = if ch == '#' {
+            self.pos += rest.len();
+            let is_include = rest.trim_start().starts_with("include");
+            let help = match is_include {
+                true => NO_IMPORTS.to_string(),
+                false => "a comment starts with `//`".to_string(),
+            };
+            (Some(help), None)
+        } else if let Some(end) = quote.and_then(|quote| rest.find(quote)) {
+            let text = &rest[..end];
+            self.pos += end + rest[end..].chars().next().map_or(0, char::len_utf8);
+            let help = format!("a string is in double quotes: `\"{text}\"`");
+            (Some(help), Some(TokenKind::StringLit))
+        } else if ch.is_whitespace() || matches!(ch, '\u{200b}'..='\u{200d}' | '\u{feff}') {
+            let text = format!("invisible character U+{:04X}", ch as u32);
+            self.report_character(start, text, Some("write a normal space".to_string()));
+            return;
+        } else {
+            let meant = match ch {
+                '&' | '∧' => Some(("&&", TokenKind::AndAnd)),
+                '|' | '∨' => Some(("||", TokenKind::OrOr)),
+                '¬' => Some(("!", TokenKind::Bang)),
+                '≠' => Some(("!=", TokenKind::NotEq)),
+                '≤' => Some(("<=", TokenKind::Le)),
+                '≥' => Some((">=", TokenKind::Ge)),
+                '→' | '⇒' => Some(("==>", TokenKind::Implies)),
+                '↔' | '⇔' => Some(("<==>", TokenKind::Iff)),
+                '∀' => Some(("forall", TokenKind::Forall)),
+                '∃' => Some(("exists", TokenKind::Exists)),
+                '∈' => Some(("in", TokenKind::In)),
+                _ => None,
+            };
+            let help = meant.map(|(text, _)| format!("write `{text}`"));
+            (help, meant.map(|(_, token)| token))
+        };
+        self.report_character(start, format!("unexpected character '{ch}'"), help);
+        if let Some(token) = token {
+            self.push(token, start);
+        }
+    }
+
+    fn report_character(&mut self, start: usize, text: String, help: Option<String>) {
+        let span = Span::new(self.file, start as u32, self.pos as u32);
+        let error = Diagnostic::error(span, text).with_code(p_diag::codes::E_INVALID_CHAR);
+        self.errors.push(error.with_hint(help));
     }
 
     fn peek_at(&self, delta: usize) -> Option<u8> {
@@ -528,6 +579,10 @@ impl<'a> Lexer<'a> {
         len.map_or(self.bytes.len(), |len| pos + len)
     }
 }
+
+/// What to say when a file asks for another one.
+pub(crate) const NO_IMPORTS: &str =
+    "all files of a project see each other, so there is nothing to include or import";
 
 /// How many f-strings can be inside each other. The lexer calls itself for each of them.
 const MAX_FSTRINGS: u32 = 8;

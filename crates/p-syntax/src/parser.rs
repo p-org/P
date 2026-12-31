@@ -8,6 +8,9 @@ use smol_str::SmolStr;
 use crate::ast::*;
 use crate::lexer::lex;
 use crate::token::{Token, TokenKind, TriviaMap};
+use slips::Wanted;
+
+mod slips;
 
 const MAX_DEPTH: usize = 128;
 
@@ -24,6 +27,7 @@ pub fn parse(file: FileId, src: &str) -> ParseOutput {
         src,
         tokens: lexed.tokens,
         pos: 0,
+        start: 0,
         depth: 0,
         in_test_assume: false,
         errors: lexed.errors,
@@ -43,6 +47,8 @@ struct Parser<'a> {
     src: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    /// The token that starts the current statement or declaration. Only the hints need it.
+    start: usize,
     depth: usize,
     in_test_assume: bool,
     errors: Vec<Diagnostic>,
@@ -149,19 +155,8 @@ impl<'a> Parser<'a> {
 
     /// Whether the token at `delta` opens a parenthesis that closes right before a `;`.
     fn is_paren_statement_end_at(&self, delta: usize) -> bool {
-        let open = self.pos + delta;
-        let mut depth = 0usize;
-        for (i, tok) in self.tokens.iter().enumerate().skip(open) {
-            match tok.kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => depth -= 1,
-                _ => {}
-            }
-            if depth == 0 {
-                return i > open && self.tokens[i + 1].kind == TokenKind::Semi;
-            }
-        }
-        false
+        self.closing_paren(self.pos + delta)
+            .is_some_and(|end| self.tokens[end + 1].kind == TokenKind::Semi)
     }
 
     fn looks_like_while_clause_or_block(&self) -> bool {
@@ -253,22 +248,87 @@ impl<'a> Parser<'a> {
                 self.errors.push(error.with_code(p_diag::codes::E_SYNTAX));
                 return Err(());
             }
-            let code = match kind {
-                TokenKind::Semi => p_diag::codes::E_MISSING_SEMICOLON,
-                TokenKind::RBrace => p_diag::codes::E_UNBALANCED_BRACES,
-                _ => p_diag::codes::E_SYNTAX,
-            };
-            self.error_with_code(
-                tok.span,
-                code,
-                format!(
-                    "expected {}, found {}",
-                    kind.describe(),
-                    tok.kind.describe()
-                ),
-            );
+            if kind == TokenKind::Semi && self.is_after_line_end() && self.can_start_line() {
+                // The line before is the wrong one. The parser goes on as if it had its ';'.
+                let before = self.prev_span();
+                let span = Span::new(before.file, before.end, before.end);
+                let text = "expected ';' at the end of this line";
+                let help = self.slip(Wanted::Token(kind));
+                self.report(span, p_diag::codes::E_MISSING_SEMICOLON, text, help);
+                return Ok(Token { kind, span });
+            }
+            self.unexpected(Wanted::Token(kind), kind.describe());
             Err(())
         }
+    }
+
+    /// Reports the current token, with a hint if this is a common mistake.
+    fn unexpected(&mut self, wanted: Wanted, what: &str) {
+        let tok = self.peek();
+        let help = self.slip(wanted);
+        if tok.kind == TokenKind::Question {
+            let text = "unexpected character '?'";
+            return self.report(tok.span, p_diag::codes::E_INVALID_CHAR, text, help);
+        }
+        let code = match wanted {
+            Wanted::Token(TokenKind::Semi) => p_diag::codes::E_MISSING_SEMICOLON,
+            Wanted::Token(TokenKind::RBrace) => p_diag::codes::E_UNBALANCED_BRACES,
+            _ => p_diag::codes::E_SYNTAX,
+        };
+        let text = format!("expected {what}, found {}", self.found());
+        self.report(tok.span, code, text, help);
+    }
+
+    /// The current token, for a message.
+    fn found(&self) -> String {
+        let tok = self.peek();
+        match tok.kind {
+            TokenKind::Ident => format!("identifier '{}'", self.slice(tok.span)),
+            kind => kind.describe().to_string(),
+        }
+    }
+
+    fn report(
+        &mut self,
+        span: Span,
+        code: &'static str,
+        text: impl Into<String>,
+        help: Option<String>,
+    ) {
+        let error = Diagnostic::error(span, text).with_code(code);
+        self.errors.push(error.with_hint(help));
+    }
+
+    /// Whether a line ends between the current token and the one before it.
+    fn is_after_line_end(&self) -> bool {
+        let (before, here) = (self.prev_span(), self.peek().span);
+        self.pos > 0
+            && (self.at_eof() || self.src[before.end as usize..here.start as usize].contains('\n'))
+    }
+
+    /// Whether the current token can start a statement or a declaration, or ends a block.
+    fn can_start_line(&self) -> bool {
+        let kind = self.peek_kind();
+        kind.is_keyword() || matches!(kind, TokenKind::Ident | TokenKind::RBrace | TokenKind::Eof)
+    }
+
+    /// The position of the `)` for the `(` at `open`, if there is one there.
+    fn closing_paren(&self, open: usize) -> Option<usize> {
+        if self.tokens.get(open)?.kind != TokenKind::LParen {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (i, tok) in self.tokens.iter().enumerate().skip(open) {
+            match tok.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        None
     }
 
     fn is_ident_kind(kind: TokenKind) -> bool {
@@ -297,15 +357,14 @@ impl<'a> Parser<'a> {
             Ok(Ident::new(self.slice(tok.span), tok.span))
         } else {
             let tok = self.peek();
-            let msg = if tok.kind.is_keyword() {
-                format!(
-                    "reserved keyword {} cannot be used as an identifier",
-                    tok.kind.describe()
-                )
+            if tok.kind.is_keyword() {
+                let word = tok.kind.describe();
+                let text = format!("reserved keyword {word} cannot be used as an identifier");
+                let help = self.slip(Wanted::Name);
+                self.report(tok.span, p_diag::codes::E_SYNTAX, text, help);
             } else {
-                format!("expected identifier, found {}", tok.kind.describe())
-            };
-            self.error(tok.span, msg);
+                self.unexpected(Wanted::Name, "identifier");
+            }
             Err(())
         }
     }
@@ -386,22 +445,55 @@ impl<'a> Parser<'a> {
             && self.peek_at(2).kind == TokenKind::Eq
     }
 
-    fn sync_top_decl(&mut self) {
-        while !self.at_eof() {
-            if self.eat(TokenKind::Semi).is_some() || self.eat(TokenKind::RBrace).is_some() {
-                return;
+    /// Skips the rest of a malformed declaration that starts at the token `start`, with its body.
+    fn sync_top_decl(&mut self, start: usize) {
+        let (mut depth, mut parens) = (0usize, 0usize);
+        for tok in &self.tokens[start..self.pos] {
+            match tok.kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => depth = depth.saturating_sub(1),
+                TokenKind::LParen => parens += 1,
+                TokenKind::RParen => parens = parens.saturating_sub(1),
+                _ => {}
             }
-            if self.at_top_decl_start() {
-                return;
-            }
-            self.bump();
         }
+        while !self.at_eof() {
+            if self.at_top_decl_start() && (depth == 0 || self.is_after_body()) {
+                return;
+            }
+            match self.bump().kind {
+                TokenKind::Semi if depth == 0 && parens == 0 => return,
+                TokenKind::RParen => parens = parens.saturating_sub(1),
+                TokenKind::RBrace if depth <= 1 => return,
+                TokenKind::RBrace => depth -= 1,
+                TokenKind::LBrace => depth += 1,
+                _ => {}
+            }
+        }
+    }
+
+    /// In a body whose '}' may be missing: whether a declaration starts here that no body has.
+    fn is_after_body(&self) -> bool {
+        use TokenKind::*;
+        matches!(self.prev_kind(), Some(Semi | RBrace))
+            && matches!(
+                self.peek_kind(),
+                Type | Enum
+                    | Event
+                    | EventSet
+                    | Interface
+                    | Machine
+                    | Spec
+                    | Scenario
+                    | Module
+                    | Test
+            )
     }
 
     /// Skips the rest of a malformed statement, with its body if it has one.
     fn sync_stmt(&mut self) {
         self.sync_member();
-        while self.at(TokenKind::Else) {
+        while self.at(TokenKind::Else) || self.at_ident_text("catch") {
             self.sync_member();
         }
     }
@@ -427,9 +519,16 @@ impl<'a> Parser<'a> {
 
     /// Skips the rest of a malformed `var`, but not a `var` that follows a missing `;`.
     fn sync_var_decl(&mut self) {
-        while !self.at_eof() && !self.at(TokenKind::RBrace) && !self.at(TokenKind::Var) {
-            if self.bump().kind == TokenKind::Semi {
-                return;
+        let mut depth = 0usize;
+        while !self.at_eof()
+            && !self.at(TokenKind::Var)
+            && (depth > 0 || !self.at(TokenKind::RBrace))
+        {
+            match self.bump().kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => depth -= 1,
+                TokenKind::Semi => return,
+                _ => {}
             }
         }
     }
@@ -451,7 +550,7 @@ impl<'a> Parser<'a> {
                     if self.pos == start_pos && !self.at_eof() {
                         self.bump();
                     }
-                    self.sync_top_decl();
+                    self.sync_top_decl(start_pos);
                     decls.push(TopDecl::Error(start_span.merge(self.prev_span())));
                 }
             }
@@ -461,6 +560,7 @@ impl<'a> Parser<'a> {
 
     fn parse_top_decl(&mut self) -> Result<TopDecl, ()> {
         use TokenKind::*;
+        self.start = self.pos;
         if self.at(Ghost) || self.at_ident_text("ghost") {
             let g = self.bump();
             if self.at(Event) {
@@ -538,11 +638,14 @@ impl<'a> Parser<'a> {
             Proof => self.parse_proof_block().map(TopDecl::ProofBlock),
             _ => {
                 let tok = self.peek();
-                let message = match self.at_define() {
-                    true => MISPLACED_DEFINE.to_owned(),
-                    false => format!("unexpected token {} at top level", tok.kind.describe()),
+                let (message, help) = match self.at_define() {
+                    true => (MISPLACED_DEFINE.to_owned(), None),
+                    false => (
+                        format!("unexpected token {} at top level", self.found()),
+                        self.slip(Wanted::Declaration),
+                    ),
                 };
-                self.error(tok.span, message);
+                self.report(tok.span, p_diag::codes::E_SYNTAX, message, help);
                 Err(())
             }
         }
@@ -746,6 +849,12 @@ impl<'a> Parser<'a> {
 
     fn parse_machine(&mut self, kind: MachineKind) -> Result<MachineDecl, ()> {
         let start = self.bump().span;
+        if kind == MachineKind::Spec && self.at(TokenKind::Machine) {
+            let help = "write `spec S observes e1, e2 { .. }`".to_string();
+            let span = self.bump().span;
+            let text = "a spec is not a machine";
+            self.report(span, p_diag::codes::E_SYNTAX, text, Some(help));
+        }
         let name = self.expect_ident()?;
         let mut params = self.parse_machine_params(kind);
         let buffer = self.parse_buffer_annotation(kind);
@@ -859,16 +968,13 @@ impl<'a> Parser<'a> {
                     Err(()) => self.sync_member(),
                 },
                 _ => {
-                    let tok = self.peek();
-                    let message = match self.at_define() {
-                        true => MISPLACED_DEFINE.to_owned(),
-                        false => format!(
-                            "expected 'var', 'fun', 'state', or a handler such as 'on' inside \
-                             machine body, found {}",
-                            tok.kind.describe()
-                        ),
-                    };
-                    self.error(tok.span, message);
+                    if self.at_define() {
+                        self.error(self.peek().span, MISPLACED_DEFINE);
+                    } else {
+                        let what = "'var', 'fun', 'state', or a handler such as 'on' inside \
+                                    machine body";
+                        self.unexpected(Wanted::Member, what);
+                    }
                     self.sync_member();
                 }
             }
@@ -918,19 +1024,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_var_decl(&mut self, is_ghost: bool, ghost_span: Option<Span>) -> Result<VarDecl, ()> {
+        self.start = self.pos;
         let vspan = self.expect(TokenKind::Var)?.span;
         let start = ghost_span.unwrap_or(vspan);
         let names = self.parse_ident_list()?;
         if !self.at(TokenKind::Colon) && !self.at(TokenKind::Eq) {
-            let tok = self.peek();
             let name = names[0].as_str();
-            self.error(
-                tok.span,
-                format!(
-                    "expected ':' and a type, or '=' and a value, after 'var {name}', found {}",
-                    tok.kind.describe()
-                ),
-            );
+            let what = format!("':' and a type, or '=' and a value, after 'var {name}'");
+            self.unexpected(Wanted::Token(TokenKind::Colon), &what);
             return Err(());
         }
         let ty = if self.eat(TokenKind::Colon).is_some() {
@@ -960,6 +1061,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_fun_decl(&mut self) -> Result<FunDecl, ()> {
+        self.start = self.pos;
         let start = self.expect(TokenKind::Fun)?.span;
         let name = self.expect_ident()?;
         self.expect(TokenKind::LParen)?;
@@ -1037,14 +1139,8 @@ impl<'a> Parser<'a> {
             end = self.expect(TokenKind::Semi)?.span;
         }
         if ret_param.is_none() && requires.is_empty() && ensures.is_empty() {
-            let tok = self.peek();
-            self.error(
-                tok.span,
-                format!(
-                    "expected '{{', ';', or contract clause after function signature, found {}",
-                    tok.kind.describe()
-                ),
-            );
+            let what = "'{', ';', or contract clause after function signature";
+            self.unexpected(Wanted::Signature, what);
             return Err(());
         }
         Ok(FunDecl {
@@ -1088,6 +1184,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_state_decl(&mut self) -> Result<StateDecl, ()> {
+        self.start = self.pos;
         let start = self.peek().span;
         let is_start = self.eat(TokenKind::Start).is_some();
         let temperature = if self.eat(TokenKind::Hot).is_some() {
@@ -1123,6 +1220,7 @@ impl<'a> Parser<'a> {
 
     fn parse_state_item(&mut self) -> Result<StateItem, ()> {
         use TokenKind::*;
+        self.start = self.pos;
         match self.peek_kind() {
             Entry => {
                 let start = self.bump().span;
@@ -1213,28 +1311,14 @@ impl<'a> Parser<'a> {
                         })
                     }
                 } else {
-                    let tok = self.peek();
-                    self.error(
-                        tok.span,
-                        format!(
-                            "expected 'do' or 'goto' in 'on' handler, found {}",
-                            tok.kind.describe()
-                        ),
-                    );
+                    self.unexpected(Wanted::Do, "'do' or 'goto' in 'on' handler");
                     Err(())
                 }
             }
             _ if self.at_action() => self.parse_action().map(StateItem::Action),
             _ => {
-                let tok = self.peek();
-                self.error(
-                    tok.span,
-                    format!(
-                        "expected state item ('entry', 'exit', 'defer', 'ignore', 'on', 'action'), \
-                         found {}",
-                        tok.kind.describe()
-                    ),
-                );
+                let what = "state item ('entry', 'exit', 'defer', 'ignore', 'on', 'action')";
+                self.unexpected(Wanted::StateItem, what);
                 Err(())
             }
         }
@@ -1421,7 +1505,9 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self) -> Result<Stmt, ()> {
         self.enter_depth()?;
+        let outer = std::mem::replace(&mut self.start, self.pos);
         let res = self.parse_stmt_inner();
+        self.start = outer;
         self.leave_depth();
         res
     }
@@ -1477,7 +1563,7 @@ impl<'a> Parser<'a> {
             }
             Return => {
                 let start = self.bump().span;
-                let value = if self.at(Semi) {
+                let value = if self.at(Semi) || self.at(RBrace) {
                     None
                 } else {
                     Some(self.parse_expr()?)
@@ -1763,14 +1849,8 @@ impl<'a> Parser<'a> {
                         SlashEq => BinOp::Div,
                         PercentEq => BinOp::Mod,
                         _ => {
-                            self.error(
-                                tok.span,
-                                format!(
-                                    "expected '=' or an operator such as '+=' after the variable, \
-                                     found {}",
-                                    tok.kind.describe()
-                                ),
-                            );
+                            let what = "'=' or an operator such as '+=' after the variable";
+                            self.unexpected(Wanted::Assignment, what);
                             return Err(());
                         }
                     };
@@ -1787,11 +1867,7 @@ impl<'a> Parser<'a> {
             }
             Var => self.reject_var_outside_block(),
             _ => {
-                let tok = self.peek();
-                self.error(
-                    tok.span,
-                    format!("expected statement, found {}", tok.kind.describe()),
-                );
+                self.unexpected(Wanted::Statement, "statement");
                 Err(())
             }
         }
@@ -1807,20 +1883,40 @@ impl<'a> Parser<'a> {
         use TokenKind::*;
         self.at_ident_text("for")
             && self.peek_at(1).kind == LParen
-            && match self.peek_at(2).kind {
-                Var | Ghost => true,
-                Ident => match self.peek_at(3).kind {
-                    In | Colon => true,
-                    Comma => self.peek_at(4).kind == Ident && self.peek_at(5).kind == In,
+            && (self.wrong_for_header().is_some()
+                || match self.peek_at(2).kind {
+                    Var | Ghost => true,
+                    Ident => match self.peek_at(3).kind {
+                        In | Colon => true,
+                        Comma => self.peek_at(4).kind == Ident && self.peek_at(5).kind == In,
+                        _ => false,
+                    },
                     _ => false,
-                },
-                _ => false,
-            }
+                })
+    }
+
+    /// The end of the header of a loop as in other languages: `for (i = 0; i < n; i += 1)` or
+    /// `for (x of s) {`. A call of a function `for` has no `;` in it and no block after it.
+    fn wrong_for_header(&self) -> Option<usize> {
+        let end = self.closing_paren(self.pos + 1)?;
+        let header = &self.tokens[self.pos + 2..end];
+        let has = |kind| header.iter().any(|t| t.kind == kind);
+        let is_loop = self.tokens[end + 1].kind == TokenKind::LBrace;
+        (has(TokenKind::Semi) || (is_loop && !has(TokenKind::In))).then_some(end)
     }
 
     /// An error in the header does not end the parse, as the body would make many more.
     #[inline(never)]
     fn parse_for_loop(&mut self) -> Result<Stmt, ()> {
+        if let Some(end) = self.wrong_for_header() {
+            let start = self.bump().span;
+            let text = "the header of 'for' has the form `x in s`";
+            let help = Some(slips::FOR.to_string());
+            let header = self.peek().span.merge(self.tokens[end].span);
+            self.report(header, p_diag::codes::E_SYNTAX, text, help);
+            self.pos = end + 1;
+            return Ok(Stmt::Error(start.merge(self.parse_stmt()?.span())));
+        }
         let start = self.bump().span;
         self.expect(TokenKind::LParen)?;
         let InBinder { vars, over, .. } = self.parse_in_binder()?;
@@ -2214,10 +2310,44 @@ impl<'a> Parser<'a> {
     // ---- Types ----
 
     fn parse_type(&mut self) -> Result<TypeExpr, ()> {
+        let first = self.pos;
+        let ty = self.parse_type_in_cast()?;
+        self.reject_foreign_type(first);
+        Ok(ty)
+    }
+
+    /// `x as Row [0]` and `x as Row < y` are allowed, so nothing is wrong with what comes next.
+    fn parse_type_in_cast(&mut self) -> Result<TypeExpr, ()> {
         self.enter_depth()?;
         let res = self.parse_type_inner();
         self.leave_depth();
         res
+    }
+
+    /// `list[int]`, `int[]` and `int?` are types of other languages. The parser goes on after them.
+    fn reject_foreign_type(&mut self, first: usize) {
+        let ty = self.source(first..self.pos);
+        let help = match self.peek_kind() {
+            TokenKind::LBrack if self.peek_at(1).kind == TokenKind::RBrack => {
+                format!("write `seq[{ty}]`")
+            }
+            TokenKind::LBrack | TokenKind::Lt if slips::foreign_type(&ty).is_some() => {
+                format!("write `{}`", self.type_in_p(first))
+            }
+            TokenKind::Question => format!("write `option[{ty}]`"),
+            _ => return,
+        };
+        let tok = self.bump();
+        let mut open = usize::from(tok.kind != TokenKind::Question);
+        while open > 0 && !matches!(self.peek_kind(), TokenKind::Semi | TokenKind::Eof) {
+            match self.bump().kind {
+                TokenKind::LBrack | TokenKind::Lt => open += 1,
+                TokenKind::RBrack | TokenKind::Gt => open -= 1,
+                _ => {}
+            }
+        }
+        let text = format!("unexpected {} after a type", tok.kind.describe());
+        self.report(tok.span, p_diag::codes::E_SYNTAX, text, Some(help));
     }
 
     fn parse_type_inner(&mut self) -> Result<TypeExpr, ()> {
@@ -2294,11 +2424,7 @@ impl<'a> Parser<'a> {
                 Ok(TypeExpr::Named(id))
             }
             _ => {
-                let tok = self.peek();
-                self.error(
-                    tok.span,
-                    format!("expected type, found {}", tok.kind.describe()),
-                );
+                self.unexpected(Wanted::Type, "type");
                 Err(())
             }
         }
@@ -2307,7 +2433,24 @@ impl<'a> Parser<'a> {
     // ---- Expressions (Pratt parser) ----
 
     fn parse_expr(&mut self) -> Result<Expr, ()> {
-        self.parse_expr_bp(0)
+        let value = self.parse_expr_bp(0)?;
+        if self.at(TokenKind::Question) {
+            return self.reject_question(value);
+        }
+        Ok(value)
+    }
+
+    /// `c ? a : b`
+    #[inline(never)]
+    fn reject_question(&mut self, cond: Expr) -> Result<Expr, ()> {
+        let help = "write `if (c) a else b` for `c ? a : b`".to_string();
+        let text = "unexpected character '?'";
+        let span = self.bump().span;
+        self.report(span, p_diag::codes::E_INVALID_CHAR, text, Some(help));
+        self.parse_expr()?;
+        self.expect(TokenKind::Colon)?;
+        self.parse_expr()?;
+        Ok(cond)
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, ()> {
@@ -2515,7 +2658,7 @@ impl<'a> Parser<'a> {
         } else {
             CastKind::To
         };
-        let ty = self.parse_type()?;
+        let ty = self.parse_type_in_cast()?;
         let span = lhs.span().merge(ty.span());
         Ok(Expr::Cast {
             expr: Box::new(lhs),
@@ -2598,6 +2741,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_quant_expr(&mut self) -> Result<Expr, ()> {
         use TokenKind::*;
+        let first = self.pos;
         let tok = self.bump();
         let kind = if tok.kind == Forall {
             QuantKind::Forall
@@ -2611,8 +2755,13 @@ impl<'a> Parser<'a> {
             binders.push(self.parse_quant_binder()?);
         }
         self.expect(RParen)?;
-        self.expect(Colon)?;
-        self.expect(Colon)?;
+        if !self.at(Colon) || self.peek_at(1).kind != Colon {
+            self.start = first;
+            self.unexpected(Wanted::TwoColons, "'::'");
+            return Err(());
+        }
+        self.bump();
+        self.bump();
         let body = self.parse_expr_bp(0)?;
         let span = tok.span.merge(body.span());
         Ok(Expr::Quant {
@@ -2867,11 +3016,7 @@ impl<'a> Parser<'a> {
             LBrack => self.parse_seq(),
             LBrace => self.parse_set_or_map(),
             _ => {
-                let tok = self.peek();
-                self.error(
-                    tok.span,
-                    format!("expected expression, found {}", tok.kind.describe()),
-                );
+                self.unexpected(Wanted::Expression, "expression");
                 Err(())
             }
         }
@@ -2918,9 +3063,9 @@ impl<'a> Parser<'a> {
         if self.at(end) || self.eat(TokenKind::Comma).is_some() {
             return Ok(());
         }
-        let tok = self.peek();
-        let (end, found) = (end.describe(), tok.kind.describe());
-        self.error(tok.span, format!("expected ',' or {end}, found {found}"));
+        let text = format!("expected ',' or {}, found {}", end.describe(), self.found());
+        let help = self.slip(Wanted::Token(end));
+        self.report(self.peek().span, p_diag::codes::E_SYNTAX, text, help);
         Err(())
     }
 
@@ -3247,11 +3392,7 @@ impl<'a> Parser<'a> {
             }
             Ident | Forall | Exists => Ok(ModExpr::Named(self.expect_ident()?)),
             _ => {
-                let tok = self.peek();
-                self.error(
-                    tok.span,
-                    format!("expected module expression, found {}", tok.kind.describe()),
-                );
+                self.unexpected(Wanted::Module, "module expression");
                 Err(())
             }
         }
@@ -3264,7 +3405,9 @@ impl<'a> Parser<'a> {
             Some(_) => Some(self.parse_type()?),
             None => None,
         };
-        let value = if self.at(TokenKind::Semi) {
+        let is_open = self.at(TokenKind::Semi)
+            || (!self.at(TokenKind::Eq) && self.is_after_line_end() && self.can_start_line());
+        let value = if is_open {
             if ty.is_none() {
                 let message = format!(
                     "a constant without a value needs a type: `const {}: int;`",
@@ -3515,6 +3658,11 @@ impl<'a> Parser<'a> {
         let (mut defines, mut expect, mut reachables) = (Vec::new(), None, Vec::new());
         let errors_before = self.errors.len();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            // After a wrong clause such as `system = { A };`.
+            if self.errors.len() > errors_before && self.eat(TokenKind::Semi).is_some() {
+                continue;
+            }
+            self.start = self.pos;
             let first = self.peek().span;
             let item = if self.at_ident_text("system") {
                 self.parse_system_clause().map(|expr| {

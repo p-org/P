@@ -23,7 +23,8 @@ pub fn did_you_mean<'a>(
             continue;
         }
         let dist = damerau_levenshtein(&needle_chars, &cand_chars);
-        if dist <= max_dist {
+        // `Q` is not like `S` at all.
+        if dist <= max_dist && dist < needle_chars.len() {
             let exact_ci = dist == 0;
             let better = match best {
                 None => true,

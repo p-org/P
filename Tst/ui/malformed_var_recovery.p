@@ -14,8 +14,8 @@ machine Node {
             var a: ; //~ ERROR E0010: expected type
             var b: int, c: int; //~ ERROR E0011: expected ';', found ','
             var d int; //~ ERROR E0010: expected ':'
-            var e: int
-            var f: int; //~ ERROR E0011: expected ';', found 'var'
+            var e: int //~ ERROR E0011: expected ';' at the end of this line
+            var f: int;
             count = 1;
         }
         on ePing do (v: int) {

@@ -163,7 +163,7 @@ var log = [];
 Collections have methods. Prefer them to the older operators `+=`, `-=`, `sizeof`, `keys` and `values`.
 1. seq: s.append(x), s.insert(i, x), s.removeAt(i), s.first(), s.last(), x = s.popFront(), x = s.popBack()
 2. set: s.add(x), s.remove(x)
-3. map: m[k] = v, m.get(k, d) which gives d if k is missing, m.insertNew(k, v) which fails if k is there, m.remove(k), m.keys() which is a set, m.values() which is a sequence
+3. map: m[k] = v, m.get(k, d) which gives d if k is missing, m.get(k) which gives an option as described in <about_options></about_options>, m.insertNew(k, v) which fails if k is there, m.remove(k), m.keys() which is a set, m.values() which is a sequence
 4. all: c.contains(x), c.size(), c.isEmpty()
 
 A method that changes the collection is a statement and gives no value. popFront and popBack remove an element and give it: write them as the whole right side of an assignment.
@@ -603,6 +603,38 @@ if (rr !in sq) {
 
 </about_operations_on_collections>
 </about_collection_types>
+
+<about_options>
+option[T] is a value of type T that may be missing: `none`, or a value. T cannot be any, data or another option.
+1. A value becomes an option by itself where an option is asked for: `best = 3;`, `return n;`, `send m, eFound, 3;`, `best == 3`. There is no `some(3)`.
+2. m.get(k) gives an option: the value of key k in map m, or none if the key is missing.
+3. `if (var x = o) { ... } else { ... }` looks into option o. In the first block, x is a copy of the value and cannot be changed. Write no type after x. This is the usual way to read an option.
+4. o.getOr(d) gives the value, or d if o is none. o.value() fails if o is none.
+
+Here is an example of options:
+<option_example>
+var best: option[int];
+var ages: map[string, int];
+var total: int;
+
+best = 3;
+best = none;
+if (best == none) { best = ages.get("ann"); }
+if (var age = best) {
+  total = total + age;
+} else {
+  print "nobody is known";
+}
+total = total + ages.get("bob").getOr(0);
+</option_example>
+
+Here is an INCORRECT example, as an option is not the value in it:
+<option_incorrect_example>
+var best: option[int];
+var total: int;
+total = total + best;
+</option_incorrect_example>
+</about_options>
 
 <about_user_defined_types>
 1. P supports assigning names to types i.e., creating typedef.

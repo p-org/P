@@ -115,6 +115,11 @@ impl PValueBuilder {
         val: &LockstepVal,
         ty: &PType,
     ) -> Result<String, String> {
+        // A value inside an option is written like the value itself.
+        let ty = match ty {
+            PType::Option(t) => t,
+            ty => ty,
+        };
         Ok(match val {
             LockstepVal::Unit => "null".to_string(),
             LockstepVal::Bool(b) => b.to_string(),
@@ -222,6 +227,7 @@ fn p_type_syntax(core: &CoreProgram, ty: &PType) -> Result<String, String> {
             .get(eid.0 as usize)
             .map(|e| e.name.to_string())
             .ok_or_else(|| format!("enum {eid:?} missing"))?,
+        PType::Option(t) => format!("option[{}]", p_type_syntax(core, t)?),
         PType::Seq(t) => format!("seq[{}]", p_type_syntax(core, t)?),
         PType::Set(t) => format!("set[{}]", p_type_syntax(core, t)?),
         PType::Map(k, v) => format!(
@@ -727,8 +733,12 @@ fn compare_monitor(
         .ok_or_else(|| format!("spec/scenario monitor '{monitor_name}' not found in '{tag}'"))?;
 
     // 1. Run in `p-vm` `Runtime` via synthetic `announce` driver.
-    let (vm_steps, ids, driver_code) =
-        run_monitor_in_vm(tag, p_src, &base_core, mon_ir, args, events)?;
+    let MonitorRun {
+        steps: vm_steps,
+        error: vm_error,
+        ids,
+        code: driver_code,
+    } = run_monitor_in_vm(tag, p_src, &base_core, mon_ir, args, events)?;
 
     // 2. Run in `p-observe-core::VmMonitor`.
     let obs_steps = if with_vm_monitor {
@@ -769,10 +779,17 @@ fn compare_monitor(
         ));
     }
 
-    // Compare state + error at every step against `p-observe-core::VmMonitor` as well.
+    // Compare the state at every step and the text of the error with `p-observe-core::VmMonitor`.
     let vm_obs_proj: Vec<(usize, String, Option<String>)> = vm_steps
         .iter()
-        .map(|s| (s.step_index, s.state.clone(), s.error.clone()))
+        .map(|s| {
+            let error = s.error.as_ref().and(vm_error.as_ref());
+            (
+                s.step_index,
+                s.state.clone(),
+                error.map(|e| monitor_error_text(e, monitor_name)),
+            )
+        })
         .collect();
     if let Some(obs_steps) = obs_steps
         && vm_obs_proj != obs_steps
@@ -1074,6 +1091,15 @@ fn machine_ids(rt: &Runtime, target: u64) -> LockstepMachines {
     }
 }
 
+/// A run of a monitor in `p-vm`.
+struct MonitorRun {
+    steps: Vec<MonitorStepSnapshot>,
+    /// What stopped the last step.
+    error: Option<VmError>,
+    ids: LockstepMachines,
+    code: Arc<Code>,
+}
+
 fn run_monitor_in_vm(
     tag: &str,
     p_src: &str,
@@ -1081,7 +1107,7 @@ fn run_monitor_in_vm(
     mon_ir: &p_ir::IrMachine,
     args: &[LockstepVal],
     events: &[LockstepEvent],
-) -> Result<(Vec<MonitorStepSnapshot>, LockstepMachines, Arc<Code>), String> {
+) -> Result<MonitorRun, String> {
     let monitor_name = mon_ir.name.as_str();
     let n_peers = events
         .iter()
@@ -1162,17 +1188,27 @@ fn run_monitor_in_vm(
     let mut snapshots = Vec::with_capacity(events.len() + 1);
     snapshots.push(snapshot_monitor(&rt, &code, monitor_name, 0, None)?);
 
+    let mut error = None;
     for k in 0..events.len() {
-        let step_err = rt.run_handler(StepAction::RunActor(driver_id)).err();
-        let snap = snapshot_monitor(&rt, &code, monitor_name, k + 1, step_err)?;
-        let failed = snap.error.is_some();
-        snapshots.push(snap);
-        if failed {
+        error = rt.run_handler(StepAction::RunActor(driver_id)).err();
+        snapshots.push(snapshot_monitor(
+            &rt,
+            &code,
+            monitor_name,
+            k + 1,
+            error.as_ref(),
+        )?);
+        if error.is_some() {
             break;
         }
     }
 
-    Ok((snapshots, ids, code))
+    Ok(MonitorRun {
+        steps: snapshots,
+        error,
+        ids,
+        code,
+    })
 }
 
 fn run_monitor_in_vm_observe(
@@ -1199,8 +1235,7 @@ fn run_monitor_in_vm_observe(
         match mon.on_event(&rec, idx) {
             Ok(()) => out.push((idx + 1, mon.current_state().to_string(), None)),
             Err(err) => {
-                let tag = classify_monitor_error_msg(&err.message);
-                out.push((idx + 1, mon.current_state().to_string(), Some(tag)));
+                out.push((idx + 1, mon.current_state().to_string(), Some(err.message)));
                 break;
             }
         }
@@ -1348,7 +1383,7 @@ fn snapshot_monitor(
     code: &Code,
     monitor_name: &str,
     step_index: usize,
-    err: Option<VmError>,
+    err: Option<&VmError>,
 ) -> Result<MonitorStepSnapshot, String> {
     let mon = rt
         .monitors()
@@ -1377,7 +1412,7 @@ fn snapshot_monitor(
         is_hot: st.temperature == Temperature::Hot,
         is_cold: st.temperature == Temperature::Cold,
         fields,
-        error: err.as_ref().map(vm_error_tag),
+        error: err.map(vm_error_tag),
     })
 }
 
@@ -1420,19 +1455,16 @@ fn vm_error_tag(err: &VmError) -> String {
     }
 }
 
-fn classify_monitor_error_msg(msg: &str) -> String {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("unhandled event") {
-        "UnhandledEvent".to_string()
-    } else if lower.contains("assumption failed") {
-        "AssumptionFailed".to_string()
-    } else if lower.contains("invalid")
-        || lower.contains("out of bounds")
-        || lower.contains("division")
-    {
-        "InvalidOperation".to_string()
-    } else {
-        "AssertionFailed".to_string()
+/// What `VmMonitor` says about an error of `p-vm`.
+fn monitor_error_text(err: &VmError, monitor: &str) -> String {
+    match err {
+        VmError::AssertionFailed { message, .. } | VmError::InvalidOperation(message) => {
+            message.clone()
+        }
+        VmError::UnhandledEvent { state, event, .. } => {
+            format!("unhandled event '{event}' in state '{state}' of monitor '{monitor}'")
+        }
+        other => format!("{other:?}"),
     }
 }
 
@@ -1680,6 +1712,8 @@ fn typed_rust_expr(
     let inner = |v: &LockstepVal, t: &PType| typed_rust_expr(core, crate_name, v, t, "", ids);
     Ok(match (val, ty) {
         (_, PType::Any | PType::Data) => val.to_pany_expr(core, crate_name, ids)?,
+        (LockstepVal::Unit, PType::Option(_)) => "None".to_string(),
+        (_, PType::Option(t)) => format!("Some({})", inner(val, t)?),
         (LockstepVal::Bool(b), PType::Bool) => b.to_string(),
         (LockstepVal::Int(i), PType::Int) => format!("{i}i64"),
         (LockstepVal::Float(bits), PType::Float) => {

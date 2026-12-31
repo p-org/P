@@ -11,7 +11,7 @@ use crate::check::{BodyChecker, assign_var};
 use crate::env::alloc_var;
 use crate::hir::{
     HirExpr, HirExprKind, HirFun, HirLValue, HirLValueKind, HirLoopInvariant, HirStmt, Program,
-    VarId, VarRole,
+    ReadOnly, VarId, VarRole,
 };
 use crate::ty::{PType, format_type};
 
@@ -135,7 +135,7 @@ impl BodyChecker<'_> {
 
     fn declare_loop_var(&mut self, name: &Ident, ty: PType) -> Result<VarId, StrictAbort> {
         let vid = self.declare_local(name, ty, false)?;
-        self.prog.vars[vid.0 as usize].is_loop_var = true;
+        self.prog.vars[vid.0 as usize].read_only = Some(ReadOnly::Loop);
         Ok(vid)
     }
 

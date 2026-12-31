@@ -1320,3 +1320,52 @@ fn c8_permission_subtyped_interface_and_payload_taint_rejected_soundly() {
         "C-8 (payload): ExplicitEngine must catch the bug"
     );
 }
+
+/// Why the machine `Worker` of `src` cannot be exchanged for another worker.
+fn why_workers_differ(src: &str) -> Option<IneligibilityReason> {
+    let (_, code) = compile_src(src);
+    let symmetry = ScalarsetSymmetry::analyze(&code, 0, &ScalarsetConfig::default());
+    let mut reports = symmetry.pool_reports().iter();
+    let worker = reports.find(|r| r.machine_name == "Worker");
+    worker.expect("Worker report").reason
+}
+
+#[test]
+fn a_machine_that_comes_out_of_an_option_still_tells_workers_apart() {
+    let main = |steps: &str| {
+        format!(
+            "machine Worker {{ start state S {{ }} }}
+            machine Main {{
+                var last: option[Worker];
+                var all: map[int, Worker];
+                entry {{
+                    all[1] = new Worker();
+                    all[2] = new Worker();
+                    last = all[2];
+                    {steps}
+                }}
+            }}"
+        )
+    };
+    let in_order = Some(IneligibilityReason::OrderedSetIndexing);
+    let text = Some(IneligibilityReason::FormatEscape);
+    for (steps, expected) in [
+        ("var ws = {last.value()}; for (w in ws) { }", in_order),
+        ("var ws = {last}; for (w in ws) { }", in_order),
+        ("var ws = {last.getOr(all[1])}; for (w in ws) { }", in_order),
+        (
+            "if (var w = all.get(1)) { var ws = {w}; for (x in ws) { } }",
+            in_order,
+        ),
+        (
+            "var t = f\"{last.value()}\"; assert t != \"machine(2)\";",
+            text,
+        ),
+        (
+            "var n = last.value(); assert n != all[1] && last != none;",
+            None,
+        ),
+    ] {
+        assert_eq!(why_workers_differ(&main(steps)), expected, "{steps}");
+    }
+}

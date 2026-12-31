@@ -39,8 +39,8 @@ machine Main {
             //~ HELP write 'c.size()'
             n = ids.first(); //~ ERROR E0211: 'set[int]' has no method 'first'
             //~ HELP it has add, remove, contains, size, isEmpty
-            n = n.size(); //~ ERROR E0211: 'int' has no methods; a seq, a set and a map have them
-            n = ages.get("a"); //~ ERROR E0202: 'get' also needs the value for a missing key: 'm.get(k, d)'
+            n = n.size(); //~ ERROR E0211: 'int' has no methods; a seq, a set, a map and an option have them
+            n = ages.get("a"); //~ ERROR E0201: expected 'int', found 'option[int]'
             nums.append(1, 2); //~ ERROR E0202: 'append' takes 1 argument, found 2
             n = nums.size(1); //~ ERROR E0202: 'size' takes 0 arguments, found 1
 

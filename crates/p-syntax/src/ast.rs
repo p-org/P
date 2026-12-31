@@ -453,6 +453,15 @@ pub enum Stmt {
         else_branch: Option<Box<Stmt>>,
         span: Span,
     },
+    /// `if (var x = e) a else b`: runs `a`, where `x` is the value inside the option `e`, or runs
+    /// `b` if `e` is `none`.
+    IfVar {
+        name: Ident,
+        value: Expr,
+        then_branch: Box<Stmt>,
+        else_branch: Option<Box<Stmt>>,
+        span: Span,
+    },
     /// `switch (e) { case A, B { } default { } }`
     Switch {
         value: Expr,
@@ -553,6 +562,7 @@ impl Stmt {
             | Stmt::For { span: s, .. }
             | Stmt::Switch { span: s, .. }
             | Stmt::If { span: s, .. }
+            | Stmt::IfVar { span: s, .. }
             | Stmt::Ctor { span: s, .. }
             | Stmt::FunCall { span: s, .. }
             | Stmt::Raise { span: s, .. }

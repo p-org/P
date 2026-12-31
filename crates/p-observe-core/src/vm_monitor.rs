@@ -1598,6 +1598,13 @@ impl VmMonitor {
                             .index_get(&frame.regs[idx as usize], &self.strings)?;
                         frame.regs[dst as usize] = v;
                     }
+                    Instr::OptionValue(dst, src) => {
+                        let value = frame.regs[src as usize].clone();
+                        if value == MonValue::Null {
+                            return Err("the option is empty".to_string());
+                        }
+                        frame.regs[dst as usize] = value;
+                    }
                     Instr::IndexSet(coll, idx, val) => {
                         let k = frame.regs[idx as usize].clone();
                         let v = frame.regs[val as usize].clone();

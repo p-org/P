@@ -870,6 +870,10 @@ impl<'a> Lowering<'a> {
                 }
             }
             HirExprKind::Collection {
+                op: CollectionOp::Value,
+                args,
+            } => ok = and(ok, format!("({} ≠ none)", cx.emit_val(&args[0]))),
+            HirExprKind::Collection {
                 op: CollectionOp::Literal,
                 args,
             } if matches!(e.ty, PType::Map(..)) => {

@@ -1510,6 +1510,69 @@ impl<'a> Formatter<'a> {
         self.flush_inline_comments(over_start, in_tok.map(|s| s.end), true, false);
     }
 
+    /// What follows `if (`.
+    fn format_if_tail(
+        &mut self,
+        cond: &Expr,
+        then_branch: &Stmt,
+        else_branch: Option<&Stmt>,
+        next_start: u32,
+    ) {
+        self.format_expr(cond, 0, true);
+        let rparen = self
+            .find_last_token_in_range(TokenKind::RParen, cond.span().end, then_branch.span().start)
+            .map(|t| t.span);
+        if let Some(rp) = rparen {
+            self.flush_inline_comments(rp.start, Some(cond.span().end), false, true);
+        }
+        self.out.push(')');
+        let rparen_end = rparen.map_or(cond.span().end, |s| s.end);
+        let then_next = else_branch.as_ref().map_or(next_start, |eb| {
+            self.find_token_in_range(TokenKind::Else, then_branch.span().end, eb.span().start)
+                .map_or(eb.span().start, |t| t.span.start)
+        });
+        self.format_control_body(then_branch, rparen_end, then_next);
+
+        if let Some(eb) = else_branch {
+            let else_tok = self
+                .find_token_in_range(TokenKind::Else, then_branch.span().end, eb.span().start)
+                .map(|t| t.span);
+            let else_start = else_tok.map_or(eb.span().start, |s| s.start);
+            let else_end = else_tok.map_or(eb.span().start, |s| s.end);
+
+            let then_is_block = matches!(then_branch, Stmt::Block(_, _));
+            let has_comment_before_else = self.has_trivia_before(else_start);
+
+            if then_is_block && !has_comment_before_else {
+                self.out.push_str(" else");
+            } else {
+                let trail = self.flush_trailing_same_line_comments(
+                    then_branch.span().end,
+                    else_start,
+                    false,
+                );
+                self.out.push('\n');
+                self.prepare_item(
+                    else_start,
+                    Some(trail.unwrap_or(then_branch.span().end)),
+                    false,
+                    true,
+                );
+                self.write_indent();
+                self.out.push_str("else");
+            }
+
+            if matches!(eb, Stmt::If { .. } | Stmt::IfVar { .. })
+                && !self.has_trivia_before(eb.span().start)
+            {
+                self.out.push(' ');
+                self.format_stmt(eb, next_start, false);
+            } else {
+                self.format_control_body(eb, else_end, next_start);
+            }
+        }
+    }
+
     /// The rest of a loop: `)`, the invariants and the body.
     fn format_loop_tail(
         &mut self,
@@ -1959,71 +2022,28 @@ impl<'a> Formatter<'a> {
             } => {
                 self.out.push_str("if (");
                 self.flush_inline_comments(cond.span().start, Some(span.start + 2), true, false);
-                self.format_expr(cond, 0, true);
-                let rparen = self
-                    .find_last_token_in_range(
-                        TokenKind::RParen,
-                        cond.span().end,
-                        then_branch.span().start,
-                    )
-                    .map(|t| t.span);
-                if let Some(rp) = rparen {
-                    self.flush_inline_comments(rp.start, Some(cond.span().end), false, true);
-                }
-                self.out.push(')');
-                let rparen_end = rparen.map_or(cond.span().end, |s| s.end);
-                let then_next = else_branch.as_ref().map_or(next_start, |eb| {
-                    self.find_token_in_range(
-                        TokenKind::Else,
-                        then_branch.span().end,
-                        eb.span().start,
-                    )
-                    .map_or(eb.span().start, |t| t.span.start)
-                });
-                self.format_control_body(then_branch, rparen_end, then_next);
-
-                if let Some(eb) = else_branch {
-                    let else_tok = self
-                        .find_token_in_range(
-                            TokenKind::Else,
-                            then_branch.span().end,
-                            eb.span().start,
-                        )
-                        .map(|t| t.span);
-                    let else_start = else_tok.map_or(eb.span().start, |s| s.start);
-                    let else_end = else_tok.map_or(eb.span().start, |s| s.end);
-
-                    let then_is_block = matches!(then_branch.as_ref(), Stmt::Block(_, _));
-                    let has_comment_before_else = self.has_trivia_before(else_start);
-
-                    if then_is_block && !has_comment_before_else {
-                        self.out.push_str(" else");
-                    } else {
-                        let trail = self.flush_trailing_same_line_comments(
-                            then_branch.span().end,
-                            else_start,
-                            false,
-                        );
-                        self.out.push('\n');
-                        self.prepare_item(
-                            else_start,
-                            Some(trail.unwrap_or(then_branch.span().end)),
-                            false,
-                            true,
-                        );
-                        self.write_indent();
-                        self.out.push_str("else");
-                    }
-
-                    if matches!(eb.as_ref(), Stmt::If { .. })
-                        && !self.has_trivia_before(eb.span().start)
-                    {
-                        self.out.push(' ');
-                        self.format_stmt(eb, next_start, false);
-                    } else {
-                        self.format_control_body(eb, else_end, next_start);
-                    }
-                }
+                self.format_if_tail(cond, then_branch, else_branch.as_deref(), next_start);
+            }
+            Stmt::IfVar {
+                name,
+                value,
+                then_branch,
+                else_branch,
+                span,
+            } => {
+                self.out.push_str("if (");
+                self.flush_inline_comments(name.span.start, Some(span.start + 2), true, false);
+                self.out.push_str("var ");
+                self.out.push_str(name.as_str());
+                let (after_name, start) = (name.span.end, value.span().start);
+                let eq = self
+                    .find_token_in_range(TokenKind::Eq, after_name, start)
+                    .map_or(after_name, |t| t.span.end);
+                self.flush_inline_comments(eq, Some(after_name), false, false);
+                self.push_space_unless_line_indent();
+                self.out.push_str("= ");
+                self.flush_inline_comments(start, Some(eq), true, false);
+                self.format_if_tail(value, then_branch, else_branch.as_deref(), next_start);
             }
             Stmt::Ctor {
                 interface,

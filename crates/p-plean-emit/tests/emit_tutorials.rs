@@ -273,7 +273,7 @@ fn emits_plean_full_surface_fixture() {
     // Option & Set types, default(option[int]) -> none.
     assert!(lean.contains("event ePong : Option Int"));
     assert!(lean.contains("var peers : PSet PLean.MachineRef"));
-    assert!(lean.contains("send p, ePong, none"));
+    assert!(lean.contains("send p, ePong, (none : Option Int)"));
 
     // Loop verification clauses (`while` + `foreach` + `new_sends`).
     assert!(lean.contains("invariant bound :"));
@@ -627,10 +627,10 @@ machine Painter {
     assert!(lean.contains("function is_valid (c : Color) : Bool"));
     assert!(lean.contains("function is_red (c : Color) : Bool = decide ((c = Color.RED))"));
     assert!(lean.contains("paxiom axiom_0 :"));
-    assert!(lean.contains("s = PSet.empty"));
-    assert!(lean.contains("m = PMap.empty"));
-    assert!(lean.contains("q = []"));
-    assert!(lean.contains("o = none"));
+    assert!(lean.contains("s = (PSet.empty : PSet Int)"));
+    assert!(lean.contains("m = (PMap.empty : PMap "));
+    assert!(lean.contains("q = ([] : List "));
+    assert!(lean.contains("o = (none : Option "));
     assert!(lean.contains("c = Color.RED"));
     assert!(lean.contains("ok = false"));
     assert!(lean.contains("count = (0 : Int)"));
@@ -670,7 +670,7 @@ fn inlines_world_reading_pure_functions_in_sharded_kv() {
         "expected inlined unique_owner body in:\n{lean}"
     );
     // An `init-condition` reads `kv`, through `owns`, and another says nothing about `shard`.
-    assert!(!lean.contains("(m.kv = PMap.empty)"));
+    assert!(!lean.contains("m.kv = (PMap.empty"));
     assert!(
         lean.contains("init-holds (∀ (m : Client), (m.shard = (0 : Int)))"),
         "expected the default of Client.shard in:\n{lean}"
@@ -1218,7 +1218,7 @@ machine M {
         .filter(|d| d.code == Some(p_diag::codes::V_UNSUPPORTED_PLEAN))
         .collect();
     assert!(
-        errs.iter().any(|d| d.message.contains("null")),
+        errs.iter().any(|d| d.message.contains("`on idle`")),
         "expected V0101 for `on null` (H10): {errs:?}"
     );
     let action = (errs.iter()).find(|d| d.message.contains("retry"));
@@ -1318,5 +1318,47 @@ fn a_proof_says_which_machine_it_is_about_when_a_test_runs_another() {
     ] {
         let other = said(&format!("test tc {{ system {system}; main Driver; }}"));
         assert_eq!(other, [(expected.to_string(), false)], "{system}");
+    }
+}
+
+#[test]
+fn options_stop_a_proof_where_they_stop_a_run() {
+    let emitted = emit_with_diagnostics(
+        "event eAsk: option[int];
+        event eName: int;
+        machine Node {
+            var nodes: map[int, Node];
+            var up: option[Node];
+            var n: int;
+            on eAsk do (x) { n = x.value(); print f\"{x.value()}\"; }
+            on eName do (k) { up = nodes.get(k); up = nodes[k]; }
+        }
+        spec Last observes eAsk, eName {
+            var last: option[int];
+            var top: int;
+            on eAsk do (x) { last = x; }
+            on eName do (k) { top = last.value(); }
+        }
+        machine Main {
+            entry { var n = new Node(); send n, eAsk, 1; send n, eName, 1; }
+            ignore eAsk, eName;
+        }
+        test tc { system { Main, Node }; main Main; check Last; }",
+    );
+    let errors = error_messages(&emitted);
+    assert!(errors.is_empty(), "{errors:?}");
+    let lean = &emitted.protocol_lean;
+    // Both the assignment and the `print` need a value.
+    assert_eq!(lean.matches("assert ((x) ≠ none)").count(), 2, "{lean}");
+    assert!(
+        lean.contains("ghost assert ((ghost.Last.last ≠ none))"),
+        "{lean}"
+    );
+    // A machine that is `null` gives an empty option.
+    for text in [
+        "up = (if ((nodes).get k) = some PLean.MachineRef.null then none else ((nodes).get k))",
+        "up = (if nodes[k] = PLean.MachineRef.null then none else some nodes[k])",
+    ] {
+        assert!(lean.contains(text), "{lean}");
     }
 }

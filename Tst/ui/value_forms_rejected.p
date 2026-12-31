@@ -38,7 +38,7 @@ machine Main {
         c = if (x > 1) OFF else RED; //~ ERROR E0201: type mismatch: expected 'Color', found 'Light'
         c = if (x > 1) GREEN else Light.GREEN; //~ ERROR E0201: type mismatch: expected 'Color', found 'Light'
         if ((if (x > 1) GREEN else GREEN) == c) {}
-        if ((if (x > 1) 1 else "a") == x) {} //~ ERROR E0201: type mismatch: this has type 'string', but the value before `else` has type 'int'
+        if ((if (x > 1) 1 else "a") == x) {} //~ ERROR E0201: type mismatch: expected 'int', found 'string'
         x = sizeof(if (x > 1) items else text); //~ ERROR E0201: type mismatch: this has type 'string', but the value before `else` has type 'seq[int]'
         x = if (x > 1) items else text; //~ ERROR E0201: type mismatch: expected 'int', found 'seq[int]'
         //~ ERROR E0201: type mismatch: expected 'int', found 'string'

@@ -20,6 +20,7 @@ use crate::hir::{
     SpecGroupId, StateId, TestId, TypeDefId, VarId, VarRole,
 };
 use crate::index::SymbolRef;
+use crate::options::invalid_option;
 use crate::ty::{PType, is_same_type};
 
 /// Maps AST function/handler/decl locations to allocated HIR IDs so Pass 2–4 can lower bodies.
@@ -473,7 +474,7 @@ pub fn collect_declarations(
                             role: VarRole::GlobalParam,
                             owner_machine: None,
                             init: None,
-                            is_loop_var: false,
+                            read_only: None,
                             span: name.span,
                         });
                         prog.global_params.push(vid);
@@ -712,7 +713,7 @@ pub fn alloc_var(
         role,
         owner_machine,
         init: None,
-        is_loop_var: false,
+        read_only: None,
         span,
     });
     prog.index.record_def(SymbolRef::Var(id), span);
@@ -782,9 +783,10 @@ fn resolve_type_expr_with_td(
         TypeExpr::Set(inner, _) => PType::Set(Box::new(resolve_type_expr_with_td(
             inner, files, ast_index, prog, td_state, diag,
         )?)),
-        TypeExpr::Option(inner, _) => PType::Option(Box::new(resolve_type_expr_with_td(
-            inner, files, ast_index, prog, td_state, diag,
-        )?)),
+        TypeExpr::Option(inner, span) => {
+            let inner = resolve_type_expr_with_td(inner, files, ast_index, prog, td_state, diag)?;
+            option_of(inner, *span, diag)?
+        }
         TypeExpr::Map(k, v, _) => {
             let kt = resolve_type_expr_with_td(k, files, ast_index, prog, td_state, diag)?;
             let vt = resolve_type_expr_with_td(v, files, ast_index, prog, td_state, diag)?;
@@ -849,8 +851,9 @@ pub fn resolve_type_expr(
         TypeExpr::Error(_) => PType::Error,
         TypeExpr::Seq(inner, _) => PType::Seq(Box::new(resolve_type_expr(inner, prog, diag)?)),
         TypeExpr::Set(inner, _) => PType::Set(Box::new(resolve_type_expr(inner, prog, diag)?)),
-        TypeExpr::Option(inner, _) => {
-            PType::Option(Box::new(resolve_type_expr(inner, prog, diag)?))
+        TypeExpr::Option(inner, span) => {
+            let inner = resolve_type_expr(inner, prog, diag)?;
+            option_of(inner, *span, diag)?
         }
         TypeExpr::Map(k, v, _) => {
             let kt = resolve_type_expr(k, prog, diag)?;
@@ -953,6 +956,27 @@ fn resolve_named_type_ready(
     Ok(PType::Error)
 }
 
+fn option_of(inner: PType, span: Span, diag: &mut DiagnosticBag) -> Result<PType, StrictAbort> {
+    if let Some(why) = invalid_option(&inner) {
+        diag.report(Diagnostic::error(span, why).with_code(codes::E_TYPE_MISMATCH))?;
+        return Ok(PType::Error);
+    }
+    Ok(match inner {
+        PType::Error => PType::Error,
+        inner => PType::Option(Box::new(inner)),
+    })
+}
+
+/// Whether `er` stands for the handler that runs when there is no message to handle: `on idle`, if
+/// no event has that name.
+fn is_idle(er: &EventRef, prog: &Program) -> bool {
+    match er {
+        EventRef::Null(_) => true,
+        EventRef::Named(id) => id.as_str() == "idle" && !prog.event_by_name.contains_key("idle"),
+        EventRef::Halt(_) => false,
+    }
+}
+
 pub fn resolve_event_ref(
     er: &EventRef,
     prog: &mut Program,
@@ -970,17 +994,19 @@ pub fn resolve_event_ref_flags(
     diag: &mut DiagnosticBag,
 ) -> Result<Option<EventId>, StrictAbort> {
     match er {
-        EventRef::Null(sp) => {
+        er if is_idle(er, prog) => {
             if allow_null {
                 Ok(Some(EVENT_NULL))
             } else {
-                diag.report(
-                    Diagnostic::error(*sp, "'null' event is not allowed here")
-                        .with_code(codes::E_UNDEF_EVENT),
-                )?;
+                let text = match er.name() {
+                    "null" => "'null' event is not allowed here",
+                    _ => "'idle' is no event; it can only stand after 'on' and 'case'",
+                };
+                diag.report(Diagnostic::error(er.span(), text).with_code(codes::E_UNDEF_EVENT))?;
                 Ok(None)
             }
         }
+        EventRef::Null(_) => Ok(None),
         EventRef::Halt(sp) => {
             if allow_halt {
                 Ok(Some(EVENT_HALT))
@@ -1477,9 +1503,10 @@ fn resolve_machine_decl(
                         )?;
                     }
                     for er in evs {
-                        if matches!(er, EventRef::Null(_)) {
+                        if is_idle(er, prog) {
+                            let text = format!("cannot defer '{}' event", er.name());
                             diag.report(
-                                Diagnostic::error(er.span(), "cannot defer 'null' event")
+                                Diagnostic::error(er.span(), text)
                                     .with_code(codes::E_INVALID_HANDLER_SIG),
                             )?;
                             continue;
@@ -1499,9 +1526,10 @@ fn resolve_machine_decl(
                 }
                 StateItem::Ignore(evs, sp) => {
                     for er in evs {
-                        if matches!(er, EventRef::Null(_)) {
+                        if is_idle(er, prog) {
+                            let text = format!("cannot ignore '{}' event", er.name());
                             diag.report(
-                                Diagnostic::error(er.span(), "cannot ignore 'null' event")
+                                Diagnostic::error(er.span(), text)
                                     .with_code(codes::E_INVALID_HANDLER_SIG),
                             )?;
                             continue;
@@ -1550,11 +1578,11 @@ fn resolve_machine_decl(
                         diag,
                     )?;
                     for er in events {
-                        if is_monitor && matches!(er, EventRef::Null(_) | EventRef::Halt(_)) {
+                        if is_monitor && (is_idle(er, prog) || matches!(er, EventRef::Halt(_))) {
                             diag.report(
                                 Diagnostic::error(
                                     er.span(),
-                                    "spec/scenario monitor cannot handle 'null' or 'halt' event",
+                                    "spec/scenario monitor cannot handle 'idle', 'null' or 'halt' event",
                                 )
                                 .with_code(codes::E_SPEC_PURITY),
                             )?;
@@ -1630,11 +1658,11 @@ fn resolve_machine_decl(
                         None
                     };
                     for er in events {
-                        if is_monitor && matches!(er, EventRef::Null(_) | EventRef::Halt(_)) {
+                        if is_monitor && (is_idle(er, prog) || matches!(er, EventRef::Halt(_))) {
                             diag.report(
                                 Diagnostic::error(
                                     er.span(),
-                                    "spec/scenario monitor cannot handle 'null' or 'halt' event",
+                                    "spec/scenario monitor cannot handle 'idle', 'null' or 'halt' event",
                                 )
                                 .with_code(codes::E_SPEC_PURITY),
                             )?;
@@ -1680,6 +1708,7 @@ pub(crate) fn handler_param_type(
     let mut known: Option<(SmolStr, PType)> = None;
     for event in events {
         let payload = match event {
+            event if is_idle(event, prog) => PType::Null,
             EventRef::Named(id) => {
                 let Some(&eid) = prog.event_by_name.get(&id.name) else {
                     // Reported with the handler.
@@ -1838,8 +1867,8 @@ fn insert_state_action(
 ) -> Result<(), StrictAbort> {
     let st = &mut prog.machines[mid.0 as usize].states[sid.0 as usize];
     if st.handlers.contains_key(&eid) {
-        let ev_name = prog.events[eid.0 as usize].name.clone();
         let st_name = st.name.clone();
+        let ev_name = prog.handled_name(eid);
         diag.report(
             Diagnostic::error(
                 span,

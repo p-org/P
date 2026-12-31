@@ -261,13 +261,12 @@ impl Checker<'_> {
     }
 
     fn taken_event(&mut self, event: EventId, span: Span) {
-        if event == EVENT_NULL || event == EVENT_HALT {
-            let name = if event == EVENT_NULL { "null" } else { "halt" };
-            self.report(
-                span,
-                format!("PLean cannot model what a machine does with '{name}'"),
-            );
-        }
+        let text = match event {
+            EVENT_NULL => "PLean has no step for a machine without a message, as in `on idle`",
+            EVENT_HALT => "PLean cannot model what a machine does with 'halt'",
+            _ => return,
+        };
+        self.report(span, text.into());
     }
 
     fn check_fun(&mut self, f: &IrFun) {
@@ -563,6 +562,10 @@ pub(crate) fn can_fail(e: &HirExpr) -> bool {
         || matches!(
             &e.kind,
             HirExprKind::Index { .. }
+                | HirExprKind::Collection {
+                    op: CollectionOp::Value,
+                    ..
+                }
                 | HirExprKind::Choose(_)
                 | HirExprKind::New { .. }
                 | HirExprKind::Call { .. }

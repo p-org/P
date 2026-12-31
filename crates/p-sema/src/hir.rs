@@ -95,6 +95,16 @@ pub struct Program {
     pub global_param_by_name: FxHashMap<SmolStr, VarId>,
 }
 
+impl Program {
+    /// How a handler names this event.
+    pub(crate) fn handled_name(&self, event: EventId) -> &str {
+        match event {
+            EVENT_NULL => "idle",
+            _ => &self.events[event.0 as usize].name,
+        }
+    }
+}
+
 impl PermissionProvider for Program {
     fn machine_receives(&self, id: MachineId) -> &BTreeSet<EventId> {
         &self.machines[id.0 as usize].receives
@@ -201,9 +211,18 @@ pub struct HirVar {
     pub owner_machine: Option<MachineId>,
     /// The constant a field starts with, if not the default of its type.
     pub init: Option<HirExpr>,
-    /// Declared by a `for` loop, so the program cannot assign it.
-    pub is_loop_var: bool,
+    /// Set if the program cannot assign it.
+    pub read_only: Option<ReadOnly>,
     pub span: Span,
+}
+
+/// What declares a variable that the program cannot assign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOnly {
+    /// A `for` loop.
+    Loop,
+    /// `if (var x = e)`.
+    InsideOption,
 }
 
 #[derive(Debug, Clone)]
@@ -706,6 +725,14 @@ pub enum HirExprKind {
 pub enum CollectionOp {
     /// `m.get(k, d)`
     Get,
+    /// `m.get(k)`: an option, which is empty if the key is missing
+    Find,
+    /// The option that holds a value. It is written as the value itself.
+    Some,
+    /// `x.value()`, which fails if the option is empty
+    Value,
+    /// `x.getOr(d)`
+    ValueOr,
     /// `m.keys()`, which is a set
     KeySet,
     /// `s.last()`

@@ -881,9 +881,12 @@ impl RustTypeRegistry {
                     "String::new()".to_string()
                 }
             }
-            NormType::Option(_) => "std::option::Option::None".to_string(),
             // With their element types, as `sizeof(default(seq[int]))` has nothing else to infer
             // them from.
+            NormType::Option(t) => format!(
+                "std::option::Option::<{}>::None",
+                self.format_norm_type(t, qualify)
+            ),
             NormType::Seq(t) => {
                 format!(
                     "std::vec::Vec::<{}>::new()",

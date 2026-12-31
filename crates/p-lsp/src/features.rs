@@ -2017,6 +2017,20 @@ fn collect_stmt_nested_locals(stmt: &Stmt, offset: u32, out: &mut Vec<String>) {
                 collect_stmt_nested_locals(eb, offset, out);
             }
         }
+        Stmt::IfVar {
+            name,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            if span_contains(then_branch.span(), offset) {
+                out.push(name.as_str().to_string());
+            }
+            collect_stmt_nested_locals(then_branch, offset, out);
+            if let Some(eb) = else_branch {
+                collect_stmt_nested_locals(eb, offset, out);
+            }
+        }
         Stmt::While { body, .. } | Stmt::Foreach { body, .. } => {
             collect_stmt_nested_locals(body, offset, out);
         }
@@ -2420,6 +2434,11 @@ fn find_recv_case_at(file: &ProgramFile, sp: Span) -> Option<(usize, &RecvCase)>
             }
             Stmt::Block(stmts, _) => stmts.iter().find_map(|s| walk_stmt(s, sp)),
             Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            }
+            | Stmt::IfVar {
                 then_branch,
                 else_branch,
                 ..
@@ -3064,6 +3083,7 @@ const P_KEYWORDS: &[&str] = &[
     "goto",
     "halt",
     "hot",
+    "idle",
     "if",
     "ignore",
     "implementation",
@@ -3077,6 +3097,7 @@ const P_KEYWORDS: &[&str] = &[
     "map",
     "module",
     "new",
+    "none",
     "null",
     "observes",
     "on",

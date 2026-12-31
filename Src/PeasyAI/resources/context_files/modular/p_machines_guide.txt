@@ -495,6 +495,17 @@ Event handlers can also be grouped for multiple events:
 // Multiple events handled the same way
 on eTimeout, eError, eCancel goto CleanupState;
 ```
+
+`on idle do { ... }` runs when there is no message that the machine can take. Use it for a timeout or a retry. In a `receive`, write `case idle { ... }`. `idle` is no event: it cannot be sent, deferred or ignored.
+<on_idle_example>
+state WaitForReply {
+  on eResp do { goto Done; }
+  on idle do { goto Retry; }
+}
+
+state Retry { }
+state Done { }
+</on_idle_example>
 </about_event_handler>
 
 <about_defer_statement>

@@ -555,10 +555,11 @@ impl TypeRegistry {
             PType::Float => "(0.0 : Float)".to_string(),
             PType::String => "\"\"".to_string(),
             PType::Null => "()".to_string(),
-            PType::Set(_) => "PSet.empty".to_string(),
-            PType::Map(_, _) => "PMap.empty".to_string(),
-            PType::Seq(_) => "[]".to_string(),
-            PType::Option(_) => "none".to_string(),
+            // With their types, as a spec can compare two of them.
+            PType::Set(_) => format!("(PSet.empty : {})", self.format_ptype(core, ty, false)),
+            PType::Map(_, _) => format!("(PMap.empty : {})", self.format_ptype(core, ty, false)),
+            PType::Seq(_) => format!("([] : {})", self.format_ptype(core, ty, false)),
+            PType::Option(_) => format!("(none : {})", self.format_ptype(core, ty, false)),
             PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
                 "PLean.MachineRef.null".to_string()
             }

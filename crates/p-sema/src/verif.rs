@@ -2,6 +2,7 @@
 //! `init-condition`/`init-holds`, `Proof` blocks) and **`ghost` isolation** enforcement.
 
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
+use p_span::Span;
 use p_syntax::ast::{Expr, ProgramFile, ProofPremises, ProofTarget, TopDecl};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -11,7 +12,8 @@ use crate::env::AstIndex;
 use crate::hir::{
     AxiomId, FunId, GroupId, HirAxiom, HirExpr, HirExprKind, HirInitCondition, HirInvariant,
     HirInvariantGroup, HirLValue, HirLValueKind, HirProofBlock, HirProofItem, HirReachable,
-    HirStateAction, HirStmt, InitId, InvariantId, MachineId, Program, ProofId, PureId, ReachableId,
+    HirStateAction, HirStmt, InitId, InvariantId, IsTarget, MachineId, Program, ProofId, PureId,
+    ReachableId, VarId,
 };
 use crate::index::SymbolRef;
 use crate::ty::{PType, format_type, is_assignable_from, is_same_type};
@@ -138,6 +140,12 @@ pub fn check_verification_and_ghosts(
             continue;
         };
         let hb = check_bool_verif_expr(&ax.body, "axiom", prog, diag)?;
+        if let Some((span, what)) = state_read(&hb, prog, &mut FxHashSet::default()) {
+            let help = "an axiom is about constants and `pure` functions; `init` says what holds \
+                        at the start, and `invariant` what always holds";
+            let error = Diagnostic::error(span, format!("an axiom cannot {what}"));
+            diag.report(error.with_code(codes::E_STATE_IN_AXIOM).with_help(help))?;
+        }
         let aid = AxiomId(prog.verif.axioms.len() as u32);
         if let Some(n) = &ax.name {
             known_verif_names.insert(n.name.clone());
@@ -481,6 +489,48 @@ fn check_bool_verif_expr_with_owner(
         )?;
     }
     Ok(hb)
+}
+
+/// The first part of `e` that depends on the state of the system. `seen` are the functions that
+/// were looked at.
+fn state_read(e: &HirExpr, prog: &Program, seen: &mut FxHashSet<PureId>) -> Option<(Span, String)> {
+    let messages = "ask about messages";
+    let here = match &e.kind {
+        HirExprKind::MachineFieldAccess { base, .. } | HirExprKind::Is { expr: base, .. }
+            if matches!(base.kind, HirExprKind::SpecRef(_)) =>
+        {
+            Some("read the state of a spec".to_string())
+        }
+        HirExprKind::MachineFieldAccess { .. }
+        | HirExprKind::StateOf(_)
+        | HirExprKind::Is {
+            target: IsTarget::State(..),
+            ..
+        } => Some("read the state of a machine".to_string()),
+        HirExprKind::Is {
+            target: IsTarget::Machine(_),
+            ..
+        } => Some("ask which machines exist".to_string()),
+        HirExprKind::SpecRef(_) => Some("read the state of a spec".to_string()),
+        HirExprKind::Quant { binders, .. } => {
+            let is_message = |v: &VarId| {
+                let ty = &prog.vars[v.0 as usize].ty;
+                matches!(ty, PType::Event | PType::EventInstance(_))
+            };
+            (binders.iter().any(is_message)).then(|| messages.to_string())
+        }
+        HirExprKind::NewSends { .. } => Some(messages.to_string()),
+        HirExprKind::PureCall { pure, .. } if seen.insert(*pure) => {
+            let f = &prog.pures[pure.0 as usize];
+            let read = (f.body.as_ref()).and_then(|body| state_read(body, prog, seen));
+            read.map(|(_, what)| format!("call '{}': it would {what}", f.name))
+        }
+        _ => None,
+    };
+    match here {
+        Some(what) => Some((e.span, what)),
+        None => (e.children().into_iter()).find_map(|x| state_read(x, prog, seen)),
+    }
 }
 
 fn extract_proof_name(e: &Expr) -> Option<SmolStr> {

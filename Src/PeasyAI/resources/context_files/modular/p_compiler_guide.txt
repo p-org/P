@@ -114,7 +114,6 @@ These are not supported:
 ```p incorrect
 var mySeq: seq[int];
 mySeq = mySeq + (5,);          // Wrong: Cannot concatenate with tuple
-mySeq = mySeq + mySeq;         // Wrong: Cannot concatenate sequences
 ```
 
 For sets (set):
@@ -174,3 +173,15 @@ Solution:
 - If the target should do something, add a handler: on eStop do { ... }
 - If it may come too late to matter, add it to an ignore list: ignore eStop;
 - If the event or the target is the wrong one, correct the send
+
+8. An Axiom About Machines
+Error: "an axiom cannot read the state of a machine", "an axiom cannot ask about messages"
+Problem: An axiom is always true, so it can only be about constants and pure functions.
+Solution:
+- If the fact holds when the system starts, use init: init forall (c: Client) :: !c.holds;
+- If it holds in every state, use an invariant with a name: invariant one: ...;
+
+9. The State of a Value of Type machine
+Error: "a value of type 'machine' cannot be 'Busy'"
+Problem: Two machines can have a state with the same name, so the type has to say which machine it is.
+Solution: Give the variable or the function the type of the machine: forall (c: Client) :: c is Busy

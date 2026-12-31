@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use super::History;
 use crate::meta::MachineInstanceId;
 use crate::runtime::QueuedEvent;
 use crate::value::{StringInterner, Value};
@@ -32,7 +33,7 @@ pub(crate) struct Kept {
     pub payload: Value,
     pub target: MachineInstanceId,
     pub place: Place,
-    /// Set in [`Record::in_order`] only. No property can ask who sent a message, but two equal
+    /// Set if a property asks for it, and always in [`Record::in_order`], because two equal
     /// messages of different senders can enter a queue in either order.
     pub sender: Option<MachineInstanceId>,
     pub count: u32,
@@ -93,18 +94,20 @@ impl Record {
         target: MachineInstanceId,
         message: &QueuedEvent,
         taken: bool,
-        counted: bool,
+        history: History,
         strings: &StringInterner,
     ) {
         let place = Place::after(taken);
+        let sender = message.sender.filter(|_| history.sender);
         let order = |k: &Kept| {
             (k.event.cmp(&message.event_id))
                 .then(k.target.cmp(&target))
                 .then((k.place as u8).cmp(&(place as u8)))
+                .then(k.sender.cmp(&sender))
                 .then_with(|| k.payload.cmp_by_content(&message.payload, strings))
         };
         match self.left.binary_search_by(order) {
-            Ok(at) => self.left[at].count += u32::from(counted),
+            Ok(at) => self.left[at].count += u32::from(history.counted),
             Err(at) => self.left.insert(
                 at,
                 Kept {
@@ -112,7 +115,7 @@ impl Record {
                     payload: message.payload.clone(),
                     target,
                     place,
-                    sender: None,
+                    sender,
                     count: 1,
                 },
             ),

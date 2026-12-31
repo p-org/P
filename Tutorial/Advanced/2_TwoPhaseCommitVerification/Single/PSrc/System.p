@@ -78,7 +78,7 @@ machine Participant {
 
 // using these to avoid initialization
 pure participants(): set[machine];
-pure coordinator(): machine;
+pure coordinator(): Coordinator;
 pure preference(m: machine) : bool;
 
 // assumptions about how the system is setup and the pure functions above

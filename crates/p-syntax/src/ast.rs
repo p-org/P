@@ -783,6 +783,11 @@ pub enum Expr {
         target: Box<Expr>,
         span: Span,
     },
+    SentBy {
+        expr: Box<Expr>,
+        sender: Box<Expr>,
+        span: Span,
+    },
     Inflight(Box<Expr>, Span),
     Sent(Box<Expr>, Span),
     Received(Box<Expr>, Span),
@@ -848,6 +853,7 @@ impl Expr {
             | Expr::Choose { span: s, .. }
             | Expr::Is { span: s, .. }
             | Expr::Targets { span: s, .. }
+            | Expr::SentBy { span: s, .. }
             | Expr::Inflight(_, s)
             | Expr::Sent(_, s)
             | Expr::Received(_, s)

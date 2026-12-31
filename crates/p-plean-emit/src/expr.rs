@@ -133,6 +133,7 @@ fn expr_has_prop_subexpr(e: &HirExpr, prop_pures: &BTreeSet<PureId>) -> bool {
         | HirExprKind::Sent(_)
         | HirExprKind::Received(_)
         | HirExprKind::Targets { .. }
+        | HirExprKind::SentBy { .. }
         | HirExprKind::Is { .. }
         | HirExprKind::Binary {
             op: BinOp::Precedes,
@@ -632,6 +633,7 @@ impl<'a> SpecExprCtx<'a> {
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_)
             | HirExprKind::Targets { .. }
+            | HirExprKind::SentBy { .. }
             | HirExprKind::Is { .. }
             | HirExprKind::Quant { .. }
             | HirExprKind::NewSends { .. } => true,
@@ -797,6 +799,10 @@ impl<'a> SpecExprCtx<'a> {
                     self.emit_val(expr),
                     self.emit_ref(target)
                 )
+            }
+            HirExprKind::SentBy { expr, sender } => {
+                let (message, sender) = (self.emit_val(expr), self.emit_ref(sender));
+                format!("(PLean.Msg.src {message} = {sender})")
             }
             HirExprKind::Is { expr, target } => match target {
                 IsTarget::Event(eid) => {
@@ -1724,6 +1730,7 @@ impl<'a> HandlerExprCtx<'a> {
             HirExprKind::Quant { .. }
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
+            | HirExprKind::SentBy { .. }
             | HirExprKind::Inflight(_)
             | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
@@ -1837,6 +1844,7 @@ impl<'a> HandlerExprCtx<'a> {
             HirExprKind::Quant { .. }
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
+            | HirExprKind::SentBy { .. }
             | HirExprKind::Inflight(_)
             | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
@@ -2206,6 +2214,7 @@ impl<'a> HandlerExprCtx<'a> {
             | HirExprKind::Quant { .. }
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
+            | HirExprKind::SentBy { .. }
             | HirExprKind::Inflight(_)
             | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)

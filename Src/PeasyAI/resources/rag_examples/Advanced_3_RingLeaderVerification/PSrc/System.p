@@ -74,7 +74,7 @@ machine Server {
 
 // voteFor is the running max
 Lemma lemmas {
-  invariant LeaderMax: forall (x: machine, y: machine) :: x is Won ==> le(y, x);
+  invariant LeaderMax: forall (x: Server, y: machine) :: x is Won ==> le(y, x);
   invariant Aux: forall (x: machine, y: machine) :: (le(x, y) && le(y, x)) ==> x == y;
   invariant NoBypass: forall (n: machine, m: machine, e: eNominate) :: (inflight e && e targets m && btw(e.voteFor, n, m)) ==> le(n, e.voteFor);
   invariant SelfPendingMax: forall (n: machine, m: machine, e: eNominate) :: (inflight e && e targets m && e.voteFor == m) ==> le(n, m);
@@ -85,7 +85,7 @@ Proof {
 
 // Main theorems
 Theorem Safety {
-  invariant UniqueLeader: forall (x: machine, y: machine) :: (x is Won && y is Won) ==> x == y;
+  invariant UniqueLeader: forall (x: Server, y: Server) :: (x is Won && y is Won) ==> x == y;
 }
 Proof {
   prove Safety using lemmas_LeaderMax, lemmas_Aux;

@@ -207,10 +207,12 @@ impl Properties {
                         Domain::Messages(events) => {
                             let ordered = analysis.compares_order(&q.body, b.slot);
                             let counted = analysis.compares_identity(&q.body, b.slot);
+                            let sender = analysis.asks_for_sender(&q.body, b.slot);
                             for &(event, waiting_only) in events {
                                 let h = &mut history[event as usize];
                                 h.left |= !waiting_only;
                                 h.ordered |= ordered;
+                                h.sender |= sender;
                                 h.counted |= counted && !waiting_only;
                             }
                         }
@@ -612,6 +614,9 @@ impl Lower<'_> {
             },
             HirExprKind::Targets { expr, target } => {
                 Ex::Targets(self.message(expr, frame)?, self.boxed(target, frame)?)
+            }
+            HirExprKind::SentBy { expr, sender } => {
+                Ex::SentBy(self.message(expr, frame)?, self.boxed(sender, frame)?)
             }
             HirExprKind::Sent(m) => Ex::Sent(self.message(m, frame)?),
             HirExprKind::Unsent(m) => Ex::Unsent(self.message(m, frame)?),

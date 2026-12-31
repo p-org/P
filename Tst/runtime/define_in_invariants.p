@@ -19,7 +19,7 @@ pure isQuorum(s: set[Voter]): bool;
 pure rank(v: Voter): int;
 pure best(): Voter;
 const enough: int;
-axiom quorums_meet: forall (a: Counter) :: isQuorum(a.seen) ==> a.seen.size() >= enough;
+axiom quorums_meet: forall (s: set[Voter]) :: isQuorum(s) ==> s.size() >= enough;
 init-condition forall (v: Voter) :: v in voters();
 
 machine Voter {

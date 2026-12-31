@@ -3313,13 +3313,12 @@ impl<'a> BodyChecker<'a> {
                             self.diag.report(
                                 Diagnostic::error(
                                     *span,
-                                    "causal precedence operator is only allowed in verification specifications",
+                                    "'before' is only allowed in verification specifications",
                                 )
                                 .with_code(codes::E_VERIF_TYPE),
                             )?;
                             return Ok(err_expr(*span));
                         }
-                        // Causal precedence `≺` / `<~` requires event instances!
                         let lhs_ok = matches!(hl.ty, PType::Event | PType::EventInstance(_));
                         let rhs_ok = matches!(hr.ty, PType::Event | PType::EventInstance(_));
                         if !lhs_ok || !rhs_ok {
@@ -3327,7 +3326,7 @@ impl<'a> BodyChecker<'a> {
                                 Diagnostic::error(
                                     *span,
                                     format!(
-                                        "causal precedence '≺' requires event instances, found '{}' and '{}'",
+                                        "'before' compares two messages, found '{}' and '{}'",
                                         format_type(&hl.ty, self.prog),
                                         format_type(&hr.ty, self.prog)
                                     ),
@@ -3600,34 +3599,26 @@ impl<'a> BodyChecker<'a> {
                                 .record_ref(SymbolRef::Machine(mid), kind.span);
                             crate::hir::IsTarget::Machine(mid)
                         } else {
-                            let mut found = None;
-                            for m in &self.prog.machines {
-                                if let Some(&sid) = m.state_by_name.get(&kind.name) {
-                                    found = Some((m.id, sid));
-                                    break;
-                                }
-                            }
-                            match found {
-                                Some((mid, sid)) => {
-                                    self.prog
-                                        .index
-                                        .record_ref(SymbolRef::State(mid, sid), kind.span);
-                                    crate::hir::IsTarget::State(mid, sid)
-                                }
-                                None => {
-                                    self.diag.report(
-                                        Diagnostic::error(
-                                            kind.span,
-                                            format!(
-                                                "unknown machine or state '{}' in 'is' expression",
-                                                kind.as_str()
-                                            ),
-                                        )
-                                        .with_code(codes::E_VERIF_TYPE),
-                                    )?;
-                                    crate::hir::IsTarget::Unresolved(kind.name.clone())
-                                }
-                            }
+                            let ty = format_type(&he.ty, self.prog);
+                            let error = Diagnostic::error(
+                                kind.span,
+                                format!("a value of type '{ty}' cannot be '{}'", kind.as_str()),
+                            )
+                            .with_code(codes::E_VERIF_TYPE);
+                            let has_state = |m: &&crate::hir::HirMachine| {
+                                m.state_by_name.contains_key(&kind.name)
+                            };
+                            let machines = self.prog.machines.iter().filter(|m| !m.is_monitor());
+                            let names = machines.clone().map(|m| m.name.as_str());
+                            self.diag
+                                .report(match machines.clone().find(has_state) {
+                                    Some(m) => error.with_help(format!(
+                                        "it is a state of '{0}'; a variable of type '{0}' can be asked for it",
+                                        m.name
+                                    )),
+                                    None => crate::with_did_you_mean(error, kind.as_str(), names),
+                                })?;
+                            crate::hir::IsTarget::Unresolved(kind.name.clone())
                         }
                     }
                     other => {
@@ -3654,52 +3645,24 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::Targets { expr, target, span } => {
-                if !self.verif_mode {
-                    self.diag.report(
-                        Diagnostic::error(
-                            *span,
-                            "'targets' expression is only allowed in verification specifications",
-                        )
-                        .with_code(codes::E_VERIF_TYPE),
-                    )?;
-                    let _ = self.check_expr(expr)?;
-                    let _ = self.check_expr(target)?;
-                    return Ok(err_expr(*span));
+                match self.message_and_machine(expr, "targets", target, *span)? {
+                    Some([expr, target]) => Ok(HirExpr {
+                        kind: HirExprKind::Targets { expr, target },
+                        ty: PType::Bool,
+                        span: *span,
+                    }),
+                    None => Ok(err_expr(*span)),
                 }
-                let he = self.check_expr(expr)?;
-                let ht = self.check_expr(target)?;
-                if !he.ty.is_error() && !matches!(he.ty, PType::Event | PType::EventInstance(_)) {
-                    self.diag.report(
-                        Diagnostic::error(
-                            he.span,
-                            format!(
-                                "'targets' left operand must be an event, found '{}'",
-                                format_type(&he.ty, self.prog)
-                            ),
-                        )
-                        .with_code(codes::E_VERIF_TYPE),
-                    )?;
+            }
+            Expr::SentBy { expr, sender, span } => {
+                match self.message_and_machine(expr, "sentBy", sender, *span)? {
+                    Some([expr, sender]) => Ok(HirExpr {
+                        kind: HirExprKind::SentBy { expr, sender },
+                        ty: PType::Bool,
+                        span: *span,
+                    }),
+                    None => Ok(err_expr(*span)),
                 }
-                if !ht.ty.is_error() && !is_assignable_from(&PType::Machine, &ht.ty, self.prog) {
-                    self.diag.report(
-                        Diagnostic::error(
-                            ht.span,
-                            format!(
-                                "'targets' right operand must be a machine, found '{}'",
-                                format_type(&ht.ty, self.prog)
-                            ),
-                        )
-                        .with_code(codes::E_VERIF_TYPE),
-                    )?;
-                }
-                Ok(HirExpr {
-                    kind: HirExprKind::Targets {
-                        expr: Box::new(he),
-                        target: Box::new(ht),
-                    },
-                    ty: PType::Bool,
-                    span: *span,
-                })
             }
             Expr::Inflight(inner, sp) => {
                 if !self.verif_mode {
@@ -3945,6 +3908,37 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
+    /// The two sides of `e targets m` or `e sentBy m`.
+    fn message_and_machine(
+        &mut self,
+        message: &Expr,
+        word: &str,
+        machine: &Expr,
+        span: Span,
+    ) -> Result<Option<[Box<HirExpr>; 2]>, StrictAbort> {
+        let e = self.check_expr(message)?;
+        let m = self.check_expr(machine)?;
+        let mut wrong = |span: Span, text: String| {
+            (self.diag).report(Diagnostic::error(span, text).with_code(codes::E_VERIF_TYPE))
+        };
+        if !self.verif_mode {
+            let text = format!("'{word}' is only allowed in verification specifications");
+            wrong(span, text)?;
+            return Ok(None);
+        }
+        if !e.ty.is_error() && !matches!(e.ty, PType::Event | PType::EventInstance(_)) {
+            let ty = format_type(&e.ty, self.prog);
+            let text = format!("'{word}' needs a message on its left, found '{ty}'");
+            wrong(e.span, text)?;
+        }
+        if !m.ty.is_error() && !is_assignable_from(&PType::Machine, &m.ty, self.prog) {
+            let ty = format_type(&m.ty, self.prog);
+            let text = format!("'{word}' needs a machine on its right, found '{ty}'");
+            wrong(m.span, text)?;
+        }
+        Ok(Some([e, m].map(Box::new)))
+    }
+
     fn has_callable(&self, name: &str) -> bool {
         self.prog.pure_by_name.contains_key(name)
             || self.owner.is_some_and(|mid| {
@@ -3968,6 +3962,7 @@ impl<'a> BodyChecker<'a> {
         match expr {
             Expr::Is { .. }
             | Expr::Targets { .. }
+            | Expr::SentBy { .. }
             | Expr::Inflight(_, _)
             | Expr::Sent(_, _)
             | Expr::NewSends { .. } => true,

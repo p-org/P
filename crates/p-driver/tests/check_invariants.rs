@@ -571,6 +571,38 @@ fn an_expected_bug_is_missing_after_another_test_checked_the_invariant() {
     assert_eq!(rc, 3);
 }
 
+/// Who sent a message is part of the state only if a property asks for it.
+#[test]
+fn the_sender_of_a_message_costs_states_only_if_it_is_asked_for() {
+    let states = |property: &str| {
+        let src = format!(
+            "event eGo: machine;
+             event eDone;
+             machine Worker {{ start state S {{ on eGo do (boss: machine) {{ send boss, eDone; }} }} }}
+             machine Main {{
+                 start state S {{
+                     entry {{
+                         var one = new Worker();
+                         var two = new Worker();
+                         if ($) {{ send one, eGo, this; }} else {{ send two, eGo, this; }}
+                     }}
+                     ignore eDone;
+                 }}
+             }}
+             test tc {{ system {{ Main, Worker }}; main Main; }}
+             {property}"
+        );
+        let (rc, host) = check(&src, &["--invariants", "--mode", "pex", "--json"]);
+        assert_eq!(rc, 0, "{}", host.stdout);
+        report(&host).exploration.states.unwrap()
+    };
+    let not_asked =
+        states("invariant a: forall (e: eDone, m: Main) :: received(e) ==> e targets m;");
+    let asked = states("invariant a: forall (e: eDone, m: Main) :: received(e) ==> !(e sentBy m);");
+    // At the end, all machines are in the same state, whichever worker sent the message.
+    assert_eq!(asked, not_asked + 1);
+}
+
 #[test]
 fn modes_that_cannot_evaluate_invariants_say_so() {
     let (rc, host) = check(COUNTER, &["--invariants", "--mode", "feedbackpct"]);

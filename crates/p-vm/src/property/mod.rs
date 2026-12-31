@@ -101,6 +101,8 @@ struct History {
     left: bool,
     /// How many equal ones there were.
     counted: bool,
+    /// Who sent them.
+    sender: bool,
     /// The order in which they were sent.
     ordered: bool,
 }
@@ -172,6 +174,7 @@ enum Ex {
     InState(Box<Ex>, u32, u32),
     SpecInState(u32, u32),
     Targets(Box<Ex>, Box<Ex>),
+    SentBy(Box<Ex>, Box<Ex>),
     Sent(Box<Ex>),
     Unsent(Box<Ex>),
     Inflight(Box<Ex>),
@@ -320,7 +323,8 @@ impl Ex {
             | Ex::SameMessage(a, b)
             | Ex::Before(a, b)
             | Ex::SameState(a, b)
-            | Ex::Targets(a, b) => {
+            | Ex::Targets(a, b)
+            | Ex::SentBy(a, b) => {
                 f(a);
                 f(b);
             }
@@ -725,7 +729,7 @@ impl Runtime {
         if history.ordered {
             (self.record).left_in_order(target, message, equal_ones_before, taken);
         } else if history.left {
-            (self.record).left(target, message, taken, history.counted, &self.strings);
+            (self.record).left(target, message, taken, history, &self.strings);
         }
     }
 

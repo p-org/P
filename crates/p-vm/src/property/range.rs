@@ -484,6 +484,16 @@ impl<'a> Analysis<'a> {
         )
     }
 
+    /// Whether something asks who sent it.
+    pub(super) fn asks_for_sender(&self, ex: &Ex, slot: usize) -> bool {
+        self.used_by(
+            ex,
+            slot,
+            &mut Vec::new(),
+            &|ex, slot| matches!(ex, Ex::SentBy(m, _) if is(m, slot)),
+        )
+    }
+
     /// `seen` are the functions, with the parameter, that were looked at already.
     fn used_by(
         &self,

@@ -160,6 +160,8 @@ pub(super) struct Message {
     pub event: u32,
     pub payload: Value,
     pub target: MachineInstanceId,
+    /// Known if a property asks for it.
+    pub sender: Option<MachineInstanceId>,
     pub place: Place,
 }
 
@@ -430,6 +432,11 @@ impl<'a> Eval<'a> {
                 let to = self.value(to, env)?;
                 Value::Bool(Value::Machine(self.messages()[at].target) == to)
             }
+            Ex::SentBy(m, by) => {
+                let at = self.message(m, env)?;
+                let by = self.value(by, env)?;
+                Value::Bool(self.messages()[at].sender.map(Value::Machine) == Some(by))
+            }
             Ex::Sent(m) => {
                 self.message(m, env)?;
                 Value::Bool(true)
@@ -629,22 +636,26 @@ impl<'a> Eval<'a> {
             let mut all = Vec::new();
             for m in &rt.machines {
                 for waits in &m.queue {
-                    if !properties.history_of(waits.event_id).ordered {
+                    let history = properties.history_of(waits.event_id);
+                    if !history.ordered {
                         all.push(Message {
                             event: waits.event_id,
                             payload: waits.payload.clone(),
                             target: m.id,
+                            sender: waits.sender.filter(|_| history.sender),
                             place: Place::Waits,
                         });
                     }
                 }
             }
             for kept in rt.record.left.iter().chain(&rt.record.in_order) {
+                let asks = properties.history_of(kept.event).sender;
                 for _ in 0..kept.count {
                     all.push(Message {
                         event: kept.event,
                         payload: kept.payload.clone(),
                         target: kept.target,
+                        sender: kept.sender.filter(|_| asks),
                         place: kept.place,
                     });
                 }
@@ -894,8 +905,8 @@ impl<'a> Eval<'a> {
             Val::Message(at) => {
                 let at = *at;
                 let m = &self.messages()[at];
-                let (event, payload, target, place) =
-                    (m.event, m.payload.clone(), m.target, m.place);
+                let (event, payload, target, sender, place) =
+                    (m.event, m.payload.clone(), m.target, m.sender, m.place);
                 let mut text = self.rt.code.event_name(event).to_string();
                 if payload != Value::Null {
                     let payload = self.show_value(&payload);
@@ -904,6 +915,9 @@ impl<'a> Eval<'a> {
                     } else {
                         text.push_str(&format!("({payload})"));
                     }
+                }
+                if let Some(sender) = sender {
+                    text.push_str(&format!(" from {}", self.show_machine(sender)));
                 }
                 text.push_str(&format!(" to {}", self.show_machine(target)));
                 text.push_str(match place {

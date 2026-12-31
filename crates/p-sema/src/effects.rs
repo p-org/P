@@ -640,6 +640,7 @@ impl Walker<'_> {
                 | HirExprKind::EventPayloadAccess { .. }
                 | HirExprKind::Is { .. }
                 | HirExprKind::Targets { .. }
+                | HirExprKind::SentBy { .. }
                 | HirExprKind::Inflight(_)
                 | HirExprKind::Sent(_)
                 | HirExprKind::Received(_)

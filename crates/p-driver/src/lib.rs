@@ -6,18 +6,24 @@
 pub mod check;
 pub mod compile;
 pub mod host;
+mod new;
 pub mod observe;
+mod project;
 pub mod report;
 pub mod verify;
 
-pub use crate::check::{CheckCliOptions, parse_check_args, run_check_cmd, select_plans};
+pub use crate::check::{
+    CheckCliOptions, parse_check_args, run_check_cmd, select_plans, with_project_settings,
+};
 pub use crate::compile::{
     CompileOptions, CompileOutput, CompileReport, build_compile_report,
     build_compile_report_with_lints, compile, compile_report_json, compile_report_json_with_lints,
-    discover_foreign_rs_files, run_compile_cmd,
+    run_compile_cmd,
 };
 pub use crate::host::{Host, HostProjectFs, MemHost};
+pub use crate::new::run_new_cmd;
 pub use crate::observe::{render_observe_json, render_observe_text};
+pub use crate::project::{foreign_rs_files, project_file};
 pub use crate::report::{
     LegacyCheckArtifacts, render_check_json, render_check_text, render_legacy_outputs,
     render_legacy_outputs_with_strategy, render_mermaid_sequence, render_ndjson_final,
@@ -38,7 +44,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
     let args: Vec<String> = args.into_iter().collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         host.write_stdout(&format!(
-            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  compile                  Type-check and lower a P project to Core P IR\n  check                    Run BugFinding, PEx/DPOR, Auto, Fest scenario coverage, or mutation checking\n  export                   Export read-only Protocol.lean (--lean) or Sans-I/O Rust crate (--rust)\n  verify                   Run PLean deductive verification (--auto or 3-layer companion Verify.lean)\n  observe                  Run parallel Rust PObserve runtime monitoring (JSONL/OTel/stdin/TCP)\n  fmt                      Format .p source files losslessly (--check for CI, --stdin for pipes)\n  lsp                      Start the LSP 3.17 language server over stdio\n  merge-scenario-coverage  Aggregate *_scenario_coverage.json artifacts across test cases\n",
+            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  new                      Create a small project to start from\n  compile                  Type-check and lower a P project to Core P IR\n  check                    Run BugFinding, PEx/DPOR, Auto, Fest scenario coverage, or mutation checking\n  export                   Export read-only Protocol.lean (--lean) or Sans-I/O Rust crate (--rust)\n  verify                   Run PLean deductive verification (--auto or 3-layer companion Verify.lean)\n  observe                  Run parallel Rust PObserve runtime monitoring (JSONL/OTel/stdin/TCP)\n  fmt                      Format .p source files losslessly (--check for CI, --stdin for pipes)\n  lsp                      Start the LSP 3.17 language server over stdio\n  merge-scenario-coverage  Aggregate *_scenario_coverage.json artifacts across test cases\n",
             env!("CARGO_PKG_VERSION")
         ));
         return 0;
@@ -52,6 +58,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
     }
 
     match args[0].as_str() {
+        "new" => run_new_cmd(&args[1..], host),
         "compile" => run_compile_cmd(&args[1..], host),
         "check" => run_check_cmd(&args[1..], host),
         "fmt" => run_fmt_cmd(&args[1..], host),
@@ -72,7 +79,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
 pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage: p export --rust [--pproj <path>] [-pf <files...>] [-o <dir>] [--crate-name <name>] [--machine <Name>]... [--machines-only | --monitors-only] [--with-observe <path>] [--json]\n",
+            "Usage: p export --rust [PROJECT | FILE.p... | -pf <files...>] [-o <dir>] [--crate-name <name>] [--machine <Name>]... [--machines-only | --monitors-only] [--with-observe <path>] [--json]\n",
         );
         return 0;
     }
@@ -115,28 +122,6 @@ pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 rust_opts.emit_monitors = true;
                 i += 1;
             }
-            "--pproj" | "-pp" => {
-                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
-                    host.write_stderr("error: --pproj requires a path argument\n");
-                    return 2;
-                };
-                compile_opts.pproj = Some(v.clone());
-                i += 2;
-            }
-            "--pfiles" | "-pf" => {
-                i += 1;
-                let before = compile_opts.pfiles.len();
-                while i < args.len() && !args[i].starts_with('-') {
-                    compile_opts.pfiles.push(args[i].clone());
-                    i += 1;
-                }
-                if compile_opts.pfiles.len() == before {
-                    host.write_stderr(
-                        "error: -pf/--pfiles requires at least one file or directory path\n",
-                    );
-                    return 2;
-                }
-            }
             "-o" | "--out-dir" | "--outdir" => {
                 let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr("error: -o/--out-dir requires a directory path\n");
@@ -162,18 +147,17 @@ pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 rust_opts.p_observe_core_path = Some(v.clone());
                 i += 2;
             }
-            other if other.ends_with(".pproj") => {
-                compile_opts.pproj = Some(other.to_string());
-                i += 1;
-            }
-            other if other.ends_with(".p") => {
-                compile_opts.pfiles.push(other.to_string());
-                i += 1;
-            }
-            other => {
-                host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
-                return 2;
-            }
+            other => match compile_opts.take_project_arg(args, &mut i) {
+                Ok(true) => {}
+                Ok(false) => {
+                    host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
+                    return 2;
+                }
+                Err(text) => {
+                    host.write_stderr(&format!("error: {text}\n"));
+                    return 2;
+                }
+            },
         }
     }
 
@@ -356,9 +340,9 @@ fn collect_scenario_json_files(
 
 /// Pure zero-I/O `p fmt` command formatting `.p` files via [`p_syntax::format_p`] and [`Host`].
 pub fn run_fmt_cmd(args: &[String], host: &mut dyn Host) -> i32 {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage: p fmt [--check] [--stdin] [--indent <N>] [--max-width <N>] <FILE.p | DIR...>\n",
+            "Usage: p fmt [--check] [--stdin] [--indent <N>] [--max-width <N>] [FILE.p | DIR...]\n\nWithout files, it formats those of the project in the current folder or in one above it.\n",
         );
         return 0;
     }
@@ -427,8 +411,19 @@ pub fn run_fmt_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     }
 
     if raw_paths.is_empty() {
-        host.write_stderr("error: p fmt requires at least one .p file or directory\n");
-        return 2;
+        let project = CompileOptions {
+            ignore_foreign_files: true,
+            ..CompileOptions::default()
+        };
+        raw_paths = match project::load(host, &project) {
+            Ok(project) => project.p_files,
+            Err(failed) => {
+                for error in &failed.diagnostics {
+                    host.write_stderr(&error.render_pretty(&failed.source_map));
+                }
+                return 2;
+            }
+        };
     }
 
     let mut inputs: Vec<String> = Vec::new();

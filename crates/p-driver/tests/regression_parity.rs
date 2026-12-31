@@ -478,11 +478,11 @@ fn enforces_crate_dag_and_forbid_unsafe_invariants() {
                 }
             }
             "p-project" => {
-                let allowed = ["p-span", "p-diag", "roxmltree"];
+                let allowed = ["p-span", "p-diag", "roxmltree", "toml"];
                 for d in &deps {
                     assert!(
                         allowed.contains(d),
-                        "p-project may depend ONLY on p-span, p-diag, roxmltree; found '{d}' (all: {deps:?})"
+                        "p-project may depend ONLY on p-span, p-diag, roxmltree, toml; found '{d}' (all: {deps:?})"
                     );
                 }
             }

@@ -236,3 +236,144 @@ fn observe_takes_the_arguments_of_specs_from_a_test() {
     let (code, _, stderr) = observe(&["-tc"]);
     assert_eq!(code, Some(2), "{stderr}");
 }
+
+/// The exit code, stdout and stderr of a command in `cwd`.
+fn run_in(cwd: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(p_bin())
+        .args(args)
+        .current_dir(cwd)
+        // No proof tool: this is about finding the project.
+        .env("PLEAN_ROOT", cwd.join("no-plean"))
+        .output()
+        .unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (
+        out.status.code().unwrap(),
+        text(&out.stdout),
+        text(&out.stderr),
+    )
+}
+
+/// A new project `lock` in an empty folder of its own.
+fn new_project(test: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(run_in(&dir, &["new", "lock"]).0, 0);
+    dir.join("lock")
+}
+
+#[test]
+fn every_command_finds_the_project_from_inside_of_it() {
+    let lock = new_project("finds_project");
+    // A proof cannot follow machines that a loop creates.
+    let tests = lock.join("test/Tests.p");
+    let text = std::fs::read_to_string(&tests).unwrap();
+    let (start, rest) = text.split_once("for (i in 0 ..< clients) {").unwrap();
+    let (_, end) = rest.split_once('}').unwrap();
+    let one = "new Client(server, clients);";
+    std::fs::write(&tests, format!("{start}{one}{end}")).unwrap();
+    let log = lock.join("log.jsonl");
+    let line = |time: u32, event: &str| {
+        let payload = "{\"from\":\"Client(1)\",\"number\":1}";
+        format!("{{\"timestamp_ns\":{time},\"event\":\"{event}\",\"payload\":{payload}}}\n")
+    };
+    std::fs::write(&log, line(1, "eRequest") + &line(2, "eAnswer")).unwrap();
+    let log = log.to_str().unwrap();
+    for args in [
+        &["compile"][..],
+        &["fmt", "--check"],
+        &["check", "-s", "2"],
+        &["check", "--allow-foreign", "-s", "2"],
+        &["export", "--rust", "-o", "../out/rust"],
+        &["export", "--lean", "-o", "../out/lean"],
+        &["observe", "--input", log],
+    ] {
+        for cwd in ["", "src"] {
+            let (code, stdout, stderr) = run_in(&lock.join(cwd), args);
+            assert_eq!(code, 0, "{args:?} in '{cwd}': {stdout}{stderr}");
+        }
+        let above = lock.parent().unwrap();
+        let named = [args, &["lock"]].concat();
+        // The files of a log end where an option starts.
+        let named = match args[0] {
+            "observe" => vec!["observe", "lock", "--input", log],
+            _ => named,
+        };
+        let (code, stdout, stderr) = run_in(above, &named);
+        assert_eq!(code, 0, "{named:?}: {stdout}{stderr}");
+        let (code, _, stderr) = run_in(above, args);
+        assert_ne!(code, 0, "{args:?}");
+        let expected = "no p.toml here or in a folder above";
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+    for args in [
+        &["verify", "lock", "-pf", "a.p"][..],
+        &["export", "--lean", "lock", "-pf", "a.p"],
+        &["observe", "lock", "-pf", "a.p"],
+        &["check", "lock", "-pf", "a.p"],
+    ] {
+        let (code, _, stderr) = run_in(&lock, args);
+        let expected = "error: name a project or .p files, not both\n";
+        assert_eq!((code, &*stderr), (2, expected), "{args:?}");
+    }
+}
+
+/// The settings of the project also hold for the runner of Rust code, and what it cannot do is an
+/// error. Nothing is built here: each case ends before that.
+#[test]
+fn a_project_with_rust_code_needs_permission_and_fitting_settings() {
+    let lock = new_project("foreign_project");
+    std::fs::create_dir(lock.join("foreign")).unwrap();
+    std::fs::write(lock.join("foreign/F.rs"), "// stub\n").unwrap();
+    let toml = std::fs::read_to_string(lock.join("p.toml")).unwrap();
+    for (settings, args, code, expected) in [
+        ("", &["check"][..], 1, "--allow-foreign"),
+        (
+            "invariants = true",
+            &["check", "--allow-foreign"],
+            2,
+            "error: unsupported option '--invariants' from p.toml for foreign Rust check\n",
+        ),
+        (
+            "",
+            &["check", "--allow-foreign", "--dpor"],
+            2,
+            "error: unsupported option '--dpor' for foreign Rust check\n",
+        ),
+        (
+            "seed = -1",
+            &["check", "--allow-foreign"],
+            1,
+            "error[P0005]: 'seed' has to be",
+        ),
+        (
+            "",
+            &["check", "--allow-foreign", "--profile", "nope"],
+            2,
+            "error: project 'lock' has no profile 'nope'; it has ci\n",
+        ),
+        (
+            "",
+            &["check", "--allow-foreign", "--all"],
+            2,
+            "error: --all does not run Rust code; check such a project on its own\n",
+        ),
+        (
+            "",
+            &["check", "--all", "foreign/F.rs"],
+            2,
+            "error: --all does not run Rust code; check such a project on its own\n",
+        ),
+    ] {
+        let changed = toml.replace("[check]\n", &format!("[check]\n{settings}\n"));
+        std::fs::write(lock.join("p.toml"), changed).unwrap();
+        let (found, stdout, stderr) = run_in(&lock, args);
+        assert_eq!(found, code, "{settings} {args:?}: {stdout}{stderr}");
+        assert!(stderr.contains(expected), "{settings} {args:?}: {stderr}");
+    }
+    let args = ["check", "--ignore-foreign-files", "-s", "2"];
+    std::fs::write(lock.join("p.toml"), &toml).unwrap();
+    let (code, _, stderr) = run_in(&lock, &args);
+    assert_eq!(code, 0, "{stderr}");
+}

@@ -2,18 +2,22 @@
 
 use p_diag::{Diagnostic, JsonDiagnostic, Severity, codes};
 use p_ir::{CoreProgram, LowerOptions};
-use p_project::{LoadOptions, ResolvedProject, discover_from_paths, load_project};
+use p_project::ResolvedProject;
 use p_sema::Program;
 use p_span::SourceMap;
 use serde::Serialize;
 
 use crate::JSON_SCHEMA_VERSION;
-use crate::host::{Host, HostProjectFs};
+use crate::host::Host;
+use crate::project;
 
 /// Options controlling `p compile`.
 #[derive(Debug, Clone, Default)]
 pub struct CompileOptions {
+    /// The project: a `p.toml`, a `.pproj`, or a folder with one of them. Without it and without
+    /// `pfiles`, the project of the current folder.
     pub pproj: Option<String>,
+    /// Single `.p` files, or folders with such files.
     pub pfiles: Vec<String>,
     pub project_name: Option<String>,
     pub output_dir: Option<String>,
@@ -84,44 +88,23 @@ pub fn compile_report_json_with_lints(
 pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
     let mut sm = SourceMap::new();
     let mut all_diags: Vec<Diagnostic> = Vec::new();
-    let load_opts = LoadOptions {
-        ignore_foreign_files: opts.ignore_foreign_files,
-    };
-    let fs = HostProjectFs(host);
 
-    // 1. Discover project files (explicit `--pproj`, explicit `-pf`, or single `.pproj` in `.`).
-    let resolved = if let Some(ref pproj) = opts.pproj {
-        load_project(&fs, pproj, &load_opts)
-    } else if !opts.pfiles.is_empty() {
-        discover_from_paths(&fs, &opts.pfiles, &load_opts)
-    } else {
-        match find_default_pproj(host) {
-            Ok(Some(pproj)) => load_project(&fs, &pproj, &load_opts),
-            Ok(None) => Err(vec![
-                Diagnostic::bare_error(
-                    "no .pproj file found in current directory (pass --pproj <path> or -pf <files...>)",
-                )
-                .with_code(codes::P_MISSING_PATH),
-            ]),
-            Err(d) => Err(vec![d]),
-        }
-    };
-
-    let project = match resolved {
+    // 1. Find the files of the project.
+    let mut project = match project::load(host, opts) {
         Ok(p) => p,
-        Err(errs) => {
-            all_diags.extend(errs);
+        Err(failed) => {
             return CompileOutput {
                 ok: false,
-                source_map: sm,
+                source_map: failed.source_map,
                 project: None,
                 program: None,
                 core_ir: None,
-                diagnostics: all_diags,
+                diagnostics: failed.diagnostics,
                 lints: Vec::new(),
             };
         }
     };
+    all_diags.append(&mut project.warnings);
 
     // 2. Load and parse all `.p` source files.
     let mut parsed_files = Vec::with_capacity(project.p_files.len());
@@ -219,39 +202,6 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
     }
 }
 
-fn find_default_pproj(host: &dyn Host) -> Result<Option<String>, Diagnostic> {
-    let entries = match host.read_dir(".") {
-        Ok(e) => e,
-        Err(_) => return Ok(None),
-    };
-    let mut pprojs: Vec<String> = entries
-        .into_iter()
-        .filter(|p| p.ends_with(".pproj"))
-        .collect();
-    pprojs.sort();
-    match pprojs.len() {
-        0 => Ok(None),
-        1 => Ok(Some(pprojs.remove(0))),
-        n => Err(Diagnostic::bare_error(format!(
-            "found {n} .pproj files in current directory; specify one explicitly with --pproj"
-        ))
-        .with_code(codes::P_MISSING_PATH)),
-    }
-}
-
-/// Discovers any `.rs` foreign source files referenced by a `.pproj` (including transitive
-/// `<IncludeProject>` entries and `<PFile>` directories) via `p-project`.
-pub fn discover_foreign_rs_files(host: &dyn Host, pproj: &str) -> Vec<String> {
-    let fs = HostProjectFs(host);
-    let load_opts = LoadOptions {
-        ignore_foreign_files: true,
-    };
-    let Ok(resolved) = load_project(&fs, pproj, &load_opts) else {
-        return Vec::new();
-    };
-    resolved.rust_foreign_files
-}
-
 /// Runs `p compile` CLI command and writes text or JSON output through `host`.
 pub fn run_compile_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     let mut opts = CompileOptions::default();
@@ -274,15 +224,6 @@ pub fn run_compile_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 opts.inline_helpers = true;
                 i += 1;
             }
-            "--pproj" | "-pp" => {
-                if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
-                    opts.pproj = Some(val.clone());
-                    i += 2;
-                } else {
-                    host.write_stderr("error: --pproj requires a path argument\n");
-                    return 2;
-                }
-            }
             "-pn" | "--projname" => {
                 if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
                     opts.project_name = Some(val.clone());
@@ -301,38 +242,23 @@ pub fn run_compile_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                     return 2;
                 }
             }
-            "--pfiles" | "-pf" => {
-                i += 1;
-                let before = opts.pfiles.len();
-                while i < args.len() && !args[i].starts_with('-') {
-                    opts.pfiles.push(args[i].clone());
-                    i += 1;
-                }
-                if opts.pfiles.len() == before {
-                    host.write_stderr(
-                        "error: -pf/--pfiles requires at least one file or directory path\n",
-                    );
-                    return 2;
-                }
-            }
             "-h" | "--help" => {
                 host.write_stdout(
-                    "Usage: p compile [--pproj <path>] [--pfiles|-pf <files...>] [--strict-errors|-se] [--json] [--ignore-foreign-files] [-o <dir>]\n",
+                    "Usage: p compile [PROJECT | FILE.p... | -pf <files...>] [--strict-errors|-se] [--json] [--ignore-foreign-files] [-o <dir>]\n\nPROJECT is a folder with a p.toml, or a .pproj file. Without one, p looks for a p.toml in the current\nfolder and then in the folders above it.\n",
                 );
                 return 0;
             }
-            other if other.ends_with(".pproj") => {
-                opts.pproj = Some(other.to_string());
-                i += 1;
-            }
-            other if other.ends_with(".p") => {
-                opts.pfiles.push(other.to_string());
-                i += 1;
-            }
-            other => {
-                host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
-                return 2;
-            }
+            other => match opts.take_project_arg(args, &mut i) {
+                Ok(true) => {}
+                Ok(false) => {
+                    host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
+                    return 2;
+                }
+                Err(text) => {
+                    host.write_stderr(&format!("error: {text}\n"));
+                    return 2;
+                }
+            },
         }
     }
 

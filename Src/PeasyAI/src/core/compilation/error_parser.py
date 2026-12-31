@@ -148,7 +148,7 @@ class PCompilerErrorParser:
         ErrorCategory.MISSING_SEMICOLON: "Add a semicolon at the end of the statement.",
         ErrorCategory.UNBALANCED_BRACES: "Check for missing or extra braces. Each '{' needs a matching '}'.",
         ErrorCategory.SYNTAX_ERROR: "Check the P syntax near the reported line and column.",
-        ErrorCategory.PROJECT_ERROR: "Check the .pproj manifest paths and ensure no legacy C#/Java foreign files are included.",
+        ErrorCategory.PROJECT_ERROR: "Check the p.toml, or the paths in the .pproj manifest, and ensure no legacy C#/Java foreign files are included.",
     }
 
     @classmethod

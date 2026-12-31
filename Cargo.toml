@@ -54,3 +54,4 @@ rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 smol_str = { version = "0.3", features = ["serde"] }
+toml = { version = "1", default-features = false, features = ["std", "parse"] }

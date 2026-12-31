@@ -573,6 +573,27 @@ test param (n in [1, 2]) tcSized [main=Sized]: { Sized };
         last_check = proj / ".peasyai" / "last_check"
         assert {f.name for f in last_check.iterdir()} == {"tcSized_n_1.report.json", "tcSized_n_2.report.json"}
 
+    def test_live_rust_p_works_on_a_project_with_a_p_toml(self, tmp_path):
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        subprocess.run([str(rust_p), "new", "lock"], cwd=tmp_path, check=True, capture_output=True)
+        proj = tmp_path / "lock"
+        with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
+            service = CompilationService()
+            assert service.compile(str(proj)).success is True
+            res = service.run_checker(str(proj), schedules=5)
+            assert res.success is True
+            assert res.passed_tests == ["oneClient", "threeClients"]
+            assert {r["project"] for r in res.reports.values()} == {"lock"}
+
+            with (proj / "p.toml").open("a", encoding="utf-8") as f:
+                f.write("speed = 1\n")
+            broken = service.compile(str(proj))
+        assert broken.success is False
+        assert [(d["code"], d["line"]) for d in broken.diagnostics] == [("P0005", 11)]
+
     def test_live_rust_p_check_of_a_model_without_tests_is_no_pass(self, tmp_path):
         rust_p = _find_rust_p_binary()
         if rust_p is None:

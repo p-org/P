@@ -22,7 +22,7 @@ use crate::properties::{PropertyReport, PropertyStatus, ViolatedProperty};
 /// For a test with `expect violation X;` it got `expected_violation` and the verdict
 /// `expected_bug_not_found`; if the violation is found, `verdict` is `bug` and `ok` is true.
 /// `liveness.specs` says how often each spec became hot, and the verdict `not_reached` is also for
-/// one that never does.
+/// one that never does. `project` is the name of a project with a `p.toml`.
 ///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
@@ -456,6 +456,9 @@ fn is_zero(n: &usize) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckReport {
     pub schema_version: u32,
+    /// The name of the project, if it has a `p.toml`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub project: Option<String>,
     /// `true` for a pass, or for a bug that `--expect-bug` asked for.
     pub ok: bool,
     pub verdict: Verdict,
@@ -488,9 +491,9 @@ pub struct CheckReport {
     /// `reachable`.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub properties: Vec<PropertyReport>,
-    /// `--invariants` was given.
+    /// The options that a replay needs in addition to `--strategy`, each with a space behind it.
     #[serde(skip)]
-    pub with_invariants: bool,
+    pub replay_options: String,
     /// For a test with `expect violation X;`. Then `bug` is that violation, and `ok` says whether
     /// it was found.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -518,6 +521,7 @@ impl CheckReport {
     pub fn new(test_case: impl Into<String>, mode: impl Into<String>) -> Self {
         Self {
             schema_version: CHECK_SCHEMA_VERSION,
+            project: None,
             ok: true,
             verdict: Verdict::Pass,
             test_case: test_case.into(),
@@ -531,7 +535,7 @@ impl CheckReport {
             reductions_without_effect: Vec::new(),
             not_evaluated: NotEvaluated::default(),
             properties: Vec::new(),
-            with_invariants: false,
+            replay_options: String::new(),
             expected_violation: None,
             bugs_found: 0,
             lints: Vec::new(),

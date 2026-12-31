@@ -1,17 +1,16 @@
 #![forbid(unsafe_code)]
-//! Zero-I/O, trivia-preserving lexer, error-recovering parser, AST, and typo suggestions for P.
+//! Zero-I/O, trivia-preserving lexer, error-recovering parser, and AST for P.
 
 pub mod ast;
 pub mod fmt;
 pub mod lexer;
 pub mod parser;
-pub mod suggest;
 pub mod token;
 
 pub use fmt::{FormatOptions, format_p};
 pub use lexer::{LexOutput, lex};
+pub use p_diag::did_you_mean;
 pub use parser::{ParseOutput, parse};
-pub use suggest::did_you_mean;
 pub use token::{Token, TokenKind, Trivia, TriviaKind, TriviaMap};
 
 #[cfg(test)]

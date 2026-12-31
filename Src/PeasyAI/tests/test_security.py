@@ -68,6 +68,14 @@ class TestValidateProjectPath:
         result = validate_project_path(str(tmp_path))
         assert result == tmp_path.resolve()
 
+    def test_accepts_project_with_only_p_toml(self, tmp_path: Path):
+        (tmp_path / "p.toml").mkdir()
+        with pytest.raises(PathSecurityError, match="no p.toml, no .pproj file"):
+            validate_project_path(str(tmp_path))
+        (tmp_path / "p.toml").rmdir()
+        (tmp_path / "p.toml").write_text('[project]\nname = "a"')
+        assert validate_project_path(str(tmp_path)) == tmp_path.resolve()
+
     def test_accepts_project_with_only_pproj(self, tmp_path: Path):
         (tmp_path / "Example.pproj").write_text("<Project/>")
         result = validate_project_path(str(tmp_path))
@@ -102,6 +110,12 @@ class TestValidateFileWritePath:
         fp = str(fake_project / "PSrc" / "hack.sh")
         with pytest.raises(PathSecurityError, match="Only P files"):
             validate_file_write_path(fp, str(fake_project))
+
+    def test_accepts_p_toml_but_no_other_toml(self, fake_project: Path):
+        target = fake_project / "p.toml"
+        assert validate_file_write_path(str(target), str(fake_project)) == target.resolve()
+        with pytest.raises(PathSecurityError, match="Only P files"):
+            validate_file_write_path(str(fake_project / "Cargo.toml"), str(fake_project))
 
     def test_accepts_pproj_extension(self, fake_project: Path):
         fp = str(fake_project / "New.pproj")

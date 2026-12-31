@@ -101,27 +101,6 @@ fn parse_plean_args(
                 compile_opts.ignore_foreign_files = true;
                 i += 1;
             }
-            "--pproj" | "-pp" => {
-                let val = args
-                    .get(i + 1)
-                    .filter(|v| !v.starts_with('-'))
-                    .ok_or_else(|| "--pproj requires a path argument".to_string())?;
-                compile_opts.pproj = Some(val.clone());
-                i += 2;
-            }
-            "--pfiles" | "-pf" => {
-                i += 1;
-                let before = compile_opts.pfiles.len();
-                while i < args.len() && !args[i].starts_with('-') {
-                    compile_opts.pfiles.push(args[i].clone());
-                    i += 1;
-                }
-                if compile_opts.pfiles.len() == before {
-                    return Err(
-                        "-pf/--pfiles requires at least one file or directory path".to_string()
-                    );
-                }
-            }
             "-o" | "--out-dir" | "--outdir" => {
                 let val = args
                     .get(i + 1)
@@ -167,15 +146,11 @@ fn parse_plean_args(
                 backend_opts.tstack_kb = Some(kb);
                 i += 2;
             }
-            other if other.ends_with(".pproj") => {
-                compile_opts.pproj = Some(other.to_string());
-                i += 1;
+            other => {
+                if !compile_opts.take_project_arg(args, &mut i)? {
+                    return Err(format!("unrecognized option '{other}'"));
+                }
             }
-            other if other.ends_with(".p") => {
-                compile_opts.pfiles.push(other.to_string());
-                i += 1;
-            }
-            other => return Err(format!("unrecognized option '{other}'")),
         }
     }
 
@@ -191,7 +166,7 @@ fn run_export(args: &[String], host: &mut NativeHost) -> i32 {
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage:\n  p export --lean [--pproj <path>] [-pf <files...>] [-o <dir>] [--module <Name>] [--json]\n  p export --rust [--pproj <path>] [-pf <files...>] [-o <dir>] [--crate-name <name>] [--machine <Name>]... [--machines-only | --monitors-only] [--with-observe <path>] [--json]\n",
+            "Usage:\n  p export --lean [PROJECT | FILE.p... | -pf <files...>] [-o <dir>] [--module <Name>] [--json]\n  p export --rust [PROJECT | FILE.p... | -pf <files...>] [-o <dir>] [--crate-name <name>] [--machine <Name>]... [--machines-only | --monitors-only] [--with-observe <path>] [--json]\n",
         );
         return 0;
     }
@@ -225,7 +200,7 @@ fn run_export(args: &[String], host: &mut NativeHost) -> i32 {
 fn run_verify(args: &[String], host: &mut NativeHost) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage: p verify [--auto] [--pproj <path>] [-pf <files...>] [-o <dir>] [--plean-root <dir>] [-j <jobs>] [--json]\n",
+            "Usage: p verify [--auto] [PROJECT | FILE.p... | -pf <files...>] [-o <dir>] [--plean-root <dir>] [-j <jobs>] [--json]\n",
         );
         return 0;
     }
@@ -248,7 +223,7 @@ fn run_verify(args: &[String], host: &mut NativeHost) -> i32 {
 fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage: p observe [--pproj <path>] [-pf <files...>] [--monitor <name>]... [-tc <test>] [--input <file>...] [--stdin] [--tcp <addr>] [--max-connections <N>] [--format jsonl|otel|auto] [--sort] [--window-ms <ms>] [--per-key] [-j <workers>] [--fail-fast] [--json]\n\n\
+            "Usage: p observe [PROJECT | FILE.p... | -pf <files...>] [--monitor <name>]... [-tc <test>] [--input <file>...] [--stdin] [--tcp <addr>] [--max-connections <N>] [--format jsonl|otel|auto] [--sort] [--window-ms <ms>] [--per-key] [-j <workers>] [--fail-fast] [--json]\n\n\
              All specs run, or those that --monitor names. -tc runs the specs that a test checks, with\n\
              the arguments that it gives them; a spec with parameters needs this. The test itself\n\
              does not run.\n\n\
@@ -263,8 +238,7 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
         return 0;
     }
 
-    let mut pproj: Option<PathBuf> = None;
-    let mut pfiles: Vec<PathBuf> = Vec::new();
+    let mut compile_opts = CompileOptions::default();
     let mut log_files: Vec<PathBuf> = Vec::new();
     let mut use_stdin = false;
     let mut tcp_addr: Option<String> = None;
@@ -275,28 +249,6 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--pproj" | "-pp" => {
-                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
-                    host.write_stderr("error: --pproj requires a path\n");
-                    return 2;
-                };
-                pproj = Some(PathBuf::from(v));
-                i += 2;
-            }
-            "--pfiles" | "-pf" => {
-                i += 1;
-                let before = pfiles.len();
-                while i < args.len() && !args[i].starts_with('-') {
-                    pfiles.push(PathBuf::from(&args[i]));
-                    i += 1;
-                }
-                if pfiles.len() == before {
-                    host.write_stderr(
-                        "error: -pf/--pfiles requires at least one file or directory path\n",
-                    );
-                    return 2;
-                }
-            }
             "--monitor" | "-m" => {
                 let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr("error: --monitor requires a monitor name\n");
@@ -407,14 +359,6 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
                 json = true;
                 i += 1;
             }
-            other if other.ends_with(".pproj") => {
-                pproj = Some(PathBuf::from(other));
-                i += 1;
-            }
-            other if other.ends_with(".p") => {
-                pfiles.push(PathBuf::from(other));
-                i += 1;
-            }
             other
                 if other.ends_with(".jsonl")
                     || other.ends_with(".json")
@@ -423,18 +367,27 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
                 log_files.push(PathBuf::from(other));
                 i += 1;
             }
-            other => {
-                host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
-                return 2;
-            }
+            other => match compile_opts.take_project_arg(args, &mut i) {
+                Ok(true) => {}
+                Ok(false) => {
+                    host.write_stderr(&format!("error: unrecognized option '{other}'\n"));
+                    return 2;
+                }
+                Err(text) => {
+                    host.write_stderr(&format!("error: {text}\n"));
+                    return 2;
+                }
+            },
         }
     }
+    let project = compile_opts.pproj.as_ref().map(Path::new);
+    let pfiles: Vec<PathBuf> = compile_opts.pfiles.iter().map(PathBuf::from).collect();
 
     let result = if let Some(addr) = tcp_addr {
-        p_observe_io::observe_p_project_tcp(pproj.as_deref(), &pfiles, &addr, max_connections, &cfg)
+        p_observe_io::observe_p_project_tcp(project, &pfiles, &addr, max_connections, &cfg)
     } else if use_stdin {
         let stdin = std::io::stdin();
-        p_observe_io::observe_p_project_reader(pproj.as_deref(), &pfiles, stdin.lock(), &cfg)
+        p_observe_io::observe_p_project_reader(project, &pfiles, stdin.lock(), &cfg)
     } else {
         if log_files.is_empty() {
             host.write_stderr(
@@ -442,7 +395,7 @@ fn run_observe(args: &[String], host: &mut NativeHost) -> i32 {
             );
             return 2;
         }
-        p_observe_io::observe_p_project(pproj.as_deref(), &pfiles, &log_files, &cfg)
+        p_observe_io::observe_p_project(project, &pfiles, &log_files, &cfg)
     };
 
     match result {
@@ -513,7 +466,9 @@ fn run_fmt(args: &[String], host: &mut NativeHost) -> i32 {
 fn is_check_single_value_flag(flag: &str) -> bool {
     matches!(
         flag,
-        "--pproj"
+        "--project"
+            | "--profile"
+            | "--pproj"
             | "-pp"
             | "-tc"
             | "--testcase"
@@ -554,8 +509,6 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
     let mut allow_foreign = false;
     let mut foreign_cache_dir: Option<PathBuf> = None;
     let mut cli_foreign_rs: Vec<PathBuf> = Vec::new();
-    let mut pproj_path: Option<String> = None;
-    let mut ignore_foreign_files = false;
     let mut filtered_pure_args: Vec<String> = Vec::with_capacity(args.len());
 
     let mut i = 0usize;
@@ -584,23 +537,6 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                 if cli_foreign_rs.len() == before {
                     host.write_stderr("error: --foreign-rs requires at least one .rs file path\n");
                     return 2;
-                }
-            }
-            "--ignore-foreign-files" => {
-                ignore_foreign_files = true;
-                filtered_pure_args.push(args[i].clone());
-                i += 1;
-            }
-            "--pproj" | "-pp" => {
-                filtered_pure_args.push(args[i].clone());
-                if let Some(v) = args.get(i + 1) {
-                    if !v.starts_with('-') {
-                        pproj_path = Some(v.clone());
-                    }
-                    filtered_pure_args.push(v.clone());
-                    i += 2;
-                } else {
-                    i += 1;
                 }
             }
             "--pfiles" | "-pf" => {
@@ -635,11 +571,6 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                     i += 1;
                 }
             }
-            other if !other.starts_with('-') && other.ends_with(".pproj") => {
-                pproj_path = Some(other.to_string());
-                filtered_pure_args.push(args[i].clone());
-                i += 1;
-            }
             other if !other.starts_with('-') && other.ends_with(".rs") => {
                 cli_foreign_rs.push(PathBuf::from(other));
                 i += 1;
@@ -651,20 +582,30 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
         }
     }
 
-    // Discover `.rs` foreign files declared inside a `.pproj` when not explicitly ignoring foreign
-    // files (and when `--allow-foreign` is set or `.rs` files exist in the project).
-    let mut pproj_foreign_rs: Vec<PathBuf> = Vec::new();
-    if !ignore_foreign_files && let Some(ref pproj) = pproj_path {
-        for rs in p_driver::discover_foreign_rs_files(host, pproj) {
-            let pb = PathBuf::from(rs);
-            if !cli_foreign_rs.contains(&pb) {
-                pproj_foreign_rs.push(pb);
+    let options = match p_driver::parse_check_args(&filtered_pure_args) {
+        Ok(Some(options)) => options,
+        // It reports the wrong usage, too.
+        _ => return p_driver::run_check_cmd(&filtered_pure_args, host),
+    };
+    if options.all {
+        if !cli_foreign_rs.is_empty() || allow_foreign {
+            host.write_stderr(
+                "error: --all does not run Rust code; check such a project on its own\n",
+            );
+            return 2;
+        }
+        return p_driver::run_check_cmd(&filtered_pure_args, host);
+    }
+    // The project's own `.rs` files.
+    let mut all_foreign_rs = cli_foreign_rs;
+    if !options.compile.ignore_foreign_files {
+        for rs in p_driver::foreign_rs_files(host, &options.compile) {
+            let rs = PathBuf::from(rs);
+            if !all_foreign_rs.contains(&rs) {
+                all_foreign_rs.push(rs);
             }
         }
     }
-
-    let mut all_foreign_rs = cli_foreign_rs;
-    all_foreign_rs.extend(pproj_foreign_rs);
 
     // If no `.rs` foreign files exist anywhere, run the full pure `p-driver` checker (preserving
     // all pure flags such as `-j`, `--mode`, `--dpor`, `--mermaid`, etc.).
@@ -682,42 +623,24 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
         return 1;
     }
 
+    let args = match p_driver::with_project_settings(&filtered_pure_args, host) {
+        Ok(args) => args,
+        Err(exit_code) => return exit_code,
+    };
+    // The first ones come from the `p.toml` of the project.
+    let from_project = args.len() - filtered_pure_args.len();
+
+    let mut compile_opts = CompileOptions::default();
     let mut req = p_foreign_abi::ForeignRunRequest {
         foreign_rs_files: all_foreign_rs,
         ..p_foreign_abi::ForeignRunRequest::default()
     };
     let mut json = false;
     let mut j = 0usize;
-    while j < filtered_pure_args.len() {
-        match filtered_pure_args[j].as_str() {
-            "--pproj" | "-pp" => {
-                let Some(v) = filtered_pure_args
-                    .get(j + 1)
-                    .filter(|s| !s.starts_with('-'))
-                else {
-                    host.write_stderr("error: --pproj requires a path\n");
-                    return 2;
-                };
-                req.pproj = Some(PathBuf::from(v));
-                j += 2;
-            }
-            "--pfiles" | "-pf" => {
-                j += 1;
-                let before = req.p_files.len();
-                while j < filtered_pure_args.len() && !filtered_pure_args[j].starts_with('-') {
-                    req.p_files.push(PathBuf::from(&filtered_pure_args[j]));
-                    j += 1;
-                }
-                if req.p_files.len() == before && req.foreign_rs_files.is_empty() {
-                    host.write_stderr("error: -pf/--pfiles requires at least one path\n");
-                    return 2;
-                }
-            }
+    while j < args.len() {
+        match args[j].as_str() {
             "-tc" | "--testcase" | "--test-case" => {
-                let Some(v) = filtered_pure_args
-                    .get(j + 1)
-                    .filter(|s| !s.starts_with('-'))
-                else {
+                let Some(v) = args.get(j + 1).filter(|s| !s.starts_with('-')) else {
                     host.write_stderr("error: -tc/--testcase requires a test case name\n");
                     return 2;
                 };
@@ -725,7 +648,7 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                 j += 2;
             }
             "-s" | "--schedules" | "-i" | "--iterations" => {
-                let Some(v) = filtered_pure_args.get(j + 1) else {
+                let Some(v) = args.get(j + 1) else {
                     host.write_stderr("error: -s/--schedules requires a positive integer\n");
                     return 2;
                 };
@@ -741,7 +664,7 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                 j += 2;
             }
             "--max-steps" | "-ms" => {
-                let Some(v) = filtered_pure_args.get(j + 1) else {
+                let Some(v) = args.get(j + 1) else {
                     host.write_stderr("error: --max-steps requires a positive integer\n");
                     return 2;
                 };
@@ -757,7 +680,7 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                 j += 2;
             }
             "--seed" => {
-                let Some(v) = filtered_pure_args.get(j + 1) else {
+                let Some(v) = args.get(j + 1) else {
                     host.write_stderr("error: --seed requires a u64 integer\n");
                     return 2;
                 };
@@ -772,22 +695,33 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                 json = true;
                 j += 1;
             }
-            other if !other.starts_with('-') && other.ends_with(".pproj") => {
-                req.pproj = Some(PathBuf::from(other));
-                j += 1;
-            }
-            other if !other.starts_with('-') && other.ends_with(".p") => {
-                req.p_files.push(PathBuf::from(other));
-                j += 1;
-            }
+            "--profile" => j += 2,
             other => {
+                let at = j;
+                match compile_opts.take_project_arg(&args, &mut j) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(text) => {
+                        host.write_stderr(&format!("error: {text}\n"));
+                        return 2;
+                    }
+                }
+                let source = match at < from_project {
+                    true => " from p.toml",
+                    false => "",
+                };
                 host.write_stderr(&format!(
-                    "error: unsupported option '{other}' for foreign Rust check\n"
+                    "error: unsupported option '{other}'{source} for foreign Rust check\n"
                 ));
                 return 2;
             }
         }
     }
+    req.pproj = match compile_opts.pfiles.is_empty() {
+        true => p_driver::project_file(host, &compile_opts).map(PathBuf::from),
+        false => None,
+    };
+    req.p_files = compile_opts.pfiles.iter().map(PathBuf::from).collect();
 
     match p_foreign_abi::run_with_foreign_rs(&req, &foreign_opts) {
         Ok(res) => {

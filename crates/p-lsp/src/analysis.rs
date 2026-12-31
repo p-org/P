@@ -1,4 +1,4 @@
-//! Overlay workspace state, `.pproj` discovery, and full-project analysis snapshots.
+//! Overlay workspace state, project discovery, and full-project analysis snapshots.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -6,7 +6,7 @@ use std::path::Path;
 use p_diag::Diagnostic;
 use p_driver::{CompileOptions, Host, HostProjectFs, compile};
 use p_ir::CoreProgram;
-use p_project::{LoadOptions, load_project};
+use p_project::{LoadOptions, PROJECT_FILE, load_project};
 use p_sema::Program;
 use p_span::{FileId, SourceFile, SourceMap};
 use rustc_hash::FxHashMap;
@@ -389,31 +389,23 @@ impl WorkspaceState {
             .max_by_key(|r| r.len())
             .cloned();
 
-        // Walk upward from the file's parent directory looking for a `.pproj` that includes it.
+        // Walk upward from the file's parent directory looking for a project that includes it.
         let mut cur = parent_of(&trigger_canon).map(String::from);
         let mut steps = 0usize;
         while let Some(dir) = cur {
-            if let Ok(entries) = host.read_dir(&dir) {
-                let mut pprojs: Vec<String> = entries
-                    .into_iter()
-                    .filter(|p| p.ends_with(".pproj"))
-                    .collect();
-                pprojs.sort();
-
-                for pproj in &pprojs {
-                    if let Ok(resolved) = load_project(&fs, pproj, &load_opts) {
-                        let includes_trigger = resolved
-                            .p_files
-                            .iter()
-                            .any(|f| canonical_or_normalized(f) == trigger_canon);
-                        if includes_trigger {
-                            return CompileOptions {
-                                pproj: Some(pproj.clone()),
-                                ignore_foreign_files: true,
-                                ..CompileOptions::default()
-                            };
-                        }
-                    }
+            for project in project_files_in(host, &dir) {
+                let includes_trigger = match load_project(&fs, &project, &load_opts) {
+                    Ok(resolved) => (resolved.p_files.iter())
+                        .any(|f| canonical_or_normalized(f) == trigger_canon),
+                    // The mistake is inside of a `p.toml`, and the user should see it.
+                    Err(failed) => !failed.source_map.files().is_empty(),
+                };
+                if includes_trigger {
+                    return CompileOptions {
+                        pproj: Some(project),
+                        ignore_foreign_files: true,
+                        ..CompileOptions::default()
+                    };
                 }
             }
 
@@ -429,7 +421,7 @@ impl WorkspaceState {
             steps += 1;
         }
 
-        // No enclosing `.pproj` includes this file: compile open `.p` files in the same directory
+        // No enclosing project includes this file: compile open `.p` files in the same directory
         // (always including the trigger file itself).
         let trigger_dir = parent_of(&trigger_canon).map(String::from);
         let mut pfiles: BTreeSet<String> = BTreeSet::new();
@@ -452,19 +444,12 @@ impl WorkspaceState {
 
     fn fallback_compile_options(&self, host: &OverlayHost) -> CompileOptions {
         for root in &self.workspace_roots {
-            if let Ok(entries) = host.read_dir(root) {
-                let mut pprojs: Vec<String> = entries
-                    .into_iter()
-                    .filter(|p| p.ends_with(".pproj"))
-                    .collect();
-                pprojs.sort();
-                if let Some(pproj) = pprojs.into_iter().next() {
-                    return CompileOptions {
-                        pproj: Some(pproj),
-                        ignore_foreign_files: true,
-                        ..CompileOptions::default()
-                    };
-                }
+            if let Some(project) = project_files_in(host, root).into_iter().next() {
+                return CompileOptions {
+                    pproj: Some(project),
+                    ignore_foreign_files: true,
+                    ..CompileOptions::default()
+                };
             }
         }
         let pfiles: Vec<String> = self
@@ -479,6 +464,18 @@ impl WorkspaceState {
             ..CompileOptions::default()
         }
     }
+}
+
+/// The `p.toml` of a folder, and then its `.pproj` files.
+fn project_files_in(host: &OverlayHost, dir: &str) -> Vec<String> {
+    let mut files = host.read_dir(dir).unwrap_or_default();
+    files.retain(|path| path.ends_with(".pproj") || is_project_file(path));
+    files.sort_by_key(|path| (!is_project_file(path), path.clone()));
+    files
+}
+
+fn is_project_file(path: &str) -> bool {
+    path.rsplit('/').next() == Some(PROJECT_FILE)
 }
 
 fn apply_content_change(doc: &mut OpenDoc, change: &TextDocumentContentChangeEvent) {

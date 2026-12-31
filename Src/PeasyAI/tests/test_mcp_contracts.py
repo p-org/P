@@ -68,6 +68,22 @@ class TestMCPContracts(unittest.TestCase):
             escape = tools["create_project"](CreateProjectParams(output_dir=tmp, project_name="../x"))
             self.assertFalse(escape["success"])
 
+    def test_save_file_finds_the_project_of_a_p_toml(self):
+        compiled_paths = []
+        ok = SimpleNamespace(success=True, error=None, diagnostics=[])
+        compilation = SimpleNamespace(compile=lambda path: compiled_paths.append(path) or ok)
+        tools = register_project_tools(DummyMCP(), lambda: {"compilation": compilation}, with_metadata)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "lock"
+            (root / "src").mkdir(parents=True)
+            (root / "p.toml").write_text('[project]\nname = "lock"')
+            saved = tools["save_p_file"](
+                SavePFileParams(file_path=str(root / "src" / "A.p"), code="event e;\n")
+            )
+            self.assertTrue(saved["success"], saved)
+            self.assertEqual(compiled_paths, [str(root)])
+            self.assertEqual(saved["compilation_check"], {"success": True, "errors": []})
+
     @patch("ui.mcp.tools.compilation.validate_project_path")
     def test_check_tool_returns_what_failed(self, mock_validate):
         mock_validate.return_value = Path("/tmp/Project")

@@ -2,6 +2,9 @@
 //! Multi-label diagnostics, rustc-style snippet rendering, and structured JSON output.
 
 pub mod codes;
+mod suggest;
+
+pub use suggest::did_you_mean;
 
 use p_span::{SourceMap, Span};
 use serde::{Deserialize, Serialize};
@@ -96,6 +99,13 @@ impl Diagnostic {
             message: message.into(),
             labels: Vec::new(),
             help: None,
+        }
+    }
+
+    pub fn bare_warning(message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Warning,
+            ..Self::bare_error(message)
         }
     }
 

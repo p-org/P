@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use p_checker::CheckReport;
+use p_checker::{CheckReport, CheckRunReport};
 use serde::{Deserialize, Serialize};
 
 use crate::{ForeignRunnerOptions, require_allow_foreign};
@@ -88,17 +88,13 @@ pub struct PreparedRunnerCrate {
 /// Result of compiling and executing a P project with external Rust `.rs` foreign files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForeignRunResult {
-    /// `true` iff the check passed (see [`p_checker::CheckReport::ok`]).
+    /// `true` iff every selected test passed (see [`p_checker::CheckReport::ok`]).
     pub ok: bool,
     /// Exit code that `p check` reports for this result.
     pub exit_code: i32,
-    /// Name of the executed test case / plan.
-    pub test_case: String,
-    /// Number of schedules explored by `BugFindingEngine`.
-    pub schedules_explored: usize,
-    /// Number of bugs found.
-    pub bugs_found: usize,
-    /// Full canonical `CheckReport` JSON emitted by the isolated runner.
+    /// The report of each selected test.
+    pub reports: Vec<CheckReport>,
+    /// The [`CheckRunReport`] JSON emitted by the isolated runner, as `p check --json` prints it.
     pub report_json: String,
     /// Path to the isolated crate directory used for this run.
     pub crate_dir: PathBuf,
@@ -443,18 +439,16 @@ pub fn run_with_foreign_rs(
         ));
     }
 
-    let report: CheckReport = serde_json::from_str(&report_json).map_err(|e| {
+    let run: CheckRunReport = serde_json::from_str(&report_json).map_err(|e| {
         format!(
             "failed to parse CheckReport JSON from isolated foreign runner: {e}\nreport:\n{report_json}\nstdout:\n{stdout}\nstderr:\n{stderr}"
         )
     })?;
 
     Ok(ForeignRunResult {
-        ok: report.ok,
-        exit_code: p_checker::exit_code_for([&report]),
-        test_case: report.test_case,
-        schedules_explored: report.schedules_explored,
-        bugs_found: report.bugs_found,
+        ok: run.ok,
+        exit_code: p_checker::exit_code_for(&run.reports),
+        reports: run.reports,
         report_json,
         crate_dir: prepared.crate_dir,
         content_hash: prepared.content_hash,
@@ -890,52 +884,16 @@ fn generate_runner_main_rs(mod_decls: &str, register_calls: &str) -> String {
                  seed,\n\
                  ..p_foreign_abi::CheckConfig::default()\n\
              }};\n\n\
-             let report = if let Some(ref tc) = test_case {{\n\
-                 match harness.check_bugfinding(Some(tc.as_str()), &config) {{\n\
-                     Ok(o) => o.report,\n\
-                     Err(e) => {{\n\
-                         eprintln!(\"{{e}}\");\n\
-                         std::process::exit(2);\n\
-                     }}\n\
-                 }}\n\
-             }} else {{\n\
-                 let plan_names: Vec<String> = harness\n\
-                     .plan_names()\n\
-                     .into_iter()\n\
-                     .map(String::from)\n\
-                     .collect();\n\
-                 if plan_names.is_empty() {{\n\
-                     eprintln!(\"compiled P project contains no test plans\");\n\
+             let outcomes = match harness.check_selected_bugfinding(test_case.as_deref(), &config) {{\n\
+                 Ok(o) => o,\n\
+                 Err(e) => {{\n\
+                     eprintln!(\"{{e}}\");\n\
                      std::process::exit(2);\n\
-                 }} else if plan_names.len() == 1 {{\n\
-                     match harness.check_bugfinding(None, &config) {{\n\
-                         Ok(o) => o.report,\n\
-                         Err(e) => {{\n\
-                             eprintln!(\"{{e}}\");\n\
-                             std::process::exit(2);\n\
-                         }}\n\
-                     }}\n\
-                 }} else {{\n\
-                     let outcomes = harness.check_all_bugfinding(&config);\n\
-                     let total_schedules: usize =\n\
-                         outcomes.iter().map(|o| o.report.schedules_explored).sum();\n\
-                     let total_bugs: usize =\n\
-                         outcomes.iter().map(|o| o.report.bugs_found).sum();\n\
-                     if let Some(failed) = outcomes.iter().find(|o| !o.report.ok) {{\n\
-                         let mut r = failed.report.clone();\n\
-                         r.schedules_explored = total_schedules;\n\
-                         r.bugs_found = total_bugs.max(1);\n\
-                         r\n\
-                     }} else {{\n\
-                         let mut r = outcomes.into_iter().next().unwrap().report;\n\
-                         r.ok = true;\n\
-                         r.test_case = plan_names.join(\", \");\n\
-                         r.schedules_explored = total_schedules;\n\
-                         r.bugs_found = 0;\n\
-                         r\n\
-                     }}\n\
                  }}\n\
-             }};\n\n\
+             }};\n\
+             let report = p_foreign_abi::CheckRunReport::new(\n\
+                 outcomes.into_iter().map(|o| o.report).collect(),\n\
+             );\n\n\
              let json = p_foreign_abi::serde_json::to_string(&report)\n\
                  .expect(\"CheckReport serialization cannot fail\");\n\
              if let Some(ref out_path) = report_out {{\n\

@@ -4,7 +4,7 @@ PeasyAI is an MCP (Model Context Protocol) server that gives coding agents such 
 
 ### Features
 
-- **Compile and check** — runs the native `p` binary and returns its `CompileReport` v1 and `CheckReport` v2 results
+- **Compile and check** — runs the native `p` binary and returns its `CompileReport` v1 and `CheckReport` v3 results
 - **Bugs with their traces** — a failed check comes back with the message, the place in the code and the shortened trace
 - **Language guides and examples** — the P guides, and a search over example programs that runs on your machine
 - **No credentials** — PeasyAI never calls a language model; your coding agent writes the P code

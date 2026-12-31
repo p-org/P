@@ -1,4 +1,4 @@
-//! Canonical `CheckReport` and `ExecutionTrace` IR (Contract 2, `schema_version = 2`).
+//! Canonical `CheckReport` and `ExecutionTrace` IR (Contract 2, `schema_version = 3`).
 //!
 //! Single data model rendered by 4 pure views (text, `--json`/`--ndjson`, Mermaid, `--legacy-output`).
 
@@ -10,9 +10,12 @@ use crate::limits::LimitHit;
 
 /// Version of the `CheckReport` JSON shape.
 ///
+/// Version 3 put the reports of all selected tests into one [`CheckRunReport`]. The report of one
+/// test, which is also what an NDJSON result line holds, did not change.
+///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
-pub const CHECK_SCHEMA_VERSION: u32 = 2;
+pub const CHECK_SCHEMA_VERSION: u32 = 3;
 
 /// Exact bug categories aligned with `Src/PeasyAI` (no regex scraping).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +363,25 @@ impl CheckReport {
             | Verdict::AllRunsDiscarded
             | Verdict::ExpectedBugNotFound
             | Verdict::NotRun => {}
+        }
+    }
+}
+
+/// What `p check --json` prints: the reports of all selected tests, in the order they ran.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckRunReport {
+    pub schema_version: u32,
+    /// `true` if every report is ok.
+    pub ok: bool,
+    pub reports: Vec<CheckReport>,
+}
+
+impl CheckRunReport {
+    pub fn new(reports: Vec<CheckReport>) -> Self {
+        Self {
+            schema_version: CHECK_SCHEMA_VERSION,
+            ok: reports.iter().all(|r| r.ok),
+            reports,
         }
     }
 }

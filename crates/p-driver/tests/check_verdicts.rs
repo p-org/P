@@ -1,7 +1,7 @@
 //! `p check` must not pass off a check that was cut short, that checked nothing, or that found no
 //! expected bug as a success: exit codes, JSON verdicts, text, and replay by seed.
 
-use p_checker::{CheckReport, InfiniteRunCheck, LimitKind, Verdict};
+use p_checker::{CheckReport, CheckRunReport, InfiniteRunCheck, LimitKind, Verdict};
 use p_driver::{MemHost, run_cli};
 
 fn check(src: &str, extra: &[&str]) -> (i32, MemHost) {
@@ -14,9 +14,10 @@ fn check(src: &str, extra: &[&str]) -> (i32, MemHost) {
 
 fn check_json(src: &str, extra: &[&str]) -> (i32, CheckReport) {
     let (rc, host) = check(src, &[&["--json"], extra].concat());
-    let report = serde_json::from_str(&host.stdout)
+    let mut run: CheckRunReport = serde_json::from_str(&host.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}{}", host.stdout, host.stderr));
-    (rc, report)
+    assert_eq!(run.reports.len(), 1, "{extra:?}");
+    (rc, run.reports.remove(0))
 }
 
 /// Counts for ever; the bug is at step `at`.

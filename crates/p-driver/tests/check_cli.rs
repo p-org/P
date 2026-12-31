@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use p_checker::{BugCategory, CHECK_SCHEMA_VERSION, CheckReport, InfiniteRunCheck};
+use p_checker::{
+    BugCategory, CHECK_SCHEMA_VERSION, CheckReport, CheckRunReport, InfiniteRunCheck, Verdict,
+};
 use p_driver::{Host, MemHost, run_cli};
 
 struct FsTestHost {
@@ -78,6 +80,19 @@ fn args(slice: &[&str]) -> Vec<String> {
     slice.iter().map(|s| s.to_string()).collect()
 }
 
+fn all_reports(stdout: &str) -> CheckRunReport {
+    let run: CheckRunReport =
+        serde_json::from_str(stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(run.schema_version, CHECK_SCHEMA_VERSION);
+    run
+}
+
+fn only_report(stdout: &str) -> CheckReport {
+    let mut run = all_reports(stdout);
+    assert_eq!(run.reports.len(), 1);
+    run.reports.remove(0)
+}
+
 #[test]
 fn list_tests_via_memhost_text_and_json() {
     let mut host = MemHost::new();
@@ -142,7 +157,7 @@ fn all_four_report_views_on_buggy_program_via_memhost() {
     assert!(host.stdout.contains("unhandled_event"));
     assert!(host.stdout.contains("Coverage:"));
 
-    // 2. JSON view (Contract 2 CheckReport v2) + `--legacy-output`
+    // 2. JSON view (Contract 2 CheckReport) + `--legacy-output`
     let mut host = MemHost::new();
     host.add_file("/work/Bug.p", src);
     let rc = run_cli(
@@ -162,7 +177,7 @@ fn all_four_report_views_on_buggy_program_via_memhost() {
         &mut host,
     );
     assert_eq!(rc, 1);
-    let report: CheckReport = serde_json::from_str(&host.stdout).expect("valid CheckReport v2");
+    let report = only_report(&host.stdout);
     assert_eq!(report.schema_version, CHECK_SCHEMA_VERSION);
     assert!(!report.ok);
     assert_eq!(report.test_case, "tcBug");
@@ -268,7 +283,7 @@ fn cli_exit_codes_for_usage_error_and_compile_error() {
     host.add_file("/work/Bad.p", "machine Broken { invalid syntax !!! }");
     let rc_compile = run_cli(args(&["check", "--json", "-pf", "/work/Bad.p"]), &mut host);
     assert_eq!(rc_compile, 1);
-    let rep: CheckReport = serde_json::from_str(&host.stdout).expect("valid JSON on compile error");
+    let rep = only_report(&host.stdout);
     assert!(!rep.ok);
     assert!(!rep.lints.is_empty());
 }
@@ -298,7 +313,7 @@ fn tutorial_1_client_server_single_passes_and_abstract_finds_bug() {
         &mut host,
     );
     assert_eq!(rc_ok, 0, "stderr: {}\nstdout: {}", host.stderr, host.stdout);
-    let rep_ok: CheckReport = serde_json::from_str(&host.stdout).expect("valid CheckReport");
+    let rep_ok = only_report(&host.stdout);
     assert!(rep_ok.ok);
     assert_eq!(rep_ok.bugs_found, 0);
     assert_eq!(rep_ok.schedules_explored, 20);
@@ -321,7 +336,7 @@ fn tutorial_1_client_server_single_passes_and_abstract_finds_bug() {
         &mut host,
     );
     assert_eq!(rc_bug, 1, "expected tcAbstractServer to find bug");
-    let rep_bug: CheckReport = serde_json::from_str(&host.stdout).expect("valid CheckReport");
+    let rep_bug = only_report(&host.stdout);
     assert!(!rep_bug.ok);
     assert_eq!(rep_bug.bugs_found, 1);
     let bug = rep_bug.bug.as_ref().expect("bug summary");
@@ -364,7 +379,7 @@ fn tutorial_6_raft_runs_cleanly_without_internal_vm_errors() {
         &mut host,
     );
     assert_eq!(rc, 0, "stderr: {}\nstdout: {}", host.stderr, host.stdout);
-    let rep: CheckReport = serde_json::from_str(&host.stdout).expect("valid CheckReport");
+    let rep = only_report(&host.stdout);
     assert!(rep.ok);
     assert_eq!(rep.bugs_found, 0);
     assert_eq!(rep.schedules_explored, 5);
@@ -545,7 +560,7 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
             "--strict-lints must fail for {extra:?}: {}",
             host.stdout
         );
-        let rep: CheckReport = serde_json::from_str(&host.stdout).expect("check json");
+        let rep = only_report(&host.stdout);
         assert!(!rep.ok);
         assert!(!rep.lints.is_empty());
     }
@@ -575,7 +590,7 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
             "--expect-bug should return 0 when bug reproduced for {mode_args:?}: {}",
             host.stdout
         );
-        let rep: CheckReport = serde_json::from_str(&host.stdout).expect("check json");
+        let rep = only_report(&host.stdout);
         assert!(rep.ok);
         assert!(rep.bugs_found >= 1);
     }
@@ -627,7 +642,7 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
         "--dpor --no-liveness must not look for hot cycles: {}",
         host.stdout
     );
-    let rep: CheckReport = serde_json::from_str(&host.stdout).expect("check json");
+    let rep = only_report(&host.stdout);
     let liveness = rep.liveness.expect("the model has a hot state");
     assert_eq!(liveness.infinite_runs, InfiniteRunCheck::NotChecked);
     assert!(
@@ -710,21 +725,6 @@ fn fa6_10_to_14_cli_driver_hardening_regressions() {
         assert_eq!(rc, 2, "--json + --ndjson must exit 2");
     }
 
-    // FA6-11: Multi-plan `p check --json` without `-tc` MUST NOT silently skip tcTwo and pass!
-    {
-        let mut host = MemHost::new();
-        host.add_file("/work/Multi.p", multi_src);
-        let rc = run_cli(
-            args(&["check", "-pf", "/work/Multi.p", "--json"]),
-            &mut host,
-        );
-        assert_eq!(
-            rc, 2,
-            "multi-plan --json without -tc must exit 2 rather than silently skipping tcTwo"
-        );
-        assert!(host.stderr.contains("-tc") || host.stderr.contains("--ndjson"));
-    }
-
     // FA6-13: Mermaid sanitization neutralizes `%%`, HTML tags, colons, and declares System for empty machine.
     let sanitized = p_driver::sanitize_mermaid_label("a%%{init}%%<b>x:y</b>\u{2028}z");
     assert!(!sanitized.contains("%%"), "got: {sanitized}");
@@ -783,8 +783,112 @@ fn fa6_10_to_14_cli_driver_hardening_regressions() {
         );
         assert!(rc == 0 || rc == 1, "unexpected rc={rc}");
         let v: serde_json::Value =
-            serde_json::from_str(&host.stdout).expect("valid MutationReportJson");
-        assert_eq!(v["schema_version"], p_checker::CHECK_SCHEMA_VERSION);
-        assert!(v["ok"].is_boolean());
+            serde_json::from_str(&host.stdout).expect("valid mutation report");
+        assert_eq!(v["schema_version"], CHECK_SCHEMA_VERSION);
+        assert_eq!(v["ok"], rc == 0);
+        assert!(v["reports"][0]["total_mutants"].is_u64());
     }
+}
+
+const THREE_TESTS: &str = r#"
+    param n: int;
+    machine Good { start state S { entry {} } }
+    machine Bad { start state S { entry { assert false, "bug in the second test"; } } }
+    machine Sized { start state S { entry { assert n < 3, "too large"; } } }
+    test tcGood [main=Good]: { Good };
+    test tcBad [main=Bad]: { Bad };
+    test param (n in [1, 2, 3]) tcSized [main=Sized]: { Sized };
+"#;
+
+/// Runs `p check` on [`THREE_TESTS`].
+fn check_three_tests(extra: &[&str]) -> (i32, MemHost) {
+    let mut host = MemHost::new();
+    host.add_file("/work/Three.p", THREE_TESTS);
+    let argv = [&["check", "-pf", "/work/Three.p"], extra].concat();
+    let rc = run_cli(args(&argv), &mut host);
+    (rc, host)
+}
+
+#[test]
+fn json_reports_every_selected_test() {
+    for mode in [
+        &[][..],
+        &["--mode", "pex"],
+        &["--mode", "auto"],
+        &["--sch-feedbackpct"],
+    ] {
+        let (rc, host) = check_three_tests(&[&["--json"], mode].concat());
+        let run = all_reports(&host.stdout);
+        assert_eq!((rc, run.ok), (1, false), "{mode:?}");
+        let verdicts: Vec<_> = run
+            .reports
+            .iter()
+            .map(|r| (r.test_case.as_str(), r.verdict))
+            .collect();
+        assert_eq!(
+            verdicts,
+            [
+                ("tcGood", Verdict::Pass),
+                ("tcBad", Verdict::Bug),
+                ("tcSized_n_1", Verdict::Pass),
+                ("tcSized_n_2", Verdict::Pass),
+                ("tcSized_n_3", Verdict::Bug),
+            ],
+            "{mode:?}"
+        );
+
+        // The name of a parametric test selects all its variants, any other name one test.
+        let (rc, host) = check_three_tests(&[&["--json", "-tc", "tcSized"], mode].concat());
+        let run = all_reports(&host.stdout);
+        assert_eq!((rc, run.ok, run.reports.len()), (1, false, 3), "{mode:?}");
+        let (rc, host) = check_three_tests(&[&["--json", "-tc", "tcGood"], mode].concat());
+        assert_eq!((rc, only_report(&host.stdout).ok), (0, true), "{mode:?}");
+    }
+}
+
+#[test]
+fn mermaid_draws_a_diagram_for_every_selected_test() {
+    let (rc, host) = check_three_tests(&["--mermaid"]);
+    assert_eq!(rc, 1);
+    let sections: Vec<&str> = host.stdout.split("## ").skip(1).collect();
+    assert_eq!(sections.len(), 5, "{}", host.stdout);
+    for section in &sections {
+        assert!(
+            section.contains("\n```mermaid\nsequenceDiagram\n"),
+            "{section}"
+        );
+        assert!(section.trim_end().ends_with("\n```"), "{section}");
+    }
+    assert!(sections[1].starts_with("tcBad\n"), "{}", sections[1]);
+    assert!(
+        sections[1].contains("bug in the second test"),
+        "{}",
+        sections[1]
+    );
+
+    // One test gives a plain Mermaid file, in every mode.
+    for mode in [&[][..], &["--sch-feedbackpct"], &["--mode", "pex"]] {
+        let (rc, host) = check_three_tests(&[&["--mermaid", "-tc", "tcBad"], mode].concat());
+        assert_eq!(rc, 1, "{mode:?}");
+        assert!(
+            host.stdout.starts_with("sequenceDiagram\n"),
+            "{}",
+            host.stdout
+        );
+    }
+}
+
+#[test]
+fn mutation_json_reports_every_selected_test() {
+    let (rc, host) = check_three_tests(&["--mutation", "--json"]);
+    let run: serde_json::Value = serde_json::from_str(&host.stdout).expect("one JSON document");
+    assert_eq!(run["ok"], rc == 0);
+    let names: Vec<_> = run["reports"]
+        .as_array()
+        .expect("a list of reports")
+        .iter()
+        .map(|r| r["test_case"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 5, "{names:?}");
+    assert_eq!(names[1], "tcBad");
 }

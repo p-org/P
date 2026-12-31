@@ -10,7 +10,7 @@ pub mod observe;
 pub mod report;
 pub mod verify;
 
-pub use crate::check::{CheckCliOptions, parse_check_args, run_check_cmd};
+pub use crate::check::{CheckCliOptions, parse_check_args, run_check_cmd, select_plans};
 pub use crate::compile::{
     CompileOptions, CompileOutput, CompileReport, build_compile_report,
     build_compile_report_with_lints, compile, compile_report_json, compile_report_json_with_lints,

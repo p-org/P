@@ -768,22 +768,24 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
             if json {
                 host.write_stdout(&format!("{}\n", res.report_json));
             } else {
-                host.write_stdout(&format!(
-                    "Foreign check ({}): {} ({} schedule(s), {} bug(s), cache={})\n",
-                    res.test_case,
-                    match res.exit_code {
-                        0 => "PASS",
-                        p_foreign_abi::EXIT_INCONCLUSIVE => "INCOMPLETE",
-                        _ => "BUG FOUND",
-                    },
-                    res.schedules_explored,
-                    res.bugs_found,
-                    if res.reused_cached_binary {
-                        "hit"
-                    } else {
-                        "miss"
-                    }
-                ));
+                let cache = if res.reused_cached_binary {
+                    "hit"
+                } else {
+                    "miss"
+                };
+                for report in &res.reports {
+                    host.write_stdout(&format!(
+                        "Foreign check ({}): {} ({} schedule(s), {} bug(s), cache={cache})\n",
+                        report.test_case,
+                        match p_foreign_abi::exit_code_for([report]) {
+                            0 => "PASS",
+                            p_foreign_abi::EXIT_INCONCLUSIVE => "INCOMPLETE",
+                            _ => "BUG FOUND",
+                        },
+                        report.schedules_explored,
+                        report.bugs_found,
+                    ));
+                }
             }
             res.exit_code
         }

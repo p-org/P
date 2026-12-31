@@ -22,8 +22,8 @@ pub use crate::fest::{
 pub use crate::limits::{LimitHit, LimitKind, LimitLog};
 pub use crate::quality::{CoverageAggregator, LintOutcome, ShrinkResult};
 pub use crate::report::{
-    BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CoverageSummary, EXIT_INCONCLUSIVE,
-    ExecutionTrace, Exploration, InfiniteRunCheck, LivenessSummary, TraceStep, Verdict,
-    exit_code_for,
+    BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CheckRunReport, CoverageSummary,
+    EXIT_INCONCLUSIVE, ExecutionTrace, Exploration, InfiniteRunCheck, LivenessSummary, TraceStep,
+    Verdict, exit_code_for,
 };
 pub use p_vm::TransportMode;

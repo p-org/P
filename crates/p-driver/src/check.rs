@@ -10,8 +10,9 @@ use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::explicit::symmetry::{ChooseSymmetryReduction, CompositeReduction};
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
 use p_checker::{
-    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport, ExplicitConfig,
-    ExplicitMode, ProgressEvent, StateKeyMode, Strategy, TimelineRepr, Verdict, exit_code_for,
+    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport, ExecutionTrace,
+    ExplicitConfig, ExplicitMode, ProgressEvent, StateKeyMode, Strategy, TimelineRepr, Verdict,
+    exit_code_for,
 };
 use p_diag::Severity;
 use p_span::SourceMap;
@@ -71,11 +72,18 @@ struct ListTestsJson {
 }
 
 #[derive(Serialize)]
-struct MutationReportJson<'a> {
+struct MutationRunJson {
     schema_version: u32,
     ok: bool,
+    reports: Vec<MutationReportJson>,
+}
+
+#[derive(Serialize)]
+struct MutationReportJson {
+    test_case: String,
+    ok: bool,
     #[serde(flatten)]
-    report: &'a MutationReport,
+    report: MutationReport,
 }
 
 /// Parses CLI arguments for `p check`. Returns `Ok(None)` when `-h`/`--help` was requested.
@@ -462,7 +470,7 @@ Options:
   --pproj, -pp <path>            Path to .pproj project file
   --pfiles, -pf <files...>       Explicit list of .p source files
   --list-tests                   List all compiled test cases and exit
-  -tc, --testcase <name>         Test case name to check
+  -tc, --testcase <name>         Test case to check (default: all); the name of a parametric test selects all its variants
   -s, --schedules, -i <N>        Number of schedules to explore (default: 100)
   --max-steps, -ms <N[,M]>       Maximum steps per schedule: N for unfair strategies, M for fair ones
                                  (default: 10000,100000; M defaults to 10*N)
@@ -489,9 +497,10 @@ Options:
   --max-queue-size <N>           Bound per-machine inbox queue length; runs that need more are cut (incomplete)
   --liveness-threshold <N>       In fair schedules, report a spec hot for more than N steps since it was last cold
                                  (default: half the fair step bound)
-  --json                         Emit Contract 2 CheckReport v2 JSON
-  --ndjson                       Stream NDJSON progress lines followed by final result
-  --mermaid                      Emit Mermaid sequenceDiagram for counterexample trace
+  --json                         Print one JSON document with the reports of all selected tests
+  --ndjson                       Stream NDJSON progress lines, and a result line for each test
+  --mermaid                      Print a Mermaid sequenceDiagram of the counterexample; with several tests, a Markdown
+                                 document with one diagram for each
   --legacy-output                Write legacy <tc>_0_0.txt, .trace.json, and .coverage.txt
   -o, --outdir <dir>             Output directory for legacy/scenario coverage artifacts
   --strict-lints                 Fail when blocking static lints (L0100+) are present
@@ -564,13 +573,9 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     }
 
     // 4. Select plan(s) to check.
-    let selected_indices = match select_plans(&code, opts.test_case.as_deref(), &opts) {
+    let selected_indices = match select_plans(&code, opts.test_case.as_deref()) {
         Ok(indices) => indices,
-        Err(SelectPlanError::Usage(msg)) => {
-            host.write_stderr(&format!("error: {msg}\n"));
-            return 2;
-        }
-        Err(SelectPlanError::NotFound(msg)) => {
+        Err(msg) => {
             if opts.json || opts.ndjson {
                 let report = CheckReport::not_run(
                     opts.test_case.clone().unwrap_or_default(),
@@ -580,7 +585,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 if opts.ndjson {
                     host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
                 } else {
-                    host.write_stdout(&format!("{}\n", render_check_json(&report)));
+                    host.write_stdout(&format!("{}\n", render_check_json(vec![report])));
                 }
             } else {
                 host.write_stderr(&format!("error: {msg}\n"));
@@ -591,7 +596,8 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
 
     // 5. Run selected verification engine on each selected plan.
     let registry = Arc::new(ForeignRegistry::new());
-    let mut mutants_survived = false;
+    let several = selected_indices.len() > 1;
+    let mut mutation_reports: Vec<MutationReportJson> = Vec::new();
     let mut reports: Vec<CheckReport> = Vec::new();
 
     for plan_idx in selected_indices {
@@ -608,26 +614,18 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 &mcfg,
                 None,
             );
-            if opts.json {
-                let payload = MutationReportJson {
-                    schema_version: CHECK_SCHEMA_VERSION,
-                    ok: report.survived == 0,
-                    report: &report,
-                };
-                let json =
-                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
-                host.write_stdout(&format!("{json}\n"));
-            } else {
+            let test_case = code.plans[plan_idx].name.to_string();
+            if !opts.json {
                 host.write_stdout(&format!(
-                    "Mutation testing ({}): {}/{} killed ({:.1}%), {} survived\n",
-                    code.plans[plan_idx].name,
-                    report.killed,
-                    report.total_mutants,
-                    report.mutation_score_pct,
-                    report.survived,
+                    "Mutation testing ({test_case}): {}/{} killed ({:.1}%), {} survived\n",
+                    report.killed, report.total_mutants, report.mutation_score_pct, report.survived,
                 ));
             }
-            mutants_survived |= report.survived > 0;
+            mutation_reports.push(MutationReportJson {
+                test_case,
+                ok: report.survived == 0,
+                report,
+            });
             continue;
         }
 
@@ -641,13 +639,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                     .unwrap_or_else(|| format!("plan_{plan_idx}"));
                 let report =
                     CheckReport::not_run(tc_name, "feedbackpct", lint_out.json_diagnostics);
-                if opts.ndjson {
-                    host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
-                } else if opts.json {
-                    host.write_stdout(&format!("{}\n", render_check_json(&report)));
-                } else {
-                    host.write_stdout(&render_check_text(&report, None));
-                }
+                emit_report(host, &opts, &report, None, several);
                 reports.push(report);
                 continue;
             }
@@ -678,12 +670,8 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             };
             report.lints = lint_out.json_diagnostics;
             report.apply_expect_bug(opts.explicit.expect_bug);
-            if opts.ndjson {
-                host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
-            } else if opts.json {
-                host.write_stdout(&format!("{}\n", render_check_json(&report)));
-            } else {
-                host.write_stdout(&render_check_text(&report, fb.first_bug_trace.as_ref()));
+            emit_report(host, &opts, &report, fb.first_bug_trace.as_ref(), several);
+            if !(opts.ndjson || opts.json || opts.mermaid) {
                 host.write_stdout(&format!(
                     "Fest scenario coverage: {} scenario(s), {} distinct timeline(s)\n",
                     fb.scenario_report.scenarios.len(),
@@ -770,36 +758,71 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         }
 
         // 7. Render selected primary view to stdout.
-        if opts.ndjson {
-            host.write_stdout(&format!("{}\n", render_ndjson_final(&outcome.report)));
-        } else if opts.json {
-            host.write_stdout(&format!("{}\n", render_check_json(&outcome.report)));
-        } else if opts.mermaid {
-            if let Some(ref trace) = outcome.trace {
-                host.write_stdout(&render_mermaid_sequence(trace));
-            } else {
-                host.write_stdout(&format!(
-                    "sequenceDiagram\n    participant System as System\n    Note over System: {}\n",
-                    mermaid_note(&outcome.report)
-                ));
-            }
-        } else {
-            host.write_stdout(&render_check_text(&outcome.report, outcome.trace.as_ref()));
-        }
+        emit_report(
+            host,
+            &opts,
+            &outcome.report,
+            outcome.trace.as_ref(),
+            several,
+        );
 
         reports.push(outcome.report);
     }
 
-    if mutants_survived {
-        1
-    } else {
-        exit_code_for(&reports)
+    if opts.mutation {
+        let ok = mutation_reports.iter().all(|r| r.ok);
+        if opts.json {
+            let payload = MutationRunJson {
+                schema_version: CHECK_SCHEMA_VERSION,
+                ok,
+                reports: mutation_reports,
+            };
+            let json = serde_json::to_string_pretty(&payload)
+                .expect("MutationRunJson serialization failed");
+            host.write_stdout(&format!("{json}\n"));
+        }
+        return i32::from(!ok);
     }
+
+    let exit_code = exit_code_for(&reports);
+    if opts.json {
+        host.write_stdout(&format!("{}\n", render_check_json(reports)));
+    }
+    exit_code
 }
 
-enum SelectPlanError {
-    Usage(String),
-    NotFound(String),
+/// Prints the report of one test in the selected view. `--json` prints nothing here: its single
+/// document needs all reports, so it is written once every test has run.
+fn emit_report(
+    host: &mut dyn Host,
+    opts: &CheckCliOptions,
+    report: &CheckReport,
+    trace: Option<&ExecutionTrace>,
+    several: bool,
+) {
+    if opts.json {
+        return;
+    }
+    if opts.ndjson {
+        host.write_stdout(&format!("{}\n", render_ndjson_final(report)));
+    } else if opts.mermaid {
+        let diagram = match trace {
+            Some(trace) => render_mermaid_sequence(trace),
+            None => format!(
+                "sequenceDiagram\n    participant System as System\n    Note over System: {}\n",
+                mermaid_note(report)
+            ),
+        };
+        if several {
+            // A Mermaid file holds one diagram, but a Markdown file can have many.
+            let title = &report.test_case;
+            host.write_stdout(&format!("## {title}\n\n```mermaid\n{diagram}```\n\n"));
+        } else {
+            host.write_stdout(&diagram);
+        }
+    } else {
+        host.write_stdout(&render_check_text(report, trace));
+    }
 }
 
 fn run_explicit_plan(
@@ -870,70 +893,36 @@ fn run_explicit_plan(
     exp.check
 }
 
-fn select_plans(
+/// The plans to check: all, or those that `requested` names. A parametric test has one plan for
+/// each variant, and its name selects all of them.
+pub fn select_plans(
     code: &p_vm::code::Code,
     requested: Option<&str>,
-    opts: &CheckCliOptions,
-) -> Result<Vec<usize>, SelectPlanError> {
+) -> Result<Vec<usize>, String> {
     if code.plans.is_empty() {
-        return Err(SelectPlanError::NotFound(
-            "no test cases or runnable Main machine found in project".to_string(),
-        ));
+        return Err("no test cases or runnable Main machine found in project".to_string());
     }
-
-    let single_doc_flag = if opts.json {
-        Some("--json")
-    } else if opts.mermaid {
-        Some("--mermaid")
-    } else {
-        None
+    let Some(name) = requested else {
+        return Ok((0..code.plans.len()).collect());
     };
-
-    if let Some(name) = requested {
-        if let Some((idx, _)) = code.plan_by_name(name) {
-            return Ok(vec![idx]);
-        }
-        // Also support parametric base test names (e.g. `tcParameterizedMultipleClients`).
-        let param_matches: Vec<usize> = code
-            .plans
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.base_test.as_deref() == Some(name))
-            .map(|(idx, _)| idx)
-            .collect();
-        if !param_matches.is_empty() {
-            if param_matches.len() > 1
-                && let Some(flag) = single_doc_flag
-            {
-                let names: Vec<&str> = param_matches
-                    .iter()
-                    .map(|&idx| code.plans[idx].name.as_str())
-                    .collect();
-                return Err(SelectPlanError::Usage(format!(
-                    "{flag} produces a single document and cannot silently skip parametric test cases for '{name}'; select one explicitly with -tc <name> ({}) or use --ndjson",
-                    names.join(", ")
-                )));
-            }
-            return Ok(param_matches);
-        }
+    if let Some((idx, _)) = code.plan_by_name(name) {
+        return Ok(vec![idx]);
+    }
+    let variants: Vec<usize> = code
+        .plans
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.base_test.as_deref() == Some(name))
+        .map(|(idx, _)| idx)
+        .collect();
+    if variants.is_empty() {
         let available: Vec<&str> = code.plans.iter().map(|p| p.name.as_str()).collect();
-        return Err(SelectPlanError::NotFound(format!(
+        return Err(format!(
             "test case '{name}' not found (available: {})",
             available.join(", ")
-        )));
+        ));
     }
-
-    if code.plans.len() > 1
-        && let Some(flag) = single_doc_flag
-    {
-        let available: Vec<&str> = code.plans.iter().map(|p| p.name.as_str()).collect();
-        return Err(SelectPlanError::Usage(format!(
-            "{flag} requires selecting a single test case when multiple test cases exist (pass -tc <name> or use --ndjson; available: {})",
-            available.join(", ")
-        )));
-    }
-
-    Ok((0..code.plans.len()).collect())
+    Ok(variants)
 }
 
 fn emit_compile_failure(
@@ -952,7 +941,7 @@ fn emit_compile_failure(
         if opts.ndjson {
             host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
         } else {
-            host.write_stdout(&format!("{}\n", render_check_json(&report)));
+            host.write_stdout(&format!("{}\n", render_check_json(vec![report])));
         }
     } else {
         for d in diagnostics {

@@ -331,9 +331,9 @@ pub fn register_foreign(builder: ForeignSdkBuilder) -> ForeignSdkBuilder {
         "expected DoubleInt(21) == 42 to pass; report:\n{}\nstderr:\n{}",
         res1.report_json, res1.stderr
     );
-    assert_eq!(res1.bugs_found, 0);
-    assert_eq!(res1.test_case, "tcDoublePass");
-    assert_eq!(res1.schedules_explored, 5);
+    assert_eq!(res1.reports[0].bugs_found, 0);
+    assert_eq!(res1.reports[0].test_case, "tcDoublePass");
+    assert_eq!(res1.reports[0].schedules_explored, 5);
     assert!(!res1.reused_cached_binary);
     assert!(res1.crate_dir.starts_with(&cache_dir));
 
@@ -341,7 +341,7 @@ pub fn register_foreign(builder: ForeignSdkBuilder) -> ForeignSdkBuilder {
     let res2 =
         run_with_foreign_rs(&req_pass, &opts).expect("cached --allow-foreign run should succeed");
     assert!(res2.ok);
-    assert_eq!(res2.bugs_found, 0);
+    assert_eq!(res2.reports[0].bugs_found, 0);
     assert_eq!(res2.content_hash, res1.content_hash);
     assert!(
         res2.reused_cached_binary,
@@ -361,8 +361,8 @@ pub fn register_foreign(builder: ForeignSdkBuilder) -> ForeignSdkBuilder {
     let res_fail = run_with_foreign_rs(&req_fail, &opts)
         .expect("failing assertion run should still return structured ForeignRunResult");
     assert!(!res_fail.ok, "expected DoubleInt(21) == 99 to fail");
-    assert_eq!(res_fail.bugs_found, 1);
-    assert_eq!(res_fail.test_case, "tcDoubleFail");
+    assert_eq!(res_fail.reports[0].bugs_found, 1);
+    assert_eq!(res_fail.reports[0].test_case, "tcDoubleFail");
     assert!(
         res_fail.reused_cached_binary,
         "changing only `.p` inputs must reuse the cached foreign runner binary without recompiling"
@@ -661,8 +661,12 @@ pub fn register_foreign(builder: ForeignSdkBuilder) -> ForeignSdkBuilder {
         !res_all.ok,
         "multi-plan run with test_case=None must catch failing second plan `tcPlanFail`"
     );
-    assert_eq!(res_all.test_case, "tcPlanFail");
-    assert!(res_all.bugs_found >= 1);
+    let verdicts: Vec<_> = res_all
+        .reports
+        .iter()
+        .map(|r| (r.test_case.as_str(), r.bugs_found))
+        .collect();
+    assert_eq!(verdicts, [("tcPlanPass", 0), ("tcPlanFail", 1)]);
 
     // 2. Selecting `tcPlanPass` explicitly reuses the cached binary and passes despite `println!` noise.
     let req_pass = ForeignRunRequest {
@@ -681,7 +685,7 @@ pub fn register_foreign(builder: ForeignSdkBuilder) -> ForeignSdkBuilder {
         "expected tcPlanPass to pass: {}",
         res_pass.report_json
     );
-    assert_eq!(res_pass.bugs_found, 0);
-    assert_eq!(res_pass.test_case, "tcPlanPass");
+    assert_eq!(res_pass.reports[0].bugs_found, 0);
+    assert_eq!(res_pass.reports[0].test_case, "tcPlanPass");
     assert!(res_pass.reused_cached_binary);
 }

@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.compilation.checker_error_parser import (
+    check_reports,
     describe_inconclusive,
-    is_check_report,
 )
 from core.compilation.environment import EnvironmentDetector
 from utils import file_utils
@@ -35,17 +35,12 @@ def _decode_stream(stream: Any) -> str:
     return str(stream or "")
 
 
-def _parse_json_check_output(stdout_text: str) -> Optional[Dict[str, Any]]:
-    stripped = stdout_text.strip()
-    if not stripped.startswith("{"):
-        return None
+def _parse_json_check_output(stdout_text: str) -> List[Dict[str, Any]]:
+    """The report of each checked test, or an empty list if the output is no check report."""
     try:
-        data = json.loads(stripped)
-        if is_check_report(data):
-            return data
+        return check_reports(json.loads(stdout_text))
     except json.JSONDecodeError:
-        return None
-    return None
+        return []
 
 
 def _safe_test_filename(test_name: str) -> str:
@@ -109,7 +104,10 @@ def run_pchecker_test_case(
     max_steps: int = 10000,
     json_output: bool = True,
 ) -> Tuple[bool, Optional[subprocess.CompletedProcess]]:
-    """Run a single PChecker test case via ``p check --json``."""
+    """Run a PChecker test case via ``p check --json``.
+
+    The name of a parametric test runs all its variants, and all of them must pass.
+    """
     p_bin = EnvironmentDetector._find_p_compiler() or "p"
     cmd = [p_bin, "check"]
     if json_output:
@@ -138,9 +136,9 @@ def run_pchecker_test_case(
             timeout=timeout_seconds,
         )
         stdout_text = _decode_stream(result.stdout)
-        report = _parse_json_check_output(stdout_text)
-        if report is not None:
-            return bool(report["ok"]), result
+        reports = _parse_json_check_output(stdout_text)
+        if reports:
+            return all(report["ok"] for report in reports), result
         return result.returncode == 0, result
     except subprocess.TimeoutExpired:
         return False, None
@@ -195,7 +193,8 @@ def try_pchecker_with_reports(
 
     Returns:
         ``(results, reports, trace_dicts, trace_logs)`` where:
-        - ``results`` maps every run test name to pass/fail ``bool``.
+        - ``results`` maps every run test name to pass/fail ``bool``. A parametric test that was
+          asked for by its name has an entry for each of its variants.
         - ``reports`` maps EVERY run test (passing AND failing) to its parsed
           P 4.0 ``CheckReport`` dict so callers always have coverage/lints.
         - ``trace_dicts`` maps failing tests to their report/trace dicts.
@@ -237,11 +236,10 @@ def try_pchecker_with_reports(
         if result_obj is not None:
             file_utils.write_output_streams(result_obj, out_dir)
 
-        results[current_test] = is_pass
-
         if result_obj is None:
+            results[current_test] = False
             timeout_report = {
-                "schema_version": 2,
+                "schema_version": 3,
                 "ok": False,
                 "verdict": "incomplete",
                 "test_case": current_test,
@@ -268,20 +266,26 @@ def try_pchecker_with_reports(
             continue
 
         stdout_text = _decode_stream(result_obj.stdout)
-        report_dict = _parse_json_check_output(stdout_text)
+        report_dicts = _parse_json_check_output(stdout_text)
 
-        if report_dict is not None:
-            reports[current_test] = report_dict
+        for report_dict in report_dicts:
+            # The variants of a parametric test have names of their own.
+            name = current_test if len(report_dicts) == 1 else str(report_dict["test_case"])
+            results[name] = bool(report_dict["ok"])
+            reports[name] = report_dict
             if persist_reports:
-                persist_check_report(project_path, current_test, report_dict)
+                persist_check_report(project_path, name, report_dict)
             if out_dir:
-                file_utils.write_file(f"{out_dir}/report.json", json.dumps(report_dict, indent=2))
-            if not is_pass and describe_inconclusive(report_dict) is None:
-                trace_dicts[current_test] = report_dict
-                trace_logs[current_test] = json.dumps(report_dict, indent=2)
+                report_file = "report.json" if len(report_dicts) == 1 else f"{_safe_test_filename(name)}.report.json"
+                file_utils.write_file(f"{out_dir}/{report_file}", json.dumps(report_dict, indent=2))
+            if not report_dict["ok"] and describe_inconclusive(report_dict) is None:
+                trace_dicts[name] = report_dict
+                trace_logs[name] = json.dumps(report_dict, indent=2)
+        if report_dicts:
             continue
 
         # Fallback only if the binary did not emit JSON CheckReport
+        results[current_test] = is_pass
         if not is_pass:
             bug_finding_dir = f"{project_path}/PCheckerOutput/BugFinding"
             trace_json_files = glob(f"{bug_finding_dir}/*.trace.json")

@@ -1,27 +1,33 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "ok": true,
-  "verdict": "pass",
-  "test_case": "tcSingleClient",
-  "mode": "bugfinding",
-  "exploration": {
-    "exhaustive": false,
-    "step_bound": 100000
-  },
-  "liveness": {
-    "infinite_runs": "threshold",
-    "threshold": 50000
-  },
-  "schedules_explored": 100,
-  "bugs_found": 0,
-  "lints": [],
-  "bug": null,
-  "coverage": {
-    "statements_pct": 100.0,
-    "branches_pct": 100.0,
-    "uncovered_handlers": [],
-    "uncovered_states": [],
-    "schedules_sampled": 16
-  },
-  "scenarios": null
+  "reports": [
+    {
+      "schema_version": 3,
+      "ok": true,
+      "verdict": "pass",
+      "test_case": "tcSingleClient",
+      "mode": "bugfinding",
+      "exploration": {
+        "exhaustive": false,
+        "step_bound": 100000
+      },
+      "liveness": {
+        "infinite_runs": "threshold",
+        "threshold": 50000
+      },
+      "schedules_explored": 100,
+      "bugs_found": 0,
+      "lints": [],
+      "bug": null,
+      "coverage": {
+        "statements_pct": 100.0,
+        "branches_pct": 100.0,
+        "uncovered_handlers": [],
+        "uncovered_states": [],
+        "schedules_sampled": 16
+      },
+      "scenarios": null
+    }
+  ]
 }

@@ -1018,9 +1018,16 @@ impl ForeignCheckHarness {
         ))
     }
 
-    /// Runs [`BugFindingEngine`] across every compiled test plan in order.
-    pub fn check_all_bugfinding(&self, config: &CheckConfig) -> Vec<CheckOutcome> {
-        (0..self.code.plans.len())
+    /// Runs [`BugFindingEngine`] on the plans that `p check -tc <test_case>` selects: the test of
+    /// that name, all variants of a parametric test, or every test if `None`.
+    pub fn check_selected_bugfinding(
+        &self,
+        test_case: Option<&str>,
+        config: &CheckConfig,
+    ) -> Result<Vec<CheckOutcome>, String> {
+        let plans = p_driver::select_plans(&self.code, test_case)?;
+        Ok(plans
+            .into_iter()
             .map(|plan_idx| {
                 BugFindingEngine::check_with_context(
                     Arc::clone(&self.code),
@@ -1032,7 +1039,7 @@ impl ForeignCheckHarness {
                     None,
                 )
             })
-            .collect()
+            .collect())
     }
 
     /// Runs unified `PEx` [`ExplicitEngine`] on `test_case` (or plan 0 if `None`).

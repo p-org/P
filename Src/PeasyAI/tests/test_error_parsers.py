@@ -1,7 +1,7 @@
 """
 Tests for core/compilation/error_parser.py and checker_error_parser.py.
 
-Covers P 4.0 CompileReport v1 and CheckReport v2 structured JSON parsing,
+Covers P 4.0 CompileReport v1 and CheckReport v3 structured JSON parsing,
 diagnostic-code classification, CompilationResult, PCheckerErrorParser,
 MachineState, and EventInfo.
 """
@@ -49,7 +49,7 @@ def _compile_report(diagnostics, ok=None, lints=None):
 
 def _check_report(bug=None, ok=None, test_case="tcDemo", coverage=None):
     payload = {
-        "schema_version": 2,
+        "schema_version": 3,
         "ok": (bug is None) if ok is None else ok,
         "verdict": "pass" if bug is None else "bug",
         "test_case": test_case,
@@ -317,7 +317,7 @@ class TestPCompilerErrorToDict:
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# PCheckerErrorParser (CheckReport v2)
+# PCheckerErrorParser (CheckReport v3)
 # ═══════════════════════════════════════════════════════════════════════
 
 class TestPCheckerErrorParser:

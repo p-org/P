@@ -118,7 +118,7 @@ to the elements). Enums in P can be coerced to `int`. Please refer to the gramma
 
     ```
     enum tResponseStatus { ERROR = 500, SUCCESS = 200,
-    TIMEOUT = 400; }
+    TIMEOUT = 400 }
 
     // usage of enums
     var status: tResponseStatus;
@@ -243,16 +243,16 @@ initialized to their default values.
 
     ```
     type tRequest = (client: machine, requestId: int);
-    type tResponse = (values: map[int, int]);
+    type tResponse = (results: map[int, int]);
 
     ...
     // initializes x to (client = null, requestId = 0);
     x = default(tRequest);
-    // initializes y to (values = {}), empty map.
+    // initializes y to (results = {}), empty map.
     y = default(tResponse);
 
     assert x.client == default(machine);
-    assert sizeof(y.values) == 0;
+    assert sizeof(y.results) == 0;
     ```
 
     | P Types                        | Default Value                                                      |

@@ -54,8 +54,11 @@ For example:
 ```
 param nClients : int;   // For numeric parameters
 param b1 : bool;        // For boolean parameters
-param g1 : int;         // For another numeric parameter
+param g1 : int;         // For more numeric parameters
+param g2 : int;
 ```
+
+A test must give a value to every parameter that its machines and specifications read. It must also allow at least one combination of values: an `assume` that excludes them all is an error.
 
 === "Basic Parameter Test"
     ```

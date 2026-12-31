@@ -223,8 +223,15 @@ pub enum Temperature {
     Cold,
 }
 
+/// The name of the state that handlers directly in the body of a machine belong to. `start` is a
+/// keyword, so no declared state has this name, and no `goto` can lead there.
+pub const UNNAMED_STATE: &str = "start";
+
 #[derive(Debug, Clone)]
 pub struct StateDecl {
+    /// The machine has no `state` blocks: `items` stand directly in its body. The name is then
+    /// [`UNNAMED_STATE`], and has the place of the machine's name.
+    pub is_unnamed: bool,
     pub is_start: bool,
     pub temperature: Temperature,
     pub name: Ident,
@@ -250,6 +257,20 @@ pub enum StateItem {
         span: Span,
     },
     Action(ActionDecl),
+}
+
+impl StateItem {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Entry(_, sp)
+            | Self::Exit(_, sp)
+            | Self::Defer(_, sp)
+            | Self::Ignore(_, sp)
+            | Self::OnDo { span: sp, .. }
+            | Self::OnGoto { span: sp, .. } => *sp,
+            Self::Action(action) => action.span,
+        }
+    }
 }
 
 /// `fair action retry when n < 3 { ... }`: something the machine may do at any time in this state.

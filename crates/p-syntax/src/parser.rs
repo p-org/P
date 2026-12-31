@@ -697,6 +697,8 @@ impl<'a> Parser<'a> {
         let mut vars = Vec::new();
         let mut funs = Vec::new();
         let mut states = Vec::new();
+        // Handlers that stand directly in the body.
+        let mut handlers: Vec<StateItem> = Vec::new();
 
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let entry_start = self.pos;
@@ -749,23 +751,57 @@ impl<'a> Parser<'a> {
                         self.sync_member();
                     }
                 }
+                TokenKind::On
+                | TokenKind::Entry
+                | TokenKind::Exit
+                | TokenKind::Defer
+                | TokenKind::Ignore => match self.parse_state_item() {
+                    Ok(item) => handlers.push(item),
+                    Err(()) => self.sync_member(),
+                },
                 _ => {
                     let tok = self.peek();
                     self.error(
                         tok.span,
                         format!(
-                            "expected 'var', 'fun', or 'state' inside machine body, found {}",
+                            "expected 'var', 'fun', 'state', or a handler such as 'on' inside \
+                             machine body, found {}",
                             tok.kind.describe()
                         ),
                     );
-                    self.bump();
+                    self.sync_member();
                 }
             }
-            if self.pos == entry_start && !self.at_eof() {
-                self.bump();
-            }
+            debug_assert!(self.pos > entry_start);
         }
         let end = self.expect(TokenKind::RBrace)?.span;
+        if let [first, .., last] | [first @ last] = &handlers[..] {
+            let (first, last) = (first.span(), last.span());
+            if !states.is_empty() {
+                self.error(
+                    first,
+                    format!(
+                        "'{}' has states, so every handler belongs to one: move this into a state",
+                        name.as_str()
+                    ),
+                );
+            } else if kind == MachineKind::Scenario {
+                self.error(
+                    first,
+                    "a scenario needs states, because it is covered when it ends in a `cold` state: \
+                     move this into a state",
+                );
+            } else {
+                states.push(StateDecl {
+                    is_unnamed: true,
+                    is_start: true,
+                    temperature: Temperature::Warm,
+                    name: Ident::new(UNNAMED_STATE, name.span),
+                    items: handlers,
+                    span: first.merge(last),
+                });
+            }
+        }
         Ok(MachineDecl {
             kind,
             name,
@@ -945,6 +981,7 @@ impl<'a> Parser<'a> {
         }
         let end = self.expect(TokenKind::RBrace)?.span;
         Ok(StateDecl {
+            is_unnamed: false,
             is_start,
             temperature,
             name,

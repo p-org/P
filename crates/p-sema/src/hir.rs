@@ -241,6 +241,13 @@ pub struct HirState {
     pub span: Span,
 }
 
+impl HirState {
+    /// Whether the handlers of this state stand directly in the body of the machine.
+    pub fn is_unnamed(&self) -> bool {
+        self.name == p_syntax::ast::UNNAMED_STATE
+    }
+}
+
 /// `action name when cond { ... }`: a step that the machine may take whenever it is ready in the
 /// state and the condition holds.
 #[derive(Debug, Clone)]

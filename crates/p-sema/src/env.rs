@@ -1233,8 +1233,11 @@ fn resolve_machine_decl(
         prog.machines[mid.0 as usize]
             .state_by_name
             .insert(st.name.name.clone(), sid);
-        prog.index
-            .record_def(SymbolRef::State(mid, sid), st.name.span);
+        // The unnamed state has the place of the machine's name, which is not its own.
+        if !st.is_unnamed {
+            prog.index
+                .record_def(SymbolRef::State(mid, sid), st.name.span);
+        }
         ast_state_ids.push(Some(sid));
     }
 

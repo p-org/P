@@ -817,5 +817,6 @@ fn is_lean_keyword(s: &str) -> bool {
             | "pref"
             | "suff"
             | "exit"
+            | "start"
     )
 }

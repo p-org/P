@@ -214,7 +214,7 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
                     format_event_list(prog, m.sends.iter().copied())
                 ));
             }
-            if !m.states.is_empty() {
+            if !m.states.is_empty() && !m.states[0].is_unnamed() {
                 let st_names: Vec<&str> = m.states.iter().map(|s| s.name.as_str()).collect();
                 extra.push(format!("states: `{}`", st_names.join(", ")));
             }
@@ -2767,7 +2767,7 @@ fn build_machine_symbol(
             }
         }
     }
-    for st in &m.states {
+    for st in m.states.iter().filter(|st| !st.is_unnamed) {
         let start = if st.is_start { "start " } else { "" };
         let temp = match st.temperature {
             Temperature::Warm => "state",
@@ -3031,7 +3031,7 @@ pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<Com
                     Some(format_type(&v.ty, prog)),
                 );
             }
-            for st in &m.states {
+            for st in m.states.iter().filter(|st| !st.is_unnamed()) {
                 push_item(
                     st.name.to_string(),
                     completion_item_kind::CONSTANT,

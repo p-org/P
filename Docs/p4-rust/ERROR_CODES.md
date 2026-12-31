@@ -13,5 +13,5 @@ Source of truth: [`crates/p-diag/src/codes.rs`](../../crates/p-diag/src/codes.rs
 | `E0450–E0499` | `p-sema` | `E0451` verification expression type error, `E0452` `ghost` isolation violation, `E0453` `pure` function error, `E0454` `Proof` block error. |
 | `E0500–E0599` | `p-ir` | `E0501` Core IR lowering error, `E0502` uninlineable recursion in verifiable subset. |
 | `W0100–W0299` / `L0100–L0299` | `p-lint` | `W0101` order-dependent `foreach` in verifiable subset, `W0102` entry code that can lead back to its own state without taking a message, `L0101` dead state, `L0102` trivially cold `scenario` start state, `L0103` unreachable handler, `L0104` uninitialized machine ref. |
-| `V0100–V0199` | `p-plean-emit` / `p-backend-plean` | `V0101` unsupported construct in `PLean` subset, `V0102` Lean/Lake toolchain error, `V0103` `#pverify` failure. |
+| `V0100–V0199` | `p-plean-emit` / `p-backend-plean` | `V0101` unsupported construct in `PLean` subset, `V0102` Lean/Lake toolchain error, `V0103` `#pverify` failure, `V0104` (warning) an invariant about a spec that a test checks with `in M`: the proof does not cover that test. |
 | `R0100–R0199` | `p-rust-emit` | `R0101` construct that generated Rust cannot run (`$`, `choose`, `receive`, foreign functions, functions without a body, proof-only expressions, `assume` in a spec), `R0102` unknown machine in `--machine`. |

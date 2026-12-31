@@ -113,6 +113,7 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
     let mut diagnostics = Vec::new();
     let mut axioms = Vec::new();
     checks::check_model(core, &mut diagnostics);
+    checks::warn_about_narrower_specs(core, &mut diagnostics);
     let mut not_covered = not_covered_declarations(core);
     let specs = specs::lower_specs(core, &types, &mut not_covered);
     let mut pures = PureMeta::analyze(core);

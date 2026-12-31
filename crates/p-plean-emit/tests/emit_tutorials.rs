@@ -1309,6 +1309,66 @@ fn a_proof_says_that_its_specs_see_every_machine() {
     assert_eq!(said, [(expected, false)]);
 }
 
+#[test]
+fn a_proof_warns_about_invariants_of_a_spec_that_a_test_shows_less() {
+    let warnings = |tests: &str| -> Vec<(p_diag::Severity, String, u32)> {
+        let src = format!(
+            "event eGo; event eStop;
+            spec Count(most: int) observes eGo {{ var n: int; start state On {{ on eGo do {{ n += 1; }} }} }}
+            spec Other observes eStop {{ var n: int; on eStop do {{ n += 1; }} }}
+            machine Sender {{ entry {{ announce eGo; announce eStop; }} }}
+            machine Driver(n: int) {{ entry {{ new Sender(); }} }}
+            module Senders = {{ Sender }};
+            pure counted(): int = Count.n;
+            invariant field: Count.n >= 0;
+            invariant function: counted() >= 0;
+            invariant both: Other.n + Count.n >= 0;
+            Lemma group {{ invariant state_of: Count is On; }}
+            invariant parameter: Count.most > 0;
+            invariant no_spec: forall (d: Driver) :: d == d;
+            {tests}"
+        );
+        let (sm, core) = compile_source("narrower.p", &src);
+        let emitted = emit_protocol_lean(&sm, &core, &EmitOptions::default());
+        assert!(error_messages(&emitted).is_empty());
+        (emitted.diagnostics.iter())
+            .filter(|d| d.code == Some(p_diag::codes::V_NARROWER_SPEC))
+            .map(|d| {
+                let json = d.to_json(&sm);
+                (json.severity, json.message, json.span.unwrap().line)
+            })
+            .collect()
+    };
+    let system = "system { Driver, Sender }; main Driver";
+    // Every test shows `Count` everything.
+    let all = format!("test tc {{ {system}(1); check Count(1), Other; }}");
+    assert_eq!(warnings(&all), []);
+
+    // A test with a parameter counts once.
+    let part = format!(
+        "{all}
+        test tcPart(n: int in [1, 2]) {{ {system}(n); check Count(n) in Senders; check Other; }}
+        test tcOther {{ {system}(1); check Count(1) in Senders; }}"
+    );
+    let warning = |name: &str, line: u32| {
+        let message = format!(
+            "the proof of invariant '{name}' says nothing about `check Count in Senders` in tests \
+             'tcPart', 'tcOther': there 'Count' sees only what 'Senders' sends, and in the proof \
+             what all machines send"
+        );
+        (p_diag::Severity::Warning, message, line)
+    };
+    let mut found = warnings(&part);
+    found.sort_by_key(|(_, _, line)| *line);
+    let expected = [
+        warning("field", 8),
+        warning("function", 9),
+        warning("both", 10),
+        warning("state_of", 11),
+    ];
+    assert_eq!(found, expected);
+}
+
 /// `{ B -> A }` and `replace A with B` both run B where the program creates A.
 #[test]
 fn a_proof_says_which_machine_it_is_about_when_a_test_runs_another() {

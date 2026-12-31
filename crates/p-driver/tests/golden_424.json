@@ -400,7 +400,8 @@
       "files": [
         "Tst/RegressionTests/Feature1SMLevelDecls/Correct/ParamTest/ParamTest.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "A test must give a value to every global param that is read. BasicNonParametricTest gives none.",
       "dotnet_exit_code": 0
     },
     {

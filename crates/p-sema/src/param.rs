@@ -7,6 +7,7 @@ use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_syntax::ast::{BinOp, Expr, ParamVal, ProgramFile, TWise, TopDecl, UnaryOp};
 use smol_str::SmolStr;
 
+use crate::effects::params_read;
 use crate::env::AstIndex;
 use crate::hir::{ConstVal, Program, TestId, VarId};
 use crate::index::SymbolRef;
@@ -228,9 +229,7 @@ pub fn check_parametric_tests(
         let TopDecl::Test(test_ast) = &files[file_idx].decls[decl_idx] else {
             continue;
         };
-        if test_ast.params.is_empty() && test_ast.assume.is_none() && test_ast.twise.is_none() {
-            continue;
-        }
+        let errors_before = diag.error_count();
 
         let mut seen_params: BTreeSet<SmolStr> = BTreeSet::new();
         let mut param_domains: Vec<(SmolStr, Vec<ConstVal>)> = Vec::new();
@@ -362,9 +361,12 @@ pub fn check_parametric_tests(
             }
         };
 
+        // An empty list of assignments must not look like a test without parameters: that one runs.
+        let mut assume_excludes_all = false;
         if !param_domains.is_empty() {
             match generate_assignments(&param_domains, twise_k, test_ast.assume.as_ref()) {
                 Ok(assigns) => {
+                    assume_excludes_all = assigns.is_empty();
                     let mapped: Vec<BTreeMap<VarId, ConstVal>> = assigns
                         .into_iter()
                         .map(|m| {
@@ -384,7 +386,7 @@ pub fn check_parametric_tests(
         } else if let Some(assume_expr) = &test_ast.assume {
             let empty_store = BTreeMap::new();
             match eval_simple_expr(&empty_store, assume_expr) {
-                Ok(ConstVal::Bool(_)) => {}
+                Ok(ConstVal::Bool(holds)) => assume_excludes_all = !holds,
                 Ok(_) => {
                     diag.report(
                         Diagnostic::error(
@@ -401,6 +403,59 @@ pub fn check_parametric_tests(
                 }
             }
         }
+
+        // An error above can leave a parameter without a value, so do not report that as well.
+        if diag.error_count() > errors_before {
+            continue;
+        }
+        if let Some(assume_expr) = &test_ast.assume
+            && assume_excludes_all
+        {
+            diag.report(
+                Diagnostic::error(
+                    assume_expr.span(),
+                    format!(
+                        "test '{}' never runs: its assume excludes every combination of values",
+                        test_ast.name.as_str()
+                    ),
+                )
+                .with_code(codes::E_PARAM_ERROR),
+            )?;
+        }
+        check_params_have_values(TestId(idx as u32), &param_var_ids, prog, diag)?;
+    }
+    Ok(())
+}
+
+/// Reports every global `param` that the test's machines or monitors read and the test leaves
+/// without a value.
+fn check_params_have_values(
+    tid: TestId,
+    given: &BTreeMap<SmolStr, VarId>,
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let test = &prog.tests[tid.0 as usize];
+    let Some(info) = &test.info else {
+        return Ok(());
+    };
+    for (vid, (mid, span)) in params_read(prog, test.main, info) {
+        let name = &prog.vars[vid.0 as usize].name;
+        if given.contains_key(name) {
+            continue;
+        }
+        diag.report(
+            Diagnostic::error(
+                test.span,
+                format!(
+                    "test '{}' gives no value to global param '{name}', which '{}' reads",
+                    test.name, prog.machines[mid.0 as usize].name
+                ),
+            )
+            .with_code(codes::E_PARAM_ERROR)
+            .with_secondary(span, "read here")
+            .with_help(format!("list its values: `test param ({name} in [...])`")),
+        )?;
     }
     Ok(())
 }

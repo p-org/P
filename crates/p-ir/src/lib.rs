@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use p_sema;
 
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
+use p_sema::effects::params_read;
 use p_sema::hir::{
     self, ConstVal, EnumId, EventId, EventSetId, FunId, FunRole, HirExpr, HirExprKind, HirFun,
     HirLValue, HirLValueKind, HirLoopInvariant, HirStmt, InterfaceId, MachineId, ModuleInfo,
@@ -490,18 +491,22 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
     // If no explicit `test` declarations exist, lower `implementation` declarations first so
     // module bindings (`link_map` / `interface_def`) are preserved for `p check`.
     // Synthesize a default `main` (and `main_interface`) when an `implementation` omitted `[main=...]`.
+    // Only a test can give a global `param` a value, so a system that reads one gets no plan here.
     if plans.is_empty() {
-        for mut plan in build_impl_plans(prog) {
+        let infos = prog.impls.iter().filter_map(|imp| imp.info.as_ref());
+        for (mut plan, info) in build_impl_plans(prog).into_iter().zip(infos) {
             if plan.main.is_none() {
                 plan.main = synthesize_default_main(prog, &plan.interface_def);
                 plan.main_interface = resolve_main_interface(prog, plan.main, &plan.interface_def);
             }
-            plans.push(plan);
+            if params_read(prog, plan.main, info).is_empty() {
+                plans.push(plan);
+            }
         }
     }
 
     // If neither `test` nor `implementation` declarations exist, synthesize a default closed plan.
-    if plans.is_empty() && !prog.machines.is_empty() {
+    if prog.tests.is_empty() && prog.impls.is_empty() && !prog.machines.is_empty() {
         let mut info = ModuleInfo::default();
         let mut main = prog
             .machine_by_name
@@ -530,15 +535,17 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
                 info.monitor_map.insert(m.id, bound_ifaces.clone());
             }
         }
-        plans.push(plan_from_module_info(
-            prog,
-            SmolStr::new_static("Default"),
-            None,
-            main,
-            &info,
-            BTreeMap::new(),
-            Span::DUMMY,
-        ));
+        if params_read(prog, main, &info).is_empty() {
+            plans.push(plan_from_module_info(
+                prog,
+                SmolStr::new_static("Default"),
+                None,
+                main,
+                &info,
+                BTreeMap::new(),
+                Span::DUMMY,
+            ));
+        }
     }
 
     plans

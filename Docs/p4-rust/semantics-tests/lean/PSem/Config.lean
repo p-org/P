@@ -269,11 +269,15 @@ theorem loc_has {a r r2} (h : Loc P a r r2) (x) (hx : RecHas r2 x) : RecHas r x 
       · exact (Expr.loc _ _ _ _ h2 x hx).symm.imp .inl id
       · exact .inl (.inl hx)
     case enterNow => exact .inl (.inl (reset_has hx))
+    case enterIn h1 h2 h3 h4 =>
+      rcases upd_has hx with hx | hx
+      · exact (Expr.loc _ _ _ _ h2 x hx).symm.imp .inl id
+      · exact .inl (.inl (reset_has hx))
     case endSeg => exact .inl (.inl (reset_has hx))
     all_goals exact .inl (.inl hx)
   · exact .inl (.inr (.inl ⟨m, hb m hm, hx⟩))
   · cases h
-    case enterNow h1 h2 =>
+    case enterNow h1 h2 h3 =>
       simp only at hx
       split at hx
       · exact (Expr.loc _ _ _ _ h2 x hx).symm.imp .inl id
@@ -483,6 +487,7 @@ theorem mstep_noidle {kd S a r e r2} (h : MStep P kd S a r e r2) (hi : (P.kind r
     case goto h1 => exact noidles_append (k3 _) (noidles_one (.enterNow _ _))
     case halt h1 => exact noidles_append (k3 _) (noidles_one .haltNow)
     case enterNow => simp only; split <;> exact trivial
+    case enterIn h1 h2 h3 h4 => exact noidles_append (k2 _ _ _ h3) (noidles_one .fin)
     case raiseOn h1 h2 h3 => exact k4 _ _ _ _ h3
     case raiseIgnore => intro s hs; cases hs
     case raiseHalt => exact noidles_one .halt

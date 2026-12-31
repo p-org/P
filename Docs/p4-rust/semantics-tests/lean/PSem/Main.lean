@@ -283,7 +283,12 @@ theorem progress {c : Cfg} {a} (w : WF P c) (hp : phase P a c = .post) :
   | enterNow q e =>
     cases h : e.ev p r.σ with
     | none => exact bad (.enterNow hst h)
-    | some v => exact go (.loc (.enterNow hst h)) rfl
+    | some v =>
+      by_cases h1 : (P.kind r.kind).entry q = none ∨ (P.kind r.kind).own q = true
+      · exact go (.loc (.enterNow hst h h1)) rfl
+      · simp only [not_or, Bool.not_eq_true] at h1
+        obtain ⟨⟨x, s⟩, h2⟩ := Option.ne_none_iff_exists'.1 h1.1
+        exact go (.loc (.enterIn hst h h2 h1.2)) rfl
   | haltNow => exact go (.loc (.haltNow hst)) rfl
 
 /-- **Every segment ends**: no machine can take infinitely many steps alone without coming to a

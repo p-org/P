@@ -1709,6 +1709,7 @@ test tcA(n: int in [N, 9]) where (n > N) { system { M }; main M; }
     assert_eq!(details("NAMES"), [json!("map[int, string]")]);
     assert_eq!(details("switch").len(), 1);
     assert_eq!(details("const").len(), 1);
+    assert_eq!(details("all").len(), 1);
 }
 
 #[test]

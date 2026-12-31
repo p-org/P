@@ -500,6 +500,127 @@ fn handlers_pause_only_before_sends_whose_place_matters() {
     }
 }
 
+/// `Main` creates one machine for each of `targets` and sends to all of them, as a set. Then it sends
+/// to machine `R` with a `queue`.
+fn send_all(targets: &[&str], observed: bool) -> Arc<Code> {
+    let mut source = "event eNum: int; event eLast;
+        machine R [buffer = queue] { start state S { on eLast do { } } }
+        spec Watch observes eNum { start state S { on eNum do (n: int) { } } }\n"
+        .to_string();
+    let mut create = String::new();
+    for (i, target) in targets.iter().enumerate() {
+        let (annotation, idle) = target.split_once(' ').unwrap_or((target, ""));
+        source += &format!(
+            "machine T{i} [buffer = {annotation}] {{ start state S {{
+                 {idle} on eNum do (n: int) {{ }}
+             }} }}\n"
+        );
+        create += &format!("ts += (new T{i}()); ");
+    }
+    source += &format!(
+        "machine Main {{ start state Init {{ entry {{
+             var ts: set[machine]; var r: machine;
+             r = new R(); {create}
+             send all ts, eNum, 1;
+             send r, eLast;
+         }} }} }}
+         test tc {{ system {{ Main, R, {} }}; main Main; {} }}",
+        (0..targets.len())
+            .map(|i| format!("T{i}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if observed { "check Watch;" } else { "" },
+    );
+    compile_src(&source)
+}
+
+/// Runs only `Main` to the end of its entry code. Where it has a choice, it takes the last one if
+/// `last` is set, and otherwise the first. Returns the number of possibilities of each choice, and
+/// the state before the message to `R`.
+fn run_main(rt: &mut Runtime, last: bool) -> (Vec<usize>, Vec<u8>) {
+    let mut choices = Vec::new();
+    let mut before_last = None;
+    let main = rt.machines()[0].id;
+    while before_last.is_none() || rt.machines()[1].queue.is_empty() {
+        let count = (rt.enabled_actions().iter())
+            .filter(|a| matches!(a, StepAction::Choose { actor, .. } if *actor == main))
+            .count();
+        if count > 0 {
+            choices.push(count);
+            let choice = if last { count - 1 } else { 0 };
+            rt.step(StepAction::Choose {
+                actor: main,
+                choice,
+            })
+            .unwrap();
+        } else {
+            run(rt, main.0);
+        }
+        let targets = rt.machines().iter().skip(2);
+        if targets.len() > 0 && targets.clone().all(|m| m.queue.len() == 1) {
+            before_last.get_or_insert_with(|| encode_state_key(rt, false).to_vec());
+        }
+    }
+    (choices, before_last.unwrap())
+}
+
+#[test]
+fn send_all_to_a_set_chooses_only_among_sends_whose_place_matters() {
+    let choices = |targets: &[&str], observed: bool, config: RuntimeConfig| {
+        let code = send_all(targets, observed);
+        run_main(&mut runtime_with(&code, config), false).0
+    };
+    let default = RuntimeConfig::default;
+    // The last target is no choice.
+    assert_eq!(choices(&["queue"], false, default()), []);
+    assert_eq!(choices(&["queue"; 3], false, default()), [3, 2]);
+    assert_eq!(choices(&["bag"; 3], false, default()), [0; 0]);
+    assert_eq!(choices(&["perSender"; 3], false, default()), [0; 0]);
+    // Every order that a spec sees, that an idle machine sees, or in which a buffer is full.
+    assert_eq!(choices(&["bag"; 3], true, default()), [3, 2]);
+    assert_eq!(
+        choices(&["bag on null do { }"; 3], false, default()),
+        [3, 2]
+    );
+    let small = RuntimeConfig {
+        max_queue_size: Some(5),
+        ..default()
+    };
+    assert_eq!(choices(&["bag"; 3], false, small), [3, 2]);
+    // The bags come first.
+    let mixed = ["queue", "bag", "queue", "bag"];
+    assert_eq!(choices(&mixed, false, default()), [2]);
+    // As in generated Rust.
+    let in_order = RuntimeConfig {
+        send_all_in_order: true,
+        ..default()
+    };
+    assert_eq!(choices(&["queue"; 3], true, in_order), [0; 0]);
+}
+
+#[test]
+fn send_all_leaves_nothing_of_its_order_behind() {
+    let code = send_all(&["queue"; 3], true);
+    let run = |last| run_main(&mut runtime(&code, Queue), last);
+    let (first, last) = (run(false), run(true));
+    assert_eq!(first.0, [3, 2]);
+    assert_eq!(first, last);
+}
+
+#[test]
+fn a_state_with_send_all_in_order_can_be_stored() {
+    let code = send_all(&["queue"; 2], false);
+    let config = RuntimeConfig {
+        send_all_in_order: true,
+        ..RuntimeConfig::default()
+    };
+    let rt = runtime_with(&code, config);
+    let registry = Arc::new(ForeignRegistry::new());
+    let mut back = decode_canonical(Arc::clone(&code), registry, &rt.encode_canonical()).unwrap();
+    assert!(back.config().send_all_in_order);
+    assert_eq!(run_main(&mut back, false).0, [0; 0]);
+}
+
 #[test]
 fn a_reordering_bug_is_found_and_its_trace_replays() {
     let code = compile_src(

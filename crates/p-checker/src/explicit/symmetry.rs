@@ -244,7 +244,8 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::Call(d, _, _, _)
         | Instr::Create(d, _, _)
         | Instr::Nondet(d, _)
-        | Instr::Choose(d, _) => Some(d),
+        | Instr::Choose(d, _)
+        | Instr::PickTarget(d, _, _) => Some(d),
         Instr::StoreField(_, _)
         | Instr::TupleSet(_, _, _)
         | Instr::IndexSet(_, _, _)
@@ -333,6 +334,10 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
             if let Some(r) = opt {
                 out.push(r);
             }
+        }
+        Instr::PickTarget(_, set, ev) => {
+            out.push(set);
+            out.push(ev);
         }
         Instr::Send(t, ev, opt) => {
             out.push(t);

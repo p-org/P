@@ -55,7 +55,7 @@ A machine kind `K` has:
 
 `$` is `choose {false, true}`. `$$` takes the same steps as `$`, and A6 says how they differ.
 
-`send all e₁, ev, e₂` is shorthand. For a set: evaluate `e₁` to `T` and `e₂` to `v`, then `while T ≠ ∅ { t := choose T; T := T \ {t}; send t, ev, v }`. For a sequence, take the elements in order. So the theorems in Part C cover it.
+`send all e₁, ev, e₂` is shorthand. For a set: evaluate `e₁` to `T`, then `ev`, then `e₂` to `v`, then `while T ≠ ∅ { t := choose T; T := T \ {t}; send t, ev, v }`. For a sequence, take the elements in order. So the theorems in Part C cover it.
 
 A spec has states, handlers, `ignore`, entry and exit code, and sets `hot` and `cold` of states. Its code contains no `send`, `announce`, `new`, `receive`, `choose`, `assume` or `halt`. `obs(S)` is the set of events it observes and `scope(S)` the set of kinds it watches (B5).
 

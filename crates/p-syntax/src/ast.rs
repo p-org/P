@@ -480,6 +480,8 @@ pub enum Stmt {
     },
     Send {
         is_ghost: bool,
+        /// The word `all` in `send all acceptors, e;`: the target is a collection of machines.
+        all: Option<Span>,
         target: Expr,
         event: Expr,
         args: Vec<Expr>,

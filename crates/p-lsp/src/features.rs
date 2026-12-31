@@ -3025,6 +3025,7 @@ fn make_doc_symbol(
 
 const P_KEYWORDS: &[&str] = &[
     "action",
+    "all",
     "announce",
     "any",
     "as",

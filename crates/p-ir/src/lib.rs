@@ -922,6 +922,7 @@ fn inline_stmts(
             HirStmt::Foreach {
                 item,
                 collection,
+                is_send_all,
                 invariants,
                 body,
                 span,
@@ -939,6 +940,7 @@ fn inline_stmts(
                 out.push(HirStmt::Foreach {
                     item: *item,
                     collection: collection.clone(),
+                    is_send_all: *is_send_all,
                     invariants: invariants.clone(),
                     body: Box::new(b),
                     span: *span,
@@ -1068,12 +1070,14 @@ fn subst_vars_stmt(stmt: &HirStmt, map: &FxHashMap<VarId, VarId>) -> HirStmt {
         HirStmt::Foreach {
             item,
             collection,
+            is_send_all,
             invariants,
             body,
             span,
         } => HirStmt::Foreach {
             item: map.get(item).copied().unwrap_or(*item),
             collection: subst_vars_expr(collection, map),
+            is_send_all: *is_send_all,
             invariants: invariants
                 .iter()
                 .map(|inv| HirLoopInvariant {

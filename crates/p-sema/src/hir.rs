@@ -450,6 +450,9 @@ pub enum HirStmt {
     Foreach {
         item: VarId,
         collection: HirExpr,
+        /// The loop of a `send all`, whose body is one `send`. If `collection` is a set, any order
+        /// is possible.
+        is_send_all: bool,
         invariants: Vec<HirLoopInvariant>,
         body: Box<HirStmt>,
         span: Span,

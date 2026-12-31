@@ -2065,6 +2065,7 @@ impl<'a> Formatter<'a> {
             }
             Stmt::Send {
                 is_ghost,
+                all,
                 target,
                 event,
                 args,
@@ -2074,7 +2075,13 @@ impl<'a> Formatter<'a> {
                     self.out.push_str("ghost ");
                 }
                 self.out.push_str("send ");
-                self.flush_inline_comments(target.span().start, Some(span.start), true, false);
+                let mut from = span.start;
+                if let Some(all) = all {
+                    self.flush_inline_comments(all.start, Some(from), true, false);
+                    self.out.push_str("all ");
+                    from = all.end;
+                }
+                self.flush_inline_comments(target.span().start, Some(from), true, false);
                 self.format_expr(target, 0, true);
                 let comma = self
                     .find_token_in_range(TokenKind::Comma, target.span().end, event.span().start)

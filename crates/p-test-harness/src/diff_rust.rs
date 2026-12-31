@@ -977,11 +977,15 @@ fn run_machine_in_vm(
         .plan_by_name("__LockstepMachineTest")
         .ok_or_else(|| "missing synthetic plan __LockstepMachineTest".to_string())?;
     let reg = Arc::new(ForeignRegistry::new());
+    let config = RuntimeConfig {
+        send_all_in_order: true,
+        ..RuntimeConfig::default()
+    };
     let mut rt = Runtime::new_with_observers(
         Arc::clone(&code),
         plan_idx,
         reg,
-        RuntimeConfig::default(),
+        config,
         Some(TraceRecorder::new("__LockstepMachineTest")),
         None,
     )

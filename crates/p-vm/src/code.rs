@@ -203,6 +203,9 @@ pub enum Instr {
     Nondet(Reg, bool),
     /// `regs[dst] = choose()` (`None` -> bool) or `choose(regs[arg])` (`Int` `n`: `[0, n]`, `Seq`, `Set`, `Map`).
     Choose(Reg, Option<Reg>),
+    /// `PickTarget(dst, set, event)`: the machine in `regs[set]` to which a `send all` sends next.
+    /// This is a choice only among sends whose order can matter. The others come first.
+    PickTarget(Reg, Reg, Reg),
     /// Fails with `VmError::AssertionFailed` if `regs[cond] == Bool(false)` with optional message reg.
     Assert(Reg, Option<Reg>),
     /// Prunes current schedule (infeasible path) if `regs[cond] == Bool(false)` with optional message reg.

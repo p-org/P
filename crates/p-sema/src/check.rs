@@ -634,7 +634,7 @@ pub struct BodyChecker<'a> {
 }
 
 impl<'a> BodyChecker<'a> {
-    fn owner_is_monitor(&self) -> bool {
+    pub(crate) fn owner_is_monitor(&self) -> bool {
         self.owner
             .is_some_and(|mid| self.prog.machines[mid.0 as usize].is_monitor())
     }
@@ -685,7 +685,7 @@ impl<'a> BodyChecker<'a> {
     }
 
     /// The arguments of a `send`, `raise`, `new` or `goto` for a `payload` of this type.
-    fn check_payload(
+    pub(crate) fn check_payload(
         &mut self,
         args: &[Expr],
         payload: Option<&PType>,
@@ -710,7 +710,7 @@ impl<'a> BodyChecker<'a> {
     }
 
     /// `None` if `event` is a variable, which can hold any event.
-    fn payload_of_event(&self, event: &HirExpr) -> Option<PType> {
+    pub(crate) fn payload_of_event(&self, event: &HirExpr) -> Option<PType> {
         match event.kind {
             HirExprKind::EventRef(id) => Some(self.prog.events[id.0 as usize].payload.clone()),
             _ if event.ty == PType::Event => None,
@@ -784,7 +784,7 @@ impl<'a> BodyChecker<'a> {
         self.check_values(args, &types)
     }
 
-    fn validate_payload_types(
+    pub(crate) fn validate_payload_types(
         &mut self,
         payload_ty: &PType,
         args: &[HirExpr],
@@ -1007,7 +1007,7 @@ impl<'a> BodyChecker<'a> {
 
     /// Checks a constant event that the machine's own code sends or announces against its `sends`
     /// list. `effects.rs` does the same for events sent by helpers.
-    fn check_sends_list(&mut self, eid: EventId, span: Span) -> Result<(), StrictAbort> {
+    pub(crate) fn check_sends_list(&mut self, eid: EventId, span: Span) -> Result<(), StrictAbort> {
         let Some(mid) = self.owner else {
             return Ok(());
         };
@@ -1571,6 +1571,7 @@ impl<'a> BodyChecker<'a> {
                     Some(vid) => Ok(HirStmt::Foreach {
                         item: vid,
                         collection: hcoll,
+                        is_send_all: false,
                         invariants: hinvs,
                         body: Box::new(hb),
                         span: *span,
@@ -1721,82 +1722,12 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::Send {
                 is_ghost,
+                all,
                 target,
                 event,
                 args,
                 span,
-            } => {
-                if self.owner_is_monitor() {
-                    self.diag.report(
-                        Diagnostic::error(
-                            *span,
-                            "'send' is not allowed inside a spec/scenario monitor",
-                        )
-                        .with_code(codes::E_SPEC_PURITY),
-                    )?;
-                    let _ = self.check_expr(target)?;
-                    let _ = self.check_expr(event)?;
-                    self.check_payload(args, Some(&PType::Error))?;
-                    return Ok(HirStmt::Error(*span));
-                }
-                let ht = self.check_expr(target)?;
-                if !ht.ty.is_error() {
-                    if matches!(ht.kind, HirExprKind::Null) {
-                        self.diag.report(
-                            Diagnostic::error(ht.span, "cannot send to literal 'null' target")
-                                .with_code(codes::E_NULL_TARGET),
-                        )?;
-                    } else {
-                        self.check_assignable(&PType::Machine, &ht.ty, ht.span)?;
-                    }
-                }
-                let hev = self.check_expr(event)?;
-                if !hev.ty.is_error() {
-                    if is_null_event_expr(&hev) {
-                        self.diag.report(
-                            Diagnostic::error(hev.span, "cannot send 'null' event")
-                                .with_code(codes::E_TYPE_MISMATCH),
-                        )?;
-                    } else {
-                        self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
-                    }
-                }
-                let payload = self.payload_of_event(&hev);
-                let hargs = self.check_payload(args, payload.as_ref())?;
-                if let HirExprKind::EventRef(eid) = hev.kind {
-                    let payload = self.prog.events[eid.0 as usize].payload.clone();
-                    self.validate_payload_types(&payload, &hargs, *span)?;
-
-                    // Check target permission allows this event (unless target is generic `machine`
-                    // or event is `halt`).
-                    if eid != EVENT_HALT
-                        && ht.ty.is_permission()
-                        && let Some(perms) = allowed_permissions(&ht.ty, self.prog)
-                        && !perms.contains(&eid)
-                    {
-                        let ev_name = self.prog.events[eid.0 as usize].name.clone();
-                        let t_name = format_type(&ht.ty, self.prog);
-                        self.diag.report(
-                            Diagnostic::error(
-                                *span,
-                                format!(
-                                    "event '{ev_name}' is not in the receivable set of target type '{t_name}'"
-                                ),
-                            )
-                            .with_code(codes::E_UNDECLARED_SEND),
-                        )?;
-                    }
-                    self.check_sends_list(eid, *span)?;
-                }
-                self.prog.funs[self.fid.0 as usize].caps.can_send = true;
-                Ok(HirStmt::Send {
-                    is_ghost: *is_ghost,
-                    target: ht,
-                    event: hev,
-                    args: hargs,
-                    span: *span,
-                })
-            }
+            } => self.check_send(*is_ghost, all.is_some(), target, event, args, *span),
             Stmt::Announce {
                 is_ghost,
                 event,
@@ -2724,25 +2655,23 @@ impl<'a> BodyChecker<'a> {
                     // Verification-mode event payload field access: `e.field` or `e.payload`
                     PType::EventInstance(evid) if self.verif_mode => {
                         let payload = self.prog.events[evid.0 as usize].payload.clone();
-                        if field.as_str() == "payload" {
-                            return Ok(HirExpr {
-                                kind: HirExprKind::EventPayloadAccess {
-                                    base: Box::new(hb),
-                                    field: field.name.clone(),
-                                },
-                                ty: payload,
-                                span: *span,
-                            });
-                        }
-                        if let PType::NamedTuple(fields) = payload
-                            && let Some((_, fty)) = fields.iter().find(|(n, _)| n == &field.name)
+                        let of_field = match &payload {
+                            PType::NamedTuple(fields) => {
+                                (fields.iter().find(|(n, _)| n == &field.name))
+                                    .map(|(_, ty)| ty.clone())
+                            }
+                            _ => None,
+                        };
+                        // `payload` is the whole payload, unless that has a field of this name.
+                        if let Some(ty) =
+                            of_field.or((field.as_str() == "payload").then_some(payload))
                         {
                             return Ok(HirExpr {
                                 kind: HirExprKind::EventPayloadAccess {
                                     base: Box::new(hb),
                                     field: field.name.clone(),
                                 },
-                                ty: fty.clone(),
+                                ty,
                                 span: *span,
                             });
                         }
@@ -4181,7 +4110,7 @@ pub(crate) fn err_expr(span: Span) -> HirExpr {
     }
 }
 
-fn is_null_event_expr(e: &HirExpr) -> bool {
+pub(crate) fn is_null_event_expr(e: &HirExpr) -> bool {
     matches!(
         e.kind,
         HirExprKind::Null | HirExprKind::EventRef(EVENT_NULL)

@@ -1009,6 +1009,47 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         matches!(expr.kind, HirExprKind::EventRef(eid) if self.builder.core.events.get(eid.0 as usize).is_some_and(|e| e.is_ghost))
     }
 
+    /// `rest = set; while (sizeof(rest) > 0) { item = PickTarget(rest); rest -= item; send }`
+    fn compile_send_all(
+        &mut self,
+        item: VarId,
+        targets: &HirExpr,
+        send: &HirStmt,
+        span: Span,
+    ) -> Result<(), ()> {
+        let HirStmt::Send { event, .. } = send else {
+            unreachable!("the body of a `send all` is one `send`");
+        };
+        let all = self.compile_expr(targets)?;
+        let rest = self.alloc_reg(span)?;
+        self.emit(Instr::Move(rest, all), targets.span);
+        let zero = self.alloc_reg(span)?;
+        let c0 = self.builder.intern_const(CodeConst::Int(0));
+        self.emit(Instr::LoadConst(zero, c0), span);
+        let (len, more) = (self.alloc_reg(span)?, self.alloc_reg(span)?);
+        let target = self.alloc_reg(span)?;
+
+        let start = self.current_pc();
+        self.emit(Instr::Sizeof(len, rest), span);
+        self.emit(Instr::Lt(more, zero, len), span);
+        let to_end = self.emit(Instr::JumpIfFalse(more, 0), span);
+        let saved = self.next_reg;
+        let event = self.compile_expr(event)?;
+        self.emit(Instr::PickTarget(target, rest, event), targets.span);
+        self.emit(Instr::Remove(rest, target), span);
+        self.store_var(item, target, span)?;
+        self.compile_stmt(send)?;
+        self.next_reg = saved;
+        self.emit(Instr::Jump(start), span);
+
+        // Which target was the last one must not tell two states apart.
+        let end = self.current_pc();
+        self.patch_jump(to_end, end);
+        let null = self.builder.intern_const(CodeConst::Null);
+        self.emit(Instr::LoadConst(target, null), span);
+        self.store_var(item, target, span)
+    }
+
     fn load_var_to_fresh_reg(&mut self, vid: VarId, span: Span) -> Result<Reg, ()> {
         let var = &self.builder.core.vars[vid.0 as usize];
         match var.role {
@@ -1357,6 +1398,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     self.patch_jump(bj, exit_pc);
                 }
                 Ok(())
+            }
+            HirStmt::Foreach {
+                item,
+                collection,
+                is_send_all: true,
+                body,
+                span,
+                ..
+            } if matches!(collection.ty, PType::Set(_)) => {
+                self.compile_send_all(*item, collection, body, *span)
             }
             HirStmt::Foreach {
                 item,

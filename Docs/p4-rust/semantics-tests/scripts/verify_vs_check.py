@@ -21,6 +21,11 @@ import subprocess
 import tempfile
 
 
+def sends_all(events, payload=''):
+    """Code that never runs. A spec may only observe events that the system can send."""
+    return 'if (false) { %s }' % ' '.join('announce %s%s;' % (e, payload) for e in events)
+
+
 def model(seed):
     r=random.Random(seed); ev=['e1','e2','e3']; n=r.choice([2,2,3]); names=['A','B','C'][:n]
     obs=r.sample(ev,r.choice([1,2,2,3])); two=r.random()<.4
@@ -65,6 +70,7 @@ def model(seed):
         new=''
         if a=='A': new=' '.join('new %s();'%b for b in names[1:]); 
         b=body(a); parts=[new,b] if r.random()<.6 else [b,new]
+        if a=='A': parts.insert(0,sends_all(obs,', 0'))
         on=''.join(' on %s do (k: int) { %s }'%(e,'n = 0; '+(('announce %s, k;'%r.choice([z for z in ev if z>e])) if e!='e3' and r.random()<.5 else '')) if r.random()<.35 else ' ignore %s;'%e for e in ev)
         ms+='machine %s { var n: int; start state S { entry { %s }%s } }\n'%(a,' '.join(parts),on)
     return 'event e1: int; event e2: int; event e3: int;\n%s%s\n\ntest tc [main=A]: assert W in { %s };\n'%(ms,spec,', '.join(names))
@@ -85,6 +91,7 @@ def order(seed, waiting=False):
     ig=' ignore up, down, check, other;'
     if r.random()<.35: ig=' ignore up, down, check; on other do { %s }'%r.choice(['announce check;','n = 2;'])
     first='new B(); '+a if r.random()<.6 else a+' new B();'
+    first=sends_all(['up','down','check'])+' '+first
     spec=r.choice(['spec W observes up, down, check { var x: int; start state S { on up do { x = x + 1; } on down do { x = x - 1; } on check do { assert x == 0; } } }\ninvariant zero: W.x == 0;',
       'spec W observes up, down, check { start state S { on up goto T; ignore down, check; } state T { on down goto S; } }\ninvariant in_s: W is S;'])
     if waiting:
@@ -102,6 +109,9 @@ def verdicts(p, folder, seed):
     path = os.path.join(folder, f"m{seed}.p")
     with open(path, "w") as f:
         f.write(order(seed, seed >= 9000) if seed >= 5000 else model(seed))
+    compiled = subprocess.run([p, "compile", "-pf", path], capture_output=True, text=True, timeout=120)
+    if compiled.returncode:
+        raise SystemExit(f"{path} does not compile:\n{compiled.stdout}{compiled.stderr}")
     check = subprocess.run(
         [p, "check", "-pf", path, "-tc", "tc", "--mode", "pex", "--transport", "bag",
          "-o", os.path.join(folder, f"c{seed}")],

@@ -11,7 +11,7 @@ machine Node(parent: machine, next: Node) {
     entry {
         send parent, ePing;
         send next, ePing;
-        send other, ePing; //~ WARN L0104: machine reference 'other' is used in send without being initialized
+        send other, ePing; //~ WARN L0104: 'other' may have no value here
     }
     ignore ePing;
 }

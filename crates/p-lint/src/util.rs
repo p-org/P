@@ -1,8 +1,5 @@
 use p_ir::p_sema::MachineKind;
-use p_ir::p_sema::hir::{
-    HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction, HirStmt, VarId,
-};
-use p_ir::p_sema::ty::PType;
+use p_ir::p_sema::hir::{HirLValue, HirLValueKind, HirStateAction, HirStmt, VarId};
 use p_span::Span;
 
 pub(crate) fn action_span(action: &HirStateAction) -> Span {
@@ -51,13 +48,6 @@ pub(crate) fn machine_kind_label(kind: MachineKind) -> &'static str {
     }
 }
 
-pub(crate) fn is_machine_ref_type(ty: &PType) -> bool {
-    matches!(
-        ty,
-        PType::Machine | PType::NamedMachine(_) | PType::Interface(_)
-    )
-}
-
 pub(crate) fn lvalue_root_var(lv: &HirLValue) -> Option<VarId> {
     match &lv.kind {
         HirLValueKind::Var(vid) => Some(*vid),
@@ -65,13 +55,5 @@ pub(crate) fn lvalue_root_var(lv: &HirLValue) -> Option<VarId> {
         | HirLValueKind::TupleIndex(base, _)
         | HirLValueKind::Index(base, _) => lvalue_root_var(base),
         HirLValueKind::Error => None,
-    }
-}
-
-pub(crate) fn send_target_var(expr: &HirExpr) -> Option<VarId> {
-    match &expr.kind {
-        HirExprKind::Var(vid) => Some(*vid),
-        HirExprKind::Cast { expr, .. } => send_target_var(expr),
-        _ => None,
     }
 }

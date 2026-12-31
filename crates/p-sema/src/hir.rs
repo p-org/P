@@ -10,6 +10,7 @@ use p_syntax::ast::{
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
+use crate::assigned::UnassignedVar;
 use crate::index::SemanticIndex;
 use crate::ty::{PType, PermissionProvider, TypeArena};
 
@@ -74,6 +75,9 @@ pub struct Program {
     pub global_params: Vec<VarId>,
 
     pub verif: HirVerif,
+
+    /// Variables that the program may read before they have a value.
+    pub unassigned: Vec<UnassignedVar>,
 
     // Global lookup tables (useful for downstream lowering and tests)
     pub event_by_name: FxHashMap<SmolStr, EventId>,

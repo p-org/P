@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Arena-indexed typed HIR, `SemanticIndex`, and P 3.0+ multi-error semantic analyzer.
 
+pub mod assigned;
 pub mod check;
 mod conditions;
 pub mod constants;
@@ -123,6 +124,9 @@ fn run_passes(
     // Pass 3B: Parametric testing (`param`, `assume`, `pairwise`/`twise`).
     param::check_parametric_tests(files, &ast_index, prog, diag)?;
 
+    if !diag.has_errors() {
+        prog.unassigned = assigned::unassigned_vars(prog);
+    }
     Ok(())
 }
 

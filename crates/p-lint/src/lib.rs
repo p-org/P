@@ -5,7 +5,6 @@ mod entry_loops;
 mod foreach_order;
 mod reachability;
 mod scenario;
-mod uninit_ref;
 mod util;
 
 use p_diag::Diagnostic;
@@ -23,15 +22,15 @@ use p_ir::CoreProgram;
 ///   `scenario` start states or `scenario` monitors lacking any `cold` state.
 /// - `L0103` ([`p_diag::codes::L_UNREACHABLE_HANDLER`]): blocking lint for unreachable monitor
 ///   handlers, unreachable machine handlers, and statements following unconditional `goto`/`raise`/`return`.
-/// - `L0104` ([`p_diag::codes::L_UNINIT_REF`]): blocking lint for uninitialized machine references
-///   used as `send` targets.
+/// - `L0104` ([`p_diag::codes::L_UNINIT_REF`]): blocking lint for variables without a default value
+///   that may be read before they have one. `p-sema` finds them.
 pub fn lint_program(core: &CoreProgram) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     foreach_order::check(core, &mut diags);
     entry_loops::check(core, &mut diags);
     reachability::check(core, &mut diags);
     scenario::check(core, &mut diags);
-    uninit_ref::check(core, &mut diags);
+    diags.extend(core.unassigned.iter().cloned());
     diags
 }
 

@@ -1,6 +1,6 @@
 //@ mode: lint
 
-// Only a machine variable that was never assigned gets a warning. An option says itself that it can
+// Only a machine variable without a value gets a warning. An option says itself that it can
 // be empty.
 
 event ePing;
@@ -20,7 +20,7 @@ machine Main {
         send b.value(), ePing;
         if (var y = m.get(3))
             send y, ePing;
-        send c, ePing; //~ WARN L0104: machine reference 'c' is used in send without being initialized
+        send c, ePing; //~ WARN L0104: 'c' may have no value here
         pick = none;
         if (pick != none) {
             print f"{pick}";

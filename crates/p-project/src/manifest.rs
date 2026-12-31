@@ -17,7 +17,7 @@
 //! projects = ["tutorial/*"]
 //! ```
 
-use p_diag::{Diagnostic, codes, did_you_mean};
+use p_diag::{Diagnostic, STD, codes, did_you_mean};
 use p_span::{FileId, Span};
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -228,6 +228,11 @@ impl Reader {
     /// Other projects write the name in front of the names of this one, as in `common.Timer`.
     fn name(&mut self, value: &Value<'_>) -> Option<Text> {
         let name = self.text("name", value)?;
+        if name.text == STD {
+            let text = "'std' is the library that comes with p, so no project can have this name";
+            self.errors.push(invalid(name.span, text));
+            return None;
+        }
         if is_project_name(&name.text) {
             return Some(name);
         }
@@ -245,6 +250,14 @@ impl Reader {
                 text: key.get_ref().to_string(),
                 span: self.span(key.span()),
             };
+            if name.text == STD {
+                let error = invalid(
+                    name.span,
+                    "'std' comes with p, and every project can use it",
+                );
+                self.errors.push(error.with_help("leave out this line"));
+                continue;
+            }
             let (before, mut path) = (self.errors.len(), None);
             if let DeValue::Table(table) = value.get_ref() {
                 for (key, value) in table {

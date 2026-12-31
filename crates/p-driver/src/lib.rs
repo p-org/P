@@ -6,6 +6,7 @@
 pub mod check;
 pub mod compile;
 pub mod host;
+pub mod library;
 mod new;
 pub mod observe;
 mod project;

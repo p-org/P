@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use p_ir::CoreProgram;
-use p_span::{FileId, SourceMap};
+use p_span::SourceMap;
 use p_vm::ForeignRegistry;
 use p_vm::code::{Code, Instr};
 use serde::{Deserialize, Serialize};
@@ -400,11 +400,11 @@ struct CandidateMutant {
 
 /// Collects deterministic bytecode mutation sites across all non-monitor functions in `code`. The
 /// files of `others` belong to other projects, which have their own tests.
-fn collect_mutants(code: &Code, others: &[FileId]) -> Vec<CandidateMutant> {
+fn collect_mutants(code: &Code) -> Vec<CandidateMutant> {
     let mut out = Vec::new();
     for (func_idx, fun) in code.funs.iter().enumerate() {
         // What a test gives to the model is not the implementation either.
-        if fun.role.is_test_code() || others.contains(&fun.span.file) {
+        if fun.role.is_test_code() || !code.is_own(fun.span) {
             continue;
         }
         // Never mutate `spec` or `scenario` monitor code — only mutate implementation logic.
@@ -570,7 +570,7 @@ pub fn run_mutation_check(
     config: &ExplicitConfig,
     max_mutants: Option<usize>,
 ) -> MutationReport {
-    let mut candidates = collect_mutants(&code, &core.files_of_others);
+    let mut candidates = collect_mutants(&code);
     if let Some(limit) = max_mutants {
         candidates.truncate(limit);
     }

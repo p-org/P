@@ -10,7 +10,7 @@ pub mod token;
 pub use fmt::{FormatOptions, format_p, format_p_with_projects};
 pub use lexer::{LexOutput, is_name, lex};
 pub use p_diag::did_you_mean;
-pub use parser::{ParseOutput, parse, parse_with_projects};
+pub use parser::{ParseOutput, names_used, parse, parse_with_projects};
 pub use token::{Token, TokenKind, Trivia, TriviaKind, TriviaMap};
 
 #[cfg(test)]

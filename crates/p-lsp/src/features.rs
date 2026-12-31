@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_diag::{Diagnostic, LabelStyle, Severity, codes};
+use p_diag::{Diagnostic, LabelStyle, STD, Severity, codes};
 use p_sema::constants::constant_text;
 use p_sema::hir::{
     EVENT_HALT, EVENT_NULL, FunId, FunRole, HirExpected, HirExpr, HirExprKind, HirLValue,
@@ -17,10 +17,7 @@ use p_syntax::ast::{
     EventRef, FunBody, HandlerRef, Ident, MachineDecl, ProgramFile, RecvCase, StateItem, Stmt,
     TopDecl,
 };
-use p_syntax::{
-    FormatOptions, Token, TokenKind, did_you_mean, format_p_with_projects, lex, parse,
-    parse_with_projects,
-};
+use p_syntax::{FormatOptions, Token, TokenKind, did_you_mean, format_p_with_projects, lex, parse};
 
 use crate::analysis::{AnalysisSnapshot, WorkspaceState};
 use crate::protocol::{
@@ -620,9 +617,10 @@ pub fn rename(
 
     // The tests of the other project, which nobody sees from here, can use the name too.
     if let Some(project) = project_of(snap, canon) {
-        return Err(format!(
-            "this belongs to the project '{project}'; rename it there"
-        ));
+        return Err(match project == STD {
+            true => "this belongs to 'std', the library that comes with p".to_string(),
+            false => format!("this belongs to the project '{project}'; rename it there"),
+        });
     }
     if let Some(reason) = prog.projects.taken(new_name) {
         return Err(reason);
@@ -1505,12 +1503,7 @@ fn is_renameable_symbol(prog: &Program, sym: SymbolRef) -> bool {
 fn project_of(snap: &AnalysisSnapshot, sym: SymbolRef) -> Option<&str> {
     let prog = snap.program.as_ref()?;
     let file = prog.index.definition_of(sym)?.file;
-    if !prog.projects.is_of_other_project(file) {
-        return None;
-    }
-    let path = &snap.source_map.get(file)?.name;
-    let mut packages = snap.project.as_ref()?.packages.iter();
-    packages.find_map(|p| p.shared_files.contains(path).then_some(p.name.as_str()))
+    prog.projects.name_of_other(file)
 }
 
 fn canonical_symbol(prog: &Program, sym: SymbolRef) -> SymbolRef {
@@ -1666,7 +1659,7 @@ fn suggest_typo_for_diag(snap: &AnalysisSnapshot, diag: &Diagnostic) -> Option<(
     }
 
     // The help shows the full name of something in another project.
-    let mut projects = snap.projects_used_in(sf).into_iter().map(|p| &p.name);
+    let mut projects = snap.projects_used_in(sf).into_iter();
     let full_name = projects.find_map(|project| {
         let full_name = format!("{project}.{typo}");
         let help = format!("write `{full_name}`");
@@ -3110,7 +3103,7 @@ fn names_of_projects(
     let texts: Vec<&str> = before.iter().filter_map(text).collect();
     let project = match texts[..] {
         [.., "import"] if !used.is_empty() => {
-            let items = used.iter().map(|p| project_item(&p.name));
+            let items = used.iter().map(|p| project_item(p));
             return Some(items.collect());
         }
         // In `x.common.`, `common` is a field.
@@ -3124,17 +3117,11 @@ fn names_of_projects(
             }
         }
     };
-    let package = used.into_iter().find(|p| p.name == project)?;
-    let others: Vec<&str> = package.dependencies().collect();
-    let mut items = Vec::new();
-    for file in snap.source_map.files() {
-        if !package.shared_files.contains(&file.name) {
-            continue;
-        }
-        for decl in parse_with_projects(file.id, &file.text, &others).file.decls {
-            items.extend(declared_items(&decl, project));
-        }
-    }
+    let project = used.into_iter().find(|p| *p == project)?;
+    let declarations = snap.declarations_of(project);
+    let mut items: Vec<_> = (declarations.iter())
+        .flat_map(|decl| declared_items(decl, project))
+        .collect();
     items.sort_by(|a, b| (&a.label, a.kind).cmp(&(&b.label, b.kind)));
     items.dedup_by(|a, b| (&a.label, a.kind) == (&b.label, b.kind));
     Some(items)
@@ -3502,7 +3489,7 @@ pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<Com
 
     for project in file.iter().flat_map(|sf| snap.projects_used_in(sf)) {
         push_item(
-            project.name.clone(),
+            project.to_string(),
             completion_item_kind::MODULE,
             Some("project".to_string()),
         );

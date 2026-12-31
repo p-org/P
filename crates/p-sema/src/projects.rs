@@ -3,7 +3,7 @@
 //! Each project has its own names. The tables of a [`Program`](crate::Program) have the names of the
 //! project itself as they are written, and those of the others in full: `common.Timer`.
 
-use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes, did_you_mean};
+use p_diag::{Diagnostic, DiagnosticBag, STD, StrictAbort, codes, did_you_mean};
 use p_span::{FileId, SourceMap, Span};
 use p_syntax::ast::{Ident, ImportDecl, ProgramFile, TopDecl};
 use rustc_hash::FxHashMap;
@@ -25,6 +25,8 @@ pub struct Projects {
     /// Everything that is declared outside of machines, by its full name. A module can have the
     /// name of a machine.
     declared: FxHashMap<SmolStr, Vec<Span>>,
+    /// The full names of what the library also has, in files that nobody uses here.
+    not_loaded: Vec<SmolStr>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +56,11 @@ impl Projects {
         self.files.insert(file, FileOwner { project, is_test });
     }
 
+    /// Names that would be there if their file was, such as `std.Timer`. Only for messages.
+    pub fn add_unused_name(&mut self, full_name: &str) {
+        self.not_loaded.push(full_name.into());
+    }
+
     /// The project of a file, if it is not the project itself.
     fn other_project(&self, file: FileId) -> Option<&Project> {
         match self.files.get(&file)?.project {
@@ -65,6 +72,11 @@ impl Projects {
     /// Whether the file is of another project, which this one uses.
     pub fn is_of_other_project(&self, file: FileId) -> bool {
         self.other_project(file).is_some()
+    }
+
+    /// The name of the project of a file, if it is not the project itself.
+    pub fn name_of_other(&self, file: FileId) -> Option<&str> {
+        Some(&self.other_project(file)?.name)
     }
 
     pub fn files_of_others(&self) -> Vec<FileId> {
@@ -205,7 +217,8 @@ impl Projects {
 
     /// Why nothing in the files of this project can get the name `name`, if other projects have it.
     pub fn taken(&self, name: &str) -> Option<String> {
-        if self.projects.iter().any(|p| p.name == name) {
+        let is_project = |p: &Project| p.name == name || p.dependencies.iter().any(|d| d == name);
+        if self.projects.iter().any(is_project) {
             return Some(format!("'{name}' is the name of a project"));
         }
         let mut imported = self.imports.iter();
@@ -215,7 +228,7 @@ impl Projects {
 
     /// The short names of what a project declares.
     fn names_of(&self, project: &str) -> Vec<&str> {
-        let mut names: Vec<&str> = (self.declared.keys())
+        let mut names: Vec<&str> = (self.declared.keys().chain(&self.not_loaded))
             .filter_map(|full| full.strip_prefix(project)?.strip_prefix('.'))
             .collect();
         names.sort_unstable();
@@ -224,9 +237,6 @@ impl Projects {
 
     /// After the analysis: says what was meant by a name that is not found.
     pub(crate) fn explain(&self, sm: &SourceMap, errors: &mut [Diagnostic]) {
-        if self.projects.len() < 2 {
-            return;
-        }
         for error in errors {
             let is_undefined = matches!(
                 error.code,
@@ -267,7 +277,10 @@ impl Projects {
             }
             if !visible.iter().any(|p| p == project) {
                 let help = |meant: &str| format!("{meant}.{name}");
-                return Some(help_for_project(project, visible, help));
+                // Without a p.toml, or in a program without other projects, it can be anything.
+                let has_others = visible.iter().any(|p| p != STD);
+                let is_near = did_you_mean(project, visible.iter().map(SmolStr::as_str)).is_some();
+                return (has_others || is_near).then(|| help_for_project(project, visible, help));
             }
             let meant = did_you_mean(name, self.names_of(project))?;
             return Some(format!("did you mean '{project}.{meant}'?"));
@@ -277,7 +290,7 @@ impl Projects {
         }
         let in_other = (visible.iter())
             .map(|project| format_smolstr!("{project}.{name}"))
-            .find(|full| self.declared.contains_key(full));
+            .find(|full| self.declared.contains_key(full) || self.not_loaded.contains(full));
         if let Some(full) = in_other {
             return Some(format!("write `{full}`"));
         }
@@ -330,6 +343,26 @@ fn declared_names(decl: &mut TopDecl) -> Vec<&mut Ident> {
         TopDecl::ProofBlock(d) => d.name.iter_mut().collect(),
         TopDecl::InitCondition(_) | TopDecl::Import(_) | TopDecl::Error(_) => Vec::new(),
     }
+}
+
+/// What a file declares outside of machines, with the values of its enums.
+pub fn names_declared_in(mut file: ProgramFile) -> Vec<String> {
+    let mut names = Vec::new();
+    for decl in &mut file.decls {
+        names.extend(
+            declared_names(decl)
+                .into_iter()
+                .map(|name| name.name.to_string()),
+        );
+        if let TopDecl::Enum(decl) = decl {
+            names.extend(
+                decl.variants
+                    .iter()
+                    .map(|value| value.name.name.to_string()),
+            );
+        }
+    }
+    names
 }
 
 /// Each name in an import is a use of what it stands for.

@@ -130,7 +130,8 @@ fn projects_used_in(host: &dyn Host, project: Option<String>) -> Result<Vec<Stri
         None => None,
     };
     let listed = manifest.into_iter().flat_map(|m| m.file.dependencies);
-    Ok(listed.map(|dependency| dependency.name.text).collect())
+    let listed = listed.map(|dependency| dependency.name.text);
+    Ok(listed.chain([p_diag::STD.to_string()]).collect())
 }
 
 /// The `.rs` files of the project, for the runner of foreign code. Empty if there is no project;

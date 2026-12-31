@@ -13,7 +13,7 @@ use crate::limits::LimitHit;
 ///
 /// Version 3 put the reports of all selected tests into one [`CheckRunReport`]. The report of one
 /// test, which is also what an NDJSON result line holds, got the verdict `no_tests` and the
-/// optional field `not_evaluated`.
+/// optional fields `not_evaluated` and `specs_without_events`.
 ///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
@@ -262,6 +262,12 @@ impl CheckReport {
                 live.reason.as_deref().unwrap_or("not supported here")
             ));
         }
+        if !self.specs_without_events.is_empty() {
+            notes.push(format!(
+                "No event reached spec {} in any run, so this check says nothing about it.",
+                self.specs_without_events.join(", ")
+            ));
+        }
         if !self.not_evaluated.is_empty() {
             notes.push(self.not_evaluated.note());
         }
@@ -327,6 +333,10 @@ pub struct CheckReport {
     pub exploration: Exploration,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub liveness: Option<LivenessSummary>,
+    /// Attached specs that received no event in any run, so that the check says nothing about them.
+    /// Left out, like an empty list, if a bug ended the check early.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub specs_without_events: Vec<String>,
     /// Left out if the model has no such declarations.
     #[serde(skip_serializing_if = "NotEvaluated::is_empty", default)]
     pub not_evaluated: NotEvaluated,
@@ -355,6 +365,7 @@ impl CheckReport {
             limits: Vec::new(),
             exploration: Exploration::default(),
             liveness: None,
+            specs_without_events: Vec::new(),
             not_evaluated: NotEvaluated::default(),
             bugs_found: 0,
             lints: Vec::new(),
@@ -409,6 +420,9 @@ impl CheckReport {
             Verdict::Pass
         };
         self.ok = self.verdict == Verdict::Pass;
+        if self.verdict == Verdict::Bug {
+            self.specs_without_events.clear();
+        }
         self
     }
 

@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{MachineKind, Temperature};
@@ -31,8 +32,36 @@ pub const MAX_CHOICES: usize = 10_000;
 /// Maximum nested function call depth within a single machine or monitor activation.
 const MAX_CALL_DEPTH: usize = 1024;
 
+/// Notes which specs and scenarios received an event. Clones write to the same log, so that one log
+/// covers all runs of a check.
+#[derive(Clone, Debug)]
+pub struct SpecEventLog(Arc<[AtomicBool]>);
+
+impl SpecEventLog {
+    pub fn new(code: &Code) -> Self {
+        Self(
+            code.machines
+                .iter()
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+        )
+    }
+
+    /// Whether the spec or scenario with this machine ID received an event in any run.
+    pub fn received_event(&self, machine_id: u32) -> bool {
+        self.0[machine_id as usize].load(AtomicOrdering::Relaxed)
+    }
+
+    fn record(&self, machine_id: u32) {
+        // Checking first keeps threads from writing to the same memory over and over.
+        if !self.received_event(machine_id) {
+            self.0[machine_id as usize].store(true, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
 /// Configuration knobs for [`Runtime`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct RuntimeConfig {
     /// Optional upper bound on each machine's inbox queue length.
     /// Exceeding this bound returns [`VmError::QueueOverflow`].
@@ -43,6 +72,8 @@ pub struct RuntimeConfig {
     /// the order in which messages enter a FIFO queue is observable, the order in which they
     /// enter a bag is not.
     pub transport: TransportMode,
+    /// If set, notes which specs received an event.
+    pub spec_events: Option<SpecEventLog>,
 }
 
 impl Default for RuntimeConfig {
@@ -51,6 +82,7 @@ impl Default for RuntimeConfig {
             max_queue_size: None,
             max_instructions_per_step: Some(DEFAULT_MAX_INSTRUCTIONS_PER_STEP),
             transport: TransportMode::ReceiverFifo,
+            spec_events: None,
         }
     }
 }
@@ -618,6 +650,13 @@ impl Runtime {
 
     pub fn trace(&self) -> Option<&TraceRecorder> {
         self.trace.as_ref()
+    }
+
+    /// Sets [`RuntimeConfig::spec_events`], which a decoded runtime does not have.
+    #[must_use]
+    pub fn with_spec_events(mut self, log: Option<SpecEventLog>) -> Self {
+        self.config.spec_events = log;
+        self
     }
 
     pub fn attach_coverage(&mut self, tracker: CoverageTracker) {
@@ -1355,6 +1394,9 @@ impl Runtime {
                 continue;
             }
 
+            if let Some(log) = &self.config.spec_events {
+                log.record(mon_mid);
+            }
             ctx.reads_shared_spec = true;
             let prev_state = self.monitors[mon_idx].state;
             let mut frames = Vec::new();

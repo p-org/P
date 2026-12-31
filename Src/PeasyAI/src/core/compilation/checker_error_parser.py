@@ -73,7 +73,10 @@ def describe_unchecked(data: Any) -> List[str]:
     """What a report says nothing about, whatever its verdict; one sentence for each thing."""
     if not is_check_report(data):
         return []
-    notes = []
+    notes = [
+        f"No event reached spec {name} in any run, so the check says nothing about it."
+        for name in data.get("specs_without_events") or []
+    ]
     ignored = data.get("not_evaluated") or {}
     counts = [
         f"{ignored[key]} `{keyword}`"

@@ -564,9 +564,11 @@ test param (n in [1, 2]) tcSized [main=Sized]: { Sized };
             encoding="utf-8",
         )
         (tmp_path / "Gaps.p").write_text(
-            """machine Main { var n: int; start state S { entry { n = 5; } } }
+            """event eRead;
+machine Main { var n: int; start state S { entry { n = 5; } } }
+spec Reads observes eRead { start state S { on eRead do { assert false; } } }
 invariant wrong: forall (m: Main) :: m.n < 3;
-test tc [main=Main]: { Main };
+test tc [main=Main]: assert Reads in { Main };
 """,
             encoding="utf-8",
         )
@@ -574,8 +576,12 @@ test tc [main=Main]: { Main };
             res = CompilationService().run_checker(str(tmp_path), schedules=5)
         assert res.success is True and res.passed_tests == ["tc"]
         assert res.reports["tc"]["not_evaluated"] == {"invariants": 1, "init_conditions": 0, "axioms": 0}
+        assert res.reports["tc"]["specs_without_events"] == ["Reads"]
         assert res.unchecked == {
-            "tc": ["`p check` did not evaluate 1 `invariant` declaration(s); only `p verify` uses them."]
+            "tc": [
+                "No event reached spec Reads in any run, so the check says nothing about it.",
+                "`p check` did not evaluate 1 `invariant` declaration(s); only `p verify` uses them.",
+            ]
         }
 
     def test_live_rust_p_check_failing_project_returns_the_bug(self, tmp_path):

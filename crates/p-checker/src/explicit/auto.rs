@@ -189,6 +189,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
     let mut cov_agg = CoverageAggregator::new();
     cov_agg.merge_snapshot(&explicit_out.check.coverage_snapshot);
 
+    let mut specs_without_events = explicit_out.check.report.specs_without_events.clone();
     let mut cut_at_step_bound = 0usize;
     let mut winning_arm: Option<CheckOutcome> = None;
     let mut timed_out = explicit_out.check.timed_out;
@@ -262,6 +263,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
 
         total_schedules += arm_out.report.schedules_explored;
         total_pruned += arm_out.pruned_schedules;
+        specs_without_events.retain(|s| arm_out.report.specs_without_events.contains(s));
         cut_at_step_bound += arm_out.report.exploration.schedules_cut_at_step_bound;
         cov_agg.merge_snapshot(&arm_out.coverage_snapshot);
         if arm_out.timed_out {
@@ -307,6 +309,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
             ..phase1.exploration
         },
         liveness: phase1.liveness,
+        specs_without_events,
         bugs_found,
         lints,
         bug,

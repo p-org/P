@@ -20,14 +20,14 @@ use p_vm::code::Code;
 use p_vm::codec::{decode_canonical, encode_canonical, encode_state_key};
 use p_vm::hash::hash_full_with_unhashed;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
-use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig};
+use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
 use p_vm::transport_bag::{
     TransportMode, bag_canonical_bytes_with_unhashed, bag_state_hash_with_unhashed,
 };
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::bugfinding::{CheckOutcome, plan_has_hot_spec};
+use crate::bugfinding::{CheckOutcome, plan_has_hot_spec, specs_without_events};
 use crate::explicit::dpor::{ActorDporReduction, run_source_set_dpor_with_context};
 use crate::explicit::liveness::{
     GraphEdge, LivenessCounterexample, StateGraph, action_actor, check_liveness,
@@ -292,7 +292,7 @@ impl ExplicitEngine {
             let deadline = config
                 .timeout_ms
                 .map(|ms| start_time + Duration::from_millis(ms));
-            let runtime_config = runtime_config_for(config);
+            let runtime_config = runtime_config_for(&code, config);
             let keyer = StateKeyer::for_config(&code, plan_idx, config);
             let run_res = run_bag_explicit(
                 Arc::clone(&code),
@@ -383,7 +383,7 @@ impl ExplicitEngine {
             let deadline = config
                 .timeout_ms
                 .map(|ms| start_time + Duration::from_millis(ms));
-            let runtime_config = runtime_config_for(config);
+            let runtime_config = runtime_config_for(&code, config);
             let run_res = match config.mode {
                 ExplicitMode::Bfs => run_parallel_bfs(
                     Arc::clone(&code),
@@ -475,7 +475,7 @@ impl ExplicitEngine {
             let deadline = config
                 .timeout_ms
                 .map(|ms| start_time + Duration::from_millis(ms));
-            let runtime_config = runtime_config_for(config);
+            let runtime_config = runtime_config_for(&code, config);
             let keyer = StateKeyer::for_config(&code, plan_idx, config);
             // Safety-only invariant: ignore FIFO `reduction` / DPOR under `UnorderedBag`
             // (transport-independent `enable_symmetry` is applied directly inside `run_bag_explicit`).
@@ -518,7 +518,7 @@ impl ExplicitEngine {
         let deadline = config
             .timeout_ms
             .map(|ms| start_time + Duration::from_millis(ms));
-        let runtime_config = runtime_config_for(config);
+        let runtime_config = runtime_config_for(&code, config);
         let keyer = StateKeyer::for_config(&code, plan_idx, config);
 
         let mut run_res = match config.mode {
@@ -581,8 +581,9 @@ impl ExplicitEngine {
     }
 }
 
-pub(crate) fn runtime_config_for(config: &ExplicitConfig) -> RuntimeConfig {
+pub(crate) fn runtime_config_for(code: &Code, config: &ExplicitConfig) -> RuntimeConfig {
     RuntimeConfig {
+        spec_events: Some(SpecEventLog::new(code)),
         max_queue_size: config.max_queue_size,
         transport: config.transport_mode,
         ..RuntimeConfig::default()
@@ -1564,6 +1565,7 @@ fn run_parallel_bfs(
                             local.limits.hit(LimitKind::StateRestore);
                             continue;
                         };
+                        let rt = rt.with_spec_events(runtime_config.spec_events.clone());
                         let enabled = rt.enabled_actions();
                         for (act_idx, action) in enabled.into_iter().enumerate() {
                             if stop_ref.load(Ordering::Relaxed) {
@@ -1890,6 +1892,7 @@ fn run_parallel_split_dfs(
                         local.limits.hit(LimitKind::StateRestore);
                         continue;
                     };
+                    let start_rt = start_rt.with_spec_events(runtime_config.spec_events.clone());
                     let start_enabled = start_rt.enabled_actions();
                     if start_enabled.is_empty() {
                         continue;
@@ -2588,6 +2591,8 @@ pub(crate) fn finalize_outcome(
         }
     });
 
+    let specs_without_events = specs_without_events(&code, plan_idx, &runtime_config);
+
     let (bugs_found, bug_summary, exec_trace): (usize, Option<BugSummary>, Option<ExecutionTrace>) =
         if let Some(found) = run_res.found_bug {
             let original_steps = found.actions.len();
@@ -2645,6 +2650,7 @@ pub(crate) fn finalize_outcome(
             ..Exploration::default()
         },
         liveness,
+        specs_without_events,
         lints: lint_json,
         bug: bug_summary,
         coverage: Some(cov_agg.to_summary(&code)),

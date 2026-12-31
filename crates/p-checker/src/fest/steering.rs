@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use p_span::SourceMap;
 use p_vm::code::Code;
-use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig};
+use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, TransportMode, VmStepper};
 use rustc_hash::FxHashMap;
 
-use crate::bugfinding::plan_has_hot_spec;
 use crate::bugfinding::prng::{Xoshiro256StarStar, mix64};
 use crate::bugfinding::scheduler::action_actor;
+use crate::bugfinding::{plan_has_hot_spec, specs_without_events};
 use crate::fest::minhash::NoveltyCorpus;
 use crate::fest::scenarios::{ScenarioComplianceObserver, ensure_scenarios_attached};
 use crate::fest::timelines::TimelineBuilder;
@@ -105,6 +105,8 @@ pub struct FeedbackRunOutcome {
     /// Limits other than the step bound that cut schedules short.
     pub limits: Vec<LimitHit>,
     pub liveness: Option<LivenessSummary>,
+    /// See [`CheckReport::specs_without_events`].
+    pub specs_without_events: Vec<String>,
 }
 
 impl FeedbackRunOutcome {
@@ -146,6 +148,7 @@ impl FeedbackRunOutcome {
                 ..Exploration::default()
             },
             liveness: self.liveness.clone(),
+            specs_without_events: self.specs_without_events.clone(),
             bug,
             coverage: self.first_bug_coverage.clone(),
             scenarios: Some(serde_json::to_value(&self.scenario_report)?),
@@ -501,6 +504,7 @@ impl FeedbackPctEngine {
         let runtime_config = RuntimeConfig {
             max_queue_size: config.max_queue_size,
             transport: config.transport,
+            spec_events: Some(SpecEventLog::new(&code)),
             ..RuntimeConfig::default()
         };
 
@@ -751,7 +755,7 @@ impl FeedbackPctEngine {
                     Arc::clone(&code),
                     plan_idx,
                     Arc::clone(&registry),
-                    runtime_config,
+                    runtime_config.clone(),
                     liveness_threshold,
                     &scenario_report.test_case,
                     first_bug_seed.unwrap_or(config.seed),
@@ -788,6 +792,7 @@ impl FeedbackPctEngine {
                 LimitKind::Instructions => Some(DEFAULT_MAX_INSTRUCTIONS_PER_STEP as u64),
                 _ => None,
             }),
+            specs_without_events: specs_without_events(&code, plan_idx, &runtime_config),
             liveness: plan_has_hot_spec(&code, plan_idx)
                 .then(|| LivenessSummary::threshold(liveness_threshold)),
         }

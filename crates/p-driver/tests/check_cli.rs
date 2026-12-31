@@ -990,3 +990,70 @@ fn declarations_that_are_not_evaluated_are_counted() {
         assert!(!host.stdout.contains("not_evaluated"));
     }
 }
+
+#[test]
+fn a_spec_that_saw_no_event_is_named_but_passes() {
+    // `eRare` is sent only if all choices are true, which most random schedules do not do.
+    let src = r#"
+        event eGo; event eRead: int; event eRare; event eUnseen;
+        machine Main { var n: int; start state S {
+            entry { send this, eGo; }
+            on eGo do {
+                if (false) { announce eRead, 7; }
+                if ($) { n = n + 1; if (n == 5) { announce eRare; } else { send this, eGo; } }
+            }
+        } }
+        spec Reads observes eRead { start state S { on eRead do (x: int) { assert x == 0; } } }
+        spec Rare observes eRare { start state S { ignore eRare; } }
+        scenario Unseen observes eUnseen {
+            start cold state S { on eUnseen goto Seen; } hot state Seen {} }
+        test tcBoth [main=Main]: assert Reads, Rare in { Main };
+        test tcNone [main=Main]: { Main };
+    "#;
+    for mode in [
+        &["-s", "300"][..],
+        &["-s", "300", "--jobs", "3"],
+        &["-s", "300", "--transport", "bag"],
+        &["-s", "300", "--mode", "feedbackpct"],
+        &["--mode", "pex"],
+        &["--mode", "pex", "--transport", "bag"],
+        &["--mode", "bfs"],
+        &["--mode", "bfs", "--jobs", "3"],
+        &["--mode", "pex", "--jobs", "3", "--no-liveness"],
+        &["--mode", "iddfs"],
+        &["--mode", "pex", "--dpor"],
+        &["--mode", "pex", "--dpor", "--no-liveness"],
+        &["--mode", "pex", "--symmetry", "--scalarset"],
+        &["--mode", "auto"],
+        &["--mode", "auto", "--max-depth", "2", "-s", "400"],
+    ] {
+        let mut extra = mode.to_vec();
+        extra.push("--json");
+        let (_, host) = check_model(src, &extra);
+        let run = all_reports(&host.stdout);
+        let names: Vec<_> = run
+            .reports
+            .iter()
+            .map(|r| &r.specs_without_events)
+            .collect();
+        assert_eq!(names, [&vec!["Reads".to_string()], &vec![]], "{mode:?}");
+        assert_eq!(run.ok, !mode.contains(&"--max-depth"), "{mode:?}");
+    }
+    let (rc, host) = check_model(src, &["--mode", "pex"]);
+    assert_eq!(rc, 0);
+    let note = "No event reached spec Reads in any run, so this check says nothing about it.";
+    assert_eq!(host.stdout.matches(note).count(), 1, "{}", host.stdout);
+
+    // One schedule is not enough for `Rare`.
+    let (_, host) = check_model(src, &["-s", "1", "-tc", "tcBoth", "--json"]);
+    assert_eq!(
+        only_report(&host.stdout).specs_without_events,
+        ["Reads", "Rare"]
+    );
+
+    // A bug ends the check early, so that nothing can be said about the specs.
+    let buggy = src.replace("if (false)", "assert false; if (false)");
+    let (rc, host) = check_model(&buggy, &["-tc", "tcBoth", "--json"]);
+    assert_eq!(rc, 1);
+    assert!(only_report(&host.stdout).specs_without_events.is_empty());
+}

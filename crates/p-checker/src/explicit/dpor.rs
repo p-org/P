@@ -1454,7 +1454,7 @@ pub fn run_source_set_dpor_with_context(
     let deadline = config
         .timeout_ms
         .map(|ms| start_time + Duration::from_millis(ms));
-    let runtime_config = runtime_config_for(config);
+    let runtime_config = runtime_config_for(&code, config);
 
     let run_res = run_source_set_dpor_inner(
         Arc::clone(&code),

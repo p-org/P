@@ -13,7 +13,7 @@ use p_ir::p_sema::{MachineKind, Temperature};
 use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
-use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig};
+use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
 use p_vm::{ForeignRegistry, StepAction, TransportMode, VmStepper};
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +151,24 @@ impl CheckConfig {
             ..RuntimeConfig::default()
         }
     }
+}
+
+/// The names of the plan's specs that received no event in any run made with `config`.
+pub(crate) fn specs_without_events(
+    code: &Code,
+    plan_idx: usize,
+    config: &RuntimeConfig,
+) -> Vec<String> {
+    let (Some(plan), Some(log)) = (code.plans.get(plan_idx), &config.spec_events) else {
+        return Vec::new();
+    };
+    plan.monitor_map
+        .keys()
+        .filter(|&&mid| !log.received_event(mid))
+        .map(|&mid| &code.machines[mid as usize])
+        .filter(|m| m.kind == MachineKind::Spec)
+        .map(|m| m.name.to_string())
+        .collect()
 }
 
 /// Returns `true` if the plan attaches a `spec` that has a `hot` state.
@@ -316,7 +334,10 @@ impl BugFindingEngine {
             .timeout_ms
             .map(|ms| start_time + Duration::from_millis(ms));
         let liveness_threshold = config.enforced_liveness_threshold();
-        let runtime_config = config.runtime_config();
+        let runtime_config = RuntimeConfig {
+            spec_events: Some(SpecEventLog::new(&code)),
+            ..config.runtime_config()
+        };
 
         // 2. Run exploration (single-threaded fast path vs `std::thread::scope` multi-core).
         let mut totals = if workers == 1 {
@@ -349,6 +370,8 @@ impl BugFindingEngine {
                 &mut on_progress,
             )
         };
+
+        let specs_without_events = specs_without_events(&code, plan_idx, &runtime_config);
 
         // 3. Post-bug shrinking + single traced replay to build canonical `ExecutionTrace` & `BugSummary`.
         let mut replay = None;
@@ -419,6 +442,7 @@ impl BugFindingEngine {
                 ..Exploration::default()
             },
             liveness: config.liveness_summary(&code, plan_idx),
+            specs_without_events,
             lints: lint_json,
             bug: bug_summary,
             replay,

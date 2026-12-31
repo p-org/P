@@ -55,6 +55,7 @@ pub fn ensure_scenarios_attached(code: Arc<Code>, plan_idx: usize) -> Arc<Code> 
             machine_id: scenario_mid,
             args: None,
             interfaces: iface_list.clone(),
+            within: None,
         });
     }
     target_plan.monitors.sort_by_key(|m| m.machine_id);

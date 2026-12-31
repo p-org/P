@@ -453,6 +453,29 @@ test tcAll(n: int in [1, -2], b: bool in [true, false]) where n > 1 && b == true
 }
 
 #[test]
+fn formats_spec_groups_replacements_and_checks_in_a_module() {
+    let src = r#"
+specs  Safety=A,B( y=1,x=2 ) ; // the group
+module M=replace  A   with B in{ A,C };
+module N = union (replace A with B in M),replace A with B in union M, { D };
+test tcA {system M;main D;check Safety ,A in  N;check B( 3 )in{ C } ;}
+"#;
+    let expected = r#"specs Safety = A, B(y = 1, x = 2); // the group
+module M = replace A with B in { A, C };
+module N = union (replace A with B in M), (replace A with B in union M, { D });
+
+test tcA {
+    system M;
+    main D;
+    check Safety, A in N;
+    check B(3) in { C };
+}
+"#;
+    let formatted = assert_format_invariants("spec_groups", src, &FormatOptions::default());
+    assert_eq!(formatted, expected);
+}
+
+#[test]
 fn formats_module_algebra_strings_and_floats() {
     let src = r#"
 event eA;

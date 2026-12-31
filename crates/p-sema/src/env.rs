@@ -15,8 +15,9 @@ use smol_str::SmolStr;
 use crate::hir::{
     EVENT_HALT, EVENT_NULL, EnumElemId, EnumId, EventId, EventSetId, ForeignTypeId, FunId, FunRole,
     HirAction, HirEnum, HirEnumElem, HirEvent, HirEventSet, HirFun, HirInterface, HirMachine,
-    HirModuleDecl, HirPure, HirState, HirStateAction, HirTestDecl, HirTypeDef, HirVar, ImplId,
-    InterfaceId, MachineId, ModuleId, Program, PureId, StateId, TestId, TypeDefId, VarId, VarRole,
+    HirModuleDecl, HirPure, HirSpecGroup, HirState, HirStateAction, HirTestDecl, HirTypeDef,
+    HirVar, ImplId, InterfaceId, MachineId, ModuleId, Program, PureId, SpecGroupId, StateId,
+    TestId, TypeDefId, VarId, VarRole,
 };
 use crate::index::SymbolRef;
 use crate::ty::PType;
@@ -28,6 +29,7 @@ pub struct AstIndex {
     pub fun_ast: FxHashMap<FunId, FunAstRef>,
     pub pure_ast: FxHashMap<PureId, (usize, usize)>,
     pub module_ast: FxHashMap<ModuleId, (usize, usize)>,
+    pub spec_group_ast: FxHashMap<SpecGroupId, (usize, usize)>,
     pub test_ast: FxHashMap<TestId, (usize, usize)>,
     pub impl_ast: FxHashMap<ImplId, (usize, usize)>,
     pub invariant_asts: Vec<(usize, usize)>,
@@ -357,6 +359,21 @@ pub fn collect_declarations(
                     prog.module_by_name.insert(m.name.name.clone(), id);
                     prog.index.record_def(SymbolRef::Module(id), m.name.span);
                     ast_index.module_ast.insert(id, (file_idx, decl_idx));
+                }
+                TopDecl::SpecGroup(g) => {
+                    if !check_dup(&mut type_ns, &g.name, "spec group", diag)? {
+                        continue;
+                    }
+                    let id = SpecGroupId(prog.spec_groups.len() as u32);
+                    prog.spec_groups.push(HirSpecGroup {
+                        id,
+                        name: g.name.name.clone(),
+                        specs: Vec::new(),
+                        span: g.name.span,
+                    });
+                    prog.spec_group_by_name.insert(g.name.name.clone(), id);
+                    prog.index.record_def(SymbolRef::SpecGroup(id), g.name.span);
+                    ast_index.spec_group_ast.insert(id, (file_idx, decl_idx));
                 }
                 TopDecl::Test(t) => {
                     if let Some(&prev) = prog.test_by_name.get(&t.name.name) {

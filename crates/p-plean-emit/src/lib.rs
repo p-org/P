@@ -19,6 +19,8 @@ mod writer;
 
 pub use crate::types::sanitize_module_name;
 
+use std::collections::BTreeSet;
+
 use p_diag::Diagnostic;
 use p_ir::p_sema::MachineKind;
 use p_ir::p_sema::hir::HirStmt;
@@ -295,6 +297,22 @@ fn not_covered_declarations(core: &CoreProgram) -> Vec<NotCovered> {
             out.push(NotCovered {
                 what: format!("scenario '{}' is not verified", m.name),
                 span: m.span,
+                blocks_pass: false,
+            });
+        }
+    }
+    let mut narrower = BTreeSet::new();
+    for m in core.plans.iter().flat_map(|plan| &plan.monitors) {
+        if let Some(module) = &m.within
+            && narrower.insert((m.machine, module))
+        {
+            let spec = &core.machines[m.machine.0 as usize];
+            out.push(NotCovered {
+                what: format!(
+                    "`check {} in {module}`: in the proof, the spec sees what all machines send",
+                    spec.name
+                ),
+                span: spec.span,
                 blocks_pass: false,
             });
         }

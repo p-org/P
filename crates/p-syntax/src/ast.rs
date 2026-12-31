@@ -64,6 +64,7 @@ pub enum TopDecl {
     Fun(FunDecl),
     Pure(PureDecl),
     NamedModule(NamedModuleDecl),
+    SpecGroup(SpecGroupDecl),
     Test(TestDecl),
     Implementation(ImplDecl),
     GlobalParam(GlobalParamDecl),
@@ -773,6 +774,14 @@ pub struct NamedModuleDecl {
     pub span: Span,
 }
 
+/// `specs Safety = Agreement, Validity(3);`
+#[derive(Debug, Clone)]
+pub struct SpecGroupDecl {
+    pub name: Ident,
+    pub specs: Vec<TestUse>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct BindExpr {
     pub machine: Ident,
@@ -790,6 +799,13 @@ pub enum ModExpr {
     HideInterfaces(Vec<Ident>, Box<ModExpr>, Span),
     Assert(Vec<Ident>, Box<ModExpr>, Span),
     Rename {
+        old: Ident,
+        new: Ident,
+        inner: Box<ModExpr>,
+        span: Span,
+    },
+    /// `replace Server with TestServer in System`
+    Replace {
         old: Ident,
         new: Ident,
         inner: Box<ModExpr>,
@@ -813,6 +829,7 @@ impl ModExpr {
             | ModExpr::HideInterfaces(_, _, s)
             | ModExpr::Assert(_, _, s)
             | ModExpr::Rename { span: s, .. }
+            | ModExpr::Replace { span: s, .. }
             | ModExpr::Main { span: s, .. }
             | ModExpr::Error(s) => *s,
             ModExpr::Named(id) => id.span,
@@ -888,10 +905,12 @@ impl TestItem {
     }
 }
 
-/// `check S(1), T;`
+/// `check S(1), T;` or `check S in Clients;`
 #[derive(Debug, Clone)]
 pub struct CheckClause {
     pub specs: Vec<TestUse>,
+    /// The specs watch only what the machines of this module send.
+    pub within: Option<ModExpr>,
     pub span: Span,
 }
 

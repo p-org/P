@@ -437,6 +437,7 @@ pub struct CodePlanMonitor {
     pub machine_id: u32,
     pub args: Option<FuncId>,
     pub interfaces: Vec<u32>,
+    pub within: Option<SmolStr>,
 }
 
 /// Concrete module-flattened execution plan for a single P test case (or parametric instance).

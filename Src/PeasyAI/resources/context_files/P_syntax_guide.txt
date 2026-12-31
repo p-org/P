@@ -1941,12 +1941,21 @@ module server = { Server, Timer };
 // module serverAbs represents a primitive module consisting of machines AbstractServer and Timer machines, with the difference that wherever the serverAbs module is used, the creation of machine Server will in turn lead to creation of the AbstractServer machine.
 module serverAbs = { AbstractServer -> Server, Timer };
 </primitive_module_with_bindings_example>
+
+Syntax: replace aName with bName in modExpr
+The module is the same, but `new aName(...)` creates the machine bName. bName must take every event that aName takes and must have the same parameters. Prefer this to `->`.
+
+Here is an example of a module with a replaced machine:
+<replace_module_example>
+module serverAbs = replace Server with AbstractServer in server;
+module systemAbs = union client, serverAbs;
+</replace_module_example>
 </about_primitive_module>
 
 <about_union_module>
 1. P supports unioning multiple modules together to create larger, more complex modules.
 2. The union of two modules is simply a creation of a new module which is a union of the machines of the component modules.
-3. You cannot union a module with modules that it already contains through previous unions.
+3. Two modules that share a machine can be in one union, if it is the same machine in both. `compose` needs modules without a common machine.
 
 Syntax:: union modExpr (, modExpr)+
 modExpr is any P module.
@@ -2031,11 +2040,13 @@ test tcClients(n: int in [2, 3], limit: int in [3, 4]) where n <= limit {
 
 1. `system` takes any module expression, such as `system union Servers, { Client };`. Do not write `assert ... in` there: use `check`.
 2. `main` names one machine. Its arguments are its parameters, all by position or all by name.
-3. `check` lists the specs. A test checks no other specs, so a test without `check` checks only assertions, unhandled events and deadlocks.
+3. `check` lists the specs. A test checks no other specs, so a test without `check` checks only assertions, unhandled events and deadlocks. The system must have every machine that its machines create.
 4. The same spec can be checked twice with different arguments: `check AnsweredWithin(1), AnsweredWithin(3);`.
 5. A test's parameters can stand in the arguments of `main` and `check`. Code cannot stand in a test: it belongs in the driver, which is an ordinary machine.
 6. Arguments may call functions that only compute a value. They cannot use `choose`, `$`, `new`, `send` or `assert`.
 7. For many parameters, `cover 2` after `where` runs fewer tests: every pair of values is still in one of them.
+8. `check S in M;` checks S only against what the machines of module M send: `check AnsweredWithin(1) in { Client };`. A machine of M that sends an event of S must not be in another module of the system.
+9. Name a list of specs that several tests check: `specs Safety = AnsweredWithin(1), Progress;` outside of the test, then `check Safety;`.
 </test_blocks>
 
 <properties_checked_for_test_case>

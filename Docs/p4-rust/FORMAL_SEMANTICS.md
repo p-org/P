@@ -310,7 +310,7 @@ EnvNew       i ∉ IC(P) ∪ IP                      →  label new i(v);  the m
 
 ### B5. Specs and tests
 
-- `check S in P` sets `scope(S)` to the kinds in `P`. It requires `obs(S) ⊆ ES(P) ∪ EP`. Plain `check S` uses the whole system.
+- `check S in Q`, in a test with `system P`, sets `scope(S)` to the names in `dom I_Q`. It requires `dom I_Q ⊆ dom I_P` and `obs(S) ⊆ ES(Q) ∪ EQ`. If another part of `P` also contains a name `i ∈ dom I_Q`, it requires `obs(S) ∩ W(I_P(i)) = ∅`. Plain `check S` uses the whole system.
 - A test `{ system P; … }` requires `IC(P) ⊆ dom I`, and that the setup code creates only names in `dom I`. The setup code is a module of its own when conditions (c1) to (c6) are checked.
 - A spec with `obs(S) ⊆ ES(P)` is a property of `traces(P)`: `⇓` runs once for each label, in the order of the labels. This is why refinement preserves safety specs.
 

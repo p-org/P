@@ -88,11 +88,13 @@ test tcClients(n: int in [2, 3], limit: int in [3, 4]) where n <= limit {
 
 1. `system` takes any module expression, such as `system union Servers, { Client };`. Do not write `assert ... in` there: use `check`.
 2. `main` names one machine. Its arguments are its parameters, all by position or all by name.
-3. `check` lists the specs. A test checks no other specs, so a test without `check` checks only assertions, unhandled events and deadlocks.
+3. `check` lists the specs. A test checks no other specs, so a test without `check` checks only assertions, unhandled events and deadlocks. The system must have every machine that its machines create.
 4. The same spec can be checked twice with different arguments: `check AnsweredWithin(1), AnsweredWithin(3);`.
 5. A test's parameters can stand in the arguments of `main` and `check`. Code cannot stand in a test: it belongs in the driver, which is an ordinary machine.
 6. Arguments may call functions that only compute a value. They cannot use `choose`, `$`, `new`, `send` or `assert`.
 7. For many parameters, `cover 2` after `where` runs fewer tests: every pair of values is still in one of them.
+8. `check S in M;` checks S only against what the machines of module M send: `check AnsweredWithin(1) in { Client };`. A machine of M that sends an event of S must not be in another module of the system.
+9. Name a list of specs that several tests check: `specs Safety = AnsweredWithin(1), Progress;` outside of the test, then `check Safety;`.
 </test_blocks>
 
 <properties_checked>

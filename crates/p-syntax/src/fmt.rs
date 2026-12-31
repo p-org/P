@@ -464,6 +464,7 @@ impl<'a> Formatter<'a> {
             TopDecl::Fun(d) => self.format_fun_decl(d),
             TopDecl::Pure(d) => self.format_pure_decl(d),
             TopDecl::NamedModule(d) => self.format_named_module(d),
+            TopDecl::SpecGroup(d) => self.format_spec_group(d),
             TopDecl::Test(d) => self.format_test_decl(d),
             TopDecl::Implementation(d) => self.format_impl_decl(d),
             TopDecl::GlobalParam(d) => self.format_global_param(d),
@@ -2949,6 +2950,39 @@ impl<'a> Formatter<'a> {
         self.out.push(';');
     }
 
+    fn format_spec_group(&mut self, d: &SpecGroupDecl) {
+        self.write_indent();
+        self.out.push_str("specs ");
+        self.flush_inline_comments(d.name.span.start, Some(d.span.start + 5), true, false);
+        self.out.push_str(d.name.as_str());
+        let from = d.name.span.end;
+        let eq = (self.find_token_in_range(TokenKind::Eq, from, d.span.end))
+            .map_or(from, |t| t.span.end);
+        self.flush_inline_comments(eq, Some(from), false, false);
+        self.push_space_unless_line_indent();
+        self.out.push_str("= ");
+        let last = self.format_test_uses(&d.specs, eq);
+        self.flush_inline_comments(d.span.end, Some(last), false, true);
+        self.out.push(';');
+    }
+
+    /// Writes a list of specs and returns where it ends in the source.
+    fn format_test_uses(&mut self, specs: &[TestUse], prev_end: u32) -> u32 {
+        let mut end = prev_end;
+        for (i, spec) in specs.iter().enumerate() {
+            if i > 0 {
+                let comma = (self.find_token_in_range(TokenKind::Comma, end, spec.span.start))
+                    .map_or(end, |t| t.span.end);
+                self.flush_inline_comments(comma, Some(end), false, false);
+                self.out.push_str(", ");
+                end = comma;
+            }
+            self.format_test_use(spec, end);
+            end = spec.span.end;
+        }
+        end
+    }
+
     fn format_mod_expr(&mut self, expr: &ModExpr, in_list: bool) {
         let needs_parens = in_list && !matches!(expr, ModExpr::Primitive(_, _) | ModExpr::Named(_));
         if needs_parens {
@@ -3070,18 +3104,31 @@ impl<'a> Formatter<'a> {
                 new,
                 inner,
                 span,
+            }
+            | ModExpr::Replace {
+                old,
+                new,
+                inner,
+                span,
             } => {
-                self.out.push_str("rename ");
-                self.flush_inline_comments(old.span.start, Some(span.start + 6), true, false);
+                let (word, to_word, to_kind) = match expr {
+                    ModExpr::Replace { .. } => ("replace", "with", TokenKind::With),
+                    _ => ("rename", "to", TokenKind::To),
+                };
+                self.out.push_str(word);
+                self.out.push(' ');
+                let word_end = span.start + word.len() as u32;
+                self.flush_inline_comments(old.span.start, Some(word_end), true, false);
                 self.out.push_str(old.as_str());
                 let to_tok = self
-                    .find_token_in_range(TokenKind::To, old.span.end, new.span.start)
+                    .find_token_in_range(to_kind, old.span.end, new.span.start)
                     .map(|t| t.span);
                 if let Some(tt) = to_tok {
                     self.flush_inline_comments(tt.start, Some(old.span.end), false, false);
                 }
                 self.push_space_unless_line_indent();
-                self.out.push_str("to ");
+                self.out.push_str(to_word);
+                self.out.push(' ');
                 self.flush_inline_comments(new.span.start, to_tok.map(|s| s.end), true, false);
                 self.out.push_str(new.as_str());
                 let in_tok = self
@@ -3261,19 +3308,20 @@ impl<'a> Formatter<'a> {
                 }
                 TestItem::Check(_) => {
                     self.out.push_str("check ");
-                    let mut end = span.start + 5;
-                    let specs = checks.next().map_or(&[][..], |clause| &clause.specs);
-                    for (j, spec) in specs.iter().enumerate() {
-                        if j > 0 {
-                            let comma = token(self, TokenKind::Comma, end, spec.span.start);
-                            self.flush_inline_comments(comma, Some(end), false, false);
-                            self.out.push_str(", ");
-                            end = comma;
-                        }
-                        self.format_test_use(spec, end);
-                        end = spec.span.end;
+                    let clause = checks.next().expect("one clause for each item");
+                    let end = self.format_test_uses(&clause.specs, span.start + 5);
+                    if let Some(module) = &clause.within {
+                        let start = module.span().start;
+                        let word = token(self, TokenKind::In, end, start);
+                        self.flush_inline_comments(word, Some(end), false, false);
+                        self.push_space_unless_line_indent();
+                        self.out.push_str("in ");
+                        self.flush_inline_comments(start, Some(word), true, false);
+                        self.format_mod_expr(module, false);
+                        module.span().end
+                    } else {
+                        end
                     }
-                    end
                 }
             };
             self.flush_inline_comments(span.end, Some(last), false, true);
@@ -3801,6 +3849,7 @@ fn top_decl_span(decl: &TopDecl) -> Span {
         TopDecl::Fun(d) => d.span,
         TopDecl::Pure(d) => d.span,
         TopDecl::NamedModule(d) => d.span,
+        TopDecl::SpecGroup(d) => d.span,
         TopDecl::Test(d) => d.span,
         TopDecl::Implementation(d) => d.span,
         TopDecl::GlobalParam(d) => d.span,

@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 
 use crate::hir::{
     EnumElemId, EnumId, EventId, EventSetId, ForeignTypeId, FunId, GroupId, ImplId, InterfaceId,
-    InvariantId, MachineId, ModuleId, PureId, StateId, TestId, TypeDefId, VarId,
+    InvariantId, MachineId, ModuleId, PureId, SpecGroupId, StateId, TestId, TypeDefId, VarId,
 };
 use crate::ty::TypeId;
 
@@ -26,6 +26,7 @@ pub enum SymbolRef {
     Pure(PureId),
     Var(VarId),
     Module(ModuleId),
+    SpecGroup(SpecGroupId),
     Test(TestId),
     Impl(ImplId),
     Invariant(InvariantId),

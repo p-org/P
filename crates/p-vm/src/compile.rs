@@ -801,6 +801,7 @@ impl<'a> CodeBuilder<'a> {
                     machine_id: m.machine.0,
                     args: m.args.map(|f| f.0),
                     interfaces: m.interfaces.iter().map(|i| i.0).collect(),
+                    within: m.within.clone(),
                 })
                 .collect();
             let private_events = p

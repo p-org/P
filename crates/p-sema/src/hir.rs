@@ -33,6 +33,7 @@ define_id!(FunId);
 define_id!(PureId);
 define_id!(VarId);
 define_id!(ModuleId);
+define_id!(SpecGroupId);
 define_id!(TestId);
 define_id!(ImplId);
 define_id!(InvariantId);
@@ -64,6 +65,7 @@ pub struct Program {
     pub vars: Vec<HirVar>,
 
     pub modules: Vec<HirModuleDecl>,
+    pub spec_groups: Vec<HirSpecGroup>,
     pub tests: Vec<HirTestDecl>,
     pub impls: Vec<HirImplDecl>,
     pub global_params: Vec<VarId>,
@@ -82,6 +84,7 @@ pub struct Program {
     pub global_fun_by_name: FxHashMap<SmolStr, FunId>,
     pub pure_by_name: FxHashMap<SmolStr, PureId>,
     pub module_by_name: FxHashMap<SmolStr, ModuleId>,
+    pub spec_group_by_name: FxHashMap<SmolStr, SpecGroupId>,
     pub test_by_name: FxHashMap<SmolStr, TestId>,
     pub impl_by_name: FxHashMap<SmolStr, ImplId>,
     pub global_param_by_name: FxHashMap<SmolStr, VarId>,
@@ -730,6 +733,17 @@ pub struct ModuleInfo {
     pub can_send: BTreeSet<EventId>,
     pub receives: BTreeSet<EventId>,
     pub creates: BTreeSet<InterfaceId>,
+    /// How many of the combined modules list each machine.
+    pub listed: BTreeMap<InterfaceId, usize>,
+}
+
+/// `specs Safety = Agreement, Validity(3);`
+#[derive(Debug, Clone)]
+pub struct HirSpecGroup {
+    pub id: SpecGroupId,
+    pub name: SmolStr,
+    pub specs: Vec<HirSpecUse>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -771,6 +785,11 @@ pub struct HirSpecUse {
     pub args: Option<FunId>,
     /// The spec watches what the machines behind these interfaces send.
     pub interfaces: Vec<InterfaceId>,
+    /// The number of the `check` clause in the test.
+    pub clause: usize,
+    /// For `check S in M`: how traces name `M`.
+    pub within: Option<SmolStr>,
+    /// Where the test names the spec, or its group.
     pub span: Span,
 }
 

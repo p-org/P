@@ -336,6 +336,13 @@ impl<'a> Parser<'a> {
             || self.at_ident_text("ghost")
             || self.at_ident_text("paxiom")
             || self.at_init_condition_start()
+            || self.at_spec_group()
+    }
+
+    fn at_spec_group(&self) -> bool {
+        self.at_ident_text("specs")
+            && self.peek_at(1).kind == TokenKind::Ident
+            && self.peek_at(2).kind == TokenKind::Eq
     }
 
     fn sync_top_decl(&mut self) {
@@ -428,6 +435,9 @@ impl<'a> Parser<'a> {
         }
         if self.at_init_condition_start() {
             return self.parse_init_condition().map(TopDecl::InitCondition);
+        }
+        if self.at_ident_text("specs") {
+            return self.parse_spec_group().map(TopDecl::SpecGroup);
         }
         match self.peek_kind() {
             Type => self.parse_typedef().map(TopDecl::TypeDef),
@@ -668,8 +678,16 @@ impl<'a> Parser<'a> {
     fn parse_machine(&mut self, kind: MachineKind) -> Result<MachineDecl, ()> {
         let start = self.bump().span;
         let name = self.expect_ident()?;
-        let params = self.parse_machine_params(kind);
+        let mut params = self.parse_machine_params(kind);
         let buffer = self.parse_buffer_annotation(kind);
+        if self.at(TokenKind::LParen) && params.is_empty() {
+            let open = self.peek().span;
+            params = self.parse_machine_params(kind);
+            if !params.is_empty() {
+                let span = open.merge(self.prev_span());
+                self.error(span, "the parameters come before `[buffer = ...]`");
+            }
+        }
         let mut receives = Vec::new();
         let mut sends = Vec::new();
         let mut observes = Vec::new();
@@ -2595,6 +2613,20 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `specs Safety = Agreement, Validity(3);`
+    fn parse_spec_group(&mut self) -> Result<SpecGroupDecl, ()> {
+        let start = self.bump().span;
+        let name = self.expect_ident()?;
+        self.expect(TokenKind::Eq)?;
+        let specs = self.parse_test_uses()?;
+        let end = self.expect(TokenKind::Semi)?.span;
+        Ok(SpecGroupDecl {
+            name,
+            specs,
+            span: start.merge(end),
+        })
+    }
+
     fn parse_mod_expr(&mut self) -> Result<ModExpr, ()> {
         self.enter_depth()?;
         let res = self.parse_mod_expr_inner();
@@ -2708,6 +2740,21 @@ impl<'a> Parser<'a> {
                 let span = start.merge(inner.span());
                 Ok(ModExpr::Main {
                     main,
+                    inner: Box::new(inner),
+                    span,
+                })
+            }
+            Ident if self.at_ident_text("replace") && self.peek_at(1).kind == Ident => {
+                let start = self.bump().span;
+                let old = self.expect_ident()?;
+                self.expect(With)?;
+                let new = self.expect_ident()?;
+                self.expect(In)?;
+                let inner = self.parse_mod_expr()?;
+                let span = start.merge(inner.span());
+                Ok(ModExpr::Replace {
+                    old,
+                    new,
                     inner: Box::new(inner),
                     span,
                 })
@@ -2977,8 +3024,24 @@ impl<'a> Parser<'a> {
 
     fn parse_system_clause(&mut self) -> Result<ModExpr, ()> {
         self.bump();
-        let expr = self.parse_mod_expr()?;
+        let expr = self.parse_module()?;
         self.expect(TokenKind::Semi)?;
+        Ok(expr)
+    }
+
+    /// The module of `system` or `check ... in`. A list of modules needs `union`.
+    fn parse_module(&mut self) -> Result<ModExpr, ()> {
+        let expr = self.parse_mod_expr()?;
+        if self.at(TokenKind::Comma) {
+            while self.eat(TokenKind::Comma).is_some() {
+                self.parse_mod_expr()?;
+            }
+            let span = expr.span().merge(self.prev_span());
+            self.error(
+                span,
+                "several modules are joined with `union`: `union A, B`",
+            );
+        }
         Ok(expr)
     }
 
@@ -2991,15 +3054,25 @@ impl<'a> Parser<'a> {
 
     fn parse_check_clause(&mut self) -> Result<CheckClause, ()> {
         let start = self.bump().span;
-        let mut specs = vec![self.parse_test_use()?];
-        while self.eat(TokenKind::Comma).is_some() {
-            specs.push(self.parse_test_use()?);
-        }
+        let specs = self.parse_test_uses()?;
+        let within = match self.eat(TokenKind::In) {
+            Some(_) => Some(self.parse_module()?),
+            None => None,
+        };
         let end = self.expect(TokenKind::Semi)?.span;
         Ok(CheckClause {
             specs,
+            within,
             span: start.merge(end),
         })
+    }
+
+    fn parse_test_uses(&mut self) -> Result<Vec<TestUse>, ()> {
+        let mut uses = vec![self.parse_test_use()?];
+        while self.eat(TokenKind::Comma).is_some() {
+            uses.push(self.parse_test_use()?);
+        }
+        Ok(uses)
     }
 
     fn parse_test_use(&mut self) -> Result<TestUse, ()> {

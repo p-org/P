@@ -1226,3 +1226,57 @@ fn the_parameters_of_a_spec_are_unknown_constants_in_a_proof() {
     let other = src("test tc { system { Driver }; main Driver(1); check AtMost(5, \"b\"); }");
     assert_eq!(emit_with_diagnostics(&other).protocol_lean, *lean);
 }
+
+#[test]
+fn a_proof_says_that_its_specs_see_every_machine() {
+    let src = |checks: &str| {
+        format!(
+            "event eGo;
+            spec Quiet observes eGo {{ ignore eGo; }}
+            machine Other {{ entry {{ announce eGo; }} }}
+            machine Driver {{ entry {{ new Other(); }} }}
+            module Others = {{ Other }};
+            invariant same: forall (d: Driver) :: d == d;
+            test tcA {{ system {{ Driver, Other }}; main Driver; {checks} }}
+            test tcB {{ system {{ Driver, Other }}; main Driver; {checks} }}"
+        )
+    };
+    let everywhere = emit_with_diagnostics(&src("check Quiet;"));
+    assert!(everywhere.not_covered.is_empty());
+    let part = emit_with_diagnostics(&src("check Quiet in Others;"));
+    assert_eq!(part.protocol_lean, everywhere.protocol_lean);
+    // Once, and not for every test.
+    let said: Vec<(&str, bool)> = (part.not_covered.iter())
+        .map(|n| (n.what.as_str(), n.blocks_pass))
+        .collect();
+    let expected = "`check Quiet in Others`: in the proof, the spec sees what all machines send";
+    assert_eq!(said, [(expected, false)]);
+}
+
+/// `{ B -> A }` and `replace A with B` both run B where the program creates A.
+#[test]
+fn a_proof_says_which_machine_it_is_about_when_a_test_runs_another() {
+    let said = |test: &str| -> Vec<(String, bool)> {
+        let emitted = emit_with_diagnostics(&format!(
+            "event eGo;
+            machine Real {{ entry {{ announce eGo; }} }}
+            machine Fake {{ entry {{ announce eGo; }} }}
+            machine Driver {{ entry {{ new Real(); }} }}
+            invariant same: forall (d: Driver) :: d == d;
+            {test}"
+        ));
+        (emitted.not_covered.into_iter())
+            .map(|n| (n.what, n.blocks_pass))
+            .collect()
+    };
+    let expected = "test 'tc' runs machine 'Fake' in place of 'Real'; the proof is about 'Real'";
+    let own = said("test tc { system { Driver, Real }; main Driver; }");
+    assert!(own.is_empty(), "{own:?}");
+    for system in [
+        "{ Driver, Fake -> Real }",
+        "replace Real with Fake in { Driver, Real, Fake }",
+    ] {
+        let other = said(&format!("test tc {{ system {system}; main Driver; }}"));
+        assert_eq!(other, [(expected.to_string(), false)], "{system}");
+    }
+}

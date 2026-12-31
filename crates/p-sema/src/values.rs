@@ -38,6 +38,10 @@ impl BodyChecker<'_> {
             }
         };
 
+        // With an option on one side, the other can be a value that it could hold.
+        let then = self.as_option(then, Some(&other.ty));
+        let other = self.as_option(other, Some(&then.ty));
+
         let fits = |ty: &PType, value: &HirExpr| is_assignable_from(ty, &value.ty, self.prog);
         let fits_both = |ty: &PType| fits(ty, &then) && fits(ty, &other);
         // `if (c) { a } else { b }` holds two sets.

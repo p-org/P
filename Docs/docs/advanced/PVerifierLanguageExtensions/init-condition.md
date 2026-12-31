@@ -17,6 +17,8 @@ Initialization conditions let us constrain the kinds of systems that we consider
 
 `expression` is a boolean expression that must be satisfied for the system to be considered valid. This is typically used with quantifiers to express constraints over sets of machines or values.
 
+A machine variable that no `init-condition` mentions starts with the default value of its type, as in every P program. A variable that one mentions starts with any value that the conditions allow.
+
 === "Init Condition Examples"
 
     ``` java

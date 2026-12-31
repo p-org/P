@@ -119,6 +119,7 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 - Every invariant is proved to hold also while events wait. An invariant that is true only between handlers has to say so, with `unsent e` (6.3). The report claims an invariant that reads a spec only for the times that 6.1 names.
 - Without specs, nothing changes: the handler is one step, as 6.4 allows.
 - Not covered, and reported so: specs with loops, `announce` in a loop, sends of events held in variables, and spec assertions that quantify over machines or messages.
+- A proof starts without messages. So an event that no machine sends never occurs in it, and neither does what follows from that event. The report names the handled events that can never occur. To cover them, add a machine that sends the first message.
 - Not possible to say in an invariant: which machine sent an event. If two events of one handler wait and a spec needs them in order, the proof may need that.
 
 The outbox below is the full plan. `assume` is not in PLean yet.

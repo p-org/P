@@ -10,6 +10,7 @@
 
 mod checks;
 mod expr;
+mod occurs;
 mod specs;
 mod stmt;
 pub mod types;
@@ -29,7 +30,8 @@ use crate::expr::PureMeta;
 use crate::stmt::emit_machine;
 use crate::types::{TypeRegistry, enum_elements, sanitize_ident};
 use crate::verif::{
-    assumed_machines, emit_axioms, emit_functions, emit_inits, emit_invariants_and_proofs,
+    assumed_machines, emit_axioms, emit_contracts, emit_functions, emit_inits,
+    emit_invariants_and_proofs, has_usable_ensures,
 };
 use crate::writer::LeanWriter;
 
@@ -209,6 +211,10 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
         w.blank();
         axioms = emit_axioms(&mut w, core, &mut types, &pures);
     }
+    if core.funs.iter().any(|f| has_usable_ensures(core, f)) {
+        w.blank();
+        axioms.extend(emit_contracts(&mut w, core, &mut types, &pures));
+    }
 
     // 5. Machines & Spec monitors in deterministic order.
     pures.specs.emit_declarations(&mut w, core);
@@ -305,7 +311,7 @@ fn not_covered_declarations(core: &CoreProgram) -> Vec<NotCovered> {
                 blocks_pass: true,
             });
         }
-        if f.is_foreign && !f.ensures.is_empty() {
+        if f.is_foreign && !f.ensures.is_empty() && !has_usable_ensures(core, f) {
             out.push(NotCovered {
                 what: format!(
                     "'ensures' of foreign function '{}' is not available to the proof",
@@ -315,6 +321,21 @@ fn not_covered_declarations(core: &CoreProgram) -> Vec<NotCovered> {
                 blocks_pass: false,
             });
         }
+    }
+    let never: Vec<_> = (occurs::never_occurring(core).into_iter())
+        .filter_map(|e| core.events.get(e.0 as usize))
+        .collect();
+    if let Some(first) = never.first() {
+        let names: Vec<String> = never.iter().map(|e| format!("'{}'", e.name)).collect();
+        out.push(NotCovered {
+            what: format!(
+                "no machine that can run sends {}, so the proof only covers runs without {}",
+                names.join(", "),
+                if names.len() == 1 { "it" } else { "them" },
+            ),
+            span: first.span,
+            blocks_pass: false,
+        });
     }
     for p in &core.plans {
         for (iid, mid) in &p.interface_def {

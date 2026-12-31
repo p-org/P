@@ -974,7 +974,7 @@ fn untracked(core: &CoreProgram) -> Option<Unsupported> {
     found
 }
 
-fn visit<'s>(stmts: &'s [HirStmt], f: &mut dyn FnMut(&'s HirStmt)) {
+pub(crate) fn visit<'s>(stmts: &'s [HirStmt], f: &mut dyn FnMut(&'s HirStmt)) {
     for s in stmts {
         f(s);
         match s {

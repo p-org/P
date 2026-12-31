@@ -504,6 +504,7 @@ impl RustTypeRegistry {
                 }
             }
             HirStmt::Print { msg, .. } => self.collect_expr(core, msg),
+            HirStmt::Define(_) => {}
             HirStmt::Return { value: Some(v), .. } => self.collect_expr(core, v),
             HirStmt::Assign { lhs, rhs, .. } => {
                 if !lvalue_is_ghost(core, lhs) {

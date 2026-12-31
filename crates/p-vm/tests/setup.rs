@@ -314,3 +314,94 @@ fn state_keys_and_snapshots_include_the_setup() {
     assert_ne!(incremental_state_hash(&mut setup), before);
     assert_eq!(incremental_state_hash(&mut setup), hash_full(&setup));
 }
+
+const DEFINITIONS: &str = "event eGo; const top: int; pure who(m: machine): string;
+    machine Worker { start state S { on eGo do {
+        assert top == 3 && who(this) == \"the worker\", format(\"{0} {1}\", top, who(this));
+    } } }
+    machine Driver {
+        fun name(m: machine) { define who(x) = if (x == m) \"the worker\" else \"another\"; }
+        fun number(n: int) { define top = n; }
+        start state S { entry {
+            var w = new Worker();
+            if ($) {
+                if ($) { number(3); name(w); } else { name(w); number(3); }
+            } else {
+                if ($) { number(4); name(w); } else { number(3); name(this); }
+            }
+            send w, eGo;
+        } } }
+    test tc { system { Driver, Worker }; main Driver; }";
+
+/// Runs the driver of [`DEFINITIONS`] with these choices.
+fn defined(choices: [usize; 2]) -> Runtime {
+    let mut rt = start_program(DEFINITIONS, RuntimeConfig::default());
+    run_main(&mut rt);
+    for choice in choices {
+        rt.step(StepAction::Choose {
+            actor: MAIN,
+            choice,
+        })
+        .unwrap();
+    }
+    assert!(!rt.in_setup());
+    while actors(&rt).contains(&MAIN) {
+        run_main(&mut rt);
+    }
+    rt
+}
+
+#[test]
+fn what_the_driver_defined_is_part_of_the_state() {
+    let mut runs = [[1, 1], [1, 0], [0, 1], [0, 0]].map(defined);
+    for rt in &mut runs {
+        assert_eq!(incremental_state_hash(rt), hash_full(rt));
+    }
+    let [first, other_order, other_value, other_machine] = &runs;
+    assert_eq!(hash_full(first), hash_full(other_order));
+    assert_eq!(
+        encode_state_key(first, false),
+        encode_state_key(other_order, false)
+    );
+    for other in [other_value, other_machine] {
+        assert_ne!(hash_full(first), hash_full(other));
+        assert_ne!(
+            encode_state_key(first, false),
+            encode_state_key(other, false)
+        );
+    }
+}
+
+#[test]
+fn a_saved_run_keeps_its_definitions() {
+    for (choices, fails) in [
+        ([1, 1], None),
+        ([1, 0], None),
+        ([0, 1], Some("4 the worker")),
+        ([0, 0], Some("3 another")),
+    ] {
+        let mut rt = defined(choices);
+        let bytes = encode_canonical(&rt);
+        let registry = Arc::new(ForeignRegistry::new());
+        let mut copy = decode_canonical(Arc::clone(rt.code()), registry, &bytes).unwrap();
+        assert_eq!(encode_canonical(&copy), bytes);
+        assert_eq!(hash_full(&copy), hash_full(&rt));
+        for rt in [&mut rt, &mut copy] {
+            let result = loop {
+                let Some(&action) = rt.enabled_actions().last() else {
+                    break Ok(());
+                };
+                if let Err(error) = rt.step(action) {
+                    break Err(format!("{error:?}"));
+                }
+            };
+            match fails {
+                None => assert_eq!(result, Ok(())),
+                Some(text) => {
+                    let error = result.expect_err("the worker finds the wrong definition");
+                    assert!(error.contains(text), "{error}");
+                }
+            }
+        }
+    }
+}

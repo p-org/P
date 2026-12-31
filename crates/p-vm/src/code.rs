@@ -190,6 +190,9 @@ pub enum Instr {
     JumpIfTrue(Reg, Pc),
     /// Invoke `func_id` with `regs[args_base .. args_base + args_count]`, storing result in `dst`.
     Call(Reg, FuncId, u16, u16),
+    /// From now on, a call of the first function, which [is open](CodeFun::is_open), calls the
+    /// second one, with the values of `regs[base .. base + count]` before its other arguments.
+    Define(FuncId, FuncId, u16, u16),
     /// Return optional value from the active function frame.
     Return(Option<Reg>),
 
@@ -435,6 +438,9 @@ pub struct CodeFun {
     pub owner: Option<u32>,
     pub role: FunRole,
     pub is_foreign: bool,
+    /// It has no body. The test defines it ([`CodePlan::defines`]) or its driver does
+    /// ([`Instr::Define`]).
+    pub is_open: bool,
     pub num_params: u16,
     pub num_regs: u16,
     pub ret_ty: TypeIdx,
@@ -468,6 +474,8 @@ pub struct CodePlan {
     pub link_map: BTreeMap<u32, BTreeMap<u32, u32>>,
     /// Computes the arguments of `main`, if it has parameters.
     pub main_args: Option<FuncId>,
+    /// Open functions, each with the one that the test defines for it.
+    pub defines: Vec<(FuncId, FuncId)>,
     pub monitors: Vec<CodePlanMonitor>,
     /// Dense non-ghost hidden event IDs
     pub private_events: BTreeSet<u32>,
@@ -517,6 +525,51 @@ impl Code {
     #[inline]
     pub fn resolve_str(&self, id: StrId) -> Option<&str> {
         self.strings.get(id.0 as usize).map(SmolStr::as_str)
+    }
+
+    /// The definitions in the code of the driver: the open function, the function that defines it
+    /// and how many values it takes from the driver.
+    pub fn definitions_of_driver(&self, plan_idx: usize) -> Vec<(FuncId, FuncId, u16)> {
+        let mut found = Vec::new();
+        let driver = self.plans[plan_idx].main;
+        let states = driver
+            .iter()
+            .flat_map(|&m| &self.machines[m as usize].states);
+        let mut pending: Vec<FuncId> = states.flat_map(CodeState::code).collect();
+        let mut seen: BTreeSet<FuncId> = pending.iter().copied().collect();
+        while let Some(fun) = pending.pop() {
+            for i in &self.funs[fun as usize].instructions {
+                match *i {
+                    Instr::Define(open, fun, _, captured) => found.push((open, fun, captured)),
+                    Instr::Call(_, callee, _, _) if seen.insert(callee) => pending.push(callee),
+                    _ => {}
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// An open function that the code of machine `mid` can call and that `defines` does not define.
+    pub fn undefined_name(&self, mid: u32, defines: &[(FuncId, FuncId)]) -> Option<&CodeFun> {
+        let states = &self.machines[mid as usize].states;
+        let mut pending: Vec<FuncId> = states.iter().flat_map(CodeState::code).collect();
+        let mut seen: BTreeSet<FuncId> = pending.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            let fun = &self.funs[id as usize];
+            if fun.is_open {
+                let Some(&(_, definition)) = defines.iter().find(|(open, _)| *open == id) else {
+                    return Some(fun);
+                };
+                pending.extend(seen.insert(definition).then_some(definition));
+            }
+            for i in &fun.instructions {
+                if let Instr::Call(_, callee, _, _) = *i {
+                    pending.extend(seen.insert(callee).then_some(callee));
+                }
+            }
+        }
+        None
     }
 
     /// Creates a runtime dynamic [`StringInterner`] pre-seeded with `self.strings`.

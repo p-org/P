@@ -39,6 +39,7 @@ pub(crate) fn stmt_span(stmt: &HirStmt) -> Span {
         | HirStmt::Receive { span: sp, .. }
         | HirStmt::Empty(sp)
         | HirStmt::Error(sp) => *sp,
+        HirStmt::Define(d) => d.span,
     }
 }
 

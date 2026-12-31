@@ -172,6 +172,66 @@ test tcLock { system { Main, Lock, Client }; main Main; }
 6. Each invariant, axiom and `reachable` needs a name of its own.
 </invariants_in_tests>
 
+<definitions_in_tests>
+## What a Model Leaves Open
+
+A model can use a function without a body and a constant without a value. This says "any quorum system" or "any number of tries". A proof covers all of them, and each test picks one with `define`.
+
+```p
+event eAsk: machine;
+event eYes: machine;
+
+const TRIES: int;
+const VOTERS: set[Voter];
+pure isQuorum(s: set[machine]): bool;
+
+// What a proof may use. `p check --invariants` tests that the definitions keep to it.
+axiom quorums_overlap: forall (a: set[machine], b: set[machine]) ::
+  isQuorum(a) && isQuorum(b) ==> exists (v: machine) :: v in a && v in b;
+
+machine Voter {
+  on eAsk do (who) { send who, eYes, this; }
+}
+
+machine Leader {
+  var yes: set[machine];
+  var chosen: bool = false;
+  start state Asking {
+    entry {
+      for (i in 0 ..< TRIES) { send all VOTERS, eAsk, this; }
+    }
+    on eYes do (voter) {
+      yes.add(voter);
+      if (isQuorum(yes)) { chosen = true; }
+    }
+  }
+}
+
+machine Driver {
+  start state Init {
+    entry {
+      var voters = {new Voter(), new Voter(), new Voter()};
+      define VOTERS = voters;
+      define isQuorum(s) = s.size() >= 2 && forall (v in s) :: exists (w in VOTERS) :: v == w;
+      new Leader();
+    }
+  }
+}
+
+invariant chosen_by_quorum: forall (l: Leader) :: l.chosen ==> isQuorum(l.yes);
+
+test tcOnce { system { Voter, Leader, Driver }; main Driver; define TRIES = 1; }
+test tcTwice { system { Voter, Leader, Driver }; main Driver; define TRIES = 2; }
+```
+
+1. Write a `define` in the test, or in the entry code of the driver if it needs machines or variables. It is not allowed in other machines or in specs.
+2. The driver defines everything before its first `send`, `announce` or `receive`. A definition takes the values that its variables have at that moment.
+3. A definition only reads and can call only `pure` functions. For a random value, write `var n = choose(3); define TRIES = n;`.
+4. Every test has to define all that its machines and specs use. The compiler names what is missing.
+5. What a spec uses when it starts has to be defined in the test, because specs start before the driver.
+6. A function with a body and a constant with a value cannot be defined again.
+</definitions_in_tests>
+
 <test_case_examples>
 ## Test Case Examples
 

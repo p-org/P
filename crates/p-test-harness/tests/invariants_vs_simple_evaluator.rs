@@ -15,7 +15,7 @@ use p_ir::p_sema::hir::HirReachable;
 use p_test_harness::generator::{SplitMix64, fuzz_case_counts};
 use p_test_harness::property_generator::{
     F, Messages, ModelSize, Oracle, Truth, equal_ones_before, generate_formula, generate_model,
-    is_between_handlers,
+    is_between_handlers, place_definitions,
 };
 use p_test_harness::runner::compile_in_mem;
 use p_vm::code::Code;
@@ -34,7 +34,11 @@ struct Case {
 }
 
 fn case(rng: &mut SplitMix64, size: ModelSize, formulas: usize) -> Case {
-    let mut source = generate_model(rng, size);
+    let source = generate_model(rng, size);
+    case_of(place_definitions(rng, &source), rng, formulas)
+}
+
+fn case_of(mut source: String, rng: &mut SplitMix64, formulas: usize) -> Case {
     let formulas: Vec<F> = (0..formulas).map(|_| generate_formula(rng)).collect();
     for (i, f) in formulas.iter().enumerate() {
         source.push_str(&format!("invariant inv{i}: {};\n", f.source()));
@@ -289,6 +293,67 @@ fn exhaustive_search_finds_exactly_the_false_invariants() {
     assert!(models * 4 > skipped, "too few models are small enough");
     assert!(violated * 5 > held && held * 5 > violated);
     assert!(reached > 20 && not_reached > 20);
+}
+
+/// A name means the same whether its declaration, the test or the driver says what it is.
+#[test]
+fn it_does_not_matter_where_something_is_defined() {
+    let (mut models, mut states, mut violated) = (0, 0, 0);
+    for seed in 0..fuzz_case_counts().0 as u64 {
+        let size = ModelSize { nodes: 2, fuel: 1 };
+        let mut rng = SplitMix64::new(0x3f_0000 + seed);
+        let model = generate_model(&mut rng, size);
+        let run = |source: String| {
+            let mut formulas = SplitMix64::new(0x4f_0000 + seed);
+            let case = case_of(source, &mut formulas, 1);
+            let search = |mode, scalarset, dpor| {
+                let config = ExplicitConfig {
+                    mode,
+                    invariants: true,
+                    enable_scalarset: scalarset,
+                    enable_symmetry: scalarset,
+                    enable_dpor: dpor,
+                    max_states: 20_000,
+                    shrink_bug_trace: false,
+                    ..ExplicitConfig::default()
+                };
+                let (registry, code) = (Arc::new(ForeignRegistry::new()), Arc::clone(&case.code));
+                let out = ExplicitEngine::run(&case.core, code, 0, registry, &config);
+                let report = out.check.report;
+                let properties: Vec<_> = (report.properties.into_iter())
+                    .map(|p| (p.name, p.status))
+                    .collect();
+                // The message has the value of a constant if the declaration does not show it.
+                let bug = (report.bug).map(|b| {
+                    (
+                        b.category,
+                        b.message.replace(", RAISED = (n = 2, up = 3)", ""),
+                    )
+                });
+                let counts = (
+                    out.stats.states_visited,
+                    out.stats.transitions_explored,
+                    out.stats.final_states,
+                );
+                (report.verdict, bug, properties, counts)
+            };
+            let found = [
+                search(ExplicitMode::Bfs, false, false),
+                search(ExplicitMode::Dfs, true, true),
+            ];
+            (found, case.source)
+        };
+        let (expected, _) = run(model.clone());
+        for _ in 0..3 {
+            let (found, source) = run(place_definitions(&mut rng, &model));
+            assert_eq!(found, expected, "{source}");
+        }
+        models += 1;
+        states += expected[0].3.0;
+        violated += usize::from(expected[0].1.is_some());
+    }
+    println!("{models} models, {states} states, {violated} with a false invariant");
+    assert!(violated * 10 > models && violated < models);
 }
 
 /// What all runs of a model together say about its formulas.

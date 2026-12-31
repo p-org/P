@@ -916,6 +916,13 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
         .map(|f| vec![RegTaint::default(); f.num_params as usize])
         .collect();
     let mut ret_taints: Vec<RegTaint> = vec![RegTaint::default(); n_funs];
+    let mut definitions = code.definitions_of_driver(plan_idx);
+    definitions.extend(
+        code.plans[plan_idx]
+            .defines
+            .iter()
+            .map(|&(open, fun)| (open, fun, 0)),
+    );
 
     // Per-PC constant event provenance for resolving `Send` / `Announce` / `Raise` event targets.
     let const_events: Vec<Vec<Vec<EventProv>>> = (0..n_funs)
@@ -1006,6 +1013,18 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
     let mut converged = false;
     for _iter in 0..MAX_TAINT_FIXPOINT_ITERS {
         let mut any_changed = false;
+
+        // A call of an open function is a call of its definition.
+        for &(open, fun, captured) in &definitions {
+            let (open, fun) = (open as usize, fun as usize);
+            let args = param_taints[open].clone();
+            let own = param_taints[fun].iter_mut().skip(captured as usize);
+            for (param, arg) in own.zip(&args) {
+                any_changed |= param.merge(arg);
+            }
+            let result = ret_taints[fun].clone();
+            any_changed |= ret_taints[open].merge(&result);
+        }
 
         // Propagate dynamically sent/announced/raised event payload taints into matching state
         // handlers (`Do`, `Goto` transition_fn, and `Goto` target state `entry`).
@@ -1432,6 +1451,12 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                                 local_changed |= r.merge(rt_t);
                             }
                         }
+                        Instr::Define(_, fun, base, count) => {
+                            for off in 0..count {
+                                let param = &mut param_taints[fun as usize][off as usize];
+                                any_changed |= param.merge(&regs[(base + off) as usize]);
+                            }
+                        }
                         Instr::Return(Some(ret_reg)) => {
                             if let Some(r) = regs.get(ret_reg as usize) {
                                 any_changed |= ret_taints[fid].merge(r);
@@ -1710,6 +1735,7 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::Receive(_)
         | Instr::Assert(_, _)
         | Instr::Assume(_, _)
+        | Instr::Define(..)
         | Instr::Print(_) => None,
     }
 }
@@ -1768,6 +1794,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
         | Instr::MakeNamedTuple { base, count, .. }
         | Instr::Format(_, _, base, count)
         | Instr::BuiltIn(_, _, base, count)
+        | Instr::Define(_, _, base, count)
         | Instr::Call(_, _, base, count) => {
             for offset in 0..count {
                 out.push(base + offset);

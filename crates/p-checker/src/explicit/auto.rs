@@ -389,6 +389,10 @@ struct CandidateMutant {
 fn collect_mutants(code: &Code) -> Vec<CandidateMutant> {
     let mut out = Vec::new();
     for (func_idx, fun) in code.funs.iter().enumerate() {
+        // What a test gives to the model is not the implementation either.
+        if fun.role.is_test_code() {
+            continue;
+        }
         // Never mutate `spec` or `scenario` monitor code — only mutate implementation logic.
         if let Some(owner_mid) = fun.owner
             && let Some(mdef) = code.machines.get(owner_mid as usize)

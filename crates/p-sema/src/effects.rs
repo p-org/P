@@ -15,7 +15,8 @@ use rustc_hash::FxHashSet;
 use crate::check::{action_span, undeclared_send};
 use crate::hir::{
     EVENT_HALT, EventId, FunId, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirSpecUse,
-    HirStmt, InterfaceId, MachineId, ModuleInfo, Program, PureId, VarId, VarRole,
+    HirStmt, HirTestDecl, InterfaceId, MachineId, ModuleInfo, Program, PureId, StateId, VarId,
+    VarRole,
 };
 
 /// Effects of one machine or monitor, over all its states.
@@ -27,12 +28,17 @@ struct Effects {
     sends_unknown: bool,
     raises: BTreeSet<EventId>,
     raises_unknown: bool,
+    gotos: BTreeSet<StateId>,
     /// The machines that it creates, each with one place.
     creates: BTreeMap<InterfaceId, Span>,
     /// Events with a case in some `receive`.
     receives: BTreeSet<EventId>,
     /// Global `param`s, each with one place that reads it.
     param_reads: BTreeMap<VarId, Span>,
+    /// What the model leaves open, each with one place that uses it.
+    open_names: BTreeMap<PureId, Span>,
+    /// The same, with one place that defines it.
+    defines: BTreeMap<PureId, Span>,
     undeclared_sends: Vec<UndeclaredSend>,
 }
 
@@ -204,7 +210,86 @@ pub fn taken_events(prog: &Program, mid: MachineId) -> BTreeSet<EventId> {
     taken
 }
 
+/// The `pure` functions and constants that the model leaves open.
+pub struct OpenNames {
+    /// Each with who uses it, in words, and one place.
+    pub used: BTreeMap<PureId, (String, Span)>,
+    /// What the driver defines.
+    pub defined: BTreeMap<PureId, Span>,
+    /// What another machine or a spec defines, which is an error when it runs.
+    pub misplaced: Vec<(MachineId, PureId, Span)>,
+}
+
+/// The open names in the machines that a run of the test can create, and in the specs that it
+/// checks.
+pub fn open_names(prog: &Program, test: &HirTestDecl) -> OpenNames {
+    let mut names = OpenNames {
+        used: BTreeMap::new(),
+        defined: BTreeMap::new(),
+        misplaced: Vec::new(),
+    };
+    let Some(info) = &test.info else {
+        return names;
+    };
+    let assigned = assigned_vars(prog);
+    let mut note = |mid: MachineId, effects: &Effects| {
+        for (&pure, &span) in &effects.open_names {
+            let who = || format!("'{}'", prog.machines[mid.0 as usize].name);
+            names.used.entry(pure).or_insert_with(|| (who(), span));
+        }
+        if Some(mid) == test.main {
+            names.defined.extend(&effects.defines);
+        } else {
+            let defines = effects.defines.iter();
+            (names.misplaced).extend(defines.map(|(&pure, &span)| (mid, pure, span)));
+        }
+    };
+    each_creatable(prog, test.main, info, &assigned, &mut note);
+    for used in &test.checks {
+        note(used.spec, &machine_effects(prog, used.spec, &assigned));
+    }
+    names
+}
+
+/// The open names that a function of a test uses, each with one place.
+pub fn open_names_in(prog: &Program, fun: FunId) -> BTreeMap<PureId, Span> {
+    // Code in a test does not send, so it does not matter which machine it belongs to.
+    effects_of(prog, MachineId(0), &assigned_vars(prog), [fun]).open_names
+}
+
+/// The open names that a spec uses when it starts, each with one place. A `goto` belongs to the
+/// start; what a `raise` runs there is left to the run.
+pub fn open_names_at_start(prog: &Program, spec: MachineId) -> BTreeMap<PureId, Span> {
+    let spec = &prog.machines[spec.0 as usize];
+    let assigned = assigned_vars(prog);
+    let mut names = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut pending: Vec<StateId> = spec.start_state.into_iter().collect();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let state = &spec.states[id.0 as usize];
+        let entry = effects_of(prog, spec.id, &assigned, state.entry);
+        let exit = state.exit.filter(|_| !entry.gotos.is_empty());
+        names.extend(entry.open_names);
+        names.extend(effects_of(prog, spec.id, &assigned, exit).open_names);
+        pending.extend(entry.gotos);
+    }
+    names
+}
+
 fn machine_effects(prog: &Program, mid: MachineId, assigned: &BTreeSet<VarId>) -> Effects {
+    let states = &prog.machines[mid.0 as usize].states;
+    effects_of(prog, mid, assigned, states.iter().flat_map(|st| st.code()))
+}
+
+fn effects_of(
+    prog: &Program,
+    mid: MachineId,
+    assigned: &BTreeSet<VarId>,
+    code: impl IntoIterator<Item = FunId>,
+) -> Effects {
     let mut walker = Walker {
         prog,
         mid,
@@ -214,14 +299,12 @@ fn machine_effects(prog: &Program, mid: MachineId, assigned: &BTreeSet<VarId>) -
         pending: Vec::new(),
         out: Effects::default(),
     };
-    for st in &prog.machines[mid.0 as usize].states {
-        for fun in st.code() {
-            walker.call(Call {
-                fun,
-                args: BTreeMap::new(),
-                via: None,
-            });
-        }
+    for fun in code {
+        walker.call(Call {
+            fun,
+            args: BTreeMap::new(),
+            via: None,
+        });
     }
     while let Some(call) = walker.pending.pop() {
         walker.function(&call);
@@ -353,6 +436,14 @@ impl Walker<'_> {
     fn stmt(&mut self, stmt: &HirStmt, call: &Call) {
         match stmt {
             HirStmt::Block(stmts, _) => self.stmts(stmts, call),
+            HirStmt::Define(d) => {
+                self.out.defines.entry(d.pure).or_insert(d.span);
+                self.call(Call {
+                    fun: d.fun,
+                    args: BTreeMap::new(),
+                    via: None,
+                });
+            }
             HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
                 self.expr(cond, call);
                 self.exprs(msg, call);
@@ -434,7 +525,10 @@ impl Walker<'_> {
                 self.exprs(args, call);
                 self.emit(event, *span, call);
             }
-            HirStmt::Goto { args, .. } => self.exprs(args, call),
+            HirStmt::Goto { target, args, .. } => {
+                self.exprs(args, call);
+                self.out.gotos.insert(*target);
+            }
             // A case is a function of its own, but it sees the parameters around it.
             HirStmt::Receive { cases, .. } => {
                 let prog = self.prog;
@@ -493,8 +587,11 @@ impl Walker<'_> {
             }
             HirExprKind::Call { fun, args } => self.enter_call(*fun, args, expr.span, call),
             HirExprKind::PureCall { pure, .. } => {
-                let prog = self.prog;
-                if let Some(body) = &prog.pures[pure.0 as usize].body
+                let f = &self.prog.pures[pure.0 as usize];
+                if f.is_open {
+                    self.out.open_names.entry(*pure).or_insert(expr.span);
+                }
+                if let Some(body) = &f.body
                     && self.seen_pures.insert(*pure)
                 {
                     self.expr(body, call);

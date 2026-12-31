@@ -9,6 +9,7 @@ use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
 use crate::check::check_test_code;
+use crate::definitions::definition;
 use crate::env::{AstIndex, alloc_var, check_global_param_collision, resolve_type_expr};
 use crate::hir::{
     FunId, FunRole, HirExpr, HirFun, HirSpecUse, HirStmt, MachineId, Program, SpecGroupId, TestId,
@@ -51,6 +52,19 @@ pub fn check_test_arguments(
         let driver = find(&block.main.machine, prog);
         if let Some(mid) = driver.filter(|&m| kind(m, prog) == MachineKind::Machine) {
             prog.tests[idx].main_args = arguments(mid, &block.main, &locals, prog, diag)?;
+        }
+        for d in &block.defines {
+            let Some(new) = definition(d, None, locals.clone(), prog, diag)? else {
+                continue;
+            };
+            let others = &mut prog.tests[idx].defines;
+            if let Some(first) = others.iter().find(|other| other.pure == new.pure) {
+                let message = format!("'{}' is defined twice", d.name.as_str());
+                let error = Diagnostic::error(d.name.span, message).with_code(codes::E_DUP_DECL);
+                diag.report(error.with_secondary(first.span, "first defined here"))?;
+            } else {
+                others.push(new);
+            }
         }
         for (clause, check) in block.checks.iter().enumerate() {
             for used in &check.specs {
@@ -160,7 +174,7 @@ fn check_where(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
-    let fid = add_fun(cond.span(), PType::Bool, prog);
+    let fid = add_fun(FunRole::TestArguments, cond.span(), PType::Bool, prog);
     let value = check_test_code(fid, locals.clone(), prog, diag, |c| c.check_expr(cond))?;
     // `param.rs` evaluates the condition; nothing calls this function.
     prog.funs.pop();
@@ -197,7 +211,7 @@ fn arguments(
         return Ok(None);
     }
     let payload = m.payload.clone();
-    let fid = add_fun(used.span, payload, prog);
+    let fid = add_fun(FunRole::TestArguments, used.span, payload, prog);
     let value: HirExpr = check_test_code(fid, locals.clone(), prog, diag, |c| {
         let args = c.check_argument_values(mid, &used.names, &used.args)?;
         c.check_arguments(mid, &used.names, args, used.span)
@@ -209,13 +223,13 @@ fn arguments(
     Ok(Some(fid))
 }
 
-fn add_fun(span: Span, ret: PType, prog: &mut Program) -> FunId {
+pub(crate) fn add_fun(role: FunRole, span: Span, ret: PType, prog: &mut Program) -> FunId {
     let id = FunId(prog.funs.len() as u32);
     prog.funs.push(HirFun {
         id,
         name: SmolStr::new(format!("__anon_{}", id.0)),
         owner: None,
-        role: FunRole::TestArguments,
+        role,
         is_anon: true,
         is_foreign: false,
         params: Vec::new(),

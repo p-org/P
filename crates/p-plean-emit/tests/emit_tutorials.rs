@@ -1791,3 +1791,59 @@ fn a_difference_is_an_integer_in_lean() {
     let lean = lines(&emit_with_diagnostics(&model_with("", "", property)));
     assert!(lean.contains("((3 - 5 : Int) < m.n)"), "{lean}");
 }
+
+/// A proof holds for every value, so what a test and its driver define changes nothing in it.
+#[test]
+fn definitions_do_not_change_a_proof() {
+    let model = |in_driver: &str, test: &str| {
+        let src = format!(
+            "event eGo;
+            const top: int;
+            const all_of_them: set[M];
+            pure weight(n: int): int;
+            pure name(m: M): string;
+            machine M {{ var n: int; start state S {{ on eGo do {{ n = weight(top); }} }} }}
+            machine Driver {{ var made: map[int, M]; start state S {{ entry {{
+                var m = new M();
+                made[0] = m;
+                {in_driver}
+                send m, eGo;
+            }} ignore eGo; }} }}
+            invariant known: forall (m: M) :: m in all_of_them ==> m.n <= weight(top);
+            {test}"
+        );
+        let emitted = emit_with_diagnostics(&src);
+        assert_eq!(error_messages(&emitted), Vec::<&str>::new(), "{src}");
+        let text = emitted.protocol_lean.lines().map(str::trim);
+        let code: Vec<String> = text
+            .filter(|line| !line.starts_with("--"))
+            .map(str::to_string)
+            .collect();
+        (emitted.protocol_lean.clone(), code)
+    };
+    let (text, without) = model("", "");
+    assert!(text.contains("function top : Int"), "{text}");
+    assert!(
+        text.contains("function all_of_them : PSet PLean.MachineRef"),
+        "{text}"
+    );
+    assert!(text.contains("function weight (n : Int) : Int"), "{text}");
+
+    let (text, with) = model(
+        "define weight(n) = {{m, x} for x in made.values()}.size() + n;
+         if (m == made[0]) { define name(x) = f\"{x} in {made}\"; }
+         else { define name(m2) = \"another\"; }
+         for (i in 0 ..< 1) invariant i >= 0; { define all_of_them = {m}; }",
+        "test tc { system { M, Driver }; main Driver; define top = 3; }",
+    );
+    let loops = |line: &String| line.contains("while") || line.contains("invariant");
+    assert!(with.iter().any(loops), "{text}");
+    assert!(text.contains("-- define weight"), "{text}");
+
+    let (_, with) = model(
+        "define weight(n) = {{m, x} for x in made.values()}.size() + n;
+         define all_of_them = {m};",
+        "test tc { system { M, Driver }; main Driver; define top = 3; define name(x) = f\"{x}\"; }",
+    );
+    assert_eq!(with, without);
+}

@@ -809,6 +809,8 @@ struct SharedMonitorMeta {
     registry: Arc<ForeignRegistry>,
     event_by_name: FxHashMap<SmolStr, u32>,
     param_values: Vec<CodeConst>,
+    /// What the test defines, see [`CodePlan::defines`](p_vm::code::CodePlan::defines).
+    defines: Vec<(FuncId, FuncId)>,
     /// Also holds the strings in the arguments of the specs.
     strings: StringInterner,
     max_instructions_per_event: usize,
@@ -902,12 +904,22 @@ impl VmMonitorFactory {
                 m.name
             ));
         }
+        for &mid in &selected_ids {
+            if let Some(open) = code.undefined_name(mid, &[]) {
+                return Err(format!(
+                    "'{}' uses '{}', which only a test defines: name a test that checks it with \
+                     '-tc <test>'",
+                    code.machines[mid as usize].name, open.name
+                ));
+            }
+        }
         let strings = code.make_interner();
         let specs = selected_ids.into_iter().map(|mid| (mid, Value::Null));
         Ok(Self::with_specs(
             code,
             registry,
             param_values,
+            Vec::new(),
             strings,
             specs,
         ))
@@ -957,6 +969,14 @@ impl VmMonitorFactory {
                      machine sent an event"
                 ));
             }
+            if let Some(open) = code.undefined_name(m.machine_id, &plan.defines) {
+                return Err(format!(
+                    "'{}' uses '{}', which the driver of test '{test}' defines, and a log does not \
+                     have that value; define it in the test",
+                    name(m.machine_id),
+                    open.name
+                ));
+            }
         }
         let (args, strings) =
             Runtime::spec_arguments(Arc::clone(&code), plan_idx, Arc::clone(&registry))
@@ -966,10 +986,12 @@ impl VmMonitorFactory {
             .filter(|(mid, _)| is_selected(name(*mid)))
             .collect();
         let param_values = plan.param_values.clone();
+        let defines = plan.defines.clone();
         Ok(Self::with_specs(
             code,
             registry,
             param_values,
+            defines,
             strings,
             specs,
         ))
@@ -979,6 +1001,7 @@ impl VmMonitorFactory {
         code: Arc<Code>,
         registry: Arc<ForeignRegistry>,
         param_values: Vec<CodeConst>,
+        defines: Vec<(FuncId, FuncId)>,
         strings: StringInterner,
         specs: impl IntoIterator<Item = (u32, Value)>,
     ) -> Self {
@@ -1016,6 +1039,7 @@ impl VmMonitorFactory {
             registry,
             event_by_name,
             param_values,
+            defines,
             strings,
             max_instructions_per_event: DEFAULT_MAX_INSTRUCTIONS_PER_EVENT,
         });
@@ -1691,6 +1715,10 @@ impl VmMonitor {
                         let start = base as usize;
                         let end = start + count as usize;
                         let args = frame.regs[start..end].to_vec();
+                        let defines = &self.shared.defines;
+                        let callee_id = (defines.iter())
+                            .find(|(open, _)| *open == callee_id)
+                            .map_or(callee_id, |&(_, definition)| definition);
                         let callee = self
                             .shared
                             .code
@@ -1728,6 +1756,13 @@ impl VmMonitor {
                                 return_dst: Some(dst),
                             });
                         }
+                    }
+                    Instr::Define(open, ..) => {
+                        return Err(format!(
+                            "only the driver of a test defines something, but '{}' defines '{}'",
+                            self.name(),
+                            self.shared.code.funs[open as usize].name
+                        ));
                     }
                     Instr::Return(opt_reg) => {
                         let ret_val = opt_reg

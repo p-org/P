@@ -103,7 +103,14 @@ pub(crate) fn emit_pure_fun(
             } else {
                 log.unsupported(
                     p.span,
-                    format_args!("'{}', a `pure` function without a body", p.name),
+                    format_args!(
+                        "'{}', a {}",
+                        p.name,
+                        match p.is_const {
+                            true => "constant without a value",
+                            false => "`pure` function without a body",
+                        }
+                    ),
                     HELP_BODY,
                 );
                 w.writeln(&format!(
@@ -252,6 +259,8 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
                 }
             });
         }
+        // Only tests define something, and the function itself is refused.
+        HirStmt::Define(_) => {}
         HirStmt::Assert { cond, msg, .. } => {
             emit_check(
                 w,

@@ -5,6 +5,7 @@
 // actions possible or impossible, and looking at a condition changes nothing.
 
 event eGo;
+const top: int;
 
 fun Coin(): bool {
     return $;
@@ -41,6 +42,11 @@ machine Main {
         return true;
     }
 
+    fun Defines(): bool {
+        define top = 3;
+        return top == 3;
+    }
+
     start state S {
         ignore eGo;
 
@@ -49,6 +55,7 @@ machine Main {
         action hiddenCoin when HiddenCoin() {} //~ ERROR E0314: makes a choice
         action changes when Count() {} //~ ERROR E0314: changes the field 'n'
         action tells when Tell() {} //~ ERROR E0314: sends an event
+        action defines when Defines() {} //~ ERROR E0314: defines something
         action makes when new Main() == other {} //~ ERROR E0314: creates a machine
         action waits when Wait() {} //~ ERROR E0314: waits for an event
         action oneSide when if (n > 1) true else $ {} //~ ERROR E0314: makes a choice

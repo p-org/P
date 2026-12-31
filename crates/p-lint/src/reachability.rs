@@ -111,7 +111,7 @@ fn compute_closed_machines(
         || !core.verif.inits.is_empty()
         || !core.verif.axioms.is_empty()
         || !core.verif.proofs.is_empty()
-        || !core.pures.is_empty();
+        || core.pures.iter().any(|p| !p.is_const);
     if has_verif_decls {
         return closed;
     }
@@ -356,6 +356,8 @@ fn collect_transitions_in_stmt(
         HirStmt::Return { value: None, .. }
         | HirStmt::Break(_)
         | HirStmt::Continue(_)
+        // It takes the values of variables and does nothing else.
+        | HirStmt::Define(_)
         | HirStmt::Empty(_)
         | HirStmt::Error(_) => {}
     }
@@ -634,6 +636,8 @@ fn collect_emissions_in_stmt(
         HirStmt::Return { value: None, .. }
         | HirStmt::Break(_)
         | HirStmt::Continue(_)
+        // It takes the values of variables and does nothing else.
+        | HirStmt::Define(_)
         | HirStmt::Empty(_)
         | HirStmt::Error(_) => {}
     }

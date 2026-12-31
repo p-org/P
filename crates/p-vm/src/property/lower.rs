@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use p_ir::p_sema::hir::{
-    CollectionOp, EVENT_NULL, EventId, HirExpr, HirExprKind, IsTarget, MachineId, PureId,
+    CollectionOp, EVENT_NULL, EventId, HirExpr, HirExprKind, HirStmt, IsTarget, MachineId, PureId,
     QueryOver, VarId,
 };
 use p_ir::p_sema::ty::PType;
@@ -18,7 +18,7 @@ use super::{
     Body, Domain, Ex, History, Over, Properties, Property, PropertyKind, Quant, QuantType,
     QuantVar, Query, UncheckedProperty,
 };
-use crate::code::{Code, CodeConst};
+use crate::code::{Code, CodeConst, FuncId};
 use crate::value::Value;
 
 /// Why a declaration cannot be evaluated. Reads as the end of "not checked: ..".
@@ -74,6 +74,8 @@ impl Properties {
             failed: BTreeMap::new(),
             quants: 0,
             by_name: false,
+            of_driver: code.definitions_of_driver(plan_idx),
+            captured: FxHashMap::default(),
         };
         let mut out = Properties::default();
         let verif = &core.verif;
@@ -119,6 +121,7 @@ impl Properties {
                         kind,
                         span,
                         specs: Vec::new(),
+                        needs: Vec::new(),
                         body,
                     });
                 }
@@ -163,6 +166,9 @@ impl Properties {
             match planned {
                 Ok(()) => {
                     property.specs = specs(&property.body.ex, &lower.pures);
+                    property.needs = (calls(&property.body.ex, &lower.pures).into_iter())
+                        .filter_map(|f| lower.pures[f].open)
+                        .collect();
                     out.list.push(property);
                 }
                 Err(reason) => out.unchecked.push(UncheckedProperty {
@@ -276,6 +282,10 @@ struct Lower<'a> {
     failed: BTreeMap<usize, Reason>,
     quants: usize,
     by_name: bool,
+    /// See [`Code::definitions_of_driver`].
+    of_driver: Vec<(FuncId, FuncId, u16)>,
+    /// The parameters of definitions that stand for a value of the driver.
+    captured: FxHashMap<VarId, Ex>,
 }
 
 /// The variables of the property or function being lowered.
@@ -307,6 +317,8 @@ impl Lower<'_> {
         let ex = self.expr(body, &mut frame)?;
         Ok(Body {
             name: SmolStr::default(),
+            is_const: false,
+            open: None,
             ex,
             slots: frame.names,
         })
@@ -436,6 +448,8 @@ impl Lower<'_> {
             HirExprKind::Var(v) => {
                 if let Some(&slot) = frame.slot_of.get(v) {
                     Ex::Local(slot)
+                } else if let Some(value) = self.captured.get(v) {
+                    value.clone()
                 } else {
                     let param = (self.code.global_params.iter())
                         .find(|p| p.var_id == v.0)
@@ -753,16 +767,32 @@ impl Lower<'_> {
             return known.clone();
         }
         let f = &self.core.pures[id.0 as usize];
-        let Some(body) = &f.body else {
-            let reason = format!("it uses `{}`, which has no body", f.name);
+        let open = self.core.funs.len() as FuncId + id.0;
+        let in_test = (self.code.plans[self.plan_idx].defines.iter())
+            .filter(|(name, _)| *name == open)
+            .map(|&(_, fun)| (fun, 0));
+        let by_driver = (self.of_driver.iter())
+            .filter(|(name, _, _)| *name == open)
+            .map(|&(_, fun, captured)| (fun, captured));
+        let definitions: Vec<(FuncId, u16)> = match f.body {
+            Some(_) => Vec::new(),
+            None => in_test.chain(by_driver.clone()).collect(),
+        };
+        if f.body.is_none() && definitions.is_empty() {
+            let reason = format!(
+                "it uses `{}`, which neither the test nor its driver defines",
+                f.name
+            );
             self.pure_index.insert(id, Err(reason.clone()));
             return Err(reason);
-        };
+        }
         // The index is known before the body, so that the function can call itself.
         let index = self.pures.len();
         self.pure_index.insert(id, Ok(index));
         self.pures.push(Body {
             name: f.name.clone(),
+            is_const: f.is_const,
+            open: (by_driver.count() > 0).then_some(open),
             ex: Ex::Const(CodeConst::Null),
             slots: Vec::new(),
         });
@@ -770,7 +800,11 @@ impl Lower<'_> {
         for &p in &f.params {
             frame.add(self.var(p));
         }
-        match self.expr(body, &mut frame) {
+        let ex = match &f.body {
+            Some(body) => self.expr(body, &mut frame),
+            None => self.definitions(open, &definitions, &mut frame),
+        };
+        match ex {
             Ok(ex) => {
                 self.pures[index].ex = ex;
                 self.pures[index].slots = frame.names;
@@ -782,5 +816,42 @@ impl Lower<'_> {
                 Err(reason)
             }
         }
+    }
+
+    /// The value of an open function. A driver can have more than one definition for it, of which
+    /// it uses one.
+    fn definitions(
+        &mut self,
+        open: FuncId,
+        all: &[(FuncId, u16)],
+        frame: &mut Frame,
+    ) -> Result<Ex, Reason> {
+        let mut result = None;
+        for &(fun, captured) in all {
+            let definition = &self.core.funs[fun as usize];
+            let (captured, own) = definition.params.split_at(captured as usize);
+            for (place, &p) in captured.iter().enumerate() {
+                let value = Ex::Captured(open, place as u16, self.var(p).name.clone());
+                self.captured.insert(p, value);
+            }
+            for (slot, &p) in own.iter().enumerate() {
+                frame.slot_of.insert(p, slot);
+            }
+            let Some(HirStmt::Return {
+                value: Some(value), ..
+            }) = definition.body.first()
+            else {
+                unreachable!("a definition returns a value");
+            };
+            let value = self.expr(value, frame)?;
+            result = Some(match result {
+                None => value,
+                Some(others) => {
+                    let this_one = Ex::DefinedBy(open, fun);
+                    Ex::If(Box::new([this_one, value, others]))
+                }
+            });
+        }
+        Ok(result.expect("there is a definition"))
     }
 }

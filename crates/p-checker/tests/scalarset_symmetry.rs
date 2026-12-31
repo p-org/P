@@ -1438,3 +1438,91 @@ fn a_machine_that_comes_out_of_an_option_still_tells_workers_apart() {
         assert_eq!(why_workers_differ(&main(steps)), expected, "{steps}");
     }
 }
+
+/// What goes into a definition and what it gives can tell workers apart, as with any function.
+#[test]
+fn a_definition_can_tell_workers_apart() {
+    let model = |driver: &str, test: &str| {
+        format!(
+            "pure chosen(): machine;
+            pure isFirst(w: machine): bool;
+            pure members(): set[machine];
+            pure first(s: set[machine]): machine;
+            pure list(): seq[machine];
+            pure count(s: set[machine]): int;
+            pure label(w: machine): string;
+            machine Worker {{ start state S {{ }} }}
+            machine Main {{
+                entry {{
+                    var w = new Worker();
+                    var ws: set[machine] = {{w, new Worker()}};
+                    var me: machine = this;
+                    {driver}
+                }}
+            }}
+            test tc {{ system {{ Main, Worker }}; main Main; {test} }}"
+        )
+    };
+    let in_order = Some(IneligibilityReason::OrderedSetIndexing);
+    let text = Some(IneligibilityReason::FormatEscape);
+    for (driver, test, expected) in [
+        ("define chosen() = w; assert chosen() in ws;", "", None),
+        ("define isFirst(x) = x == w; assert isFirst(w);", "", None),
+        (
+            "define members() = ws; assert forall (x in members()) :: x in ws;",
+            "",
+            None,
+        ),
+        (
+            "assert count(ws) == 2;",
+            "define count(s) = s.size();",
+            None,
+        ),
+        // The value that a definition takes from the driver, its argument, and its result.
+        (
+            "define members() = ws; for (x in members()) { }",
+            "",
+            in_order,
+        ),
+        ("var x = first(ws);", "define first(s) = s[0];", in_order),
+        ("define first(s) = s[0]; var x = first(ws);", "", in_order),
+        (
+            "define list() = [w]; for (x in {list()[0]}) { }",
+            "",
+            in_order,
+        ),
+        (
+            "define label(x) = f\"{x}\"; assert label(w) != \"\";",
+            "",
+            text,
+        ),
+        (
+            "assert label(w) != \"\";",
+            "define label(x) = f\"{x}\";",
+            text,
+        ),
+        // With a value from the driver and an argument.
+        (
+            "var n = 0; define first(s) = s[n]; var x = first(ws);",
+            "",
+            in_order,
+        ),
+        (
+            "var name = f\"{w}\"; define isFirst(x) = name == \"\"; assert !isFirst(w);",
+            "",
+            text,
+        ),
+        // One that uses another one.
+        (
+            "define members() = ws; var x = chosen();",
+            "define chosen() = first(members()); define first(s) = s[0];",
+            in_order,
+        ),
+    ] {
+        assert_eq!(
+            why_workers_differ(&model(driver, test)),
+            expected,
+            "{driver} {test}"
+        );
+    }
+}

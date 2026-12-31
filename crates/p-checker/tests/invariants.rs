@@ -669,7 +669,7 @@ fn the_counts_of_both_parts_of_auto_mode_are_added() {
     assert_eq!(off.status, PropertyStatus::NotChecked);
     assert_eq!(
         off.reason.as_deref(),
-        Some("it uses `f`, which has no body")
+        Some("it uses `f`, which neither the test nor its driver defines")
     );
 }
 

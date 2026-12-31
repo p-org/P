@@ -22,7 +22,7 @@ use p_ir::p_sema::{BinOp, CastKind};
 use p_span::Span;
 use smol_str::SmolStr;
 
-use crate::code::CodeConst;
+use crate::code::{CodeConst, FuncId};
 use crate::meta::{MachineInstanceId, VmError};
 use crate::runtime::{MachineStage, QueuedEvent, Runtime, RuntimeConfig};
 use crate::value::Value;
@@ -63,6 +63,8 @@ pub struct Property {
     body: Body,
     /// The specs that it reads. It has to hold for each choice of one instance of each.
     specs: Vec<u32>,
+    /// What the driver has to define for it.
+    needs: Vec<FuncId>,
 }
 
 /// A declaration that cannot be evaluated in this test, and why.
@@ -108,6 +110,10 @@ struct History {
 #[derive(Clone, Debug)]
 struct Body {
     name: SmolStr,
+    /// A constant that the test or its driver defines.
+    is_const: bool,
+    /// The open function that the driver defines with this.
+    open: Option<FuncId>,
     ex: Ex,
     slots: Vec<SmolStr>,
 }
@@ -120,6 +126,10 @@ enum Ex {
     Default(PType),
     Local(usize),
     Param(u16),
+    /// A value that the definition of an open function took from the driver, by its place.
+    Captured(FuncId, u16, SmolStr),
+    /// Whether the driver used the second function to define the first one.
+    DefinedBy(FuncId, FuncId),
     MachineField {
         base: Box<Ex>,
         kind: u32,
@@ -285,6 +295,8 @@ impl Ex {
             | Ex::Default(_)
             | Ex::Local(_)
             | Ex::Param(_)
+            | Ex::Captured(..)
+            | Ex::DefinedBy(..)
             | Ex::SpecField { .. }
             | Ex::SpecInState(_, _) => {}
             Ex::MachineField { base: a, .. }
@@ -746,13 +758,25 @@ impl Runtime {
         }
     }
 
-    /// The bytes that `value` writes for each part of the recorded history, in an order that does
-    /// not depend on the names of the machines. `rename` gives the name to use for a machine.
+    /// The bytes that `value` writes for each part of the recorded history and of the definitions,
+    /// in an order that does not depend on the names of the machines. `rename` gives the name to
+    /// use for a machine.
     pub fn history_bytes(
         &self,
         rename: &dyn Fn(MachineInstanceId) -> u32,
         value: &dyn Fn(&mut Vec<u8>, &Value),
     ) -> Vec<u8> {
-        self.record.bytes(rename, value)
+        let mut out = Vec::new();
+        if self.record.is_empty() && self.definitions.is_empty() {
+            return out;
+        }
+        out.extend_from_slice(&(self.definitions.len() as u32).to_le_bytes());
+        for d in &self.definitions {
+            // Each of these functions defines one name only.
+            out.extend_from_slice(&d.fun.to_le_bytes());
+            d.captured.iter().for_each(|v| value(&mut out, v));
+        }
+        out.extend(self.record.bytes(rename, value));
+        out
     }
 }

@@ -15,8 +15,8 @@ use crate::foreign::{ForeignRegistry, ForeignType};
 use crate::meta::MachineInstanceId;
 use crate::property::{Kept, Place, Record};
 use crate::runtime::{
-    CallFrame, ChooseDomain, MachineInstance, MachineStage, MonitorInstance, QueuedEvent, Runtime,
-    RuntimeConfig, TransitionCont,
+    CallFrame, ChooseDomain, Definition, MachineInstance, MachineStage, MonitorInstance,
+    QueuedEvent, Runtime, RuntimeConfig, TransitionCont,
 };
 use crate::value::{CANONICAL_NAN_BITS, ForeignBox, StrId, StringInterner, Value};
 
@@ -619,6 +619,16 @@ pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
         enc.write_u16(field);
     }
 
+    enc.write_var_u64(rt.definitions.len() as u64);
+    for d in &rt.definitions {
+        enc.write_u32(d.open);
+        enc.write_u32(d.fun);
+        enc.write_var_u64(d.captured.len() as u64);
+        for v in &d.captured {
+            enc.write_value(v);
+        }
+    }
+
     // Encode monitors.
     enc.write_var_u64(rt.monitors.len() as u64);
     for mon in &rt.monitors {
@@ -1126,6 +1136,25 @@ pub fn decode_canonical_with(
         record.assigned.insert((machine, dec.read_u16()?));
     }
 
+    let mut definitions = Vec::new();
+    for _ in 0..dec.read_usize()? {
+        let (open, fun) = (dec.read_u32()?, dec.read_u32()?);
+        for id in [open, fun] {
+            if (id as usize) >= code.funs.len() {
+                return Err(format!("invalid function {id} in a definition"));
+            }
+        }
+        let mut captured = Vec::new();
+        for _ in 0..dec.read_usize()? {
+            captured.push(dec.read_value(&strings, &registry, foreign_decoder)?);
+        }
+        definitions.push(Definition {
+            open,
+            fun,
+            captured,
+        });
+    }
+
     let mon_count = dec.read_usize()?;
     let mut monitors = Vec::with_capacity(mon_count);
     for _ in 0..mon_count {
@@ -1295,6 +1324,7 @@ pub fn decode_canonical_with(
         next_instance_id,
         step_count,
         in_setup,
+        definitions,
         record,
     ))
 }

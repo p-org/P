@@ -1056,8 +1056,8 @@ impl<'a> BodyChecker<'a> {
         if let Some(eid) = prog.event_by_name.get(name) {
             return Some(("an event", prog.events[eid.0 as usize].span));
         }
-        if let Some(id) = prog.const_by_name.get(name) {
-            return Some(("a constant", prog.consts[id.0 as usize].span));
+        if let Some(span) = prog.span_of_const(name) {
+            return Some(("a constant", span));
         }
         let (eid, elem) = prog.enum_elem_by_name.get(name)?;
         let elem = &prog.enums[eid.0 as usize].elements[elem.0 as usize];
@@ -1204,6 +1204,37 @@ impl<'a> BodyChecker<'a> {
         None
     }
 
+    /// `f(x, y)`, if `name` is a function here.
+    fn example_call(&self, name: &Ident) -> Option<String> {
+        let prog = &self.prog;
+        let of_machine =
+            (self.owner).and_then(|mid| prog.machines[mid.0 as usize].fun_by_name.get(&name.name));
+        let params = match prog.pure_by_name.get(&name.name) {
+            Some(pure) => &prog.pures[pure.0 as usize].params,
+            None => {
+                let fun = of_machine.or_else(|| prog.global_fun_by_name.get(&name.name))?;
+                &prog.funs[fun.0 as usize].params
+            }
+        };
+        let names: Vec<&str> = (params.iter())
+            .map(|p| prog.vars[p.0 as usize].name.as_str())
+            .collect();
+        Some(format!("{}({})", name.as_str(), names.join(", ")))
+    }
+
+    fn undefined_function<'n>(
+        &self,
+        name: &Ident,
+        candidates: impl IntoIterator<Item = &'n str>,
+    ) -> Diagnostic {
+        let error = Diagnostic::error(name.span, format!("undefined function '{}'", name.as_str()))
+            .with_code(codes::E_UNDEF_FUN);
+        if self.prog.span_of_const(&name.name).is_some() {
+            return error.with_help("this is a constant; write it without parentheses");
+        }
+        crate::with_did_you_mean(error, name.as_str(), candidates)
+    }
+
     fn record_callee(&mut self, callee: FunId) {
         if !self.verif_mode {
             let f = &mut self.prog.funs[self.fid.0 as usize];
@@ -1228,6 +1259,7 @@ impl<'a> BodyChecker<'a> {
                 Ok(HirStmt::Block(out, *sp))
             }
             Stmt::Var(decl) => self.check_var_decl(decl),
+            Stmt::Define(d) => self.check_define(d),
             Stmt::Assert { cond, msg, span } => {
                 let prev_vm = self.verif_mode;
                 if self.expr_uses_verif_syntax(cond) {
@@ -1683,7 +1715,9 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Stmt::FunCall { name, args, span } => {
-                if self.built_in_function(name, args, *span)?.is_some() {
+                let gives_value = self.built_in_function(name, args, *span)?.is_some()
+                    || self.prog.pure_by_name.contains_key(&name.name);
+                if gives_value {
                     let text = format!("nothing uses the value that '{}' gives", name.as_str());
                     let error = Diagnostic::error(name.span, text);
                     self.diag.report(error.with_code(codes::E_TYPE_MISMATCH))?;
@@ -1701,15 +1735,7 @@ impl<'a> BodyChecker<'a> {
                                 self.prog.machines[mid.0 as usize].fun_by_name.keys()
                             }))
                             .map(SmolStr::as_str);
-                    self.diag.report(crate::with_did_you_mean(
-                        Diagnostic::error(
-                            name.span,
-                            format!("undefined function '{}'", name.as_str()),
-                        )
-                        .with_code(codes::E_UNDEF_FUN),
-                        name.as_str(),
-                        fun_cands,
-                    ))?;
+                    self.diag.report(self.undefined_function(name, fun_cands))?;
                     return Ok(HirStmt::Error(*span));
                 };
                 self.record_callee(callee);
@@ -2080,7 +2106,7 @@ impl<'a> BodyChecker<'a> {
                         span: ident.span,
                     })
                 }
-                None if self.prog.const_by_name.contains_key(&ident.name) => {
+                None if self.taken_by_constant(&ident.name).is_some() => {
                     let text = format!("cannot assign to constant '{}'", ident.as_str());
                     self.diag.report(
                         Diagnostic::error(ident.span, text).with_code(codes::E_INVALID_LVALUE),
@@ -2324,6 +2350,19 @@ impl<'a> BodyChecker<'a> {
                 if let Some(&id) = self.prog.const_by_name.get(&ident.name) {
                     return Ok(self.constant(id, ident.span));
                 }
+                if let Some(&pure) = self.prog.open_const_by_name.get(&ident.name) {
+                    self.prog
+                        .index
+                        .record_ref(SymbolRef::Pure(pure), ident.span);
+                    return Ok(HirExpr {
+                        kind: HirExprKind::PureCall {
+                            pure,
+                            args: Vec::new(),
+                        },
+                        ty: self.prog.pures[pure.0 as usize].ret.clone(),
+                        span: ident.span,
+                    });
+                }
                 if let Some(&evid) = self.prog.event_by_name.get(&ident.name) {
                     self.prog
                         .index
@@ -2356,6 +2395,7 @@ impl<'a> BodyChecker<'a> {
                     .chain(self.prog.global_param_by_name.keys())
                     .chain(self.prog.enum_elem_by_name.keys())
                     .chain(self.prog.const_by_name.keys())
+                    .chain(self.prog.open_const_by_name.keys())
                     .chain(self.prog.event_by_name.keys())
                     .chain(
                         self.owner
@@ -2369,15 +2409,15 @@ impl<'a> BodyChecker<'a> {
                             .flatten(),
                     )
                     .map(SmolStr::as_str);
-                self.diag.report(crate::with_did_you_mean(
-                    Diagnostic::error(
-                        ident.span,
-                        format!("undefined identifier '{}'", ident.as_str()),
-                    )
-                    .with_code(codes::E_UNDEF_VAR),
-                    ident.as_str(),
-                    id_cands,
-                ))?;
+                let error = Diagnostic::error(
+                    ident.span,
+                    format!("undefined identifier '{}'", ident.as_str()),
+                )
+                .with_code(codes::E_UNDEF_VAR);
+                self.diag.report(match self.example_call(ident) {
+                    Some(call) => error.with_help(format!("this is a function; write `{call}`")),
+                    None => crate::with_did_you_mean(error, ident.as_str(), id_cands),
+                })?;
                 Ok(err_expr(ident.span))
             }
             Expr::Bool(b, sp) => Ok(HirExpr {
@@ -4062,12 +4102,7 @@ impl<'a> BodyChecker<'a> {
                         .flat_map(|mid| self.prog.machines[mid.0 as usize].fun_by_name.keys()),
                 )
                 .map(SmolStr::as_str);
-            self.diag.report(crate::with_did_you_mean(
-                Diagnostic::error(name.span, format!("undefined function '{}'", name.as_str()))
-                    .with_code(codes::E_UNDEF_FUN),
-                name.as_str(),
-                fun_cands,
-            ))?;
+            self.diag.report(self.undefined_function(name, fun_cands))?;
             return Ok(err_expr(span));
         };
         if self.verif_mode {

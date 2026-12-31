@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use p_ir::p_sema::hir::FunRole;
 use p_span::Span;
 use rustc_hash::FxHashSet;
 
@@ -261,9 +260,8 @@ pub struct CoverageSnapshot {
     pub branches: BTreeSet<(FuncId, Pc, bool)>,
 }
 
-/// The arguments in a test are not part of the model.
 fn is_counted(f: &CodeFun) -> bool {
-    !f.is_foreign && f.role != FunRole::TestArguments
+    !f.is_foreign && !f.is_open && !f.role.is_test_code()
 }
 
 fn counted_funs(code: &Code) -> impl Iterator<Item = &CodeFun> {

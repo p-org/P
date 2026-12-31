@@ -86,8 +86,7 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
         }
     }
 
-    // PLean proves things about the machines, not about a test.
-    let funs = || (core.funs.iter()).filter(|f| f.role != FunRole::TestArguments);
+    let funs = || core.funs.iter().filter(|f| !f.role.is_test_code());
     for (name, ty, span) in (funs().map(|f| (&f.name, &f.ret, f.span)))
         .chain(core.pures.iter().map(|p| (&p.name, &p.ret, p.span)))
     {
@@ -364,6 +363,8 @@ impl Checker<'_> {
             HirStmt::Block(ss, _) => ss.iter().for_each(|s| self.stmt(s)),
             HirStmt::Assert { cond, .. } | HirStmt::Assume { cond, .. } => self.expr(cond),
             HirStmt::Print { msg, .. } => self.message(msg),
+            // The values that it takes are variables.
+            HirStmt::Define(_) => {}
             HirStmt::Return { value, .. } => value.iter().for_each(|v| self.expr(v)),
             HirStmt::Assign { lhs, rhs, .. } => {
                 self.lvalue(lhs);

@@ -20,9 +20,9 @@ use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 pub use p_sema::BufferKind;
 use p_sema::effects::params_read;
 use p_sema::hir::{
-    self, ConstVal, EnumId, EventId, EventSetId, FunId, FunRole, HirExpr, HirExprKind, HirFun,
-    HirLValue, HirLValueKind, HirLoopInvariant, HirStmt, InterfaceId, MachineId, ModuleInfo,
-    Program, PureId, StateId, VarId, VarRole,
+    self, ConstVal, EnumId, EventId, EventSetId, FunId, FunRole, HirDefinition, HirExpr,
+    HirExprKind, HirFun, HirLValue, HirLValueKind, HirLoopInvariant, HirStmt, InterfaceId,
+    MachineId, ModuleInfo, Program, PureId, StateId, VarId, VarRole,
 };
 use p_sema::ty::PType;
 use p_sema::{MachineKind, Temperature};
@@ -186,6 +186,8 @@ pub struct IrPure {
     pub params: Vec<VarId>,
     pub ret: PType,
     pub body: Option<HirExpr>,
+    /// A constant without a value.
+    pub is_const: bool,
     pub span: Span,
 }
 
@@ -213,6 +215,9 @@ pub struct SystemPlan {
     pub link_map: BTreeMap<InterfaceId, BTreeMap<InterfaceId, InterfaceId>>,
     /// Computes the arguments of `main`, if it has parameters.
     pub main_args: Option<FunId>,
+    /// What the test defines for functions and constants that the model leaves open. The code of
+    /// the driver can define others.
+    pub defines: Vec<(PureId, FunId)>,
     /// In the order in which they see an event.
     pub monitors: Vec<PlanMonitor>,
     pub private_events: BTreeSet<EventId>,
@@ -369,7 +374,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
         global_funs: program
             .funs
             .iter()
-            .filter(|f| f.owner.is_none() && f.role != FunRole::TestArguments)
+            .filter(|f| f.owner.is_none() && !f.role.is_test_code())
             .map(|f| f.id)
             .collect(),
         pures: program
@@ -381,6 +386,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
                 params: p.params.clone(),
                 ret: p.ret.clone(),
                 body: p.body.clone(),
+                is_const: p.is_const,
                 span: p.span,
             })
             .collect(),
@@ -532,6 +538,7 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
         checks.sort_by_key(|m| m.machine);
         for plan in &mut plans[first_plan..] {
             plan.main_args = t.main_args;
+            plan.defines = t.defines.iter().map(|d| (d.pure, d.fun)).collect();
             plan.monitors.extend(checks.iter().cloned());
         }
     }
@@ -612,6 +619,7 @@ fn plan_from_module_info(
         interface_def: info.interface_def.clone(),
         link_map: info.link_map.clone(),
         main_args: None,
+        defines: Vec::new(),
         monitors: (info.monitor_map.iter())
             .map(|(&machine, interfaces)| PlanMonitor {
                 machine,
@@ -1013,6 +1021,10 @@ fn subst_vars_stmt(stmt: &HirStmt, map: &FxHashMap<VarId, VarId>) -> HirStmt {
             msg: msg.as_ref().map(|m| subst_vars_expr(m, map)),
             span: *span,
         },
+        HirStmt::Define(d) => HirStmt::Define(HirDefinition {
+            captured: d.captured.iter().map(|e| subst_vars_expr(e, map)).collect(),
+            ..d.clone()
+        }),
         HirStmt::Print { msg, span } => HirStmt::Print {
             msg: subst_vars_expr(msg, map),
             span: *span,
@@ -1259,6 +1271,7 @@ fn collect_reads_stmt(stmt: &HirStmt, reads: &mut FxHashSet<VarId>) {
             }
         }
         HirStmt::Print { msg, .. } => collect_reads_expr(msg, reads),
+        HirStmt::Define(d) => d.captured.iter().for_each(|e| collect_reads_expr(e, reads)),
         HirStmt::Return { value: Some(v), .. } => collect_reads_expr(v, reads),
         HirStmt::Assign { lhs, rhs, .. } => {
             // Whole-variable overwrite (`x = rhs`) does not observe the previous value of `x`;

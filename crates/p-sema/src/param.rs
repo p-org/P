@@ -5,14 +5,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_syntax::ast::{BinOp, Expr, ParamVal, ProgramFile, TWise, TopDecl, UnaryOp};
+use rustc_hash::FxHashSet;
 use smol_str::SmolStr;
 
 use crate::constants::simple_constants;
+use crate::definitions::check_everything_is_defined;
 use crate::effects::params_read;
 use crate::env::AstIndex;
 use crate::hir::{ConstVal, Program, TestId, VarId};
 use crate::index::SymbolRef;
 use crate::ty::PType;
+
+fn defined_later(constant: &str) -> String {
+    format!("a test gives '{constant}' its value after it has chosen its parameters")
+}
 
 /// Evaluates a simple constant expression over a `param` assignment store.
 pub fn eval_simple_expr(
@@ -226,6 +232,7 @@ pub fn check_parametric_tests(
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
     let constants = simple_constants(prog);
+    let mut misplaced = FxHashSet::default();
     for idx in 0..prog.tests.len() {
         let tid = TestId(idx as u32);
         let Some(&(file_idx, decl_idx)) = ast_index.test_ast.get(&tid) else {
@@ -236,10 +243,17 @@ pub fn check_parametric_tests(
         };
         let errors_before = diag.error_count();
         let is_block = test_ast.block.is_some();
-        let wording = |message: String| match is_block {
-            true => (message.replace("assume expression", "`where` condition"))
-                .replace("test assume clause", "`where` condition"),
-            false => message,
+        let open_constants: Vec<SmolStr> = prog.open_const_by_name.keys().cloned().collect();
+        let wording = |message: String| {
+            let unknown = |name: &&SmolStr| message.contains(&format!("undefined param '{name}'"));
+            if let Some(name) = open_constants.iter().find(unknown) {
+                return defined_later(name);
+            }
+            match is_block {
+                true => (message.replace("assume expression", "`where` condition"))
+                    .replace("test assume clause", "`where` condition"),
+                false => message,
+            }
         };
 
         let mut seen_params: BTreeSet<SmolStr> = BTreeSet::new();
@@ -300,10 +314,14 @@ pub fn check_parametric_tests(
                             Some(ConstVal::Int(n)) => ParamVal::Int(*n, name.span),
                             Some(ConstVal::Bool(b)) => ParamVal::Bool(*b, name.span),
                             None => {
-                                let text = format!(
-                                    "'{}' is not a constant of type 'int' or 'bool'",
-                                    name.as_str()
-                                );
+                                let is_open = prog.open_const_by_name.contains_key(&name.name);
+                                let text = match is_open {
+                                    true => defined_later(name.as_str()),
+                                    false => format!(
+                                        "'{}' is not a constant of type 'int' or 'bool'",
+                                        name.as_str()
+                                    ),
+                                };
                                 diag.report(
                                     Diagnostic::error(name.span, text)
                                         .with_code(codes::E_PARAM_ERROR),
@@ -486,6 +504,9 @@ pub fn check_parametric_tests(
             )?;
         }
         check_params_have_values(TestId(idx as u32), &param_var_ids, is_block, prog, diag)?;
+        if is_block {
+            check_everything_is_defined(&prog.tests[idx], &mut misplaced, prog, diag)?;
+        }
     }
     Ok(())
 }

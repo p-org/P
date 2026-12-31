@@ -4,6 +4,7 @@
 pub mod check;
 mod conditions;
 pub mod constants;
+mod definitions;
 mod desugar;
 pub mod effects;
 mod enum_values;

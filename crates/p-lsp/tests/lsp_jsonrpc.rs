@@ -3346,3 +3346,200 @@ machine Main {
     // A name that the program uses is still refused.
     assert!(results[names.len()].is_null(), "{}", results[names.len()]);
 }
+
+/// The text of each edit, with the text around it: `[x]` marks what a rename replaces.
+fn renamed(src: &str, result: &Value) -> Vec<String> {
+    let changes = result["changes"].as_object().expect("a rename");
+    let edits = changes.values().flat_map(|e| e.as_array().unwrap());
+    let mut places: Vec<(u64, u64, String)> = edits
+        .map(|edit| {
+            let place = |end: &str, part: &str| edit["range"][end][part].as_u64().unwrap();
+            let (line, from, to) = (
+                place("start", "line"),
+                place("start", "character"),
+                place("end", "character"),
+            );
+            let text = src.lines().nth(line as usize).unwrap();
+            let (before, rest) = text.split_at(from as usize);
+            let (name, after) = rest.split_at((to - from) as usize);
+            let text = format!("{before}[{name}]{after}");
+            (line, from, text.trim().to_string())
+        })
+        .collect();
+    places.sort();
+    places.into_iter().map(|(_, _, text)| text).collect()
+}
+
+const DEFINITIONS: &str = "\
+event eGo;
+const top: int;
+const known: int = 3;
+pure weight(n: int, by: machine): int;
+pure doubled(n: int): int = 2 * n;
+pure next(n: int): int;
+machine Driver {
+    var field: int;
+    var rest: int;
+    start state Init {
+        entry {
+            var here = 5;
+            define weight(m, by) = if (by == this) m + here + field else doubled(m);
+            field = weight(top, this);
+        }
+    }
+}
+invariant small: forall (d: Driver) :: weight(d.field, d) < top;
+test tcOne(count: int in [1, 2]) {
+    system { Driver };
+    main Driver;
+    define top = count + known;
+    define next(k) = k + 1;
+}
+";
+
+#[test]
+fn definitions_have_hover_definition_and_references() {
+    let uri = "file:///virtual/p_lsp_ask/define.p";
+    let src = DEFINITIONS;
+    let at = |needle: &str| json!({ "position": position(src, needle) });
+    let hover = |needle| ("textDocument/hover", at(needle));
+    let results = ask(
+        uri,
+        src,
+        &[
+            hover("top = count"),
+            hover("weight(m, by)"),
+            hover("m + here"),
+            hover("here + field"),
+            hover("count + known"),
+            ("textDocument/definition", at("weight(m, by)")),
+            ("textDocument/definition", at("top = count")),
+            ("textDocument/completion", at("var here")),
+        ],
+    );
+    for (result, texts) in results.iter().zip([
+        &["const top: int;", "a test or its driver defines it"][..],
+        &[
+            "pure weight(n: int, by: machine): int",
+            "a test or its driver defines it",
+        ],
+        &["m: int", "parameter"],
+        &["here: int", "local variable"],
+        &["count: int", "parameter of test"],
+    ]) {
+        for text in texts {
+            assert!(result.to_string().contains(text), "{text}: {result}");
+        }
+    }
+    for (result, line) in [(&results[5], 3), (&results[6], 1)] {
+        assert_eq!(result["range"]["start"]["line"], line, "{result}");
+    }
+    let items = results[7].as_array().expect("a list of words");
+    let kind = |name: &str| {
+        let item = items.iter().find(|item| item["label"] == name);
+        item.map(|item| (item["kind"].as_u64().unwrap(), item["detail"].as_str()))
+    };
+    assert_eq!(kind("top"), Some((21, Some("int"))));
+    assert_eq!(kind("known"), Some((21, Some("int"))));
+    assert_eq!(kind("weight"), Some((3, Some("pure -> int"))));
+    assert_eq!(kind("define").map(|(kind, _)| kind), Some(14));
+}
+
+#[test]
+fn definitions_can_be_renamed() {
+    let uri = "file:///virtual/p_lsp_ask/define.p";
+    let src = DEFINITIONS;
+    let rename = |needle: &str, new_name: &str| {
+        let params = json!({ "position": position(src, needle), "newName": new_name });
+        ("textDocument/rename", params)
+    };
+    let results = ask(
+        uri,
+        src,
+        &[
+            rename("top: int", "limit"),
+            rename("weight(m, by)", "load"),
+            rename("m + here", "k"),
+            rename("here + field", "there"),
+            rename("field: int", "total"),
+        ],
+    );
+    let expected: [&[&str]; 5] = [
+        &[
+            "const [top]: int;",
+            "field = weight([top], this);",
+            "invariant small: forall (d: Driver) :: weight(d.field, d) < [top];",
+            "define [top] = count + known;",
+        ],
+        &[
+            "pure [weight](n: int, by: machine): int;",
+            "define [weight](m, by) = if (by == this) m + here + field else doubled(m);",
+            "field = [weight](top, this);",
+            "invariant small: forall (d: Driver) :: [weight](d.field, d) < top;",
+        ],
+        &[
+            "define weight([m], by) = if (by == this) m + here + field else doubled(m);",
+            "define weight(m, by) = if (by == this) [m] + here + field else doubled(m);",
+            "define weight(m, by) = if (by == this) m + here + field else doubled([m]);",
+        ],
+        &[
+            "var [here] = 5;",
+            "define weight(m, by) = if (by == this) m + [here] + field else doubled(m);",
+        ],
+        &[
+            "var [field]: int;",
+            "define weight(m, by) = if (by == this) m + here + [field] else doubled(m);",
+            "[field] = weight(top, this);",
+            "invariant small: forall (d: Driver) :: weight(d.[field], d) < top;",
+        ],
+    ];
+    for (result, places) in results.iter().zip(expected) {
+        assert_eq!(renamed(src, result), places);
+    }
+}
+
+/// A new name must not change what another name means.
+#[test]
+fn a_definition_does_not_get_a_name_that_is_in_use() {
+    let uri = "file:///virtual/p_lsp_ask/define.p";
+    let src = DEFINITIONS;
+    let cases = [
+        // The definition would find its own `m`, `by` or the variable of the driver.
+        ("here = 5", "m", "nested receive handler or definition"),
+        ("field: int", "by", "would be captured by a local variable"),
+        ("m + here", "here", "same function scope"),
+        ("m + here", "field", "same function scope"),
+        ("m + here", "rest", "would shadow field"),
+        ("m + here", "by", "same function scope"),
+        ("m + here", "top", "constant 'top' is already declared"),
+        ("count: int", "top", "constant 'top' is already declared"),
+        ("count: int", "k", "a definition in test 'tcOne'"),
+        ("k + 1", "count", "test 'tcOne' already has a parameter"),
+        ("top: int", "known", "constant 'known' is already declared"),
+        ("known: int", "top", "constant 'top' is already declared"),
+        ("top: int", "here", "a variable is already called 'here'"),
+        ("top: int", "eGo", "event 'eGo' is already declared"),
+        ("weight(n", "doubled", "'doubled' is already declared"),
+    ];
+    for (needle, new_name, reason) in cases {
+        let position = position(src, needle);
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": uri }, "position": position, "newName": new_name } });
+        let responses = run_session(&[
+            json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": { "rootUri": "file:///virtual/p_lsp_ask", "capabilities": {} } }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": { "uri": uri, "languageId": "p", "version": 1, "text": src } } }),
+            request,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ]);
+        let response = find_response(&responses, 1);
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(reason),
+            "{needle} -> {new_name}: {response}"
+        );
+    }
+}

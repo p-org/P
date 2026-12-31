@@ -142,13 +142,24 @@ fn reads<'a>(eval: &mut Eval<'a>, ex: &'a Ex, env: &mut Env, outer: bool, out: &
         return;
     }
     let state_of = match ex {
-        Ex::MachineField { .. } | Ex::SpecField { .. } | Ex::Index(_, _) | Ex::Param(_) => {
+        Ex::MachineField { .. }
+        | Ex::SpecField { .. }
+        | Ex::Index(_, _)
+        | Ex::Param(_)
+        | Ex::Captured(..) => {
             if let Ok(value) = eval.value(ex, env) {
                 let name = eval.text(ex);
                 out.reads.push((name, eval.show(&Val::Value(value))));
                 return;
             }
             None
+        }
+        Ex::Call(f, _) if eval.properties.pures[*f].is_const => {
+            if let Ok(value) = eval.value(ex, env) {
+                let name = eval.properties.pures[*f].name.to_string();
+                out.reads.push((name, eval.show(&Val::Value(value))));
+            }
+            return;
         }
         Ex::InState(a, _, _) => eval.value(a, env).ok().and_then(|v| {
             let m = eval.machine(&v)?;
@@ -225,6 +236,11 @@ pub(super) fn text(eval: &Eval, ex: &Ex) -> String {
             .map_or("?", SmolStr::as_str)
             .to_string(),
         Ex::Param(slot) => code.global_params[*slot as usize].name.to_string(),
+        Ex::Captured(_, _, name) => name.to_string(),
+        Ex::DefinedBy(open, _) => format!("define {}", code.funs[*open as usize].name),
+        Ex::Call(f, _) if eval.properties.pures[*f].is_const => {
+            eval.properties.pures[*f].name.to_string()
+        }
         Ex::MachineField {
             base,
             kind,

@@ -137,7 +137,9 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
         .chain(v.axioms.iter().map(|x| &x.body))
         .chain(v.inits.iter().map(|x| &x.body))
         .chain(core.pures.iter().filter_map(|p| p.body.as_ref()));
-    for part in queries_header(core.funs.iter().flat_map(|f| &f.body), formulas) {
+    // A proof is about the machines, for everything that a test can define.
+    let funs = core.funs.iter().filter(|f| !f.role.is_test_code());
+    for part in queries_header(funs.flat_map(|f| &f.body), formulas) {
         part.lines().for_each(|l| w.writeln(l));
         w.blank();
     }

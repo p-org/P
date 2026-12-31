@@ -516,6 +516,12 @@ impl<'a> StmtEmitter<'a> {
                 any
             }
             HirStmt::Empty(_) | HirStmt::Error(_) => false,
+            // The proof holds for everything that a test can define.
+            HirStmt::Define(d) => {
+                let name = &self.core.pures[d.pure.0 as usize].name;
+                w.writeln(&format!("-- define {}", sanitize_ident(name)));
+                false
+            }
             HirStmt::Assert { cond, .. } => {
                 let mut ec = self.make_ec();
                 let prop = ec.emit_prop(cond);
@@ -1093,6 +1099,7 @@ fn report_unsupported_expr_calls_stmt(
             }
         }
         HirStmt::Print { msg, .. } => report_unsupported_expr_calls_expr(msg, core, diags),
+        HirStmt::Define(_) => {}
         HirStmt::Return { value: Some(v), .. } => {
             report_unsupported_expr_calls_expr(v, core, diags);
         }
@@ -1316,6 +1323,7 @@ impl<'a> ForeachItems<'a> {
                 msg.iter().for_each(|m| self.expr(m));
             }
             HirStmt::Print { msg, .. } => self.expr(msg),
+            HirStmt::Define(d) => d.captured.iter().for_each(|e| self.expr(e)),
             HirStmt::Return { value, .. } => value.iter().for_each(|v| self.expr(v)),
             HirStmt::Send {
                 target,

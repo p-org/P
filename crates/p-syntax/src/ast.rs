@@ -369,6 +369,7 @@ pub struct LoopInvariant {
 pub enum Stmt {
     Block(Vec<Stmt>, Span),
     Var(VarDecl),
+    Define(Box<Definition>),
     Assert {
         cond: Expr,
         msg: Option<Expr>,
@@ -601,6 +602,7 @@ impl Stmt {
             | Stmt::Receive { span: s, .. }
             | Stmt::Empty(s)
             | Stmt::Error(s) => *s,
+            Stmt::Define(d) => d.span,
         }
     }
 }
@@ -943,6 +945,18 @@ pub struct GlobalParamDecl {
 pub struct ConstDecl {
     pub name: Ident,
     pub ty: Option<TypeExpr>,
+    /// `None` if each test gives it a value: `const members: set[machine];`.
+    pub value: Option<Expr>,
+    pub span: Span,
+}
+
+/// `define f(x) = e;`: what a test uses for a `pure` function or a constant that the model leaves
+/// open.
+#[derive(Debug, Clone)]
+pub struct Definition {
+    pub name: Ident,
+    /// `None` without parentheses, for a constant.
+    pub params: Option<Vec<HandlerParam>>,
     pub value: Expr,
     pub span: Span,
 }
@@ -990,6 +1004,7 @@ pub struct TestBlock {
     /// The machine `TestDecl::main` with its arguments.
     pub main: TestUse,
     pub checks: Vec<CheckClause>,
+    pub defines: Vec<Definition>,
     /// The words in the order written, for the formatter.
     pub order: Vec<TestItem>,
 }
@@ -1000,12 +1015,14 @@ pub enum TestItem {
     Main(Span),
     /// The next clause of `TestBlock::checks`.
     Check(Span),
+    /// The next one of `TestBlock::defines`.
+    Define(Span),
 }
 
 impl TestItem {
     pub fn span(self) -> Span {
         match self {
-            TestItem::System(s) | TestItem::Main(s) | TestItem::Check(s) => s,
+            TestItem::System(s) | TestItem::Main(s) | TestItem::Check(s) | TestItem::Define(s) => s,
         }
     }
 }

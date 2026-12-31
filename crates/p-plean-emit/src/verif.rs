@@ -284,6 +284,10 @@ pub(crate) fn emit_inits(
                 let v_name = sanitize_ident(&v.name);
                 if i < m.param_count {
                     clauses.extend(existing_machine(core, &v.ty, &format!("m.{v_name}")));
+                } else if let Some(init) = &v.init {
+                    let mut sc = SpecExprCtx::new(core, types, pures, None, false);
+                    let value = sc.emit_val(init);
+                    clauses.push(format!("(m.{v_name} = {value})"));
                 } else if is_default_init_field_type(&v.ty) && !given.contains(&vid) {
                     let dflt = types.default_expr(core, &v.ty);
                     clauses.push(format!("(m.{v_name} = {dflt})"));
@@ -330,7 +334,7 @@ fn existing_machine(core: &CoreProgram, ty: &PType, value: &str) -> Option<Strin
 }
 
 /// The machine variables that an `init-condition` reads, also through `pure` functions.
-fn fields_with_init_condition(core: &CoreProgram) -> BTreeSet<VarId> {
+pub(crate) fn fields_with_init_condition(core: &CoreProgram) -> BTreeSet<VarId> {
     let mut fields = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut todo: Vec<&HirExpr> = core.verif.inits.iter().map(|i| &i.body).collect();

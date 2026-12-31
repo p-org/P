@@ -104,6 +104,8 @@ pub struct IrVar {
     pub is_ghost: bool,
     pub role: VarRole,
     pub owner_machine: Option<MachineId>,
+    /// The constant a field starts with, if not the default of its type.
+    pub init: Option<HirExpr>,
     pub span: Span,
 }
 
@@ -316,6 +318,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
                 is_ghost: v.is_ghost,
                 role: v.role,
                 owner_machine: v.owner_machine,
+                init: v.init.clone(),
                 span: v.span,
             })
             .collect(),
@@ -1218,6 +1221,10 @@ fn subst_vars_expr(e: &HirExpr, map: &FxHashMap<VarId, VarId>) -> HirExpr {
         HirExprKind::Tuple(es) => {
             HirExprKind::Tuple(es.iter().map(|x| subst_vars_expr(x, map)).collect())
         }
+        HirExprKind::Collection { op, args } => HirExprKind::Collection {
+            op: *op,
+            args: args.iter().map(|x| subst_vars_expr(x, map)).collect(),
+        },
         HirExprKind::NamedTuple(fs) => HirExprKind::NamedTuple(
             fs.iter()
                 .map(|(n, x)| (n.clone(), subst_vars_expr(x, map)))
@@ -1502,6 +1509,7 @@ fn collect_reads_expr(e: &HirExpr, reads: &mut FxHashSet<VarId>) {
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {

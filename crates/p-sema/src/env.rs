@@ -429,6 +429,8 @@ pub fn collect_declarations(
                             is_ghost: false,
                             role: VarRole::GlobalParam,
                             owner_machine: None,
+                            init: None,
+                            is_loop_var: false,
                             span: name.span,
                         });
                         prog.global_params.push(vid);
@@ -666,6 +668,8 @@ pub fn alloc_var(
         is_ghost,
         role,
         owner_machine,
+        init: None,
+        is_loop_var: false,
         span,
     });
     prog.index.record_def(SymbolRef::Var(id), span);
@@ -1132,10 +1136,15 @@ fn resolve_machine_decl(
 
     // 2. Machine parameters and fields (`var` / `ghost var`)
     let mut field_spans: FxHashMap<SmolStr, Span> = FxHashMap::default();
-    let params = (m.params.iter()).map(|p| (std::slice::from_ref(&p.name), &p.ty, false, true));
-    let vars = (m.vars.iter()).map(|vd| (&vd.names[..], &vd.ty, vd.is_ghost, false));
+    let params =
+        (m.params.iter()).map(|p| (std::slice::from_ref(&p.name), Some(&p.ty), false, true));
+    let vars = (m.vars.iter()).map(|vd| (&vd.names[..], vd.ty.as_ref(), vd.is_ghost, false));
     for (names, ty, is_ghost, is_param) in params.chain(vars) {
-        let ty = resolve_type_expr(ty, prog, diag)?;
+        let ty = match ty {
+            Some(ty) => resolve_type_expr(ty, prog, diag)?,
+            // `check_field_values` finds the type.
+            None => PType::Error,
+        };
         for name in names {
             if !check_dup(&mut field_spans, name, "machine variable", diag)? {
                 continue;

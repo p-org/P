@@ -191,6 +191,10 @@ pub struct HirVar {
     pub is_ghost: bool,
     pub role: VarRole,
     pub owner_machine: Option<MachineId>,
+    /// The constant a field starts with, if not the default of its type.
+    pub init: Option<HirExpr>,
+    /// Declared by a `for` loop, so the program cannot assign it.
+    pub is_loop_var: bool,
     pub span: Span,
 }
 
@@ -519,6 +523,63 @@ pub struct HirExpr {
     pub span: Span,
 }
 
+impl HirExpr {
+    /// The parts of this expression, in the order in which they are evaluated.
+    pub fn children(&self) -> Vec<&HirExpr> {
+        match &self.kind {
+            HirExprKind::Unary { expr, .. }
+            | HirExprKind::FieldAccess { base: expr, .. }
+            | HirExprKind::MachineFieldAccess { base: expr, .. }
+            | HirExprKind::EventPayloadAccess { base: expr, .. }
+            | HirExprKind::TupleAccess { base: expr, .. }
+            | HirExprKind::Keys(expr)
+            | HirExprKind::Values(expr)
+            | HirExprKind::Sizeof(expr)
+            | HirExprKind::Cast { expr, .. }
+            | HirExprKind::Choose(Some(expr))
+            | HirExprKind::Inflight(expr)
+            | HirExprKind::Unsent(expr)
+            | HirExprKind::Sent(expr)
+            | HirExprKind::Received(expr)
+            | HirExprKind::StateOf(expr)
+            | HirExprKind::Is { expr, .. }
+            | HirExprKind::NewSends { body: expr, .. }
+            | HirExprKind::Quant { body: expr, .. } => vec![expr],
+            HirExprKind::Binary { lhs, rhs, .. }
+            | HirExprKind::Index {
+                base: lhs,
+                index: rhs,
+            }
+            | HirExprKind::Targets {
+                expr: lhs,
+                target: rhs,
+            } => vec![lhs, rhs],
+            HirExprKind::Tuple(es)
+            | HirExprKind::Format { args: es, .. }
+            | HirExprKind::Collection { args: es, .. }
+            | HirExprKind::New { args: es, .. }
+            | HirExprKind::Call { args: es, .. }
+            | HirExprKind::PureCall { args: es, .. } => es.iter().collect(),
+            HirExprKind::NamedTuple(fs) => fs.iter().map(|(_, x)| x).collect(),
+            HirExprKind::Var(_)
+            | HirExprKind::EnumElem(_, _)
+            | HirExprKind::EventRef(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Int(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::Null
+            | HirExprKind::String(_)
+            | HirExprKind::This(_)
+            | HirExprKind::SpecRef(_)
+            | HirExprKind::Nondet
+            | HirExprKind::FairNondet
+            | HirExprKind::Choose(None)
+            | HirExprKind::Default(_)
+            | HirExprKind::Error => Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum HirExprKind {
     Var(VarId),
@@ -564,6 +625,11 @@ pub enum HirExprKind {
     Keys(Box<HirExpr>),
     Values(Box<HirExpr>),
     Sizeof(Box<HirExpr>),
+    /// Evaluates each of `args` once, from left to right.
+    Collection {
+        op: CollectionOp,
+        args: Vec<HirExpr>,
+    },
     Default(PType),
     New {
         interface: InterfaceId,
@@ -618,6 +684,23 @@ pub enum HirExprKind {
         body: Box<HirExpr>,
     },
     Error,
+}
+
+/// What the simpler nodes cannot do, as they would evaluate a part twice, or in another order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionOp {
+    /// `m.get(k, d)`
+    Get,
+    /// `m.keys()`, which is a set
+    KeySet,
+    /// `s.last()`
+    Last,
+    /// `c.contains(x)`, with `c` evaluated first
+    Contains,
+    /// `[a, b]`, `{a, b}` or `{k: v, l: w}`, as the type of the node says. The parts of a map are
+    /// `k, v, l, w`. All of them are evaluated before the map is built, which fails if two keys
+    /// are equal.
+    Literal,
 }
 
 #[derive(Debug, Clone)]

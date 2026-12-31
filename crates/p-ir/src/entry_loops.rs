@@ -242,6 +242,7 @@ impl<'a> Flow<'a> {
             } => self.expr(lhs) && self.expr(rhs),
             HirExprKind::Tuple(es)
             | HirExprKind::Format { args: es, .. }
+            | HirExprKind::Collection { args: es, .. }
             | HirExprKind::New { args: es, .. }
             | HirExprKind::PureCall { args: es, .. } => self.exprs(es),
             HirExprKind::NamedTuple(fields) => fields.iter().all(|(_, e)| self.expr(e)),

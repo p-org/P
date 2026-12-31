@@ -10,7 +10,7 @@ pub const E_UNTERMINATED_STRING: &str = "E0003";
 pub const E_SYNTAX: &str = "E0010";
 pub const E_MISSING_SEMICOLON: &str = "E0011";
 pub const E_UNBALANCED_BRACES: &str = "E0012";
-pub const E_VAR_DECL_ORDER: &str = "E0013";
+pub const E_VAR_DECL_PLACE: &str = "E0013";
 pub const E_DEPRECATED_SYNTAX: &str = "E0090";
 
 // ---- P0001–P0099: p-project (Project manifest & file discovery) ----
@@ -46,6 +46,8 @@ pub const E_FOREACH_ITERATOR: &str = "E0210";
 pub const E_INVALID_COLLECTION_OP: &str = "E0211";
 pub const E_INVALID_CHOOSE: &str = "E0212";
 pub const E_ARGUMENT_ORDER: &str = "E0213";
+pub const E_FIELD_VALUE: &str = "E0214";
+pub const E_DUP_KEY: &str = "E0215";
 pub const E_NULL_TARGET: &str = "E0220";
 
 // ---- E0300–E0399: p-sema (Machines, specs, scenarios & capabilities) ----

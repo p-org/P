@@ -142,33 +142,42 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// Whether the token at `delta` opens a parenthesis that closes right before a `;`.
+    fn is_paren_statement_end_at(&self, delta: usize) -> bool {
+        let open = self.pos + delta;
+        let mut depth = 0usize;
+        for (i, tok) in self.tokens.iter().enumerate().skip(open) {
+            match tok.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return i > open && self.tokens[i + 1].kind == TokenKind::Semi;
+            }
+        }
+        false
+    }
+
     fn looks_like_while_clause_or_block(&self) -> bool {
         if self.at(TokenKind::LBrace) || self.at(TokenKind::Invariant) {
             return true;
         }
         (self.at_ident_text("done_with") || self.at_ident_text("decreasing"))
-            && !matches!(
-                self.peek_at(1).kind,
-                TokenKind::Eq
-                    | TokenKind::PlusEq
-                    | TokenKind::MinusEq
-                    | TokenKind::Dot
-                    | TokenKind::LBrack
-            )
+            && !self.is_assigned_at(1)
+    }
+
+    /// Whether the name before the token at `delta` starts an assignment.
+    fn is_assigned_at(&self, delta: usize) -> bool {
+        let kind = self.peek_at(delta).kind;
+        kind.is_assignment() || matches!(kind, TokenKind::Dot | TokenKind::LBrack)
     }
 
     fn try_parse_while_clause(&mut self, kw: &str) -> Option<Expr> {
         if !self.at_ident_text(kw) {
             return None;
         }
-        if matches!(
-            self.peek_at(1).kind,
-            TokenKind::Eq
-                | TokenKind::PlusEq
-                | TokenKind::MinusEq
-                | TokenKind::Dot
-                | TokenKind::LBrack
-        ) {
+        if self.is_assigned_at(1) {
             return None;
         }
         let saved_pos = self.pos;
@@ -341,15 +350,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Skips the rest of a malformed statement, with its body if it has one.
     fn sync_stmt(&mut self) {
-        while !self.at_eof() {
-            if self.eat(TokenKind::Semi).is_some() {
-                return;
-            }
-            if self.at(TokenKind::RBrace) {
-                return;
-            }
-            self.bump();
+        self.sync_member();
+        while self.at(TokenKind::Else) {
+            self.sync_member();
         }
     }
 
@@ -825,13 +830,40 @@ impl<'a> Parser<'a> {
         let vspan = self.expect(TokenKind::Var)?.span;
         let start = ghost_span.unwrap_or(vspan);
         let names = self.parse_ident_list()?;
-        self.expect(TokenKind::Colon)?;
-        let ty = self.parse_type()?;
+        if !self.at(TokenKind::Colon) && !self.at(TokenKind::Eq) {
+            let tok = self.peek();
+            let name = names[0].as_str();
+            self.error(
+                tok.span,
+                format!(
+                    "expected ':' and a type, or '=' and a value, after 'var {name}', found {}",
+                    tok.kind.describe()
+                ),
+            );
+            return Err(());
+        }
+        let ty = if self.eat(TokenKind::Colon).is_some() {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let init = if let Some(eq) = self.eat(TokenKind::Eq) {
+            if names.len() > 1 {
+                self.error(
+                    eq.span,
+                    "only one variable can get a value here; declare each one on its own",
+                );
+            }
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
         let end = self.expect(TokenKind::Semi)?.span;
         Ok(VarDecl {
             is_ghost,
             names,
             ty,
+            init,
             span: start.merge(end),
         })
     }
@@ -1159,7 +1191,7 @@ impl<'a> Parser<'a> {
         }
         let when = if self.at_ident_text("when") {
             self.bump();
-            Some(self.parse_expr()?)
+            Some(self.parse_when_condition()?)
         } else {
             None
         };
@@ -1172,6 +1204,28 @@ impl<'a> Parser<'a> {
             handler,
             span,
         })
+    }
+
+    /// A `{` after `when` can start a set, as in `when {1, 2}.contains(n)`, but it can also be the
+    /// body of an action whose condition is missing.
+    fn parse_when_condition(&mut self) -> Result<Expr, ()> {
+        let (start, errors) = (self.pos, self.errors.len());
+        let cond = self.parse_expr();
+        let is_body = match &cond {
+            Ok(Expr::Set(elements, _)) => elements.is_empty(),
+            Ok(_) => false,
+            Err(()) => self.tokens[start].kind == TokenKind::LBrace,
+        };
+        if !is_body {
+            return cond;
+        }
+        self.pos = start;
+        self.errors.truncate(errors);
+        self.error(
+            self.peek().span,
+            "expected a condition after `when`, found '{'",
+        );
+        Err(())
     }
 
     fn parse_anon_handler(&mut self, allow_param: bool) -> Result<AnonHandler, ()> {
@@ -1193,36 +1247,18 @@ impl<'a> Parser<'a> {
         let res = (|| {
             let start = self.expect(TokenKind::LBrace)?.span;
             let mut vars = Vec::new();
-            while self.at(TokenKind::Var)
-                || ((self.at(TokenKind::Ghost) || self.at_ident_text("ghost"))
-                    && self.peek_at(1).kind == TokenKind::Var)
-            {
-                let var = if self.at(TokenKind::Var) {
-                    self.parse_var_decl(false, None)
-                } else {
-                    let g = self.bump();
-                    self.parse_var_decl(true, Some(g.span))
-                };
-                match var {
-                    Ok(v) => vars.push(v),
+            let mut stmts = Vec::new();
+            while self.at_var_decl() {
+                match self.parse_local_var_decl() {
+                    Ok(v) if v.init.is_none() => vars.push(v),
+                    Ok(v) => {
+                        stmts.push(Stmt::Var(v));
+                        break;
+                    }
                     Err(()) => self.sync_var_decl(),
                 }
             }
-            let mut stmts = Vec::new();
-            while !self.at(TokenKind::RBrace) && !self.at_eof() {
-                let s_pos = self.pos;
-                let s_span = self.peek().span;
-                match self.parse_stmt() {
-                    Ok(st) => stmts.push(st),
-                    Err(()) => {
-                        if self.pos == s_pos && !self.at_eof() {
-                            self.bump();
-                        }
-                        self.sync_stmt();
-                        stmts.push(Stmt::Error(s_span.merge(self.prev_span())));
-                    }
-                }
-            }
+            self.parse_block_items(&mut stmts);
             let end = self.expect(TokenKind::RBrace)?.span;
             Ok(FunBody {
                 vars,
@@ -1235,6 +1271,49 @@ impl<'a> Parser<'a> {
     }
 
     // ---- Statements ----
+
+    fn at_var_decl(&self) -> bool {
+        self.at(TokenKind::Var)
+            || ((self.at(TokenKind::Ghost) || self.at_ident_text("ghost"))
+                && self.peek_at(1).kind == TokenKind::Var)
+    }
+
+    fn parse_local_var_decl(&mut self) -> Result<VarDecl, ()> {
+        if self.at(TokenKind::Var) {
+            self.parse_var_decl(false, None)
+        } else {
+            let g = self.bump();
+            self.parse_var_decl(true, Some(g.span))
+        }
+    }
+
+    /// The statements and declarations up to the `}` of a block.
+    fn parse_block_items(&mut self, stmts: &mut Vec<Stmt>) {
+        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let s_pos = self.pos;
+            let s_span = self.peek().span;
+            let is_var = self.at_var_decl();
+            let item = if is_var {
+                self.parse_local_var_decl().map(Stmt::Var)
+            } else {
+                self.parse_stmt()
+            };
+            match item {
+                Ok(st) => stmts.push(st),
+                Err(()) => {
+                    if self.pos == s_pos && !self.at_eof() {
+                        self.bump();
+                    }
+                    if is_var {
+                        self.sync_var_decl();
+                    } else {
+                        self.sync_stmt();
+                    }
+                    stmts.push(Stmt::Error(s_span.merge(self.prev_span())));
+                }
+            }
+        }
+    }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ()> {
         self.enter_depth()?;
@@ -1249,20 +1328,7 @@ impl<'a> Parser<'a> {
             LBrace => {
                 let start = self.bump().span;
                 let mut stmts = Vec::new();
-                while !self.at(RBrace) && !self.at_eof() {
-                    let s_pos = self.pos;
-                    let s_span = self.peek().span;
-                    match self.parse_stmt() {
-                        Ok(st) => stmts.push(st),
-                        Err(()) => {
-                            if self.pos == s_pos && !self.at_eof() {
-                                self.bump();
-                            }
-                            self.sync_stmt();
-                            stmts.push(Stmt::Error(s_span.merge(self.prev_span())));
-                        }
-                    }
-                }
+                self.parse_block_items(&mut stmts);
                 let end = self.expect(RBrace)?.span;
                 Ok(Stmt::Block(stmts, start.merge(end)))
             }
@@ -1494,16 +1560,13 @@ impl<'a> Parser<'a> {
                             return self.parse_announce_stmt(true, Some(g.span));
                         }
                         Var => {
-                            let tok = self.peek();
-                            self.error_with_code(
-                                tok.span,
-                                p_diag::codes::E_VAR_DECL_ORDER,
-                                "variable declarations must appear at the beginning of a function or handler body",
-                            );
-                            return Err(());
+                            return self.reject_var_outside_block();
                         }
                         _ => {}
                     }
+                }
+                if self.at_for_loop() {
+                    return self.parse_for_loop();
                 }
                 // Disambiguate `fun(args);` vs `lvalue (= | += | -=) ...;`
                 if self.peek_at(1).kind == LParen {
@@ -1524,7 +1587,16 @@ impl<'a> Parser<'a> {
                 }
                 let lhs = self.parse_lvalue()?;
                 let start = lhs.span();
-                if self.eat(Eq).is_some() {
+                if self.eat(Dot).is_some() {
+                    let (method, args, _) = self.parse_method_call()?;
+                    let end = self.expect(Semi)?.span;
+                    Ok(Stmt::MethodCall {
+                        base: lhs,
+                        method,
+                        args,
+                        span: start.merge(end),
+                    })
+                } else if self.eat(Eq).is_some() {
                     let rhs = self.parse_expr()?;
                     let end = self.expect(Semi)?.span;
                     Ok(Stmt::Assign {
@@ -1532,7 +1604,8 @@ impl<'a> Parser<'a> {
                         rhs,
                         span: start.merge(end),
                     })
-                } else if self.eat(PlusEq).is_some() {
+                } else if self.at(PlusEq) && self.is_paren_statement_end_at(1) {
+                    self.bump();
                     self.expect(LParen)?;
                     let first = self.parse_expr()?;
                     if self.eat(Comma).is_some() {
@@ -1564,25 +1637,35 @@ impl<'a> Parser<'a> {
                     })
                 } else {
                     let tok = self.peek();
-                    self.error(
-                        tok.span,
-                        format!(
-                            "expected '=', '+=', or '-=' after l-value, found {}",
-                            tok.kind.describe()
-                        ),
-                    );
-                    Err(())
+                    let op = match tok.kind {
+                        PlusEq => BinOp::Add,
+                        StarEq => BinOp::Mul,
+                        SlashEq => BinOp::Div,
+                        PercentEq => BinOp::Mod,
+                        _ => {
+                            self.error(
+                                tok.span,
+                                format!(
+                                    "expected '=' or an operator such as '+=' after the variable, \
+                                     found {}",
+                                    tok.kind.describe()
+                                ),
+                            );
+                            return Err(());
+                        }
+                    };
+                    self.bump();
+                    let rhs = self.parse_expr()?;
+                    let end = self.expect(Semi)?.span;
+                    Ok(Stmt::OpAssign {
+                        op,
+                        lhs,
+                        rhs,
+                        span: start.merge(end),
+                    })
                 }
             }
-            Var => {
-                let tok = self.peek();
-                self.error_with_code(
-                    tok.span,
-                    p_diag::codes::E_VAR_DECL_ORDER,
-                    "variable declarations must appear at the beginning of a function or handler body",
-                );
-                Err(())
-            }
+            Var => self.reject_var_outside_block(),
             _ => {
                 let tok = self.peek();
                 self.error(
@@ -1592,6 +1675,79 @@ impl<'a> Parser<'a> {
                 Err(())
             }
         }
+    }
+
+    /// `for` is not a reserved word, so `for(a, b);` can be a call.
+    fn at_for_loop(&self) -> bool {
+        use TokenKind::*;
+        self.at_ident_text("for")
+            && self.peek_at(1).kind == LParen
+            && match self.peek_at(2).kind {
+                Var | Ghost => true,
+                Ident => match self.peek_at(3).kind {
+                    In | Colon => true,
+                    Comma => self.peek_at(4).kind == Ident && self.peek_at(5).kind == In,
+                    _ => false,
+                },
+                _ => false,
+            }
+    }
+
+    /// An error in the header does not end the parse, as the body would make many more.
+    #[inline(never)]
+    fn parse_for_loop(&mut self) -> Result<Stmt, ()> {
+        let start = self.bump().span;
+        self.expect(TokenKind::LParen)?;
+        while matches!(self.peek_kind(), TokenKind::Var | TokenKind::Ghost) {
+            let word = self.bump();
+            let word_text = word.kind.describe();
+            self.error(
+                word.span,
+                format!("a 'for' loop declares its variable; remove {word_text}"),
+            );
+        }
+        let mut vars = vec![self.expect_ident()?];
+        if self.eat(TokenKind::Comma).is_some() {
+            vars.push(self.expect_ident()?);
+        }
+        if let Some(colon) = self.eat(TokenKind::Colon) {
+            let text = "a 'for' loop knows the type of its variable; remove ':' and the type";
+            self.error(colon.span, text);
+            self.parse_type()?;
+        }
+        self.expect(TokenKind::In)?;
+        let first = self.parse_expr()?;
+        let over = if let Some(dots) = self.eat(TokenKind::DotDot) {
+            let text = "a range is written with '..<', as its end is not a part of it";
+            self.error(dots.span, text);
+            ForOver::Range(first, self.parse_expr()?)
+        } else if self.eat(TokenKind::DotDotLt).is_some() {
+            ForOver::Range(first, self.parse_expr()?)
+        } else {
+            ForOver::Collection(first)
+        };
+        self.expect(TokenKind::RParen)?;
+        let mut invariants = Vec::new();
+        while self.at(TokenKind::Invariant) {
+            invariants.push(self.parse_loop_invariant()?);
+        }
+        let body = Box::new(self.parse_stmt()?);
+        Ok(Stmt::For {
+            vars,
+            over,
+            invariants,
+            span: start.merge(body.span()),
+            body,
+        })
+    }
+
+    fn reject_var_outside_block(&mut self) -> Result<Stmt, ()> {
+        self.error_with_code(
+            self.peek().span,
+            p_diag::codes::E_VAR_DECL_PLACE,
+            "a variable declaration must be inside a block; put '{' and '}' around it",
+        );
+        Err(())
     }
 
     fn parse_send_stmt(&mut self, is_ghost: bool, ghost_span: Option<Span>) -> Result<Stmt, ()> {
@@ -1660,6 +1816,9 @@ impl<'a> Parser<'a> {
         let id = self.expect_ident()?;
         let mut lv = LValue::Var(id);
         loop {
+            if self.at(TokenKind::Dot) && self.is_method_at(1) {
+                break;
+            }
             if self.eat(TokenKind::Dot).is_some() {
                 if self.at(TokenKind::IntLit) {
                     let tok = self.bump();
@@ -1688,6 +1847,26 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(lv)
+    }
+
+    /// `keys` and `values` are reserved words, and also methods.
+    fn is_method_at(&self, offset: usize) -> bool {
+        let name = self.peek_at(offset).kind;
+        (Self::is_ident_kind(name) || matches!(name, TokenKind::Keys | TokenKind::Values))
+            && self.peek_at(offset + 1).kind == TokenKind::LParen
+    }
+
+    /// The part of a method call after the '.', with the span of its ')'.
+    fn parse_method_call(&mut self) -> Result<(Ident, Vec<Expr>, Span), ()> {
+        let name = self.bump().span;
+        self.expect(TokenKind::LParen)?;
+        let args = if self.at(TokenKind::RParen) {
+            Vec::new()
+        } else {
+            self.parse_rvalue_list()?
+        };
+        let end = self.expect(TokenKind::RParen)?.span;
+        Ok((Ident::new(self.slice(name), name), args, end))
     }
 
     // ---- Types ----
@@ -1864,6 +2043,15 @@ impl<'a> Parser<'a> {
                     Ok(Expr::TupleAccess {
                         base: Box::new(lhs),
                         index: idx,
+                        span,
+                    })
+                } else if self.is_method_at(0) {
+                    let (method, args, end) = self.parse_method_call()?;
+                    let span = lhs.span().merge(end);
+                    Ok(Expr::MethodCall {
+                        base: Box::new(lhs),
+                        method,
+                        args,
                         span,
                     })
                 } else {
@@ -2245,6 +2433,8 @@ impl<'a> Parser<'a> {
                     span: start.merge(end),
                 })
             }
+            LBrack => self.parse_seq(),
+            LBrace => self.parse_set_or_map(),
             _ => {
                 let tok = self.peek();
                 self.error(
@@ -2271,6 +2461,78 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::RParen)?;
             Ok(first)
         }
+    }
+
+    #[inline(never)]
+    fn parse_seq(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(TokenKind::LBrack)?.span;
+        let mut elems = Vec::new();
+        while !self.at(TokenKind::RBrack) {
+            elems.push(self.parse_expr()?);
+            self.expect_comma_or(TokenKind::RBrack)?;
+        }
+        let end = self.expect(TokenKind::RBrack)?.span;
+        Ok(Expr::Seq(elems, start.merge(end)))
+    }
+
+    /// After an element: a `,`, or the bracket that ends the collection, which stays.
+    fn expect_comma_or(&mut self, end: TokenKind) -> Result<(), ()> {
+        if self.at(end) || self.eat(TokenKind::Comma).is_some() {
+            return Ok(());
+        }
+        let tok = self.peek();
+        let (end, found) = (end.describe(), tok.kind.describe());
+        self.error(tok.span, format!("expected ',' or {end}, found {found}"));
+        Err(())
+    }
+
+    #[inline(never)]
+    fn parse_set_or_map(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(TokenKind::LBrace)?.span;
+        let res = self.parse_set_or_map_rest(start);
+        if res.is_err() {
+            // The '}' of this set or map must not end the block around it.
+            let mut open = 1;
+            while open > 0 && !self.at_eof() && !self.at(TokenKind::Semi) {
+                match self.bump().kind {
+                    TokenKind::LBrace => open += 1,
+                    TokenKind::RBrace => open -= 1,
+                    _ => {}
+                }
+            }
+        }
+        res
+    }
+
+    fn parse_set_or_map_rest(&mut self, start: Span) -> Result<Expr, ()> {
+        let (mut elems, mut pairs) = (Vec::new(), Vec::new());
+        while !self.at(TokenKind::RBrace) {
+            let first = self.parse_expr()?;
+            let is_pair = self.at(TokenKind::Colon);
+            let is_mixed = if is_pair {
+                !elems.is_empty()
+            } else {
+                !pairs.is_empty()
+            };
+            if is_mixed {
+                self.error(
+                    first.span(),
+                    "write 'key: value' for every element of a map, or for none in a set",
+                );
+                return Err(());
+            }
+            if self.eat(TokenKind::Colon).is_some() {
+                pairs.push((first, self.parse_expr()?));
+            } else {
+                elems.push(first);
+            }
+            self.expect_comma_or(TokenKind::RBrace)?;
+        }
+        let span = start.merge(self.expect(TokenKind::RBrace)?.span);
+        Ok(match pairs.is_empty() {
+            true => Expr::Set(elems, span),
+            false => Expr::Map(pairs, span),
+        })
     }
 
     #[inline(never)]

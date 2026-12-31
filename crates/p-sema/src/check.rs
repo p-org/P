@@ -15,10 +15,12 @@ use crate::env::{
 };
 use crate::hir::{
     EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,
-    HirLValueKind, HirLoopInvariant, HirRecvCase, HirStateAction, HirStmt, InterfaceId, MachineId,
-    Program, StateId, VarId, VarRole,
+    HirLValueKind, HirRecvCase, HirStateAction, HirStmt, InterfaceId, MachineId, Program, StateId,
+    VarId, VarRole,
 };
 use crate::index::SymbolRef;
+use crate::literals::has_literal;
+use crate::methods::Pop;
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
 
 /// Runs Pass 2A: per-machine structural validation (`start` state, handler arity, payload matching,
@@ -281,6 +283,9 @@ pub fn check_function_bodies(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
+    // The bodies need the types that these give to fields.
+    check_field_values(files, ast_index, prog, diag)?;
+
     let fun_count = prog.funs.len();
     for f_idx in 0..fun_count {
         let fid = FunId(f_idx as u32);
@@ -297,6 +302,136 @@ pub fn check_function_bodies(
         check_single_fun_body(fid, body, prog, diag)?;
     }
     Ok(())
+}
+
+/// Checks the constants that machine and spec fields start with.
+fn check_field_values(
+    files: &[ProgramFile],
+    ast_index: &AstIndex,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    for m_idx in 0..prog.machines.len() {
+        let mid = MachineId(m_idx as u32);
+        let Some(&(file, decl)) = ast_index.machine_asts.get(&mid) else {
+            continue;
+        };
+        let ast::TopDecl::Machine(m) = &files[file].decls[decl] else {
+            continue;
+        };
+        for vd in &m.vars {
+            let (Some(name), Some(init)) = (vd.names.first(), &vd.init) else {
+                continue;
+            };
+            let vid = prog.machines[m_idx].var_by_name.get(&name.name).copied();
+            let Some(vid) = vid.filter(|v| prog.vars[v.0 as usize].span == name.span) else {
+                continue; // reported as a duplicate
+            };
+            let mut ctx = BodyChecker {
+                fid: FunId(0),
+                owner: Some(mid),
+                locals: FxHashMap::default(),
+                loop_depth: 0,
+                alias: None,
+                verif_mode: false,
+                quant_binders: Vec::new(),
+                prog,
+                diag,
+            };
+            if let Some((what, span)) = ctx.taken_by_constant(&name.name) {
+                ctx.report_taken(name, what, span)?;
+            }
+            let declared = vd
+                .ty
+                .is_some()
+                .then(|| ctx.prog.vars[vid.0 as usize].ty.clone());
+            let value = match is_constant_syntax(init) {
+                true => constant_value(ctx.check_expr_with(init, declared.as_ref())?),
+                false => Err(init.span()),
+            };
+            let value = match value {
+                Ok(value) => value,
+                Err(span) => {
+                    diag.report(
+                        Diagnostic::error(
+                            span,
+                            format!(
+                                "the value of field '{}' must be a constant, such as a number, a \
+                                 string or an enum value",
+                                name.as_str()
+                            ),
+                        )
+                        .with_code(codes::E_FIELD_VALUE)
+                        .with_help("set the field in the entry of the start state instead"),
+                    )?;
+                    continue;
+                }
+            };
+            if let Some(ty) = declared {
+                ctx.check_assignable(&ty, &value.ty, value.span)?;
+            } else {
+                ctx.prog.vars[vid.0 as usize].ty = value.ty.clone();
+                ctx.record_expr_type(name.span, &value.ty);
+            }
+            prog.vars[vid.0 as usize].init = Some(value);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `e` can be a constant. A name can still turn out to be a variable.
+fn is_constant_syntax(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_)
+        | Expr::Bool(..)
+        | Expr::Int(..)
+        | Expr::Float(..)
+        | Expr::String(..)
+        | Expr::Halt(_) => true,
+        Expr::Unary { op, expr, .. } => {
+            *op == UnaryOp::Neg && matches!(**expr, Expr::Int(..) | Expr::Float(..))
+        }
+        Expr::Tuple(es, _) | Expr::Seq(es, _) | Expr::Set(es, _) => {
+            es.iter().all(is_constant_syntax)
+        }
+        Expr::Map(pairs, _) => pairs
+            .iter()
+            .all(|(k, v)| is_constant_syntax(k) && is_constant_syntax(v)),
+        Expr::NamedTuple(fs, _) => fs.iter().all(|(_, e)| is_constant_syntax(e)),
+        _ => false,
+    }
+}
+
+/// `e` as a value that every backend can write without computing anything, or the part of it that
+/// is a variable.
+fn constant_value(mut e: HirExpr) -> Result<HirExpr, Span> {
+    e.kind = match e.kind {
+        HirExprKind::Var(_) => return Err(e.span),
+        HirExprKind::Unary { op, expr } => match expr.kind {
+            HirExprKind::Int(n) => HirExprKind::Int(-n),
+            HirExprKind::Float(x) => HirExprKind::Float(-x),
+            _ => HirExprKind::Unary { op, expr },
+        },
+        HirExprKind::Tuple(es) => HirExprKind::Tuple(
+            es.into_iter()
+                .map(constant_value)
+                .collect::<Result<_, _>>()?,
+        ),
+        HirExprKind::Collection { op, args } => HirExprKind::Collection {
+            op,
+            args: args
+                .into_iter()
+                .map(constant_value)
+                .collect::<Result<_, _>>()?,
+        },
+        HirExprKind::NamedTuple(fs) => HirExprKind::NamedTuple(
+            fs.into_iter()
+                .map(|(n, e)| constant_value(e).map(|e| (n, e)))
+                .collect::<Result<_, _>>()?,
+        ),
+        kind => kind,
+    };
+    Ok(e)
 }
 
 /// Runs Pass 2C: call-graph capability propagation, capability restrictions, and `creates` inference.
@@ -456,6 +591,7 @@ pub(crate) fn check_test_code<T>(
         owner: None,
         locals,
         loop_depth: 0,
+        alias: None,
         verif_mode: false,
         quant_binders: Vec::new(),
         prog,
@@ -475,6 +611,7 @@ fn check_action_condition(
         owner: prog.funs[fid.0 as usize].owner,
         locals: FxHashMap::default(),
         loop_depth: 0,
+        alias: None,
         verif_mode: false,
         quant_binders: Vec::new(),
         prog,
@@ -524,7 +661,7 @@ fn check_single_fun_body(
     // Declare local variables.
     let mut local_ids = Vec::new();
     for vd in &body.vars {
-        let ty = resolve_type_expr(&vd.ty, prog, diag)?;
+        let ty = leading_var_type(vd, prog, diag)?;
         for name in &vd.names {
             if check_global_param_collision(name, "local variable", prog, diag)? {
                 continue;
@@ -562,6 +699,7 @@ fn check_single_fun_body(
         owner,
         locals: locals_map,
         loop_depth: 0,
+        alias: None,
         verif_mode: false,
         quant_binders: Vec::new(),
         prog,
@@ -596,12 +734,26 @@ fn check_single_fun_body(
     Ok(())
 }
 
+/// The type of a declaration without a value, which the parser rejects if it has no type either.
+fn leading_var_type(
+    vd: &ast::VarDecl,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<PType, StrictAbort> {
+    match &vd.ty {
+        Some(ty) => resolve_type_expr(ty, prog, diag),
+        None => Ok(PType::Error),
+    }
+}
+
 /// Shared expression & statement checker (also reused by `verif.rs` with `verif_mode = true`).
 pub struct BodyChecker<'a> {
     pub fid: FunId,
     pub owner: Option<MachineId>,
     pub locals: FxHashMap<SmolStr, VarId>,
     pub loop_depth: u32,
+    /// In the invariants of a range loop, the first variable stands for the second.
+    pub alias: Option<(VarId, VarId)>,
     pub verif_mode: bool,
     pub quant_binders: Vec<FxHashMap<SmolStr, VarId>>,
     pub prog: &'a mut Program,
@@ -621,7 +773,21 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
-    fn check_assignable(
+    fn check_not_loop_var(&mut self, vid: VarId, span: Span) -> Result<(), StrictAbort> {
+        let var = &self.prog.vars[vid.0 as usize];
+        if !var.is_loop_var {
+            return Ok(());
+        }
+        let text = format!(
+            "'{0}' is the variable of a 'for' loop and cannot be changed; copy it first, with \
+             'var copy = {0};'",
+            var.name
+        );
+        self.diag
+            .report(Diagnostic::error(span, text).with_code(codes::E_INVALID_LVALUE))
+    }
+
+    pub(crate) fn check_assignable(
         &mut self,
         expected: &PType,
         actual: &PType,
@@ -643,6 +809,106 @@ impl<'a> BodyChecker<'a> {
             .with_code(codes::E_TYPE_MISMATCH),
         )?;
         Ok(false)
+    }
+
+    /// The arguments of a `send`, `raise`, `new` or `goto` for a `payload` of this type.
+    fn check_payload(
+        &mut self,
+        args: &[Expr],
+        payload: Option<&PType>,
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        let types = match payload {
+            Some(PType::Tuple(ts)) if args.len() > 1 => ts.as_slice(),
+            Some(ty) => std::slice::from_ref(ty),
+            None => return args.iter().map(|a| self.check_expr(a)).collect(),
+        };
+        self.check_values(args, types)
+    }
+
+    fn check_values(
+        &mut self,
+        args: &[Expr],
+        types: &[PType],
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        // Too many arguments are an error, and one message is enough.
+        (args.iter().enumerate())
+            .map(|(i, a)| self.check_expr_with(a, types.get(i).or(Some(&PType::Error))))
+            .collect()
+    }
+
+    /// `None` if `event` is a variable, which can hold any event.
+    fn payload_of_event(&self, event: &HirExpr) -> Option<PType> {
+        match event.kind {
+            HirExprKind::EventRef(id) => Some(self.prog.events[id.0 as usize].payload.clone()),
+            _ if event.ty == PType::Event => None,
+            _ => Some(PType::Error),
+        }
+    }
+
+    /// The arguments of `new M(...)`, where M may not exist.
+    fn check_new_values(
+        &mut self,
+        interface: &Ident,
+        names: &[Ident],
+        args: &[Expr],
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        let Some(id) = self.prog.interface_by_name.get(&interface.name) else {
+            return self.check_payload(args, Some(&PType::Error));
+        };
+        let interface = &self.prog.interfaces[id.0 as usize];
+        let machine = interface.implicit_machine;
+        if let Some(mid) = machine.filter(|m| !self.prog.machines[m.0 as usize].params.is_empty()) {
+            return self.check_argument_values(mid, names, args);
+        }
+        let payload = interface.payload.clone();
+        self.check_payload(args, Some(&payload))
+    }
+
+    /// The arguments for the parameters of a machine or spec, for `check_arguments`.
+    pub(crate) fn check_argument_values(
+        &mut self,
+        mid: MachineId,
+        names: &[Ident],
+        args: &[Expr],
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        let m = &self.prog.machines[mid.0 as usize];
+        let params: Vec<(SmolStr, PType)> = (m.params.iter())
+            .map(|v| &self.prog.vars[v.0 as usize])
+            .map(|v| (v.name.clone(), v.ty.clone()))
+            .collect();
+        let types: Vec<PType> = (0..args.len())
+            .map(|i| {
+                let param = match names.get(i) {
+                    Some(name) => params.iter().find(|(n, _)| *n == name.name),
+                    None => params.get(i),
+                };
+                param.map_or(PType::Error, |(_, ty)| ty.clone())
+            })
+            .collect();
+        self.check_values(args, &types)
+    }
+
+    /// The arguments of the function `name`, which may not exist.
+    fn check_call_values(
+        &mut self,
+        name: &Ident,
+        args: &[Expr],
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        let own = self.owner.and_then(|mid| {
+            let funs = &self.prog.machines[mid.0 as usize].fun_by_name;
+            funs.get(&name.name)
+        });
+        let params = match self.prog.pure_by_name.get(&name.name) {
+            Some(pure) => &self.prog.pures[pure.0 as usize].params,
+            None => match own.or_else(|| self.prog.global_fun_by_name.get(&name.name)) {
+                Some(fun) => &self.prog.funs[fun.0 as usize].params,
+                None => &Vec::new(),
+            },
+        };
+        let types: Vec<PType> = (params.iter())
+            .map(|v| self.prog.vars[v.0 as usize].ty.clone())
+            .collect();
+        self.check_values(args, &types)
     }
 
     fn validate_payload_types(
@@ -905,6 +1171,127 @@ impl<'a> BodyChecker<'a> {
         None
     }
 
+    /// What else has this name: an event, an enum value or a global param.
+    fn taken_by_constant(&self, name: &SmolStr) -> Option<(&'static str, Span)> {
+        let prog = &*self.prog;
+        if let Some(vid) = prog.global_param_by_name.get(name) {
+            return Some(("a global param", prog.vars[vid.0 as usize].span));
+        }
+        if let Some(eid) = prog.event_by_name.get(name) {
+            return Some(("an event", prog.events[eid.0 as usize].span));
+        }
+        let (eid, elem) = prog.enum_elem_by_name.get(name)?;
+        let elem = &prog.enums[eid.0 as usize].elements[elem.0 as usize];
+        Some(("an enum value", elem.span))
+    }
+
+    fn report_taken(&mut self, name: &Ident, what: &str, span: Span) -> Result<(), StrictAbort> {
+        let mut d = Diagnostic::error(
+            name.span,
+            format!("'{}' is already {what}; choose another name", name.as_str()),
+        )
+        .with_code(codes::E_DUP_DECL);
+        if !span.is_dummy() {
+            d = d.with_secondary(span, "declared here");
+        }
+        self.diag.report(d)
+    }
+
+    /// Declares a variable that is visible from here on. It must not hide another name.
+    pub(crate) fn declare_local(
+        &mut self,
+        name: &Ident,
+        ty: PType,
+        is_ghost: bool,
+    ) -> Result<VarId, StrictAbort> {
+        let field = |mid: MachineId| {
+            let vid = self.prog.machines[mid.0 as usize]
+                .var_by_name
+                .get(&name.name);
+            vid.copied()
+        };
+        let var = (self.locals.get(&name.name).copied()).or_else(|| self.owner.and_then(field));
+        let is_param = |vid: VarId| {
+            let machine = self.owner.map(|mid| &self.prog.machines[mid.0 as usize]);
+            machine.is_some_and(|m| m.params.contains(&vid))
+        };
+        let taken = match var.map(|v| &self.prog.vars[v.0 as usize]) {
+            Some(v) => {
+                let what = match v.role {
+                    VarRole::Field if !is_param(v.id) => "a field",
+                    VarRole::Field | VarRole::Param | VarRole::TestParam => "a parameter",
+                    _ => "a variable",
+                };
+                Some((what, v.span))
+            }
+            None => self.taken_by_constant(&name.name),
+        };
+        if let Some((what, span)) = taken {
+            self.report_taken(name, what, span)?;
+        }
+        let vid = alloc_var(
+            self.prog,
+            name.name.clone(),
+            ty,
+            is_ghost,
+            VarRole::Local,
+            self.owner,
+            name.span,
+        );
+        self.locals.insert(name.name.clone(), vid);
+        self.prog.funs[self.fid.0 as usize].locals.push(vid);
+        Ok(vid)
+    }
+
+    /// Lowers a declaration to an assignment, so that it gives a new value each time it runs.
+    #[inline(never)]
+    fn check_var_decl(&mut self, decl: &ast::VarDecl) -> Result<HirStmt, StrictAbort> {
+        let declared = match &decl.ty {
+            Some(ty) => Some(resolve_type_expr(ty, self.prog, self.diag)?),
+            None => None,
+        };
+        if let Some(pop) = decl.init.as_ref().and_then(Pop::of) {
+            return self.pop_declare(decl, declared, pop);
+        }
+        let init = match &decl.init {
+            Some(e) => Some(self.check_expr_with(e, declared.as_ref())?),
+            None => None,
+        };
+        let ty = match (declared, &init) {
+            (Some(ty), Some(value)) => {
+                self.check_assignable(&ty, &value.ty, value.span)?;
+                ty
+            }
+            (Some(ty), None) => ty,
+            (None, Some(value)) if value.ty == PType::Null => {
+                let name = decl.names[0].as_str();
+                self.diag.report(
+                    Diagnostic::error(
+                        value.span,
+                        format!("this gives '{name}' no type; write 'var {name}: <type> = ...;'"),
+                    )
+                    .with_code(codes::E_TYPE_MISMATCH),
+                )?;
+                PType::Error
+            }
+            (None, value) => value.as_ref().map_or(PType::Error, |v| v.ty.clone()),
+        };
+        let mut out = Vec::with_capacity(decl.names.len());
+        for name in &decl.names {
+            let vid = self.declare_local(name, ty.clone(), decl.is_ghost)?;
+            let rhs = init.clone().unwrap_or_else(|| HirExpr {
+                kind: HirExprKind::Default(ty.clone()),
+                ty: ty.clone(),
+                span: name.span,
+            });
+            out.push(assign_var(vid, ty.clone(), rhs, name.span, decl.span));
+        }
+        Ok(match out.len() {
+            1 => out.remove(0),
+            _ => HirStmt::Block(out, decl.span),
+        })
+    }
+
     fn lookup_fun(&mut self, ident: &Ident) -> Option<FunId> {
         if let Some(mid) = self.owner
             && let Some(&fid) = self.prog.machines[mid.0 as usize]
@@ -933,12 +1320,18 @@ impl<'a> BodyChecker<'a> {
     pub fn check_stmt(&mut self, stmt: &Stmt) -> Result<HirStmt, StrictAbort> {
         match stmt {
             Stmt::Block(stmts, sp) => {
+                let declares = stmts.iter().any(|s| matches!(s, Stmt::Var(_)));
+                let outer = declares.then(|| self.locals.clone());
                 let mut out = Vec::with_capacity(stmts.len());
                 for s in stmts {
                     out.push(self.check_stmt(s)?);
                 }
+                if let Some(outer) = outer {
+                    self.locals = outer;
+                }
                 Ok(HirStmt::Block(out, *sp))
             }
+            Stmt::Var(decl) => self.check_var_decl(decl),
             Stmt::Assert { cond, msg, span } => {
                 let prev_vm = self.verif_mode;
                 if self.expr_uses_verif_syntax(cond) {
@@ -995,7 +1388,7 @@ impl<'a> BodyChecker<'a> {
                 let ret_ty = self.prog.funs[self.fid.0 as usize].ret.clone();
                 let hv = match value {
                     Some(e) => {
-                        let he = self.check_expr(e)?;
+                        let he = self.check_expr_with(e, Some(&ret_ty))?;
                         if is_same_type(&ret_ty, &PType::Null, self.prog) && !ret_ty.is_error() {
                             self.diag.report(
                                 Diagnostic::error(*span, "void function cannot return a value")
@@ -1047,13 +1440,27 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::Assign { lhs, rhs, span } => {
                 let hl = self.check_lvalue(lhs)?;
-                let hr = self.check_expr(rhs)?;
+                if let Some(pop) = Pop::of(rhs) {
+                    return self.pop_assign(hl, pop, *span);
+                }
+                let hr = self.check_expr_with(rhs, Some(&hl.ty))?;
                 self.check_assignable(&hl.ty, &hr.ty, *span)?;
                 Ok(HirStmt::Assign {
                     lhs: hl,
                     rhs: hr,
                     span: *span,
                 })
+            }
+            Stmt::MethodCall {
+                base,
+                method,
+                args,
+                span,
+            } => self.method_stmt(base, method, args, *span),
+            Stmt::OpAssign { op, lhs, rhs, span } => {
+                let hl = self.check_lvalue(lhs)?;
+                let hr = self.check_expr(rhs)?;
+                self.op_assign(*op, hl, hr, *span)
             }
             Stmt::Insert {
                 lhs,
@@ -1062,8 +1469,9 @@ impl<'a> BodyChecker<'a> {
                 span,
             } => {
                 let hl = self.check_lvalue(lhs)?;
-                let hi = self.check_expr(index)?;
-                let hv = self.check_expr(value)?;
+                let (key_ty, elem_ty) = key_and_element(&hl.ty);
+                let hi = self.check_expr_with(index, key_ty)?;
+                let hv = self.check_expr_with(value, elem_ty)?;
                 match hl.ty.clone() {
                     PType::Seq(elem) => {
                         self.check_assignable(&PType::Int, &hi.ty, hi.span)?;
@@ -1096,8 +1504,11 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::Add { lhs, value, span } => {
                 let hl = self.check_lvalue(lhs)?;
-                let hv = self.check_expr(value)?;
+                let hv = self.check_expr_with(value, key_and_element(&hl.ty).1)?;
                 match hl.ty.clone() {
+                    PType::Int | PType::Float | PType::String => {
+                        return self.op_assign(BinOp::Add, hl, hv, *span);
+                    }
                     PType::Set(elem) => {
                         self.check_assignable(&elem, &hv.ty, hv.span)?;
                     }
@@ -1123,8 +1534,11 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::Remove { lhs, key, span } => {
                 let hl = self.check_lvalue(lhs)?;
-                let hk = self.check_expr(key)?;
+                let hk = self.check_expr_with(key, key_and_element(&hl.ty).0)?;
                 match hl.ty.clone() {
+                    PType::Int | PType::Float => {
+                        return self.op_assign(BinOp::Sub, hl, hk, *span);
+                    }
                     PType::Seq(_) => {
                         self.check_assignable(&PType::Int, &hk.ty, hk.span)?;
                     }
@@ -1164,18 +1578,9 @@ impl<'a> BodyChecker<'a> {
             } => {
                 let hc = self.check_expr(cond)?;
                 self.check_assignable(&PType::Bool, &hc.ty, hc.span)?;
-                let mut hinvs = Vec::with_capacity(invariants.len());
+                let hinvs = self.check_loop_invariants(invariants)?;
                 let prev_vm = self.verif_mode;
                 self.verif_mode = true;
-                for inv in invariants {
-                    let ib = self.check_expr(&inv.body)?;
-                    self.check_assignable(&PType::Bool, &ib.ty, ib.span)?;
-                    hinvs.push(HirLoopInvariant {
-                        name: inv.name.as_ref().map(|i| i.name.clone()),
-                        body: ib,
-                        span: inv.span,
-                    });
-                }
                 let hdone = match done_with {
                     Some(e) => {
                         let he = self.check_expr(e)?;
@@ -1215,6 +1620,7 @@ impl<'a> BodyChecker<'a> {
             } => {
                 let item_vid = match self.lookup_var(item) {
                     Some(vid) => {
+                        self.check_not_loop_var(vid, item.span)?;
                         if self.prog.vars[vid.0 as usize].role == VarRole::GlobalParam {
                             self.diag.report(
                                 Diagnostic::error(
@@ -1280,19 +1686,7 @@ impl<'a> BodyChecker<'a> {
                     self.prog.verif.verifiable_foreach_spans.push(*span);
                 }
 
-                let mut hinvs = Vec::with_capacity(invariants.len());
-                let prev_vm = self.verif_mode;
-                self.verif_mode = true;
-                for inv in invariants {
-                    let ib = self.check_expr(&inv.body)?;
-                    self.check_assignable(&PType::Bool, &ib.ty, ib.span)?;
-                    hinvs.push(HirLoopInvariant {
-                        name: inv.name.as_ref().map(|i| i.name.clone()),
-                        body: ib,
-                        span: inv.span,
-                    });
-                }
-                self.verif_mode = prev_vm;
+                let hinvs = self.check_loop_invariants(invariants)?;
 
                 // Always visit the foreach body so body-internal errors surface in collecting mode!
                 self.loop_depth += 1;
@@ -1310,6 +1704,13 @@ impl<'a> BodyChecker<'a> {
                     None => Ok(HirStmt::Error(*span)),
                 }
             }
+            Stmt::For {
+                vars,
+                over,
+                invariants,
+                body,
+                span,
+            } => self.check_for(vars, over, invariants, body, *span),
             Stmt::If {
                 cond,
                 then_branch,
@@ -1337,10 +1738,7 @@ impl<'a> BodyChecker<'a> {
                 span,
             } => {
                 // Always visit args BEFORE looking up interface!
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let hargs = self.check_new_values(interface, names, args)?;
                 if self.owner_is_monitor() {
                     self.diag.report(
                         Diagnostic::error(
@@ -1376,10 +1774,7 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::FunCall { name, args, span } => {
                 // Always visit args BEFORE looking up function!
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let hargs = self.check_call_values(name, args)?;
                 let Some(callee) = self.lookup_fun(name) else {
                     let fun_cands =
                         self.prog
@@ -1431,10 +1826,8 @@ impl<'a> BodyChecker<'a> {
                         self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
                     }
                 }
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let payload = self.payload_of_event(&hev);
+                let hargs = self.check_payload(args, payload.as_ref())?;
                 if let HirExprKind::EventRef(eid) = hev.kind {
                     let payload = self.prog.events[eid.0 as usize].payload.clone();
                     self.validate_payload_types(&payload, &hargs, *span)?;
@@ -1463,9 +1856,7 @@ impl<'a> BodyChecker<'a> {
                     )?;
                     let _ = self.check_expr(target)?;
                     let _ = self.check_expr(event)?;
-                    for a in args {
-                        let _ = self.check_expr(a)?;
-                    }
+                    self.check_payload(args, Some(&PType::Error))?;
                     return Ok(HirStmt::Error(*span));
                 }
                 let ht = self.check_expr(target)?;
@@ -1490,10 +1881,8 @@ impl<'a> BodyChecker<'a> {
                         self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
                     }
                 }
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let payload = self.payload_of_event(&hev);
+                let hargs = self.check_payload(args, payload.as_ref())?;
                 if let HirExprKind::EventRef(eid) = hev.kind {
                     let payload = self.prog.events[eid.0 as usize].payload.clone();
                     self.validate_payload_types(&payload, &hargs, *span)?;
@@ -1543,9 +1932,7 @@ impl<'a> BodyChecker<'a> {
                         .with_code(codes::E_SPEC_PURITY),
                     )?;
                     let _ = self.check_expr(event)?;
-                    for a in args {
-                        let _ = self.check_expr(a)?;
-                    }
+                    self.check_payload(args, Some(&PType::Error))?;
                     return Ok(HirStmt::Error(*span));
                 }
                 let hev = self.check_expr(event)?;
@@ -1561,10 +1948,8 @@ impl<'a> BodyChecker<'a> {
                         self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
                     }
                 }
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let payload = self.payload_of_event(&hev);
+                let hargs = self.check_payload(args, payload.as_ref())?;
                 if let HirExprKind::EventRef(eid) = hev.kind {
                     let payload = self.prog.events[eid.0 as usize].payload.clone();
                     self.validate_payload_types(&payload, &hargs, *span)?;
@@ -1594,9 +1979,7 @@ impl<'a> BodyChecker<'a> {
                         Diagnostic::error(*span, "'goto' is not allowed inside a global function")
                             .with_code(codes::E_FUN_CAPABILITY),
                     )?;
-                    for a in args {
-                        let _ = self.check_expr(a)?;
-                    }
+                    self.check_payload(args, Some(&PType::Error))?;
                     return Ok(HirStmt::Error(*span));
                 };
                 let state_opt = self.prog.machines[mid.0 as usize]
@@ -1617,19 +2000,12 @@ impl<'a> BodyChecker<'a> {
                             .map(SmolStr::as_str),
                     ))?;
                     // Recovery rule (GotoRecoveryErrors): visit args AFTER reporting missing state!
-                    for a in args {
-                        let _ = self.check_expr(a)?;
-                    }
+                    self.check_payload(args, Some(&PType::Error))?;
                     return Ok(HirStmt::Error(*span));
                 };
                 self.prog
                     .index
                     .record_ref(SymbolRef::State(mid, sid), target.span);
-
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
 
                 let entry_fid = self.prog.machines[mid.0 as usize].states[sid.0 as usize].entry;
                 let entry_params: Vec<PType> = match entry_fid {
@@ -1640,6 +2016,8 @@ impl<'a> BodyChecker<'a> {
                         .collect(),
                     None => Vec::new(),
                 };
+                let payload = entry_params.first().unwrap_or(&PType::Error);
+                let hargs = self.check_payload(args, Some(payload))?;
                 if entry_params.is_empty() {
                     if !hargs.is_empty() {
                         self.diag.report(
@@ -1736,7 +2114,7 @@ impl<'a> BodyChecker<'a> {
                         local_names.insert(p.name.name.clone());
                     }
                     for vd in &c.handler.body.vars {
-                        let ty = resolve_type_expr(&vd.ty, self.prog, self.diag)?;
+                        let ty = leading_var_type(vd, self.prog, self.diag)?;
                         for name in &vd.names {
                             if check_global_param_collision(
                                 name,
@@ -1800,7 +2178,9 @@ impl<'a> BodyChecker<'a> {
                         fid: rfid,
                         owner: self.owner,
                         locals: child_locals,
-                        loop_depth: 0,
+                        // 'break' in a case leaves the loop around the 'receive'.
+                        loop_depth: self.loop_depth,
+                        alias: None,
                         verif_mode: self.verif_mode,
                         quant_binders: self.quant_binders.clone(),
                         prog: self.prog,
@@ -1830,10 +2210,11 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
-    fn check_lvalue(&mut self, lv: &LValue) -> Result<HirLValue, StrictAbort> {
+    pub(crate) fn check_lvalue(&mut self, lv: &LValue) -> Result<HirLValue, StrictAbort> {
         match lv {
             LValue::Var(ident) => match self.lookup_var(ident) {
                 Some(vid) => {
+                    self.check_not_loop_var(vid, ident.span)?;
                     let var = &self.prog.vars[vid.0 as usize];
                     let ty = var.ty.clone();
                     if var.role == VarRole::GlobalParam {
@@ -2045,15 +2426,34 @@ impl<'a> BodyChecker<'a> {
     }
 
     pub fn check_expr(&mut self, expr: &Expr) -> Result<HirExpr, StrictAbort> {
-        let res = self.check_expr_inner(expr)?;
+        self.check_expr_with(expr, None)
+    }
+
+    /// `expected` is the type that the place of `expr` asks for, if it is known. It only says what
+    /// the collections written in `expr` hold: the caller still checks the type of the result.
+    pub(crate) fn check_expr_with(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&PType>,
+    ) -> Result<HirExpr, StrictAbort> {
+        let res = self.check_expr_inner(expr, expected)?;
         self.record_expr_type(res.span, &res.ty);
         Ok(res)
     }
 
-    fn check_expr_inner(&mut self, expr: &Expr) -> Result<HirExpr, StrictAbort> {
+    fn check_expr_inner(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&PType>,
+    ) -> Result<HirExpr, StrictAbort> {
         match expr {
             Expr::Ident(ident) => {
-                if let Some(vid) = self.lookup_var(ident) {
+                if let Some(mut vid) = self.lookup_var(ident) {
+                    if let Some((var, meant)) = self.alias
+                        && var == vid
+                    {
+                        vid = meant;
+                    }
                     let ty = self.prog.vars[vid.0 as usize].ty.clone();
                     return Ok(HirExpr {
                         kind: HirExprKind::Var(vid),
@@ -2289,8 +2689,12 @@ impl<'a> BodyChecker<'a> {
             Expr::Tuple(elems, sp) => {
                 let mut helems = Vec::with_capacity(elems.len());
                 let mut types = Vec::with_capacity(elems.len());
-                for e in elems {
-                    let he = self.check_expr(e)?;
+                let expected = match expected {
+                    Some(PType::Tuple(ts)) if ts.len() == elems.len() => ts.as_slice(),
+                    _ => &[],
+                };
+                for (i, e) in elems.iter().enumerate() {
+                    let he = self.check_expr_with(e, expected.get(i))?;
                     types.push(he.ty.clone());
                     helems.push(he);
                 }
@@ -2324,7 +2728,11 @@ impl<'a> BodyChecker<'a> {
                         )?;
                         has_err = true;
                     }
-                    let he = self.check_expr(e)?;
+                    let field = match expected {
+                        Some(PType::NamedTuple(fs)) => fs.iter().find(|(n, _)| *n == name.name),
+                        _ => None,
+                    };
+                    let he = self.check_expr_with(e, field.map(|(_, ty)| ty))?;
                     if he.ty.is_error() {
                         has_err = true;
                     }
@@ -2342,6 +2750,7 @@ impl<'a> BodyChecker<'a> {
                     span: *sp,
                 })
             }
+            Expr::Seq(..) | Expr::Set(..) | Expr::Map(..) => self.check_literal(expr, expected),
             Expr::FieldAccess { base, field, span } => {
                 let hb = self.check_expr(base)?;
                 match hb.ty.clone() {
@@ -2560,6 +2969,12 @@ impl<'a> BodyChecker<'a> {
                     }
                 }
             }
+            Expr::MethodCall {
+                base,
+                method,
+                args,
+                span,
+            } => self.method_expr(base, method, args, *span),
             Expr::Keys(inner, sp) => {
                 let hi = self.check_expr(inner)?;
                 match hi.ty.clone() {
@@ -2644,10 +3059,7 @@ impl<'a> BodyChecker<'a> {
                 span,
             } => {
                 // CtorArgErrors rule: ALWAYS visit args BEFORE interface lookup!
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let hargs = self.check_new_values(interface, names, args)?;
                 if self.verif_mode {
                     self.diag.report(
                         Diagnostic::error(
@@ -2759,8 +3171,19 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::Binary { op, lhs, rhs, span } => {
-                let hl = self.check_expr(lhs)?;
-                let hr = self.check_expr(rhs)?;
+                let (hl, hr) = match op {
+                    // '[] == log'
+                    BinOp::Eq | BinOp::Ne if has_literal(lhs) && !has_literal(rhs) => {
+                        let hr = self.check_expr(rhs)?;
+                        (self.check_expr_with(lhs, Some(&hr.ty))?, hr)
+                    }
+                    BinOp::Eq | BinOp::Ne => {
+                        let hl = self.check_expr(lhs)?;
+                        let hr = self.check_expr_with(rhs, Some(&hl.ty))?;
+                        (hl, hr)
+                    }
+                    _ => (self.check_expr(lhs)?, self.check_expr(rhs)?),
+                };
                 // NestedExprErrors combiner rule: if either operand is ErrorType, suppress cascade!
                 if hl.ty.is_error() || hr.ty.is_error() {
                     return Ok(err_expr(*span));
@@ -3632,10 +4055,19 @@ impl<'a> BodyChecker<'a> {
                 self.expr_uses_verif_syntax(base) || self.expr_uses_verif_syntax(index)
             }
             Expr::Tuple(es, _)
+            | Expr::Seq(es, _)
+            | Expr::Set(es, _)
             | Expr::Format { args: es, .. }
             | Expr::New { args: es, .. }
             | Expr::Call { args: es, .. } => es.iter().any(|e| self.expr_uses_verif_syntax(e)),
             Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| self.expr_uses_verif_syntax(e)),
+            Expr::Map(pairs, _) => pairs
+                .iter()
+                .any(|(k, v)| self.expr_uses_verif_syntax(k) || self.expr_uses_verif_syntax(v)),
+            Expr::MethodCall { base, args, .. } => {
+                self.expr_uses_verif_syntax(base)
+                    || args.iter().any(|e| self.expr_uses_verif_syntax(e))
+            }
             Expr::Choose { arg: Some(e), .. } => self.expr_uses_verif_syntax(e),
             Expr::Ident(_)
             | Expr::Bool(_, _)
@@ -3660,10 +4092,7 @@ impl<'a> BodyChecker<'a> {
         span: Span,
     ) -> Result<HirExpr, StrictAbort> {
         // FunCallArgErrors rule: ALWAYS visit args BEFORE lookup!
-        let mut hargs = Vec::with_capacity(args.len());
-        for a in args {
-            hargs.push(self.check_expr(a)?);
-        }
+        let hargs = self.check_call_values(name, args)?;
         if let Some(&pid) = self.prog.pure_by_name.get(&name.name) {
             self.prog.index.record_ref(SymbolRef::Pure(pid), name.span);
             let params = self.prog.pures[pid.0 as usize].params.clone();
@@ -3788,7 +4217,29 @@ pub(crate) fn undeclared_send(
     .with_code(codes::E_UNDECLARED_SEND)
 }
 
-fn err_expr(span: Span) -> HirExpr {
+/// What stands in the brackets of `c[k]`, and what `c` holds.
+fn key_and_element(collection: &PType) -> (Option<&PType>, Option<&PType>) {
+    match collection {
+        PType::Seq(t) => (Some(&PType::Int), Some(t)),
+        PType::Set(t) => (Some(t), Some(t)),
+        PType::Map(k, v) => (Some(k), Some(v)),
+        _ => (None, None),
+    }
+}
+
+pub(crate) fn assign_var(vid: VarId, ty: PType, rhs: HirExpr, name: Span, span: Span) -> HirStmt {
+    HirStmt::Assign {
+        lhs: HirLValue {
+            kind: HirLValueKind::Var(vid),
+            ty,
+            span: name,
+        },
+        rhs,
+        span,
+    }
+}
+
+pub(crate) fn err_expr(span: Span) -> HirExpr {
     HirExpr {
         kind: HirExprKind::Error,
         ty: PType::Error,
@@ -3887,7 +4338,9 @@ fn only_reads(e: &HirExpr) -> bool {
         | HirExprKind::Null
         | HirExprKind::String(_)
         | HirExprKind::This(_)
-        | HirExprKind::Default(_) => true,
+        | HirExprKind::Default(_)
+        // It is reported already.
+        | HirExprKind::Error => true,
         HirExprKind::FieldAccess { base: e, .. }
         | HirExprKind::TupleAccess { base: e, .. }
         | HirExprKind::Keys(e)
@@ -3897,7 +4350,9 @@ fn only_reads(e: &HirExpr) -> bool {
         | HirExprKind::Cast { expr: e, .. } => only_reads(e),
         HirExprKind::Index { base, index } => only_reads(base) && only_reads(index),
         HirExprKind::Binary { lhs, rhs, .. } => only_reads(lhs) && only_reads(rhs),
-        HirExprKind::Tuple(es) => es.iter().all(only_reads),
+        HirExprKind::Tuple(es) | HirExprKind::Collection { args: es, .. } => {
+            es.iter().all(only_reads)
+        }
         HirExprKind::NamedTuple(es) => es.iter().all(|(_, e)| only_reads(e)),
         _ => false,
     }

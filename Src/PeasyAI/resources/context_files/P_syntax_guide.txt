@@ -178,8 +178,105 @@ Syntax:: expr_c[expr_i]
 3. If expr_c is a value of map type, then expr_i represents the key to look up and expr_c[expr_i] represents the value for the key expr_i.
 </about_indexing_into_collection>
 
+<about_collection_literals>
+A collection can be written out:
+1. seq: [1, 2, 3], and [] for an empty one
+2. set: {a, b}, and {} for an empty one
+3. map: {1: "one", 2: "two"}, and {} for an empty one
+
+An empty collection takes its type from the place where it stands: a declaration with a type, an assignment, an argument, a payload, a returned value or a field of a tuple. Where nothing gives the type, it is an error. Without a type from its place, all elements need the type of the first one.
+The same key twice in a map is an error.
+
+Here is an example of collections written out:
+<collection_literals_example>
+var quorum: set[int] = {1, 2};
+var names = {1: "one", 2: "two"};
+var log: seq[string] = [];
+var votes: map[int, set[int]] = {1: {}, 2: {5}};
+
+log = ["start", "stop"];
+quorum = {};
+assert log.size() == 2 && quorum.isEmpty() && 5 in votes[2];
+</collection_literals_example>
+
+Here is an INCORRECT example, as nothing says what the sequence holds:
+<collection_literals_incorrect_example>
+var log = [];
+</collection_literals_incorrect_example>
+</about_collection_literals>
+
+<about_collection_methods>
+Collections have methods. Prefer them to the older operators `+=`, `-=`, `sizeof`, `keys` and `values`.
+1. seq: s.append(x), s.insert(i, x), s.removeAt(i), s.first(), s.last(), x = s.popFront(), x = s.popBack()
+2. set: s.add(x), s.remove(x)
+3. map: m[k] = v, m.get(k, d) which gives d if k is missing, m.insertNew(k, v) which fails if k is there, m.remove(k), m.keys() which is a set, m.values() which is a sequence
+4. all: c.contains(x), c.size(), c.isEmpty()
+
+A method that changes the collection is a statement and gives no value. popFront and popBack remove an element and give it: write them as the whole right side of an assignment.
+first, last, popFront and popBack fail on an empty sequence. There are no other methods.
+
+Here is an example of the methods:
+<collection_methods_example>
+var log: seq[int];
+var ids: set[int];
+var counts: map[string, int];
+
+log.append(3);
+log.append(4);
+ids.add(log.first());
+counts["a"] = counts.get("a", 0) + 1;
+while (!log.isEmpty()) {
+  var next = log.popFront();
+  if (!ids.contains(next)) { ids.add(next); }
+}
+assert ids.size() == 2;
+</collection_methods_example>
+
+Here is an INCORRECT example of the methods:
+<collection_methods_incorrect_example>
+var log: seq[int];
+log.push(3);
+</collection_methods_incorrect_example>
+</about_collection_methods>
+
+<about_for_loop>
+A `for` loop goes through a collection or a range of integers.
+Syntax:: for (iden in collection), for (key, value in map), for (iden in low ..< high)
+1. The loop declares its variables. Do NOT declare them before the loop, and do not write `var` or a type.
+2. A loop over a map with one variable goes through its keys.
+3. A range starts at `low` and ends before `high`: `for (i in 0 ..< 3)` gives 0, 1 and 2. There is no `..`.
+4. The body cannot assign the loop variables.
+5. The loop goes through the collection as it was when the loop began, so the body can change it. Both ends of a range are evaluated once.
+
+Here is an example of for loops:
+<for_loop_example>
+var names: seq[string];
+var ages: map[string, int];
+var sum: int;
+
+for (name in names) {
+  print name;
+}
+for (name, age in ages) {
+  sum += age;
+}
+for (i in 0 ..< sizeof(names)) {
+  print format("{0} {1}", i, names[i]);
+}
+</for_loop_example>
+
+Here is an INCORRECT example of a for loop:
+<for_loop_incorrect_example>
+var i: int;
+// 'i' is declared twice
+for (i in 0 ..< 3) {
+  print format("{0}", i);
+}
+</for_loop_incorrect_example>
+</about_for_loop>
+
 <about_foreach_statement>
-foreach statement can be used to iterate over a collection in P.
+foreach is the older loop over a collection. Prefer `for`, which declares its variable.
 Syntax:: foreach (iden in expr)
 Declare iden at the top of the function body in EACH function. Type of iden must be same as the elements type in the collection.
 
@@ -675,26 +772,26 @@ name is the name of the named function, funParamList is the optional function pa
 
 <about_function_body>
 Here are the P syntax rules to follow when writing any function body:
-1. Function body in P is a sequence of variable declarations followed by a sequence of statements. Syntax:: { varDecl* statement* }. 
-2. Declare ALL local variables at the beginning of the function body before any other statements.
-3. Do NOT combine variable declaration with variable initialization or variable assignment in the same line. 
-4. To initialize/assign a variable to a value, you can do it in a separate statement after ALL variables in the function body are declared.
+1. Function body in P is a sequence of variable declarations and statements. Syntax:: { (varDecl | statement)* }. 
+2. A local variable can be declared anywhere in a block, before its first use, and is gone after the block.
+3. A declaration can give the variable a value: `var i: int = 0;`. Without a type, `var i = 0;`, the variable has the type of the value.
+4. A local variable must not have the name of a parameter, a field, another variable, an event or an enum value.
 5. If a function has a returnType, the function should necessarily return a value using the return statement described in <about_return_statement></about_return_statement> tags.
 
 Here is a correct example of function body:
 <function_body_correct_example>
-var availableServer: machine;
-var i: int;
-availableServer = ChooseAvailableServer();
-i = 0;
+var availableServer = ChooseAvailableServer();
+var i: int = 0;
 // other statements
 </function_body_correct_example>
 
 Here is an incorrect example of a function body:
 <function_body_incorrect_example>
-// Do not combine variable declaration and initialization
-var availableServer: machine = ChooseAvailableServer();
-// other statements
+// Do not use a name again
+var i: int = 0;
+if (i == 0) {
+  var i = 1;
+}
 </function_body_incorrect_example>
 </about_function_body>
 
@@ -1092,9 +1189,8 @@ t = foo();
 Here is an INCORRECT example of assignment:
 <assignment_incorrect_example>
 var i: int;
-var requestId = 5;  // a declaration needs a type, and no value
-var availableServer: machine = ChooseAvailableServer(); // Incorrect to combine declaration and assignment
-i += 1; // operator += not supported for int
+var requestId;  // a declaration needs a type or a value
+i++; // write i += 1
 </assignment_incorrect_example>
 </about_assignment>
 
@@ -1301,13 +1397,13 @@ fun WaitForTime(timer: Timer, time: int)
 3. 'const' keyword is NOT supported in P. Constants in P are defined as described in <about_variables_in_machine></about_variables_in_machine> tags.
 4. 'is' operator is NOT supported in the P language.
 5. 'self' keyword is NOT supported in the P language.
-6. The only functions on collections are sizeof, keys, values and choose. indexOf(), append() and other library functions of other programming languages are NOT supported in P.
+6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack (seq), add, remove (set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). indexOf(), push() and other library functions of other programming languages are NOT supported in P.
 7. to string is NOT supported in P. Use format to make a string.
 
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
-1. Variable declaration and assignment must be done in separate statements.
-2. All variables in a function body must be declared at the top before any other statements.
-3. The `foreach` loop must declare the iteration variable at the top of the function body.
+1. A variable can get its value where it is declared: `var x: int = 5;`, or `var x = 5;`, which takes the type of the value.
+2. A variable can be declared anywhere in a block, before its first use. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.
+3. A `for` loop declares its variable: `for (x in xs)`, `for (k, v in m)`, `for (i in 0 ..< n)`. The older `foreach (x in xs)` needs `var x` before the loop.
 4. Do not use 'self' or 'this' for accessing variables inside a machine. 
 5. Named function at entry CANNOT take more than 1 parameter, as described in <about_functions_in_machine></about_functions_in_machine> tags.
 6. Exit functions cannot have parameters.
@@ -1315,8 +1411,8 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 8. The logical not operator `!` must be used with parentheses: `!(expr in expr)`.
 9. '!in' and 'not in' are not supported for collection membership checks.
 10. Default values for types are obtained using 'default(type)' syntax.
-11. Collections are initialized to empty by default and should not be reassigned to default values.
-12. Initializing non-empty collections requires specific syntax (e.g., `seq += (index, value)`, `map[key] = value`).
+11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
+12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
 13. The `ignore` statement must list the event names: `ignore eventList;`.
 14. Formatted strings use a specific syntax: `format("formatString {0} {1}", arg1, arg2)`.
 15. Creating a single field named tuple requires a trailing comma after the value assignment, as described in <create_named_tuple_value><create_named_tuple_value> tags.
@@ -1358,11 +1454,9 @@ machine BankServer {
   }
 
   fun WithDraw(wReq: tWithDrawReq) {
-    // all variables of the function are declared at the top of its body
-    var currentBalance: int;
+    // a variable can get its value where it is declared
+    var currentBalance = bankBalance[wReq.accountId];
 
-    // variables are assigned a value in separate statements after all variables are declared
-    currentBalance = bankBalance[wReq.accountId];
     if (currentBalance - wReq.amount >= 10) {
       bankBalance[wReq.accountId] = currentBalance - wReq.amount;
     }

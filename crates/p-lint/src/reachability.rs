@@ -431,6 +431,7 @@ fn collect_calls_in_expr(
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {
             for e in es {
@@ -763,6 +764,7 @@ fn collect_event_refs_in_expr(
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {
             for e in es {
                 collect_event_refs_in_expr(e, fun_em, summary);

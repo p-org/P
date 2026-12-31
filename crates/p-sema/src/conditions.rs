@@ -230,7 +230,9 @@ impl Search<'_> {
                 self.note(e.span, "asks about messages, which only a proof can do");
             }
             HirExprKind::Quant { body, .. } => self.expr(body),
-            HirExprKind::Format { args, .. } | HirExprKind::Tuple(args) => {
+            HirExprKind::Format { args, .. }
+            | HirExprKind::Collection { args, .. }
+            | HirExprKind::Tuple(args) => {
                 args.iter().for_each(|a| self.expr(a));
             }
             HirExprKind::NamedTuple(fields) => fields.iter().for_each(|(_, a)| self.expr(a)),

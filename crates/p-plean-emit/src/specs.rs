@@ -19,7 +19,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_ir::p_sema::hir::{HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction, HirStmt};
+use p_ir::p_sema::hir::{
+    CollectionOp, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction, HirStmt,
+};
+use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, EventId, FunId, MachineId, MachineKind, StateId, Temperature, VarId};
 use p_ir::{CoreProgram, IrMachine, IrVar};
@@ -335,7 +338,14 @@ impl<'a> Lowering<'a> {
 
         // Entry code of the start state, from the default values.
         // `default` is state 0.
-        let first = self.enter(self.env(StateId(0)), start_state, None)?;
+        let mut env = self.env(StateId(0));
+        for v in (self.spec.fields.iter()).filter_map(|f| self.core.vars.get(f.0 as usize)) {
+            if let Some(init) = &v.init {
+                let value = self.cx(&env).emit_val(init);
+                env.vars.insert(v.id, value);
+            }
+        }
+        let first = self.enter(env, start_state, None)?;
         if first.ok != "True" {
             return unsupported("the entry code of its start state can fail", self.spec.span);
         }
@@ -847,6 +857,15 @@ impl<'a> Lowering<'a> {
             HirExprKind::Cast { expr, target, .. } => {
                 if let Some(Cast::IntToEnum(en)) = cast_of(&expr.ty, target) {
                     ok = and(ok, is_enum_value(self.core, en, &cx.emit_val(expr)));
+                }
+            }
+            HirExprKind::Collection {
+                op: CollectionOp::Literal,
+                args,
+            } if matches!(e.ty, PType::Map(..)) => {
+                for (i, j) in keys_to_compare(args) {
+                    let (k, l) = (cx.emit_val(&args[i]), cx.emit_val(&args[j]));
+                    ok = and(ok, format!("({k} ≠ {l})"));
                 }
             }
             _ => {}

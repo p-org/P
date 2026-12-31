@@ -129,8 +129,105 @@ Syntax:: expr_c[expr_i]
 3. If expr_c is a value of map type, then expr_i represents the key to look up and expr_c[expr_i] represents the value for the key expr_i.
 </about_indexing_into_collection>
 
+<about_collection_literals>
+A collection can be written out:
+1. seq: [1, 2, 3], and [] for an empty one
+2. set: {a, b}, and {} for an empty one
+3. map: {1: "one", 2: "two"}, and {} for an empty one
+
+An empty collection takes its type from the place where it stands: a declaration with a type, an assignment, an argument, a payload, a returned value or a field of a tuple. Where nothing gives the type, it is an error. Without a type from its place, all elements need the type of the first one.
+The same key twice in a map is an error.
+
+Here is an example of collections written out:
+<collection_literals_example>
+var quorum: set[int] = {1, 2};
+var names = {1: "one", 2: "two"};
+var log: seq[string] = [];
+var votes: map[int, set[int]] = {1: {}, 2: {5}};
+
+log = ["start", "stop"];
+quorum = {};
+assert log.size() == 2 && quorum.isEmpty() && 5 in votes[2];
+</collection_literals_example>
+
+Here is an INCORRECT example, as nothing says what the sequence holds:
+<collection_literals_incorrect_example>
+var log = [];
+</collection_literals_incorrect_example>
+</about_collection_literals>
+
+<about_collection_methods>
+Collections have methods. Prefer them to the older operators `+=`, `-=`, `sizeof`, `keys` and `values`.
+1. seq: s.append(x), s.insert(i, x), s.removeAt(i), s.first(), s.last(), x = s.popFront(), x = s.popBack()
+2. set: s.add(x), s.remove(x)
+3. map: m[k] = v, m.get(k, d) which gives d if k is missing, m.insertNew(k, v) which fails if k is there, m.remove(k), m.keys() which is a set, m.values() which is a sequence
+4. all: c.contains(x), c.size(), c.isEmpty()
+
+A method that changes the collection is a statement and gives no value. popFront and popBack remove an element and give it: write them as the whole right side of an assignment.
+first, last, popFront and popBack fail on an empty sequence. There are no other methods.
+
+Here is an example of the methods:
+<collection_methods_example>
+var log: seq[int];
+var ids: set[int];
+var counts: map[string, int];
+
+log.append(3);
+log.append(4);
+ids.add(log.first());
+counts["a"] = counts.get("a", 0) + 1;
+while (!log.isEmpty()) {
+  var next = log.popFront();
+  if (!ids.contains(next)) { ids.add(next); }
+}
+assert ids.size() == 2;
+</collection_methods_example>
+
+Here is an INCORRECT example of the methods:
+<collection_methods_incorrect_example>
+var log: seq[int];
+log.push(3);
+</collection_methods_incorrect_example>
+</about_collection_methods>
+
+<about_for_loop>
+A `for` loop goes through a collection or a range of integers.
+Syntax:: for (iden in collection), for (key, value in map), for (iden in low ..< high)
+1. The loop declares its variables. Do NOT declare them before the loop, and do not write `var` or a type.
+2. A loop over a map with one variable goes through its keys.
+3. A range starts at `low` and ends before `high`: `for (i in 0 ..< 3)` gives 0, 1 and 2. There is no `..`.
+4. The body cannot assign the loop variables.
+5. The loop goes through the collection as it was when the loop began, so the body can change it. Both ends of a range are evaluated once.
+
+Here is an example of for loops:
+<for_loop_example>
+var names: seq[string];
+var ages: map[string, int];
+var sum: int;
+
+for (name in names) {
+  print name;
+}
+for (name, age in ages) {
+  sum += age;
+}
+for (i in 0 ..< sizeof(names)) {
+  print format("{0} {1}", i, names[i]);
+}
+</for_loop_example>
+
+Here is an INCORRECT example of a for loop:
+<for_loop_incorrect_example>
+var i: int;
+// 'i' is declared twice
+for (i in 0 ..< 3) {
+  print format("{0}", i);
+}
+</for_loop_incorrect_example>
+</about_for_loop>
+
 <about_foreach_statement>
-foreach statement can be used to iterate over a collection in P.
+foreach is the older loop over a collection. Prefer `for`, which declares its variable.
 Syntax:: foreach (iden in expr)
 Declare iden at the top of the function body in EACH function. Type of iden must be same as the elements type in the collection.
 

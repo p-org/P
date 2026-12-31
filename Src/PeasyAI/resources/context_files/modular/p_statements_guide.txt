@@ -8,6 +8,9 @@ P Statements Grammar:
 statement : { statement* }                           # CompoundStmt
 | assert expr (, expr)? ;                            # AssertStmt
 | print expr ;                                       # PrintStmt
+| for (iden in expr) statement                       # ForStmt
+| for (iden, iden in expr) statement                 # ForStmt, keys and values of a map
+| for (iden in expr ..< expr) statement              # ForStmt, a range
 | foreach (iden in expr) statement                   # ForeachStmt
 | while ( expr ) statement                           # WhileStmt
 | if ( expr ) statement (else statement)?            # IfThenElseStmt
@@ -18,6 +21,7 @@ statement : { statement* }                           # CompoundStmt
 | lvalue += ( expr, rvalue ) ;                       # InsertStmt
 | lvalue += ( rvalue ) ;                             # AddStmt
 | lvalue -= rvalue ;                                 # RemoveStmt
+| lvalue.iden ( rvalueList? ) ;                      # MethodStmt, such as s.append(x)
 | new iden (rvalue?) ;                               # CtorStmt
 | iden ( rvalueList? ) ;                             # FunCallStmt
 | raise expr (, rvalue)? ;                           # RaiseStmt
@@ -42,6 +46,10 @@ expr :
 | keys(expr)                    # KeysExpr
 | values(expr)                  # ValuesExpr
 | sizeof(expr)                  # SizeofExpr
+| expr.iden ( rvalueList? )     # MethodExpr, such as m.get(k, d)
+| [ exprList? ]                 # SeqExpr
+| { exprList? }                 # SetExpr, or an empty map
+| { expr : expr (, expr : expr)* }  # MapExpr
 | expr in expr                  # ContainsExpr
 | default(type)                 # DefaultExpr
 | new iden ( rvalueList? )      # NewExpr
@@ -217,9 +225,8 @@ t = foo();
 Here is an INCORRECT example of assignment:
 <assignment_incorrect_example>
 var i: int;
-var requestId = 5;  // a declaration needs a type, and no value
-var availableServer: machine = ChooseAvailableServer(); // Incorrect to combine declaration and assignment
-i += 1; // operator += not supported for int
+var requestId;  // a declaration needs a type or a value
+i++; // write i += 1
 </assignment_incorrect_example>
 </about_assignment>
 
@@ -426,13 +433,13 @@ fun WaitForTime(timer: Timer, time: int)
 3. 'const' keyword is NOT supported in P. Constants in P are defined as described in <about_variables_in_machine></about_variables_in_machine> tags.
 4. 'is' operator is NOT supported in the P language.
 5. 'self' keyword is NOT supported in the P language.
-6. The only functions on collections are sizeof, keys, values and choose. indexOf(), append() and other library functions of other programming languages are NOT supported in P.
+6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack (seq), add, remove (set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). indexOf(), push() and other library functions of other programming languages are NOT supported in P.
 7. to string is NOT supported in P. Use format to make a string.
 
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
-1. Variable declaration and assignment must be done in separate statements.
-2. All variables in a function body must be declared at the top before any other statements.
-3. The `foreach` loop must declare the iteration variable at the top of the function body.
+1. A variable can get its value where it is declared: `var x: int = 5;`, or `var x = 5;`, which takes the type of the value.
+2. A variable can be declared anywhere in a block, before its first use. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.
+3. A `for` loop declares its variable: `for (x in xs)`, `for (k, v in m)`, `for (i in 0 ..< n)`. The older `foreach (x in xs)` needs `var x` before the loop.
 4. Do not use 'self' or 'this' for accessing variables inside a machine. 
 5. Named function at entry CANNOT take more than 1 parameter, as described in <about_functions_in_machine></about_functions_in_machine> tags.
 6. Exit functions cannot have parameters.
@@ -440,8 +447,8 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 8. The logical not operator `!` must be used with parentheses: `!(expr in expr)`.
 9. '!in' and 'not in' are not supported for collection membership checks.
 10. Default values for types are obtained using 'default(type)' syntax.
-11. Collections are initialized to empty by default and should not be reassigned to default values.
-12. Initializing non-empty collections requires specific syntax (e.g., `seq += (index, value)`, `map[key] = value`).
+11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
+12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
 13. The `ignore` statement must list the event names: `ignore eventList;`.
 14. Formatted strings use a specific syntax: `format("formatString {0} {1}", arg1, arg2)`.
 15. Creating a single field named tuple requires a trailing comma after the value assignment, as described in <create_named_tuple_value><create_named_tuple_value> tags.
@@ -451,6 +458,6 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 19. $, $$, this, new, send, announce, receive, and pop are not allowed in monitor.
 20. All events referenced in the code must be declared and make sure duplicate enum declarations are not present across multiple files.
 21. Ensure all type definitions are available before they are used.
-22. Inside a function, all variable declarations must come at the very beginning of a function, before any executable statements.
+22. A variable that is declared inside `{` and `}` cannot be used after the `}`.
 </additional_instructions>
 </P_statements_guide>

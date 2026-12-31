@@ -40,7 +40,7 @@ pub fn check_verification_and_ghosts(
             locals.insert(prog.vars[vid.0 as usize].name.clone(), vid);
         }
         let ret = prog.pures[idx].ret.clone();
-        let hbody = check_verif_expr(body_expr, FunId(0), None, locals, prog, diag)?;
+        let hbody = check_verif_expr(body_expr, Some(&ret), FunId(0), None, locals, prog, diag)?;
         if !ret.is_error() && !hbody.ty.is_error() && !is_assignable_from(&ret, &hbody.ty, prog) {
             diag.report(
                 Diagnostic::error(
@@ -332,6 +332,11 @@ pub fn check_verification_and_ghosts(
         }
     }
 
+    for v in &prog.vars {
+        if let (false, Some(init)) = (v.is_ghost, &v.init) {
+            forbid_ghost_reads(init, "field value", prog, diag)?;
+        }
+    }
     for f_idx in 0..prog.funs.len() {
         let body = prog.funs[f_idx].body.clone();
         for stmt in &body {
@@ -408,6 +413,7 @@ fn record_proof_expr_refs(
 
 fn check_verif_expr(
     expr: &Expr,
+    expected: Option<&PType>,
     fid: FunId,
     owner: Option<MachineId>,
     locals: FxHashMap<SmolStr, crate::hir::VarId>,
@@ -419,12 +425,13 @@ fn check_verif_expr(
         owner,
         locals,
         loop_depth: 0,
+        alias: None,
         verif_mode: true,
         quant_binders: Vec::new(),
         prog,
         diag,
     };
-    checker.check_expr(expr)
+    checker.check_expr_with(expr, expected)
 }
 
 fn check_bool_verif_expr(
@@ -445,7 +452,7 @@ fn check_bool_verif_expr_with_owner(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<HirExpr, StrictAbort> {
-    let hb = check_verif_expr(expr, fid, owner, locals, prog, diag)?;
+    let hb = check_verif_expr(expr, None, fid, owner, locals, prog, diag)?;
     if !hb.ty.is_error() && !is_same_type(&hb.ty, &PType::Bool, prog) {
         diag.report(
             Diagnostic::error(
@@ -811,6 +818,7 @@ fn expr_reads_ghost(expr: &HirExpr, prog: &Program) -> bool {
         } => expr_reads_ghost(lhs, prog) || expr_reads_ghost(rhs, prog),
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => es.iter().any(|e| expr_reads_ghost(e, prog)),
@@ -913,6 +921,7 @@ fn forbid_side_effects_in_ghost_expr(
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {
             for e in es {
                 forbid_side_effects_in_ghost_expr(e, context, prog, diag)?;
@@ -1007,6 +1016,7 @@ fn forbid_ghost_reads(
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {

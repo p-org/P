@@ -31,6 +31,22 @@ enum Ty {
     Named(Vec<(&'static str, Ty)>),
 }
 
+/// Without the keys that the compiler could see to be equal to an earlier one.
+fn different_keys(ty: &Ty, mut keys: Vec<String>) -> Vec<String> {
+    let is_simple = !matches!(
+        ty,
+        Ty::Seq(_) | Ty::Set(_) | Ty::Map(..) | Ty::Tuple(_) | Ty::Named(_)
+    );
+    let mut seen = Vec::new();
+    keys.retain(|key| {
+        let key = key.replace("(-0)", "0");
+        let is_new = seen.is_empty() || is_simple && !seen.contains(&key);
+        seen.push(key);
+        is_new
+    });
+    keys
+}
+
 impl Ty {
     fn syntax(&self) -> String {
         match self {
@@ -132,6 +148,8 @@ struct Var {
     ty: Ty,
     /// Loop counters and the like are not assigned to.
     read_only: bool,
+    /// Declared in the middle of a block, so it is gone after the block.
+    in_block: bool,
 }
 
 struct Fun {
@@ -385,6 +403,52 @@ impl Gen {
         }
     }
 
+    /// A value for a place that asks for a `ty`, so that a collection can be written out there.
+    fn typed(&mut self, ty: &Ty, depth: usize) -> String {
+        if !self.chance(35) {
+            return self.expr(ty, depth);
+        }
+        let n = self.rng.gen_range(depth.min(2) + 1);
+        let d = depth.saturating_sub(1);
+        match ty {
+            Ty::Seq(t) => {
+                let parts: Vec<String> = (0..n).map(|_| self.typed(t, d)).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Ty::Set(t) => {
+                let parts: Vec<String> = (0..n).map(|_| self.typed(t, d)).collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+            Ty::Map(k, v) => {
+                let mut keys: Vec<String> = Vec::new();
+                for i in 0..n {
+                    let key = match i {
+                        0 => self.typed(k, d),
+                        _ => self.literal(k, 0),
+                    };
+                    keys.push(key);
+                }
+                let pairs: Vec<String> = different_keys(k, keys)
+                    .into_iter()
+                    .map(|key| format!("{key}: {}", self.typed(v, d)))
+                    .collect();
+                format!("{{{}}}", pairs.join(", "))
+            }
+            Ty::Tuple(ts) => {
+                let parts: Vec<String> = ts.iter().map(|t| self.typed(t, d)).collect();
+                format!("({})", parts.join(", "))
+            }
+            Ty::Named(fs) => {
+                let parts: Vec<String> = fs
+                    .iter()
+                    .map(|(n, t)| format!("{n} = {}", self.typed(t, d)))
+                    .collect();
+                format!("({})", parts.join(", "))
+            }
+            _ => self.expr(ty, depth),
+        }
+    }
+
     /// Paths to values of type `ty` that are always there: a variable, or a tuple field in one.
     fn places(&self, ty: &Ty, exact: bool) -> Vec<String> {
         fn walk(path: String, have: &Ty, want: &Ty, exact: bool, out: &mut Vec<String>) {
@@ -464,7 +528,7 @@ impl Gen {
         let printed = std::mem::replace(&mut self.printed, false);
         let args: Vec<String> = params
             .iter()
-            .map(|p| self.expr(p, depth.saturating_sub(1)))
+            .map(|p| self.typed(p, depth.saturating_sub(1)))
             .collect();
         self.printed = printed;
         format!("{}({})", self.funs[i].name, args.join(", "))
@@ -522,6 +586,16 @@ impl Gen {
         {
             return call;
         }
+        if self.chance(6) {
+            let maps = self.places_where(|t| matches!(t, Ty::Map(_, v) if ty.accepts(v)), false);
+            if !maps.is_empty() {
+                let (place, have) = self.pick(&maps).clone();
+                let Ty::Map(k, v) = &have else { unreachable!() };
+                let key = self.expr(k, depth - 1);
+                let other = self.typed(v, depth - 1);
+                return format!("{place}.get({key}, {other})");
+            }
+        }
         // An element of a collection. This can fail, so it is rare.
         if self.chance(1) {
             let maps = self.places_where(
@@ -537,6 +611,10 @@ impl Gen {
                     Ty::Map(k, _) => (**k).clone(),
                     _ => Ty::Int,
                 };
+                if matches!(have, Ty::Seq(_)) && self.chance(50) {
+                    let end = self.pick(&["first", "last"]);
+                    return format!("{place}.{end}()");
+                }
                 return format!("{place}[{}]", self.expr(&key, depth - 1));
             }
         }
@@ -556,7 +634,12 @@ impl Gen {
             Ty::Int => match self.rng.gen_range(7) {
                 0 => {
                     let ty = self.container_ty();
-                    format!("sizeof({})", self.expr(&ty, d))
+                    let all = self.expr(&ty, d);
+                    if self.chance(50) {
+                        format!("{all}.size()")
+                    } else {
+                        format!("sizeof({all})")
+                    }
                 }
                 1 => format!("({} to int)", self.expr(&Ty::Color, d)),
                 2 => format!("({} to int)", self.expr(&Ty::Float, d)),
@@ -633,11 +716,18 @@ impl Gen {
                 }
                 let (place, have) = self.pick(&maps).clone();
                 let Ty::Map(k, _) = &have else { unreachable!() };
-                if t.accepts(k) {
-                    format!("keys({place})")
-                } else {
-                    format!("values({place})")
+                match (t.accepts(k), self.chance(50)) {
+                    (true, _) => format!("keys({place})"),
+                    (false, true) => format!("{place}.values()"),
+                    (false, false) => format!("values({place})"),
                 }
+            }
+            Ty::Set(t) => {
+                let maps = self.places_where(|m| matches!(m, Ty::Map(k, _) if t.accepts(k)), false);
+                if maps.is_empty() {
+                    return self.literal(ty, d);
+                }
+                format!("{}.keys()", self.pick(&maps).0)
             }
             _ => self.literal(ty, d),
         }
@@ -719,6 +809,8 @@ impl Gen {
                 };
                 let elem = self.expr(&elem, d);
                 match self.exact_expr(&ty, d) {
+                    Some(all) if self.chance(40) => format!("{all}.contains({elem})"),
+                    Some(all) if self.chance(10) => format!("{all}.isEmpty()"),
                     Some(all) => format!("({elem} in {all})"),
                     None => format!("({elem} in default({}))", ty.syntax()),
                 }
@@ -728,7 +820,7 @@ impl Gen {
                 let Some(mut lhs) = self.exact_expr(&ty, d) else {
                     return self.literal(&Ty::Bool, 0);
                 };
-                let mut rhs = self.expr(&ty, d);
+                let mut rhs = self.typed(&ty, d);
                 if self.chance(50) {
                     std::mem::swap(&mut lhs, &mut rhs);
                 }
@@ -740,9 +832,36 @@ impl Gen {
     // ---- Statements ----
 
     fn block(&mut self, out: &mut String, indent: usize, n: usize, depth: usize) {
+        let outer = self.scope.len();
         for _ in 0..n {
             self.stmt(out, indent, depth);
         }
+        let inner = self.scope.split_off(outer);
+        self.scope.extend(inner.into_iter().filter(|v| !v.in_block));
+    }
+
+    /// A declaration in the middle of a block: with a type, a value, or both.
+    fn declare(&mut self, out: &mut String, indent: usize) {
+        let ty = self.pool_ty();
+        let name = self.fresh("v");
+        // The type of 'this' is its own machine, and 'null' has none.
+        let exact = (ty != Ty::Machine && self.chance(40))
+            .then(|| self.exact_expr(&ty, 2))
+            .flatten();
+        let text = match exact {
+            Some(value) => format!("var {name} = {value};"),
+            None if self.chance(70) => {
+                format!("var {name}: {} = {};", ty.syntax(), self.typed(&ty, 3))
+            }
+            None => format!("var {name}: {};", ty.syntax()),
+        };
+        self.line(out, indent, &text);
+        self.scope.push(Var {
+            name,
+            ty,
+            read_only: false,
+            in_block: true,
+        });
     }
 
     fn line(&self, out: &mut String, indent: usize, text: &str) {
@@ -750,7 +869,7 @@ impl Gen {
     }
 
     fn stmt(&mut self, out: &mut String, indent: usize, depth: usize) {
-        match self.rng.gen_range(24) {
+        match self.rng.gen_range(28) {
             0..=4 => self.assign(out, indent),
             5..=9 => self.update_container(out, indent),
             10 | 11 if !self.spec => self.send(out, indent),
@@ -775,8 +894,9 @@ impl Gen {
             }
             15 if depth > 0 => self.while_loop(out, indent, depth),
             16 if depth > 0 => self.foreach_loop(out, indent, depth),
+            26 | 27 if depth > 0 => self.for_loop(out, indent, depth),
             17 if !self.spec => {
-                let (ev, payload) = self.event_and_payload(2);
+                let (ev, payload) = self.event_and_payload(true);
                 self.line(out, indent, &format!("announce {ev}{payload};"));
             }
             18 | 19 if self.may_leave => self.leave(out, indent),
@@ -836,6 +956,7 @@ impl Gen {
                 let word = self.pick(&["break", "continue"]).to_string();
                 self.line(out, indent, &format!("if ({cond}) {{ {word}; }}"));
             }
+            24 | 25 => self.declare(out, indent),
             _ => self.assign(out, indent),
         }
     }
@@ -843,6 +964,8 @@ impl Gen {
     fn assign(&mut self, out: &mut String, indent: usize) {
         let places = self.places_where(|_| true, true);
         let (mut place, mut ty) = self.pick(&places).clone();
+        // `x += e` reads `x`, so what it changes must be there.
+        let reads = self.chance(30);
         // Go into the collections, as long as there is one.
         let mut guard = Vec::new();
         while !ty.is_scalar() && self.chance(60) {
@@ -850,7 +973,7 @@ impl Gen {
                 Ty::Map(k, v) => {
                     let key = self.expr(&k, 1);
                     // Assigning to the last key adds it, so only the ones before must be there.
-                    if v.is_scalar() || self.chance(40) {
+                    if !reads && (v.is_scalar() || self.chance(40)) {
                         place = format!("{place}[{key}]");
                         ty = *v;
                         break;
@@ -862,10 +985,10 @@ impl Gen {
                 }
                 Ty::Seq(t) => {
                     guard.push(format!("sizeof({place}) > 1"));
-                    let index = if self.chance(5) {
-                        self.expr(&Ty::Int, 2)
-                    } else {
-                        self.pick(&["0", "1"]).to_string()
+                    let index = match self.rng.gen_range(20) {
+                        0 => self.expr(&Ty::Int, 2),
+                        1..=6 => self.zero(),
+                        _ => "1".to_string(),
                     };
                     place = format!("{place}[{index}]");
                     ty = *t;
@@ -883,13 +1006,35 @@ impl Gen {
                 _ => break,
             }
         }
-        let value = self.expr(&ty, 3);
-        self.guarded(out, indent, &guard, &format!("{place} = {value};"));
+        let stmt = match &ty {
+            Ty::Int | Ty::Float if reads => {
+                let divide = self.chance(20);
+                let (op, value) = match ty {
+                    Ty::Int if divide => (["/", "%"], self.pick(&["2", "-3", "7"]).to_string()),
+                    _ => (["+", "-"], self.expr(&ty, 3)),
+                };
+                let op = if self.chance(10) {
+                    "*"
+                } else {
+                    *self.pick(&op)
+                };
+                format!("{place} {op}= {value};")
+            }
+            // Adding a variable would soon make a text that is too long to print.
+            Ty::Str if reads => format!("{place} += {};", self.literal(&ty, 0)),
+            _ => format!("{place} = {};", self.typed(&ty, 3)),
+        };
+        self.guarded(out, indent, &guard, &stmt);
     }
 
     /// Stores a key in a local, so that it can be tested before it is used.
     fn key_variable(&mut self, out: &mut String, indent: usize, ty: &Ty, key: String) -> String {
         let name = self.fresh("k");
+        if self.chance(50) {
+            let text = format!("var {name}: {} = {key};", ty.syntax());
+            self.line(out, indent, &text);
+            return name;
+        }
         self.locals.push((name.clone(), ty.clone()));
         self.line(out, indent, &format!("{name} = {key};"));
         name
@@ -926,16 +1071,32 @@ impl Gen {
         }
         let remove = self.chance(25);
         let stmt = match &ty {
-            Ty::Seq(_) if remove => {
+            Ty::Seq(t) if remove => {
                 guard.push(format!("sizeof({place}) > 0"));
-                format!("{place} -= (0);")
+                let targets = self.places_where(|to| to.accepts(t), true);
+                match self.rng.gen_range(4) {
+                    0 => format!("{place} -= (0);"),
+                    1 => format!("{place}.removeAt({place}.size() - 1);"),
+                    _ if targets.is_empty() => format!("{place}.removeAt(0);"),
+                    _ => {
+                        let target = self.pick(&targets).0.clone();
+                        let end = self.pick(&["Front", "Back"]);
+                        format!("{target} = {place}.pop{end}();")
+                    }
+                }
             }
             Ty::Seq(t) => {
-                if self.chance(50) {
+                if self.chance(40) {
+                    format!("{place}.append({});", self.element(&place, t))
+                } else if self.chance(50) {
                     format!("{place} += (sizeof({place}), {});", self.element(&place, t))
                 } else {
                     format!("{place} += ({}, {});", self.zero(), self.element(&place, t))
                 }
+            }
+            Ty::Set(t) if self.chance(50) => {
+                let method = if remove { "remove" } else { "add" };
+                format!("{place}.{method}({});", self.element(&place, t))
             }
             Ty::Set(t) => {
                 let op = if remove { "-=" } else { "+=" };
@@ -946,7 +1107,11 @@ impl Gen {
                 let key = self.expr(k, 1);
                 let key = self.key_variable(out, indent, k, key);
                 guard.push(format!("!({key} in {place})"));
-                format!("{place} += ({key}, {});", self.expr(v, 3))
+                if self.chance(50) {
+                    format!("{place}.insertNew({key}, {});", self.typed(v, 3))
+                } else {
+                    format!("{place} += ({key}, {});", self.typed(v, 3))
+                }
             }
             _ => unreachable!("not a collection"),
         };
@@ -964,21 +1129,24 @@ impl Gen {
         }
     }
 
-    fn event_and_payload(&mut self, depth: usize) -> (String, String) {
+    /// `named` tells whether the statement will name the event, which gives the payload its type.
+    fn event_and_payload(&mut self, named: bool) -> (String, String) {
         let i = self.rng.gen_range(self.events.len());
         let name = self.events[i].name.clone();
         let payload = match self.events[i].payload.clone() {
-            Some(t) => format!(", {}", self.expr(&t, depth)),
+            Some(t) if named => format!(", {}", self.typed(&t, 2)),
+            Some(t) => format!(", {}", self.expr(&t, 2)),
             None => String::new(),
         };
         (name, payload)
     }
 
     fn send(&mut self, out: &mut String, indent: usize) {
-        let (mut event, payload) = self.event_and_payload(2);
         // Hold the event in a variable first, or send whatever a variable holds.
         let events = self.places(&Ty::Event, true);
-        if !events.is_empty() && self.chance(30) {
+        let held = !events.is_empty() && self.chance(30);
+        let (mut event, payload) = self.event_and_payload(!held);
+        if held {
             let var = self.pick(&events).clone();
             if self.chance(85) {
                 self.line(out, indent, &format!("{var} = {event};"));
@@ -1006,14 +1174,14 @@ impl Gen {
 
     fn leave(&mut self, out: &mut String, indent: usize) {
         let stmt = if self.chance(50) {
-            let (event, payload) = self.event_and_payload(2);
+            let (event, payload) = self.event_and_payload(true);
             format!("raise {event}{payload};")
         } else if !self.spec && self.chance(3) {
             "raise halt;".to_string()
         } else {
             let s = self.rng.gen_range(STATES);
             match self.state_payloads[s].clone() {
-                Some(t) => format!("goto S{s}, {};", self.expr(&t, 2)),
+                Some(t) => format!("goto S{s}, {};", self.typed(&t, 2)),
                 None => format!("goto S{s};"),
             }
         };
@@ -1024,13 +1192,18 @@ impl Gen {
 
     fn while_loop(&mut self, out: &mut String, indent: usize, depth: usize) {
         let i = self.fresh("i");
-        self.locals.push((i.clone(), Ty::Int));
+        let in_block = self.chance(50);
+        if !in_block {
+            self.locals.push((i.clone(), Ty::Int));
+        }
         self.scope.push(Var {
             name: i.clone(),
             ty: Ty::Int,
             read_only: true,
+            in_block,
         });
-        self.line(out, indent, &format!("{i} = 0;"));
+        let var = if in_block { "var " } else { "" };
+        self.line(out, indent, &format!("{var}{i} = 0;"));
         self.line(out, indent, &format!("while ({i} < 3) {{"));
         self.line(out, indent + 1, &format!("{i} = {i} + 1;"));
         let outer = std::mem::replace(&mut self.in_loop, true);
@@ -1061,6 +1234,7 @@ impl Gen {
             name: x,
             ty: elem,
             read_only: true,
+            in_block: false,
         });
         let outer = std::mem::replace(&mut self.in_loop, true);
         self.block(out, indent + 1, 2, depth - 1);
@@ -1068,7 +1242,96 @@ impl Gen {
         self.line(out, indent, "} }");
     }
 
+    fn for_loop(&mut self, out: &mut String, indent: usize, depth: usize) {
+        let x = self.fresh("x");
+        let (vars, over, limit) = if self.chance(40) {
+            let lo = self.pick(&["0", "-1", "2"]).to_string();
+            let hi = self.expr(&Ty::Int, 2);
+            // A range can be long, so this one has an end near its start.
+            let over = format!("{lo} ..< ({hi}) % 4");
+            (vec![(x, Ty::Int)], over, None)
+        } else {
+            let ty = self.container_ty();
+            let Some(over) = self.exact_expr(&ty, 2) else {
+                return;
+            };
+            let vars = match &ty {
+                Ty::Map(k, v) if self.chance(70) => {
+                    vec![(x, (**k).clone()), (self.fresh("y"), (**v).clone())]
+                }
+                Ty::Seq(t) | Ty::Set(t) | Ty::Map(t, _) => vec![(x, (**t).clone())],
+                _ => unreachable!(),
+            };
+            // The body may add to the collection, which could double it each time.
+            let limit = format!("if (sizeof({over}) < 8) ");
+            (vars, over, Some(limit))
+        };
+        let names: Vec<&str> = vars.iter().map(|(n, _)| n.as_str()).collect();
+        let head = format!(
+            "{}for ({} in {over}) {{",
+            limit.unwrap_or_default(),
+            names.join(", ")
+        );
+        self.line(out, indent, &head);
+        let scope = self.scope.len();
+        self.scope.extend(vars.into_iter().map(|(name, ty)| Var {
+            name,
+            ty,
+            read_only: true,
+            in_block: true,
+        }));
+        let outer = std::mem::replace(&mut self.in_loop, true);
+        self.block(out, indent + 1, 2, depth - 1);
+        if self.chance(30) {
+            let cond = self.expr(&Ty::Bool, 1);
+            let word = self.pick(&["break", "continue"]).to_string();
+            self.line(out, indent + 1, &format!("if ({cond}) {{ {word}; }}"));
+            self.stmt(out, indent + 1, 0);
+        }
+        self.in_loop = outer;
+        let inner = self.scope.split_off(scope);
+        self.scope.extend(inner.into_iter().filter(|v| !v.in_block));
+        self.line(out, indent, "}");
+    }
+
     // ---- Declarations ----
+
+    /// A constant that a field can start with, if there is one for this type.
+    fn field_value(&mut self, ty: &Ty) -> Option<String> {
+        Some(match ty {
+            Ty::Machine | Ty::Any => return None,
+            Ty::Seq(t) | Ty::Set(t) => {
+                let n = self.rng.gen_range(4);
+                let parts: Vec<String> = (0..n).filter_map(|_| self.field_value(t)).collect();
+                match ty {
+                    Ty::Seq(_) => format!("[{}]", parts.join(", ")),
+                    _ => format!("{{{}}}", parts.join(", ")),
+                }
+            }
+            Ty::Map(k, v) => {
+                let n = self.rng.gen_range(4);
+                let keys = (0..n).filter_map(|_| self.field_value(k)).collect();
+                let pairs: Vec<String> = different_keys(k, keys)
+                    .into_iter()
+                    .filter_map(|key| Some(format!("{key}: {}", self.field_value(v)?)))
+                    .collect();
+                format!("{{{}}}", pairs.join(", "))
+            }
+            Ty::Int => self.pick(&["3", "-2", "0"]).to_string(),
+            Ty::Tuple(ts) => {
+                let parts: Option<Vec<String>> = ts.iter().map(|t| self.field_value(t)).collect();
+                format!("({})", parts?.join(", "))
+            }
+            Ty::Named(fs) => {
+                let parts: Option<Vec<String>> = fs
+                    .iter()
+                    .map(|(n, t)| Some(format!("{n} = {}", self.field_value(t)?)))
+                    .collect();
+                format!("({})", parts?.join(", "))
+            }
+            _ => self.literal(ty, 0),
+        })
+    }
 
     /// The inside of a function: its locals, then its statements.
     fn body(&mut self, params: &[(String, Ty)], n: usize, indent: usize) -> String {
@@ -1083,6 +1346,7 @@ impl Gen {
                 name: name.clone(),
                 ty: ty.clone(),
                 read_only: false,
+                in_block: false,
             })
             .collect();
         self.locals.clear();
@@ -1094,12 +1358,13 @@ impl Gen {
                 name,
                 ty,
                 read_only: false,
+                in_block: false,
             });
         }
         let mut stmts = String::new();
         self.block(&mut stmts, indent, n, 2);
         if let Some(ret) = self.ret.clone() {
-            let value = self.expr(&ret, 2);
+            let value = self.typed(&ret, 2);
             self.line(&mut stmts, indent, &format!("return {value};"));
         }
         let mut out = String::new();
@@ -1115,18 +1380,21 @@ impl Gen {
                 name: format!("f{i}"),
                 ty: self.pool_ty(),
                 read_only: false,
+                in_block: false,
             })
             .collect();
         self.fields.push(Var {
             name: "count".to_string(),
             ty: Ty::Int,
             read_only: false,
+            in_block: false,
         });
         let declared = self.fields.len();
         self.fields.extend(params.iter().map(|(name, ty)| Var {
             name: name.clone(),
             ty: ty.clone(),
             read_only: true,
+            in_block: false,
         }));
         self.state_payloads = vec![arg.clone()];
         for _ in 1..STATES {
@@ -1141,8 +1409,14 @@ impl Gen {
             format!("machine {name}{}", param_list(params))
         };
         let mut out = format!("{head} {{\n    var fuel: int;\n    var begun: bool;\n");
-        for f in &self.fields[..declared] {
-            let _ = writeln!(out, "    var {}: {};", f.name, f.ty.syntax());
+        for i in 0..declared {
+            let ty = self.fields[i].ty.clone();
+            let value = match self.field_value(&ty) {
+                Some(v) if self.chance(50) => format!(" = {v}"),
+                _ => String::new(),
+            };
+            let name = &self.fields[i].name;
+            let _ = writeln!(out, "    var {name}: {}{value};", ty.syntax());
         }
         out.push('\n');
 
@@ -1346,7 +1620,7 @@ impl Gen {
         if is_field && self.chance(30) {
             format!("Grow_{place}()")
         } else {
-            self.expr(ty, 3)
+            self.typed(ty, 3)
         }
     }
 

@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{
-    EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, InterfaceId, MachineId, PureId,
-    VarId, VarRole,
+    CollectionOp, EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, InterfaceId,
+    MachineId, PureId, VarId, VarRole,
 };
+use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind, UnaryOp};
-use p_ir::{CoreProgram, IrFun};
+use p_ir::{CoreProgram, IrFun, IrVar};
 use p_span::Span;
 
 use crate::types::{NormType, RustTypeRegistry, normalize_type};
@@ -117,6 +118,36 @@ impl<'a> EmitCtx<'a> {
     }
 }
 
+/// The value that a field starts with, in the constructor of its machine or monitor.
+pub(crate) fn field_start_value(
+    core: &CoreProgram,
+    reg: &RustTypeRegistry,
+    field: &IrVar,
+    log: &mut EmitLog,
+) -> String {
+    let Some(init) = &field.init else {
+        return reg.default_expr(&field.ty, true);
+    };
+    let mut ctx = EmitCtx {
+        core,
+        reg,
+        qualify_types: true,
+        current_machine: None,
+        is_monitor: false,
+        has_effects: false,
+        flow_enum: None,
+        goto_enum: None,
+        field_names: BTreeMap::new(),
+        method_names: BTreeMap::new(),
+        local_names: BTreeMap::new(),
+        ret_var: None,
+        ret_ty: PType::Null,
+        tmp_counter: 0,
+        log,
+    };
+    emit_expr(&mut ctx, init, Some(&field.ty))
+}
+
 pub(crate) fn alloc_tmp(counter: &mut usize, tag: &str) -> String {
     let id = *counter;
     *counter += 1;
@@ -194,6 +225,7 @@ fn expr_uses_ghost_or_verif_inner(
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. } => es
             .iter()
@@ -226,6 +258,7 @@ pub(crate) fn expr_has_effects(expr: &HirExpr) -> bool {
         } => expr_has_effects(lhs) || expr_has_effects(rhs),
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_has_effects),
         HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_has_effects(e)),
         _ => false,
@@ -1077,6 +1110,7 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
             let code = emit_expr(ctx, inner, None);
             format!("(({code}).len() as i64)")
         }
+        HirExprKind::Collection { op, args } => emit_collection(ctx, *op, args, &expr.ty),
         HirExprKind::Default(ty) => ctx.reg.default_expr(ty, ctx.qualify_types),
         HirExprKind::New { interface, args } => {
             let new = emit_new_machine(ctx, *interface, args);
@@ -1213,6 +1247,81 @@ pub(crate) fn emit_new_machine(
         emit_payload_expr(ctx, args, Some(&meta.payload_ptype))
     };
     format!("{pfx}NewMachine::{}({payload})", meta.variant_name)
+}
+
+fn emit_collection(
+    ctx: &mut EmitCtx<'_>,
+    op: CollectionOp,
+    args: &[HirExpr],
+    ty: &PType,
+) -> String {
+    if op == CollectionOp::Literal {
+        return emit_literal(ctx, args, ty);
+    }
+    let err = ctx.step_err();
+    let key_ty = match args.first().map(|a| &a.ty) {
+        Some(PType::Map(t, _) | PType::Set(t) | PType::Seq(t)) => Some((**t).clone()),
+        _ => None,
+    };
+    let is_map = matches!(args.first().map(|a| &a.ty), Some(PType::Map(..)));
+    let mut lets = String::new();
+    let mut names = Vec::with_capacity(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        let expected = match i {
+            0 => None,
+            1 => key_ty.as_ref(),
+            _ => Some(ty),
+        };
+        let code = emit_expr(ctx, arg, expected);
+        let name = ctx.next_tmp("c");
+        lets.push_str(&format!("let {name} = {code}; "));
+        names.push(name);
+    }
+    let value = match (op, names.as_slice()) {
+        (CollectionOp::Get, [m, k, d]) => format!("{m}.get(&{k}).cloned().unwrap_or({d})"),
+        (CollectionOp::Contains, [m, k]) if is_map => format!("{m}.contains_key(&{k})"),
+        (CollectionOp::Contains, [c, x]) => format!("{c}.contains(&{x})"),
+        (CollectionOp::Last, [s]) => format!(
+            "{s}.last().cloned().ok_or_else(|| {err}::InvalidOperation(\"the sequence is empty\".to_string()))?"
+        ),
+        (CollectionOp::KeySet, [m]) => {
+            format!("{m}.keys().cloned().collect::<std::collections::BTreeSet<_>>()")
+        }
+        _ => unreachable!("semantic analysis checks the number of arguments"),
+    };
+    format!("{{ {lets}{value} }}")
+}
+
+fn emit_literal(ctx: &mut EmitCtx<'_>, args: &[HirExpr], ty: &PType) -> String {
+    let mut all = |types: &[&PType]| -> Vec<String> {
+        (args.iter().zip(types.iter().cycle()))
+            .map(|(e, ty)| emit_expr(ctx, e, Some(ty)))
+            .collect()
+    };
+    match ty {
+        PType::Map(k, v) => {
+            let parts = all(&[k, v]);
+            let pairs: Vec<String> = (parts.as_chunks::<2>().0.iter())
+                .map(|[k, v]| format!("({k}, {v})"))
+                .collect();
+            let map = format!("std::collections::BTreeMap::from([{}])", pairs.join(", "));
+            if keys_to_compare(args).is_empty() {
+                return map;
+            }
+            let err = ctx.step_err();
+            let m = ctx.next_tmp("m");
+            format!(
+                "{{ let {m} = {map}; if {m}.len() < {} {{ return std::result::Result::Err({err}::InvalidOperation(\"duplicate key in a map\".to_string())); }} {m} }}",
+                pairs.len()
+            )
+        }
+        PType::Set(t) => format!(
+            "std::collections::BTreeSet::from([{}])",
+            all(&[t]).join(", ")
+        ),
+        PType::Seq(t) => format!("std::vec![{}]", all(&[t]).join(", ")),
+        _ => unreachable!("a literal is a seq, a set or a map"),
+    }
 }
 
 fn emit_binary(ctx: &mut EmitCtx<'_>, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -> String {

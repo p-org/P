@@ -892,7 +892,10 @@ impl<'a> Formatter<'a> {
 
             self.prepare_item(sp.start, prev_end, force_blank, i > 0);
             match item {
-                MachineItem::Var(v) => self.format_var_decl(v),
+                MachineItem::Var(v) => {
+                    self.write_indent();
+                    self.format_var_decl(v);
+                }
                 MachineItem::Fun(f) => self.format_fun_decl(f),
                 MachineItem::State(s) => self.format_state_decl(s),
                 MachineItem::Handler(h) => self.format_state_item(h),
@@ -910,7 +913,6 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_var_decl(&mut self, v: &VarDecl) {
-        self.write_indent();
         if v.is_ghost {
             self.out.push_str("ghost ");
         }
@@ -924,17 +926,34 @@ impl<'a> Formatter<'a> {
             self.out.push_str(name.as_str());
             prev_end = Some(name.span.end);
         }
-        let colon = prev_end.and_then(|pe| {
-            self.find_token_in_range(TokenKind::Colon, pe, v.ty.span().start)
-                .map(|t| t.span)
-        });
-        if let Some(c) = colon {
-            self.flush_inline_comments(c.start, prev_end, false, false);
+        if let Some(ty) = &v.ty {
+            let colon = prev_end.and_then(|pe| {
+                self.find_token_in_range(TokenKind::Colon, pe, ty.span().start)
+                    .map(|t| t.span)
+            });
+            if let Some(c) = colon {
+                self.flush_inline_comments(c.start, prev_end, false, false);
+            }
+            self.out.push_str(": ");
+            self.flush_inline_comments(ty.span().start, colon.map(|s| s.end), true, false);
+            self.format_type(ty);
+            prev_end = Some(ty.span().end);
         }
-        self.out.push_str(": ");
-        self.flush_inline_comments(v.ty.span().start, colon.map(|s| s.end), true, false);
-        self.format_type(&v.ty);
-        self.flush_inline_comments(v.span.end, Some(v.ty.span().end), false, true);
+        if let Some(init) = &v.init {
+            let eq = prev_end.and_then(|pe| {
+                self.find_token_in_range(TokenKind::Eq, pe, init.span().start)
+                    .map(|t| t.span)
+            });
+            if let Some(e) = eq {
+                self.flush_inline_comments(e.start, prev_end, false, false);
+            }
+            self.push_space_unless_line_indent();
+            self.out.push_str("= ");
+            self.flush_inline_comments(init.span().start, eq.map(|s| s.end), true, false);
+            self.format_expr(init, 0, true);
+            prev_end = Some(init.span().end);
+        }
+        self.flush_inline_comments(v.span.end, prev_end, false, true);
         self.out.push(';');
     }
 
@@ -1154,6 +1173,7 @@ impl<'a> Formatter<'a> {
                 .or_else(|| body.stmts.first().map(|s| s.span().start))
                 .unwrap_or(rbrace_start);
             self.prepare_item(v.span.start, prev_end, false, !first);
+            self.write_indent();
             self.format_var_decl(v);
             let vtrail = self.flush_trailing_same_line_comments(v.span.end, next_start, false);
             self.out.push('\n');
@@ -1452,12 +1472,77 @@ impl<'a> Formatter<'a> {
 
     // ---- Statements ----
 
+    /// The `in` of a loop header.
+    fn format_loop_in(&mut self, var_end: u32, over_start: u32) {
+        let in_tok = self
+            .find_token_in_range(TokenKind::In, var_end, over_start)
+            .map(|t| t.span);
+        if let Some(it) = in_tok {
+            self.flush_inline_comments(it.start, Some(var_end), false, false);
+        }
+        self.push_space_unless_line_indent();
+        self.out.push_str("in ");
+        self.flush_inline_comments(over_start, in_tok.map(|s| s.end), true, false);
+    }
+
+    /// The rest of a loop: `)`, the invariants and the body.
+    fn format_loop_tail(
+        &mut self,
+        head_end: u32,
+        invariants: &[LoopInvariant],
+        body: &Stmt,
+        next_start: u32,
+    ) {
+        let after_coll_bound = invariants
+            .first()
+            .map_or(body.span().start, |inv| inv.span.start);
+        let rparen = self
+            .find_last_token_in_range(TokenKind::RParen, head_end, after_coll_bound)
+            .map(|t| t.span);
+        if let Some(rp) = rparen {
+            self.flush_inline_comments(rp.start, Some(head_end), false, true);
+        }
+        self.out.push(')');
+        let cur_end = rparen.map_or(head_end, |s| s.end);
+
+        if !invariants.is_empty() {
+            let first_inv = invariants[0].span.start;
+            let trail = self.flush_trailing_same_line_comments(cur_end, first_inv, false);
+            self.out.push('\n');
+            self.indent += 1;
+            let mut prev_end = Some(trail.unwrap_or(cur_end));
+            for (i, inv) in invariants.iter().enumerate() {
+                let next_c = invariants
+                    .get(i + 1)
+                    .map_or(body.span().start, |ni| ni.span.start);
+                self.prepare_item(inv.span.start, prev_end, false, true);
+                self.format_loop_invariant(inv);
+                let itrail = self.flush_trailing_same_line_comments(inv.span.end, next_c, false);
+                self.out.push('\n');
+                prev_end = Some(itrail.unwrap_or(inv.span.end));
+            }
+            self.indent -= 1;
+            if matches!(body, Stmt::Block(_, _)) {
+                self.prepare_item(body.span().start, prev_end, false, true);
+                self.format_stmt(body, next_start, true);
+            } else {
+                self.indent += 1;
+                self.prepare_item(body.span().start, prev_end, false, true);
+                self.format_stmt(body, next_start, true);
+                self.indent -= 1;
+            }
+        } else {
+            self.format_control_body(body, cur_end, next_start);
+        }
+    }
+
     fn format_stmt(&mut self, stmt: &Stmt, next_start: u32, emit_indent: bool) {
         if emit_indent {
             self.write_indent();
         }
         match stmt {
             Stmt::Block(stmts, sp) => self.format_block_stmt(stmts, *sp),
+            Stmt::Var(v) => self.format_var_decl(v),
             Stmt::Assert { cond, msg, span } => {
                 self.out.push_str("assert ");
                 self.flush_inline_comments(cond.span().start, Some(span.start + 6), true, false);
@@ -1536,6 +1621,28 @@ impl<'a> Formatter<'a> {
                     self.flush_inline_comments(eqs.start, Some(lhs.span().end), false, false);
                 }
                 self.push_space_unless_line_indent();
+                self.out.push_str("= ");
+                self.flush_inline_comments(rhs.span().start, eq.map(|s| s.end), true, false);
+                self.format_expr(rhs, 0, true);
+                self.flush_inline_comments(span.end, Some(rhs.span().end), false, true);
+                self.out.push(';');
+            }
+            Stmt::OpAssign { op, lhs, rhs, span } => {
+                self.format_lvalue(lhs);
+                let kind = match op {
+                    BinOp::Mul => TokenKind::StarEq,
+                    BinOp::Div => TokenKind::SlashEq,
+                    BinOp::Mod => TokenKind::PercentEq,
+                    _ => TokenKind::PlusEq,
+                };
+                let eq = self
+                    .find_token_in_range(kind, lhs.span().end, rhs.span().start)
+                    .map(|t| t.span);
+                if let Some(eqs) = eq {
+                    self.flush_inline_comments(eqs.start, Some(lhs.span().end), false, false);
+                }
+                self.push_space_unless_line_indent();
+                self.out.push_str(binop_str(*op));
                 self.out.push_str("= ");
                 self.flush_inline_comments(rhs.span().start, eq.map(|s| s.end), true, false);
                 self.format_expr(rhs, 0, true);
@@ -1769,67 +1876,55 @@ impl<'a> Formatter<'a> {
                 self.out.push_str("foreach (");
                 self.flush_inline_comments(item.span.start, Some(span.start + 7), true, false);
                 self.out.push_str(item.as_str());
-                let in_tok = self
-                    .find_token_in_range(TokenKind::In, item.span.end, collection.span().start)
-                    .map(|t| t.span);
-                if let Some(it) = in_tok {
-                    self.flush_inline_comments(it.start, Some(item.span.end), false, false);
-                }
-                self.push_space_unless_line_indent();
-                self.out.push_str("in ");
-                self.flush_inline_comments(
-                    collection.span().start,
-                    in_tok.map(|s| s.end),
-                    true,
-                    false,
-                );
+                self.format_loop_in(item.span.end, collection.span().start);
                 self.format_expr(collection, 0, true);
-                let after_coll_bound = invariants
-                    .first()
-                    .map_or(body.span().start, |inv| inv.span.start);
-                let rparen = self
-                    .find_last_token_in_range(
-                        TokenKind::RParen,
-                        collection.span().end,
-                        after_coll_bound,
-                    )
-                    .map(|t| t.span);
-                if let Some(rp) = rparen {
-                    self.flush_inline_comments(rp.start, Some(collection.span().end), false, true);
-                }
-                self.out.push(')');
-                let cur_end = rparen.map_or(collection.span().end, |s| s.end);
-
-                if !invariants.is_empty() {
-                    let first_inv = invariants[0].span.start;
-                    let trail = self.flush_trailing_same_line_comments(cur_end, first_inv, false);
-                    self.out.push('\n');
-                    self.indent += 1;
-                    let mut prev_end = Some(trail.unwrap_or(cur_end));
-                    for (i, inv) in invariants.iter().enumerate() {
-                        let next_c = invariants
-                            .get(i + 1)
-                            .map_or(body.span().start, |ni| ni.span.start);
-                        self.prepare_item(inv.span.start, prev_end, false, true);
-                        self.format_loop_invariant(inv);
-                        let itrail =
-                            self.flush_trailing_same_line_comments(inv.span.end, next_c, false);
-                        self.out.push('\n');
-                        prev_end = Some(itrail.unwrap_or(inv.span.end));
+                self.format_loop_tail(collection.span().end, invariants, body, next_start);
+            }
+            Stmt::For {
+                vars,
+                over,
+                invariants,
+                body,
+                span,
+            } => {
+                self.out.push_str("for (");
+                let mut prev = span.start + 3;
+                for (i, var) in vars.iter().enumerate() {
+                    if i > 0 {
+                        let comma = self
+                            .find_token_in_range(TokenKind::Comma, prev, var.span.start)
+                            .map_or(prev, |t| t.span.end);
+                        self.flush_inline_comments(comma, Some(prev), false, true);
+                        self.out.push_str(", ");
+                        prev = comma;
                     }
-                    self.indent -= 1;
-                    if matches!(body.as_ref(), Stmt::Block(_, _)) {
-                        self.prepare_item(body.span().start, prev_end, false, true);
-                        self.format_stmt(body, next_start, true);
-                    } else {
-                        self.indent += 1;
-                        self.prepare_item(body.span().start, prev_end, false, true);
-                        self.format_stmt(body, next_start, true);
-                        self.indent -= 1;
-                    }
-                } else {
-                    self.format_control_body(body, cur_end, next_start);
+                    self.flush_inline_comments(var.span.start, Some(prev), true, false);
+                    self.out.push_str(var.as_str());
+                    prev = var.span.end;
                 }
+                self.format_loop_in(prev, over.span().start);
+                match over {
+                    ForOver::Collection(e) => self.format_expr(e, 0, true),
+                    ForOver::Range(lo, hi) => {
+                        self.format_expr(lo, 0, true);
+                        let dots = self
+                            .find_token_in_range(
+                                TokenKind::DotDotLt,
+                                lo.span().end,
+                                hi.span().start,
+                            )
+                            .map(|t| t.span);
+                        if let Some(d) = dots {
+                            self.flush_inline_comments(d.start, Some(lo.span().end), false, false);
+                        }
+                        self.push_space_unless_line_indent();
+                        self.out.push_str("..< ");
+                        let after = dots.map(|s| s.end);
+                        self.flush_inline_comments(hi.span().start, after, true, false);
+                        self.format_expr(hi, 0, true);
+                    }
+                }
+                self.format_loop_tail(over.span().end, invariants, body, next_start);
             }
             Stmt::If {
                 cond,
@@ -1915,6 +2010,19 @@ impl<'a> Formatter<'a> {
                 self.flush_inline_comments(interface.span.start, Some(span.start + 3), true, false);
                 self.out.push_str(interface.as_str());
                 self.format_named_args(names, args, interface.span.end, span.end);
+                self.out.push(';');
+            }
+            Stmt::MethodCall {
+                base,
+                method,
+                args,
+                span,
+            } => {
+                self.format_lvalue(base);
+                self.flush_inline_comments(method.span.start, Some(base.span().end), false, false);
+                self.out.push('.');
+                self.out.push_str(method.as_str());
+                self.format_call_args(args, method.span.end, span.end);
                 self.out.push(';');
             }
             Stmt::FunCall { name, args, span } => {
@@ -2183,6 +2291,34 @@ impl<'a> Formatter<'a> {
         self.flush_inline_comments(call_end, rparen.map(|s| s.end), false, true);
     }
 
+    /// The elements of a tuple or collection, which start after `prev_end`. Gives their end.
+    fn format_elements(&mut self, elems: &[Expr], mut prev_end: u32) -> u32 {
+        for (i, e) in elems.iter().enumerate() {
+            if i > 0 {
+                prev_end = self.format_separator(TokenKind::Comma, prev_end, e);
+            }
+            self.flush_inline_comments(e.span().start, Some(prev_end), true, false);
+            self.format_expr(e, 0, true);
+            prev_end = e.span().end;
+        }
+        prev_end
+    }
+
+    /// The `,` or `:` between `prev_end` and `next`. Gives its end.
+    fn format_separator(&mut self, kind: TokenKind, prev_end: u32, next: &Expr) -> u32 {
+        let found = self
+            .find_token_in_range(kind, prev_end, next.span().start)
+            .map(|t| t.span);
+        if let Some(sep) = found {
+            self.flush_inline_comments(sep.start, Some(prev_end), false, false);
+        }
+        self.out.push_str(match kind {
+            TokenKind::Colon => ": ",
+            _ => ", ",
+        });
+        found.map_or(prev_end, |sep| sep.end)
+    }
+
     fn format_lvalue(&mut self, lv: &LValue) {
         match lv {
             LValue::Var(id) => {
@@ -2375,29 +2511,42 @@ impl<'a> Formatter<'a> {
             Expr::FairNondet(_) => self.out.push_str("$$"),
             Expr::Tuple(elems, sp) => {
                 self.out.push('(');
-                let mut prev_end = Some(sp.start + 1);
-                for (i, e) in elems.iter().enumerate() {
-                    if i > 0 {
-                        let comma = prev_end.and_then(|pe| {
-                            self.find_token_in_range(TokenKind::Comma, pe, e.span().start)
-                                .map(|t| t.span)
-                        });
-                        if let Some(c) = comma {
-                            self.flush_inline_comments(c.start, prev_end, false, false);
-                            prev_end = Some(c.end);
-                        }
-                        self.out.push_str(", ");
-                    }
-                    self.flush_inline_comments(e.span().start, prev_end, true, false);
-                    self.format_expr(e, 0, true);
-                    prev_end = Some(e.span().end);
-                }
+                let prev_end = self.format_elements(elems, sp.start + 1);
                 // 1-element tuple REQUIRES trailing comma `(e,)`.
                 if elems.len() == 1 {
                     self.out.push(',');
                 }
-                self.flush_inline_comments(sp.end, prev_end, false, true);
+                self.flush_inline_comments(sp.end, Some(prev_end), false, true);
                 self.out.push(')');
+            }
+            Expr::Seq(elems, sp) => {
+                self.out.push('[');
+                let prev_end = self.format_elements(elems, sp.start + 1);
+                self.flush_inline_comments(sp.end, Some(prev_end), false, true);
+                self.out.push(']');
+            }
+            Expr::Set(elems, sp) => {
+                self.out.push('{');
+                let prev_end = self.format_elements(elems, sp.start + 1);
+                self.flush_inline_comments(sp.end, Some(prev_end), false, true);
+                self.out.push('}');
+            }
+            Expr::Map(pairs, sp) => {
+                self.out.push('{');
+                let mut prev_end = sp.start + 1;
+                for (i, (key, value)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        prev_end = self.format_separator(TokenKind::Comma, prev_end, key);
+                    }
+                    self.flush_inline_comments(key.span().start, Some(prev_end), true, false);
+                    self.format_expr(key, 0, true);
+                    let after = self.format_separator(TokenKind::Colon, key.span().end, value);
+                    self.flush_inline_comments(value.span().start, Some(after), true, false);
+                    self.format_expr(value, 0, true);
+                    prev_end = value.span().end;
+                }
+                self.flush_inline_comments(sp.end, Some(prev_end), false, true);
+                self.out.push('}');
             }
             Expr::NamedTuple(fields, sp) => {
                 self.out.push('(');
@@ -2440,6 +2589,18 @@ impl<'a> Formatter<'a> {
                 self.flush_inline_comments(field.span.start, Some(base.span().end), false, false);
                 self.out.push('.');
                 self.out.push_str(field.as_str());
+            }
+            Expr::MethodCall {
+                base,
+                method,
+                args,
+                span,
+            } => {
+                self.format_expr(base, 100, false);
+                self.flush_inline_comments(method.span.start, Some(base.span().end), false, false);
+                self.out.push('.');
+                self.out.push_str(method.as_str());
+                self.format_call_args(args, method.span.end, span.end);
             }
             Expr::TupleAccess { base, index, span } => {
                 // Guard against `IntLit . IntLit` parsing as a decimal float literal.
@@ -3738,6 +3899,7 @@ fn expr_bp(expr: &Expr) -> u8 {
         Expr::Targets { .. } => 85,
         Expr::Inflight(_, _) | Expr::Sent(_, _) | Expr::Unsent(_, _) => 90,
         Expr::FieldAccess { .. }
+        | Expr::MethodCall { .. }
         | Expr::TupleAccess { .. }
         | Expr::Index { .. }
         | Expr::Is { .. } => 100,

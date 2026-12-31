@@ -32,7 +32,9 @@ machine Node {
 }
 
 fun helper(): int {
-    var x: int = 3; //~ ERROR E0011: expected ';', found '='
+    var x: int = ; //~ ERROR E0010: expected expression
+    var y; //~ ERROR E0010: expected ':' and a type, or '=' and a value
+    var z, w: int = 3; //~ ERROR E0010: only one variable can get a value here
     x = 4;
     return x;
 }

@@ -177,7 +177,10 @@ pub struct MachineDecl {
 pub struct VarDecl {
     pub is_ghost: bool,
     pub names: Vec<Ident>,
-    pub ty: TypeExpr,
+    /// `None` when the type is that of `init`.
+    pub ty: Option<TypeExpr>,
+    /// Only a declaration of one name has a value.
+    pub init: Option<Expr>,
     pub span: Span,
 }
 
@@ -204,6 +207,7 @@ pub struct FunDecl {
 
 #[derive(Debug, Clone)]
 pub struct FunBody {
+    /// The declarations without a value at the start. Any other one is a statement.
     pub vars: Vec<VarDecl>,
     pub stmts: Vec<Stmt>,
     pub span: Span,
@@ -352,6 +356,7 @@ pub struct LoopInvariant {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Block(Vec<Stmt>, Span),
+    Var(VarDecl),
     Assert {
         cond: Expr,
         msg: Option<Expr>,
@@ -377,17 +382,26 @@ pub enum Stmt {
         rhs: Expr,
         span: Span,
     },
+    /// `x += e`, `x *= e`, `x /= e` or `x %= e`.
+    OpAssign {
+        op: BinOp,
+        lhs: LValue,
+        rhs: Expr,
+        span: Span,
+    },
     Insert {
         lhs: LValue,
         index: Expr,
         value: Expr,
         span: Span,
     },
+    /// `x += (e)`: adds to a set, or to a number or string.
     Add {
         lhs: LValue,
         value: Expr,
         span: Span,
     },
+    /// `x -= e`: removes from a collection, or subtracts from a number.
     Remove {
         lhs: LValue,
         key: Expr,
@@ -404,6 +418,21 @@ pub enum Stmt {
     Foreach {
         item: Ident,
         collection: Expr,
+        invariants: Vec<LoopInvariant>,
+        body: Box<Stmt>,
+        span: Span,
+    },
+    /// `s.append(x);`
+    MethodCall {
+        base: LValue,
+        method: Ident,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    /// `for (x in c)`, `for (k, v in m)` or `for (i in lo ..< hi)`. It declares its variables.
+    For {
+        vars: Vec<Ident>,
+        over: ForOver,
         invariants: Vec<LoopInvariant>,
         body: Box<Stmt>,
         span: Span,
@@ -457,10 +486,28 @@ pub enum Stmt {
     Error(Span),
 }
 
+/// What a `for` loop goes through.
+#[derive(Debug, Clone)]
+pub enum ForOver {
+    Collection(Expr),
+    /// From the first number up to, and not including, the second.
+    Range(Expr, Expr),
+}
+
+impl ForOver {
+    pub fn span(&self) -> Span {
+        match self {
+            ForOver::Collection(e) => e.span(),
+            ForOver::Range(lo, hi) => lo.span().merge(hi.span()),
+        }
+    }
+}
+
 impl Stmt {
     pub fn span(&self) -> Span {
         match self {
             Stmt::Block(_, s)
+            | Stmt::Var(VarDecl { span: s, .. })
             | Stmt::Assert { span: s, .. }
             | Stmt::Assume { span: s, .. }
             | Stmt::Print { span: s, .. }
@@ -468,11 +515,14 @@ impl Stmt {
             | Stmt::Break(s)
             | Stmt::Continue(s)
             | Stmt::Assign { span: s, .. }
+            | Stmt::OpAssign { span: s, .. }
             | Stmt::Insert { span: s, .. }
             | Stmt::Add { span: s, .. }
             | Stmt::Remove { span: s, .. }
+            | Stmt::MethodCall { span: s, .. }
             | Stmt::While { span: s, .. }
             | Stmt::Foreach { span: s, .. }
+            | Stmt::For { span: s, .. }
             | Stmt::If { span: s, .. }
             | Stmt::Ctor { span: s, .. }
             | Stmt::FunCall { span: s, .. }
@@ -571,9 +621,22 @@ pub enum Expr {
     FairNondet(Span),
     Tuple(Vec<Expr>, Span),
     NamedTuple(Vec<(Ident, Expr)>, Span),
+    /// `[1, 2]`
+    Seq(Vec<Expr>, Span),
+    /// `{a, b}`, and also `{}`, which can be a set or a map
+    Set(Vec<Expr>, Span),
+    /// `{1: a, 2: b}`
+    Map(Vec<(Expr, Expr)>, Span),
     FieldAccess {
         base: Box<Expr>,
         field: Ident,
+        span: Span,
+    },
+    /// `s.last()`, `m.get(k, d)`
+    MethodCall {
+        base: Box<Expr>,
+        method: Ident,
+        args: Vec<Expr>,
         span: Span,
     },
     TupleAccess {
@@ -670,7 +733,11 @@ impl Expr {
             | Expr::FairNondet(s)
             | Expr::Tuple(_, s)
             | Expr::NamedTuple(_, s)
+            | Expr::Seq(_, s)
+            | Expr::Set(_, s)
+            | Expr::Map(_, s)
             | Expr::FieldAccess { span: s, .. }
+            | Expr::MethodCall { span: s, .. }
             | Expr::TupleAccess { span: s, .. }
             | Expr::Index { span: s, .. }
             | Expr::Keys(_, s)

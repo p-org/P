@@ -2461,3 +2461,174 @@ machine MachineB {
         "typo in MachineB must not suggest state `AlphaState` from MachineA: {st_actions:#?}"
     );
 }
+
+/// Runs one session on a file and returns the results of the requests, in their order.
+fn ask(uri: &str, src: &str, requests: &[(&str, Value)]) -> Vec<Value> {
+    let mut messages = vec![
+        json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_ask", "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": { "uri": uri, "languageId": "p", "version": 1, "text": src } } }),
+    ];
+    for (i, (method, params)) in requests.iter().enumerate() {
+        let mut params = params.clone();
+        params["textDocument"] = json!({ "uri": uri });
+        messages.push(json!({ "jsonrpc": "2.0", "id": i + 1, "method": method, "params": params }));
+    }
+    messages.push(json!({ "jsonrpc": "2.0", "id": -1, "method": "shutdown", "params": null }));
+    messages.push(json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
+    let responses = run_session(&messages);
+    (1..=requests.len())
+        .map(|id| find_response(&responses, id as i64)["result"].clone())
+        .collect()
+}
+
+fn position(src: &str, needle: &str) -> Value {
+    let (line, character) = pos_of(src, needle);
+    json!({ "line": line, "character": character })
+}
+
+/// Two blocks declare a `v`, and the one of the first block has no written type.
+#[test]
+fn variables_of_a_block_have_hover_definition_and_rename() {
+    let uri = "file:///virtual/p_lsp_ask/blocks.p";
+    let src = "\
+event ePing: int;
+machine Worker {
+    var limit = 3;
+    start state Idle {
+        on ePing do (n: int) {
+            if (n > limit) {
+                var v = 2.5;
+                v = v + 1.0;
+            }
+            var v: string;
+            v = \"b\";
+        }
+    }
+}
+";
+    let at = |needle| json!({ "position": position(src, needle) });
+    let results = ask(
+        uri,
+        src,
+        &[
+            ("textDocument/hover", at("v = v + 1.0")),
+            ("textDocument/hover", at("v = \"b\"")),
+            ("textDocument/hover", at("limit) {")),
+            ("textDocument/definition", at("v = v + 1.0")),
+            (
+                "textDocument/rename",
+                json!({ "position": position(src, "v = \"b\""), "newName": "word" }),
+            ),
+        ],
+    );
+    for (result, text) in results.iter().zip(["v: float", "v: string", "limit: int"]) {
+        assert!(result.to_string().contains(text), "{result}");
+    }
+    let (line, _) = pos_of(src, "var v = 2.5");
+    let definition = results[3].to_string();
+    assert!(
+        definition.contains(&format!("\"line\":{line}")),
+        "{definition}"
+    );
+    let edits = results[4].to_string();
+    assert_eq!(edits.matches("\"newText\":\"word\"").count(), 2, "{edits}");
+}
+
+/// The code that a loop stands for has variables of its own, which must not show.
+#[test]
+fn variables_of_a_loop_have_hover_definition_and_rename() {
+    let uri = "file:///virtual/p_lsp_ask/loops.p";
+    let src = "\
+machine Worker {
+    var ages: map[string, int];
+    start state Idle {
+        entry {
+            var sum = 0;
+            for (i in 0 ..< 3)
+                invariant i <= 3;
+            {
+                if (i == 1) { break; }
+                sum += i;
+            }
+            for (name, i in ages) { sum += i; }
+        }
+    }
+}
+";
+    let at = |needle| json!({ "position": position(src, needle) });
+    let rename = |needle| json!({ "position": position(src, needle), "newName": "round" });
+    let results = ask(
+        uri,
+        src,
+        &[
+            ("textDocument/hover", at("i <= 3")),
+            ("textDocument/hover", at("i == 1")),
+            ("textDocument/hover", at("name, i")),
+            ("textDocument/hover", at("i in ages")),
+            ("textDocument/definition", at("i <= 3")),
+            ("textDocument/rename", rename("i == 1")),
+            ("textDocument/rename", rename("i in ages")),
+        ],
+    );
+    for (result, text) in results
+        .iter()
+        .zip(["i: int", "i: int", "name: string", "i: int"])
+    {
+        assert!(result.to_string().contains(text), "{result}");
+    }
+    let (line, _) = pos_of(src, "i in 0");
+    let definition = results[4].to_string();
+    assert!(
+        definition.contains(&format!("\"line\":{line}")),
+        "{definition}"
+    );
+    for (edits, count) in results[5..].iter().zip([4, 2]) {
+        let edits = edits.to_string();
+        let found = edits.matches("\"newText\":\"round\"").count();
+        assert_eq!(found, count, "{edits}");
+    }
+}
+
+/// The fix for a typo offers a variable only where the variable is visible.
+#[test]
+fn typo_fixes_know_the_blocks() {
+    let uri = "file:///virtual/p_lsp_ask/typos.p";
+    let src = "\
+machine Worker {
+    start state Idle {
+        entry {
+            if (true) {
+                var beforehand = 2;
+                beforehan = 3;
+            }
+            beforeha = 4;
+        }
+    }
+}
+";
+    let fix = |needle| {
+        let start = position(src, needle);
+        json!({ "range": { "start": start, "end": start } })
+    };
+    let results = ask(
+        uri,
+        src,
+        &[
+            ("textDocument/codeAction", fix("beforehan = 3")),
+            ("textDocument/codeAction", fix("beforeha = 4")),
+        ],
+    );
+    assert!(
+        results[0].to_string().contains("beforehand"),
+        "{}",
+        results[0]
+    );
+    assert!(
+        !results[1].to_string().contains("beforehand"),
+        "{}",
+        results[1]
+    );
+}

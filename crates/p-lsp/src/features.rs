@@ -1221,6 +1221,7 @@ fn collect_expr_quant_binders(expr: &HirExpr, out: &mut Vec<VarId>) {
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {
@@ -1554,6 +1555,7 @@ fn expr_references_sym(expr: &HirExpr, sym: SymbolRef) -> bool {
         } => expr_references_sym(lhs, sym) || expr_references_sym(rhs, sym),
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => es.iter().any(|e| expr_references_sym(e, sym)),
@@ -1944,8 +1946,18 @@ fn collect_fun_body_locals(body: &FunBody, offset: u32, out: &mut Vec<String>) {
             out.push(name.as_str().to_string());
         }
     }
-    for stmt in &body.stmts {
-        collect_stmt_nested_locals(stmt, offset, out);
+    collect_block_locals(&body.stmts, offset, out);
+}
+
+/// A declaration in a block is visible after it, up to the end of the block.
+fn collect_block_locals(stmts: &[Stmt], offset: u32, out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Var(vd) if vd.span.end <= offset => {
+                out.extend(vd.names.iter().map(|n| n.as_str().to_string()));
+            }
+            _ => collect_stmt_nested_locals(stmt, offset, out),
+        }
     }
 }
 
@@ -1954,11 +1966,7 @@ fn collect_stmt_nested_locals(stmt: &Stmt, offset: u32, out: &mut Vec<String>) {
         return;
     }
     match stmt {
-        Stmt::Block(stmts, _) => {
-            for s in stmts {
-                collect_stmt_nested_locals(s, offset, out);
-            }
-        }
+        Stmt::Block(stmts, _) => collect_block_locals(stmts, offset, out),
         Stmt::If {
             then_branch,
             else_branch,
@@ -1970,6 +1978,10 @@ fn collect_stmt_nested_locals(stmt: &Stmt, offset: u32, out: &mut Vec<String>) {
             }
         }
         Stmt::While { body, .. } | Stmt::Foreach { body, .. } => {
+            collect_stmt_nested_locals(body, offset, out);
+        }
+        Stmt::For { vars, body, .. } => {
+            out.extend(vars.iter().map(|v| v.as_str().to_string()));
             collect_stmt_nested_locals(body, offset, out);
         }
         Stmt::Receive { cases, .. } => {
@@ -2368,7 +2380,9 @@ fn find_recv_case_at(file: &ProgramFile, sp: Span) -> Option<(usize, &RecvCase)>
                 ..
             } => walk_stmt(then_branch, sp)
                 .or_else(|| else_branch.as_deref().and_then(|eb| walk_stmt(eb, sp))),
-            Stmt::While { body, .. } | Stmt::Foreach { body, .. } => walk_stmt(body, sp),
+            Stmt::While { body, .. } | Stmt::Foreach { body, .. } | Stmt::For { body, .. } => {
+                walk_stmt(body, sp)
+            }
             _ => None,
         }
     }
@@ -2965,6 +2979,7 @@ const P_KEYWORDS: &[&str] = &[
     "fair",
     "false",
     "float",
+    "for",
     "forall",
     "foreach",
     "format",

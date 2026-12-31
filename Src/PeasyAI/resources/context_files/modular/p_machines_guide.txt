@@ -9,7 +9,7 @@ The underlying model of computation is similar to that of Gul Agha's Actor-model
 4. Each state in a machine has an entry and an exit function associated with it. The entry function gets executed when the machine enters that state, and similarly, the exit function gets executed when the machine exits that state on an outgoing transition.
 5. After executing the entry function, a machine tries to dequeue an event from its input buffer or blocks if the buffer is empty. Upon dequeueing an event from its input queue, a machine executes the attached event handler which might transition the machine to a different state.
 6. DO NOT REFER to `module` when creating machine code
-7. Variable declarations using var must be placed at the very beginning of their scope (function or machine level) before any executable statements. You cannot declare variables in the middle of a function after other statements have been executed.
+7. A variable can be declared anywhere in a block, before its first use, with a type, a value or both: `var x: int;`, `var x = 5;`, `var x: int = 5;`. The value of a field of a machine must be a constant.
 8. Type consistency is strictly enforced - you cannot assign values of one type to variables of another type. Common issues include assigning integer IDs to machine reference variables, mixing machine references with primitive types, and function parameter/return type mismatches.
 
 

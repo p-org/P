@@ -232,11 +232,14 @@ SECTION 3: Common Compilation Pitfalls
 
 <pitfalls>
 1. Variable declaration with initialization:
-   WRONG: var x: int = 5;
-   CORRECT: var x: int; x = 5;
+   CORRECT: var x: int = 5;
+   CORRECT: var x = 5;
+   WRONG: var x;  // needs a type or a value
 
 2. Sequence append:
    WRONG: var mySeq: seq[int]; mySeq += (5);
+   CORRECT: mySeq.append(value);
+   CORRECT: mySeq = [value];
    CORRECT: mySeq += (sizeof(mySeq), value);
 
 3. Single-field named tuple:
@@ -260,18 +263,25 @@ SECTION 3: Common Compilation Pitfalls
 7. Duplicate declarations across files:
    Events, types, enums must be declared exactly once across all files.
 
-8. Variable declarations after statements:
-   WRONG: fun F() { doSomething(); var x: int; }
-   CORRECT: fun F() { var x: int; doSomething(); }
+8. Scope of a variable:
+   A variable can be declared anywhere in a block, and is gone after the block.
+   CORRECT: fun F() { doSomething(); var x = 1; }
+   WRONG: fun F() { { var x = 1; } x = 2; }
+   WRONG: fun F(x: int) { var x = 1; }  // 'x' is already a parameter
 
-9. Foreach iteration variable:
-   The loop variable is declared at the top of the function, not in the loop.
+9. Loop variable:
+   A `for` loop declares its variable. The older `foreach` needs the declaration before the loop.
+   CORRECT: for (x in collection) { total += x; }
+   CORRECT: for (k, v in m) { total += v; }
+   CORRECT: for (i in 0 ..< sizeof(s)) { total += s[i]; }
+   WRONG: for (var i = 0; i < 3; i += 1) { }
+   WRONG: for (i in 0..3) { }
    WRONG: foreach(var x: int in collection) { total = total + x; }
    CORRECT: var x: int; foreach(x in collection) { total = total + x; }
 
 10. Integer increment:
-    WRONG: i += 1;
-    CORRECT: i = i + 1;  // compound assignment only for collections
+    CORRECT: i += 1;  // also -=, *=, /= and %= on numbers, and += on strings
+    WRONG: i++;
 
 11. Switch/case:
     WRONG: switch(x) { case 1: { goto One; } }

@@ -135,8 +135,8 @@ class PCompilerErrorParser:
     """Parses P 4.0 ``CompileReport`` v1 JSON diagnostics into structured errors."""
 
     SUGGESTIONS: Dict[ErrorCategory, str] = {
-        ErrorCategory.VAR_DECLARATION_ORDER: "Move variable declarations to the start of the function/block, before any statements.",
-        ErrorCategory.FOREACH_ITERATOR: "Declare the foreach iterator variable before the loop: 'var iterName: Type;'",
+        ErrorCategory.VAR_DECLARATION_ORDER: "Put the variable declaration inside a block: '{ var varName: Type; ... }'.",
+        ErrorCategory.FOREACH_ITERATOR: "Write 'for (x in xs)', 'for (k, v in m)' or 'for (i in 0 ..< n)'. For 'foreach', declare the variable before the loop.",
         ErrorCategory.TYPE_MISMATCH: "Check that the types match. You may need to cast or convert the value.",
         ErrorCategory.UNDEFINED_EVENT: "Ensure the event is declared in the types/events file with 'event eEventName: PayloadType;'",
         ErrorCategory.UNDEFINED_TYPE: "Ensure the type is declared with 'type TypeName = ...;'",

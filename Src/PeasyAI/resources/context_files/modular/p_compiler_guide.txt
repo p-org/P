@@ -67,27 +67,30 @@ Best Practices:
 4. Consider using prefixes for related modules
 
 3. Variable Declaration Scope
-Error: "variable declarations must appear at the beginning of a function or handler body"
-Problem: In P language, variable declarations must appear at the start of their scope block, before any other statements.
+Error: "undefined variable 'x'", or "'x' is already a variable; choose another name"
+Problem: A variable can be used only after its declaration, and only inside the block that declares it. A block cannot declare a name that is already the name of a parameter, a field, another variable, an event or an enum value.
 Solution:
-- Move all variable declarations to the beginning of the scope block
-- Declare all variables needed in a function/state at the start
+- Declare the variable before its first use, in the block that contains all its uses
+- Give each variable its own name
 Example:
 Incorrect:
 ```p incorrect
-fun MyFunction() {
-    DoSomething();
-    var x: int;  // Error: var declaration after statements
-    x = 5;
+fun MyFunction(ready: bool) {
+    if (ready) {
+        var x = 5;
+    }
+    x = 6;  // Error: x is gone after the block
 }
 ```
 
 Correct:
 ```p
-fun MyFunction() {
-    var x: int;  // Correct: var declaration at start of scope
-    DoSomething();
-    x = 5;
+fun MyFunction(ready: bool) {
+    var x: int;  // Correct: declared in the block that contains all its uses
+    if (ready) {
+        x = 5;
+    }
+    x = 6;
 }
 ```
 
@@ -102,11 +105,12 @@ Solution:
 For sequences (seq):
 ```p
 var mySeq: seq[int];           // Declare sequence of integers
-mySeq += (0, 5);               // Add element 5 at index 0
-mySeq += (sizeof(mySeq), 10);  // Add element 10 at end of sequence
+mySeq.append(10);              // Add element 10 at end of sequence
+mySeq.insert(0, 5);            // Add element 5 at index 0
+mySeq += (0, 5);               // The same with the older operator
 ```
 
-These are not supported, and there is no function append:
+These are not supported:
 ```p incorrect
 var mySeq: seq[int];
 mySeq = mySeq + (5,);          // Wrong: Cannot concatenate with tuple
@@ -116,26 +120,27 @@ mySeq = mySeq + mySeq;         // Wrong: Cannot concatenate sequences
 For sets (set):
 ```p
 var mySet: set[string];     // Declare set of strings
-mySet += ("element");       // Add element using += with parentheses
-mySet -= ("element");       // Remove element using -=
+mySet.add("element");       // Add element
+mySet.remove("element");    // Remove element
+mySet += ("element");       // The same as add, with the older operator
 ```
 
 For maps (map):
 ```p
 var myMap: map[int, string];    // Declare map with int keys, string values
-myMap += (1, "value");          // Add using += tuple syntax
-myMap[1] = "value";            // Alternative: direct key assignment
+myMap[1] = "value";            // Set the value of a key, new or not
+myMap.insertNew(2, "other");   // Fails if the key is there
 ```
 
 Best Practices:
 1. Always declare collection type with proper element type(s)
 2. Use correct syntax for each collection type:
-   - Sequence: += (index, value) for insertion
-   - Set: += (element) with parentheses
-   - Map: Either += (key, value) or key assignment
-3. For sequences, use sizeof() to append to end
+   - Sequence: append(value), or insert(index, value)
+   - Set: add(element)
+   - Map: myMap[key] = value
+3. The older += (index, value) and += (element) still work, with parentheses
 4. Never try to concatenate sequences with +
-5. Always use parentheses around elements for set operations
+5. Read a key that may be missing with get(key, default)
 
 5. Undefined Names
 Error: "undefined type 'name'", "undefined event 'name'", "undefined function 'name'"

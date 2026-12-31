@@ -7,16 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{
-    FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirLoopInvariant, HirStateAction,
-    HirStmt, VarRole,
+    CollectionOp, FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirLoopInvariant,
+    HirStateAction, HirStmt, VarRole,
 };
+use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, EVENT_HALT, EVENT_NULL, EventId, MachineKind, PureId};
 use p_ir::{CoreProgram, IrFun};
 use p_span::Span;
 
 use crate::expr::{Cast, PureMeta, cast_of, resolve_interface_machine};
+use crate::stmt::uses_plean_spec;
 use crate::types::sanitize_ident;
+use crate::verif::fields_with_init_condition;
 
 /// The Lean names a P name must not hide: everything the module declares at its top level.
 pub(crate) fn global_names(core: &CoreProgram) -> BTreeMap<String, (&'static str, Span)> {
@@ -120,6 +123,8 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
         );
     }
 
+    c.check_field_values(core);
+
     for m in (core.machines.iter()).filter(|m| m.kind == MachineKind::Machine) {
         for (event, action) in m.states.iter().flat_map(|st| &st.handlers) {
             let span = match action {
@@ -220,6 +225,35 @@ impl Checker<'_> {
                     self.report(
                         v.span,
                         format!("parameter '{}' has the same name as a {kind}", v.name),
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_field_values(&mut self, core: &CoreProgram) {
+        let given = fields_with_init_condition(core);
+        for m in &core.machines {
+            let own_spec = uses_plean_spec(m);
+            for v in (m.fields.iter()).filter_map(|id| core.vars.get(id.0 as usize)) {
+                let Some(init) = &v.init else { continue };
+                if given.contains(&v.id) {
+                    // Together they could be false, and then every proof would succeed.
+                    self.report(
+                        init.span,
+                        format!(
+                            "field '{}' has a value here and an 'init-condition'; remove one",
+                            v.name
+                        ),
+                    );
+                } else if own_spec {
+                    self.report(
+                        init.span,
+                        format!(
+                            "PLean starts '{}' with its default in a spec with hot or cold \
+                             states; set it in the entry of the start state instead",
+                            v.name
+                        ),
                     );
                 }
             }
@@ -421,6 +455,26 @@ impl Checker<'_> {
             HirExprKind::Sizeof(x) | HirExprKind::Choose(Some(x)) => {
                 return self.expr(any_order(x));
             }
+            HirExprKind::Collection {
+                op: CollectionOp::Last | CollectionOp::Contains,
+                ..
+            } => self.report(
+                e.span,
+                "PLean cannot evaluate this in the right order; store the collection in a \
+                 variable first"
+                    .into(),
+            ),
+            HirExprKind::Collection {
+                op: CollectionOp::Literal,
+                args,
+            } if self.in_spec && matches!(e.ty, PType::Map(..)) => {
+                if let Some(&(_, key)) = keys_to_compare(args).first() {
+                    self.report(
+                        args[key].span,
+                        "Lean cannot check here that this key is not in the map yet".into(),
+                    );
+                }
+            }
             HirExprKind::Keys(_) | HirExprKind::Values(_) => self.report(
                 e.span,
                 "'keys' and 'values' as a sequence have another order in Lean; use them only \
@@ -478,56 +532,7 @@ impl Checker<'_> {
 }
 
 pub(crate) fn children(e: &HirExpr) -> Vec<&HirExpr> {
-    match &e.kind {
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Choose(Some(expr))
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. }
-        | HirExprKind::NewSends { body: expr, .. }
-        | HirExprKind::Quant { body: expr, .. } => vec![expr],
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => vec![lhs, rhs],
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => es.iter().collect(),
-        HirExprKind::NamedTuple(fs) => fs.iter().map(|(_, x)| x).collect(),
-        HirExprKind::Var(_)
-        | HirExprKind::EnumElem(_, _)
-        | HirExprKind::EventRef(_)
-        | HirExprKind::Bool(_)
-        | HirExprKind::Int(_)
-        | HirExprKind::Float(_)
-        | HirExprKind::Null
-        | HirExprKind::String(_)
-        | HirExprKind::This(_)
-        | HirExprKind::SpecRef(_)
-        | HirExprKind::Nondet
-        | HirExprKind::FairNondet
-        | HirExprKind::Choose(None)
-        | HirExprKind::Default(_)
-        | HirExprKind::Error => Vec::new(),
-    }
+    e.children()
 }
 
 /// `m` for `keys(m)` and `values(m)`, where the order does not matter.
@@ -542,17 +547,25 @@ fn any_order(e: &HirExpr) -> &HirExpr {
 pub(crate) fn can_fail(e: &HirExpr) -> bool {
     let checked_cast =
         |from: &HirExpr, to| matches!(cast_of(&from.ty, to), Some(Cast::IntToEnum(_)));
-    matches!(
-        &e.kind,
-        HirExprKind::Index { .. }
-            | HirExprKind::Choose(_)
-            | HirExprKind::New { .. }
-            | HirExprKind::Call { .. }
-            | HirExprKind::Binary {
-                op: BinOp::Div | BinOp::Mod,
-                ..
-            }
-    ) || matches!(&e.kind, HirExprKind::Cast { expr, target, .. } if checked_cast(expr, target))
+    let same_keys = match &e.kind {
+        HirExprKind::Collection { op, args } if matches!(e.ty, PType::Map(..)) => {
+            *op == CollectionOp::Literal && !keys_to_compare(args).is_empty()
+        }
+        _ => false,
+    };
+    same_keys
+        || matches!(
+            &e.kind,
+            HirExprKind::Index { .. }
+                | HirExprKind::Choose(_)
+                | HirExprKind::New { .. }
+                | HirExprKind::Call { .. }
+                | HirExprKind::Binary {
+                    op: BinOp::Div | BinOp::Mod,
+                    ..
+                }
+        )
+        || matches!(&e.kind, HirExprKind::Cast { expr, target, .. } if checked_cast(expr, target))
         || children(e).into_iter().any(can_fail)
 }
 

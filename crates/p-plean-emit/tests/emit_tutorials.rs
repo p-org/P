@@ -1035,6 +1035,61 @@ machine M { var n: int; start state S { entry {
     assert!(new_exists.protocol_lean.contains("(¬ (new_sends x =>"));
 }
 
+/// A range loop is a `while` loop with what Lean needs to know about its hidden counter.
+#[test]
+fn a_range_loop_brings_its_own_invariants() {
+    let emitted = |body: &str| {
+        let text = emit_with_diagnostics(&format!(
+            "machine M {{ var n: int; start state S {{ entry {{
+  for (i in 1 ..< n) invariant i >= 0; {{ {body} }}
+}} }} }}"
+        ))
+        .protocol_lean;
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let plain = emitted("print format(\"{0}\", i);");
+    for part in [
+        "while ((next_i < end_i))",
+        "(next_i ≥ 0)",
+        "(1 ≤ next_i)",
+        "((1 ≤ end_i) → (next_i ≤ end_i))",
+        "decreasing ((end_i - next_i)).toNat",
+    ] {
+        assert!(plain.contains(part), "no '{part}' in {plain}");
+    }
+    assert!(!plain.contains("done_with"), "{plain}");
+    for early in ["break;", "return;", "while (true) { return; }"] {
+        assert!(emitted(early).contains("done_with True"), "{early}");
+    }
+    let inner = emitted("while (true) { break; }");
+    assert!(!inner.contains("done_with"), "{inner}");
+}
+
+/// A map literal fails in P if two of its keys are equal.
+#[test]
+fn a_map_literal_compares_its_keys() {
+    let emitted = |stmt: &str| {
+        emit_with_diagnostics(&format!(
+            "machine M {{ var n: int; start state S {{ entry {{ {stmt} }} }} }}"
+        ))
+        .protocol_lean
+    };
+    let text = emitted("var m = {n: 1, 5: 2, 6: 3};");
+    for keys in ["((n) ≠ (5))", "((n) ≠ (6))"] {
+        assert!(text.contains(&format!("assert {keys}")), "{text}");
+    }
+    assert!(!text.contains("(5) ≠ (6)"), "{text}");
+    assert!(emitted("print format(\"{0}\", {n: 1, 5: 2});").contains("assert ((n) ≠ (5))"));
+    let lazy = emitted("if (n > 7 && 5 in {n: 1, 5: 2}) { n = 1; }");
+    let test = lazy
+        .find("then do")
+        .expect("the right side runs only if needed");
+    assert!(
+        test < lazy.find("(n) ≠ (5)").expect("no comparison"),
+        "{lazy}"
+    );
+}
+
 #[test]
 fn fa4_emitter_soundness_regressions() {
     // 1. Division truncates and checks that the divisor is not 0, enum sorted by min value,

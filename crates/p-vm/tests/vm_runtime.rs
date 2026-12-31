@@ -2629,6 +2629,7 @@ machine OnlyA receives eA; {
         ignore eA;
     }
 }
+test tc [main=OnlyA]: { OnlyA };
 "#;
     let mut rt_es = Runtime::new(
         compile_p_sources(&[("h4_es_fail.p", src_es_fail)]),

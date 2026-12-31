@@ -2074,6 +2074,8 @@ impl Runtime {
                             }
                         };
 
+                        self.check_in_sends_list(actor_idx, ev_id)?;
+
                         let sender_iface = self.machines[actor_idx].interface_id;
                         let sender_id = self.machines[actor_idx].id;
                         let observed = self.is_observed(sender_iface, ev_id);
@@ -2511,14 +2513,7 @@ impl Runtime {
         if event_id == CODE_EVENT_HALT {
             return Ok(());
         }
-        let sender_def = &self.code.machines[self.machines[sender_idx].machine_id as usize];
-        if !sender_def.sends.contains(&event_id) {
-            return Err(VmError::InvalidOperation(format!(
-                "event '{}' is not in the sends set of machine '{}'",
-                self.code.event_name(event_id),
-                sender_def.name
-            )));
-        }
+        self.check_in_sends_list(sender_idx, event_id)?;
         // A reference obtained with `new I()` carries the events of `I`, one obtained with `this`
         // those of the machine. Values do not record which it is, so accept both.
         let target = &self.machines[target_idx];
@@ -2530,6 +2525,19 @@ impl Runtime {
                 "event '{}' is not in the receives set of target machine '{}'",
                 self.code.event_name(event_id),
                 target_def.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// The part of the check that `announce` needs too.
+    fn check_in_sends_list(&self, sender_idx: usize, event_id: u32) -> Result<(), VmError> {
+        let sender_def = &self.code.machines[self.machines[sender_idx].machine_id as usize];
+        if !sender_def.sends.contains(&event_id) {
+            return Err(VmError::InvalidOperation(format!(
+                "event '{}' is not in the sends set of machine '{}'",
+                self.code.event_name(event_id),
+                sender_def.name
             )));
         }
         Ok(())

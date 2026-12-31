@@ -1679,6 +1679,7 @@ spec Main observes ePing {
 }
 machine Worker {
     start state Ready {
+        entry { announce ePing; }
         ignore ePing;
     }
 }

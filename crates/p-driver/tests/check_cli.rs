@@ -583,11 +583,13 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
     // 5. `--no-liveness` turns the search for hot cycles off, and the report says so.
     let hot_src = r#"
         event eNever;
+        event eStop;
         event eTick;
         machine Main {
             start state S {
                 entry { send this, eTick; }
                 on eTick do { send this, eTick; }
+                on eStop do { announce eNever; }
             }
         }
         spec HotMon observes eNever {

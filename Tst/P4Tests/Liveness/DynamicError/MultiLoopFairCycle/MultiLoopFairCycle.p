@@ -3,6 +3,7 @@
 
 event eStep;
 event eDone;
+event eStop;
 
 machine LoopWorker {
   start state Running {
@@ -15,6 +16,10 @@ machine LoopWorker {
       } else {
         send this, eStep;
       }
+    }
+    // Nobody sends eStop, so eDone never comes.
+    on eStop do {
+      announce eDone;
     }
   }
 }

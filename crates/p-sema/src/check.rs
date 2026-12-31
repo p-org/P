@@ -145,16 +145,6 @@ fn validate_single_machine(
             .collect();
 
         for (ev_id, action) in handlers {
-            if is_monitor && !prog.machines[mid.0 as usize].observes.contains(&ev_id) {
-                let ev_name = prog.events[ev_id.0 as usize].name.clone();
-                let sp = action_span(&action);
-                diag.warn(Diagnostic::warning(
-                    sp,
-                    format!(
-                        "spec '{m_name}' handles event '{ev_name}' which is not in its observes set"
-                    ),
-                ));
-            }
             let ev_payload = prog.events[ev_id.0 as usize].payload.clone();
             match action {
                 HirStateAction::Do { handler, span } => {
@@ -184,7 +174,7 @@ fn validate_single_machine(
     Ok(())
 }
 
-fn action_span(a: &HirStateAction) -> Span {
+pub(crate) fn action_span(a: &HirStateAction) -> Span {
     match a {
         HirStateAction::Defer(s)
         | HirStateAction::Ignore(s)
@@ -623,6 +613,19 @@ impl<'a> BodyChecker<'a> {
             )?;
         }
         Ok(())
+    }
+
+    /// Checks a constant event that the machine's own code sends or announces against its `sends`
+    /// list. `effects.rs` does the same for events sent by helpers.
+    fn check_sends_list(&mut self, eid: EventId, span: Span) -> Result<(), StrictAbort> {
+        let Some(mid) = self.owner else {
+            return Ok(());
+        };
+        let m = &self.prog.machines[mid.0 as usize];
+        if eid == EVENT_HALT || !m.has_explicit_sends || m.sends.contains(&eid) {
+            return Ok(());
+        }
+        self.diag.report(undeclared_send(self.prog, mid, eid, span))
     }
 
     fn lookup_var(&mut self, ident: &Ident) -> Option<VarId> {
@@ -1262,25 +1265,7 @@ impl<'a> BodyChecker<'a> {
                             .with_code(codes::E_UNDECLARED_SEND),
                         )?;
                     }
-
-                    // Check explicit machine `sends` set.
-                    if eid != EVENT_HALT
-                        && let Some(mid) = self.owner
-                        && self.prog.machines[mid.0 as usize].has_explicit_sends
-                        && !self.prog.machines[mid.0 as usize].sends.contains(&eid)
-                    {
-                        let ev_name = self.prog.events[eid.0 as usize].name.clone();
-                        let m_name = self.prog.machines[mid.0 as usize].name.clone();
-                        self.diag.report(
-                            Diagnostic::error(
-                                *span,
-                                format!(
-                                    "machine '{m_name}' sends event '{ev_name}' which is not in its sends list"
-                                ),
-                            )
-                            .with_code(codes::E_UNDECLARED_SEND),
-                        )?;
-                    }
+                    self.check_sends_list(eid, *span)?;
                 }
                 self.prog.funs[self.fid.0 as usize].caps.can_send = true;
                 Ok(HirStmt::Send {
@@ -1331,6 +1316,7 @@ impl<'a> BodyChecker<'a> {
                 if let HirExprKind::EventRef(eid) = hev.kind {
                     let payload = self.prog.events[eid.0 as usize].payload.clone();
                     self.validate_payload_types(&payload, &hargs, *span)?;
+                    self.check_sends_list(eid, *span)?;
                 }
                 self.prog.funs[self.fid.0 as usize].caps.can_send = true;
                 Ok(HirStmt::Announce {
@@ -3531,6 +3517,22 @@ impl<'a> BodyChecker<'a> {
         }
         Ok(())
     }
+}
+
+pub(crate) fn undeclared_send(
+    prog: &Program,
+    mid: MachineId,
+    eid: EventId,
+    span: Span,
+) -> Diagnostic {
+    Diagnostic::error(
+        span,
+        format!(
+            "machine '{}' sends event '{}' which is not in its sends list",
+            prog.machines[mid.0 as usize].name, prog.events[eid.0 as usize].name
+        ),
+    )
+    .with_code(codes::E_UNDECLARED_SEND)
 }
 
 fn err_expr(span: Span) -> HirExpr {

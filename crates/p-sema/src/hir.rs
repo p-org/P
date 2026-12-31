@@ -199,7 +199,10 @@ pub struct HirMachine {
     pub implicit_interface: Option<InterfaceId>,
     pub payload: PType,
     pub receives: BTreeSet<EventId>,
+    /// What the machine may send or announce: its `sends` list, or every event without one.
     pub sends: BTreeSet<EventId>,
+    /// What its code can send or announce, a subset of `sends`.
+    pub can_send: BTreeSet<EventId>,
     pub observes: BTreeSet<EventId>,
     pub creates: BTreeSet<InterfaceId>,
     pub has_explicit_receives: bool,
@@ -565,7 +568,11 @@ pub struct ModuleInfo {
     pub monitor_map: BTreeMap<MachineId, Vec<InterfaceId>>,
     pub private_events: BTreeSet<EventId>,
     pub private_interfaces: BTreeSet<InterfaceId>,
+    /// Visible events that the machines may send or announce: from their `sends` lists, or from
+    /// their code where there is no list.
     pub sends: BTreeSet<EventId>,
+    /// Events that the code of the machines can send or announce, hidden ones included.
+    pub can_send: BTreeSet<EventId>,
     pub receives: BTreeSet<EventId>,
     pub creates: BTreeSet<InterfaceId>,
 }

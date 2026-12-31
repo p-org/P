@@ -1221,7 +1221,8 @@
       "files": [
         "Tst/RegressionTests/Feature2Stmts/Correct/raise2/raise2.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "SEMANTICS 5.3: a spec may only observe events that the module can send. E2 is only raised, by the spec itself.",
       "dotnet_exit_code": 0
     },
     {
@@ -1231,7 +1232,8 @@
       "files": [
         "Tst/RegressionTests/Feature2Stmts/Correct/raise3/raise3.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "SEMANTICS 5.3: a spec may only observe events that the module can send. E2 is only raised, by the spec itself.",
       "dotnet_exit_code": 0
     },
     {
@@ -1491,7 +1493,8 @@
       "files": [
         "Tst/RegressionTests/Feature2Stmts/DynamicError/raise2/raise2.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "SEMANTICS 5.3: a spec may only observe events that the module can send. E2 is only raised, by the spec itself.",
       "dotnet_exit_code": 0
     },
     {
@@ -1501,7 +1504,8 @@
       "files": [
         "Tst/RegressionTests/Feature2Stmts/DynamicError/raise3/raise3.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "SEMANTICS 5.3: a spec may only observe events that the module can send. E2 is only raised, by the spec itself.",
       "dotnet_exit_code": 0
     },
     {

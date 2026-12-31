@@ -4,6 +4,7 @@
 
 event eTick;
 event eComplete;
+event eStop;
 
 spec ProgressSpec observes eTick, eComplete {
     start hot state Waiting {
@@ -25,6 +26,11 @@ machine Main {
         on eTick do {
             announce eTick;
             send this, eTick;
+        }
+
+        // Nobody sends eStop, so eComplete never comes.
+        on eStop do {
+            announce eComplete;
         }
     }
 }

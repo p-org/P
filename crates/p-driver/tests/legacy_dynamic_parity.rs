@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
-//! Legacy Dynamic (276/276) + PortfolioTests (16+2) + Fest Eval Scenario Suites CI Parity.
+//! Legacy Dynamic (272/272) + PortfolioTests (16+2) + Fest Eval Scenario Suites CI Parity.
 //!
 //! Closes the CI blind spot where static compilation alone was tested on `Tst/RegressionTests/`:
-//! 1. All **276 dynamic (`DynamicError` + `Correct`)** cases in `Tst/RegressionTests/`:
-//!    - **138/138 `DynamicError`** caught by `BugFindingEngine`,
-//!    - **134/134 valid `Correct`** pass with 0 bugs across every plan,
+//! 1. All **272 dynamic (`DynamicError` + `Correct`)** cases in `Tst/RegressionTests/` that P 4
+//!    accepts (`p4_reason` in `golden_424.json` says why it rejects 4 more):
+//!    - **136/136 `DynamicError`** caught by `BugFindingEngine`,
+//!    - **132/132 valid `Correct`** pass with 0 bugs across every plan,
 //!    - **3/3 quarantined legacy-broken `Correct`** (`Feature5ModuleSystem/Correct/{Elevator,ElevatorMod,OSR}`)
 //!      verified to compile and reproduce their documented dynamic failure (matching legacy `.NET` `rc=1`).
 //! 2. All **16 valid distributed protocols** in `Tst/PortfolioTests/` plus the 2 valid `.pproj`
@@ -174,7 +175,7 @@ fn any_plan_fails_as_expected(
 }
 
 #[test]
-fn legacy_276_dynamic_regression_parity() {
+fn legacy_dynamic_regression_parity() {
     let start = Instant::now();
     let root = repo_root();
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden_424.json");
@@ -186,8 +187,8 @@ fn legacy_276_dynamic_regression_parity() {
         manifest.cases.iter().filter(|c| c.expected_ok).collect();
     assert_eq!(
         dynamic_cases.len(),
-        276,
-        "expected exactly 276 expected_ok cases (138 DynamicError + 138 Correct)"
+        272,
+        "expected exactly 272 expected_ok cases (136 DynamicError + 136 Correct)"
     );
 
     let mut total_dyn_err = 0usize;
@@ -210,8 +211,8 @@ fn legacy_276_dynamic_regression_parity() {
         }
     }
 
-    assert_eq!(total_dyn_err, 138, "expected 138 DynamicError cases");
-    assert_eq!(total_correct, 138, "expected 138 Correct cases");
+    assert_eq!(total_dyn_err, 136, "expected 136 DynamicError cases");
+    assert_eq!(total_correct, 136, "expected 136 Correct cases");
     assert_eq!(
         quarantined_count, 4,
         "expected 3 legacy-broken Correct fixtures and 1 whose meaning P 4 changed"
@@ -393,18 +394,18 @@ fn legacy_276_dynamic_regression_parity() {
     let elapsed = start.elapsed().as_secs_f64();
 
     eprintln!(
-        "[legacy_276_dynamic_regression_parity] DynamicError={caught}/138, Correct={passed}/134, ExpectedToFail={quarantined}/4 (total={}/276, workers={worker_count}) in {elapsed:.2}s",
+        "[legacy_dynamic_regression_parity] DynamicError={caught}/136, Correct={passed}/132, ExpectedToFail={quarantined}/4 (total={}/272, workers={worker_count}) in {elapsed:.2}s",
         caught + passed + quarantined
     );
 
     assert!(
         failures.is_empty(),
-        "Legacy 276 dynamic regression parity failed on {} case(s) (DynamicError={caught}/138, Correct={passed}/134, ExpectedToFail={quarantined}/4):\n{}",
+        "Legacy 272 dynamic regression parity failed on {} case(s) (DynamicError={caught}/136, Correct={passed}/132, ExpectedToFail={quarantined}/4):\n{}",
         failures.len(),
         failures.join("\n")
     );
-    assert_eq!(caught, 138, "expected 138/138 DynamicError caught");
-    assert_eq!(passed, 134, "expected 134/134 valid Correct passing");
+    assert_eq!(caught, 136, "expected 136/136 DynamicError caught");
+    assert_eq!(passed, 132, "expected 132/132 valid Correct passing");
     assert_eq!(
         quarantined, 4,
         "expected all 4 Correct fixtures that must fail to fail"

@@ -9,7 +9,7 @@ use p_span::Span;
 use p_syntax::ast::{ModExpr, ProgramFile, TopDecl};
 
 use crate::env::{AstIndex, resolve_event_ref_flags};
-use crate::hir::{EventId, InterfaceId, ModuleId, ModuleInfo, Program};
+use crate::hir::{EVENT_HALT, EventId, InterfaceId, ModuleId, ModuleInfo, Program};
 use crate::index::SymbolRef;
 use crate::ty::{PType, allowed_permissions, is_assignable_from, is_same_type};
 
@@ -355,8 +355,13 @@ fn eval_mod_expr(
                     local_links.insert(cr, cr);
                 }
                 info.link_map.insert(iid, local_links);
-                info.sends
-                    .extend(prog.machines[mid.0 as usize].sends.iter().copied());
+                let machine = &prog.machines[mid.0 as usize];
+                info.sends.extend(if machine.has_explicit_sends {
+                    &machine.sends
+                } else {
+                    &machine.can_send
+                });
+                info.can_send.extend(&machine.can_send);
                 info.receives
                     .extend(prog.machines[mid.0 as usize].receives.iter().copied());
                 info.creates
@@ -533,6 +538,7 @@ fn eval_mod_expr(
                 return Ok(None);
             };
             let monitored: Vec<InterfaceId> = inner_info.interface_def.keys().copied().collect();
+            let mut all_sent = true;
             for mon in monitors {
                 let Some(&mid) = prog.machine_by_name.get(&mon.name) else {
                     diag.report(crate::with_did_you_mean(
@@ -560,28 +566,34 @@ fn eval_mod_expr(
                     )?;
                     return Ok(None);
                 }
-                if !prog.machines[mid.0 as usize]
+                // `halt` is in no send set, because every machine may send it.
+                let unsent: Vec<EventId> = prog.machines[mid.0 as usize]
                     .observes
-                    .is_subset(&inner_info.sends)
-                {
-                    let missing = prog.machines[mid.0 as usize]
-                        .observes
-                        .difference(&inner_info.sends)
-                        .next()
-                        .copied()
-                        .expect("non-subset must have difference");
-                    let ev_name = prog.events[missing.0 as usize].name.clone();
+                    .difference(&inner_info.can_send)
+                    .copied()
+                    .filter(|&eid| eid != EVENT_HALT)
+                    .collect();
+                if !unsent.is_empty() {
+                    let names: Vec<String> = unsent
+                        .iter()
+                        .map(|eid| format!("'{}'", prog.events[eid.0 as usize].name))
+                        .collect();
+                    let noun = if names.len() == 1 { "event" } else { "events" };
                     diag.report(
                         Diagnostic::error(
-                            *sp,
+                            mon.span,
                             format!(
-                                "monitor '{}' observes event '{ev_name}' which is not sent by the monitored module",
-                                mon.as_str()
+                                "monitor '{}' observes {noun} {}, which no machine in the monitored module can send or announce",
+                                mon.as_str(),
+                                names.join(", ")
                             ),
                         )
-                        .with_code(codes::E_MODULE_ERROR),
+                        .with_code(codes::E_MODULE_ERROR)
+                        .with_help(
+                            "attach the monitor to the module that sends what it observes, or remove the event from its observes list",
+                        ),
                     )?;
-                    return Ok(None);
+                    all_sent = false;
                 }
                 if inner_info.monitor_map.contains_key(&mid) {
                     diag.report(
@@ -598,7 +610,7 @@ fn eval_mod_expr(
                 }
                 inner_info.monitor_map.insert(mid, monitored.clone());
             }
-            Ok(Some(inner_info))
+            Ok(all_sent.then_some(inner_info))
         }
         ModExpr::Rename {
             old,
@@ -712,6 +724,7 @@ fn eval_mod_expr(
             let mut out = ModuleInfo {
                 private_events: inner_info.private_events,
                 sends: inner_info.sends,
+                can_send: inner_info.can_send,
                 receives: inner_info.receives,
                 ..Default::default()
             };
@@ -918,7 +931,8 @@ fn eval_compose_or_union(
 
             // 6) Compose requires disjoint sends & creates (Union allows overlap).
             if is_compose {
-                if let Some(&eid) = m1.sends.intersection(&m2.sends).next() {
+                let mut shared = m1.sends.intersection(&m2.sends);
+                if let Some(&eid) = shared.find(|&&eid| eid != EVENT_HALT) {
                     let ename = prog.events[eid.0 as usize].name.clone();
                     diag.report(
                         Diagnostic::error(
@@ -953,6 +967,7 @@ fn eval_compose_or_union(
         out.private_events.extend(m.private_events);
         out.private_interfaces.extend(m.private_interfaces);
         out.sends.extend(m.sends);
+        out.can_send.extend(m.can_send);
         out.receives.extend(m.receives);
         out.creates.extend(m.creates);
         for (k, v) in m.interface_def {

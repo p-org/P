@@ -295,6 +295,10 @@ pub struct CodeState {
     pub temperature: Temperature,
     pub entry: Option<FuncId>,
     pub exit: Option<FuncId>,
+    /// `true` if the entry code, after a `goto`, is a step of its own because it can lead back to
+    /// this state (see [`p_ir::looping_entry_states`]). Never set for specs: their code does not
+    /// pause.
+    pub entry_is_own_step: bool,
     /// Handlers keyed by dense non-ghost event ID (`0 = null`, `1 = halt`).
     pub handlers: BTreeMap<u32, StateActionCode>,
     pub span: Span,

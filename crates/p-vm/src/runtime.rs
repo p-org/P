@@ -123,6 +123,7 @@ pub enum TransitionCont {
         transition_fn: Option<FuncId>,
         payload: Value,
     },
+    /// Nothing is left to run before the entry code of `target`.
     AfterTransitionFn {
         target: u32,
         payload: Value,
@@ -134,7 +135,9 @@ pub enum TransitionCont {
 /// Cooperative execution stage of a machine instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MachineStage {
-    /// Newly created machine awaiting its start-state entry execution.
+    /// The entry code of the current state has not started, and the machine takes no message
+    /// before it: the machine is new, or it did a `goto` to a state whose entry code is a step of
+    /// its own ([`crate::code::CodeState::entry_is_own_step`]).
     PendingEntry { payload: Value },
     /// Ready to dequeue the next non-deferred event (or fire an `on null` handler).
     Idle,
@@ -229,6 +232,11 @@ enum StepOutcome {
         frames: Vec<CallFrame>,
         cont: TransitionCont,
     },
+    /// The entry code of state `target` is a step of its own.
+    SuspendEntry {
+        target: u32,
+        payload: Value,
+    },
 }
 
 /// Effects and bookkeeping of the step being executed.
@@ -286,6 +294,9 @@ impl StepCtx {
 /// (`StepCtx::visible`): pausing there equals not having started the step. If a spec
 /// observes the event of a `send` whose arrival order matters, the step always ends once more
 /// between running the specs and enqueueing, in [`MachineStage::SendInFlight`].
+///
+/// A step also ends, in [`MachineStage::PendingEntry`], after a `goto` to a state whose entry code
+/// can lead back to that state (SEMANTICS 2.5b). Otherwise the step might never end.
 ///
 /// The rule looks only at the event, the kind of the target and the configuration, never at the
 /// state of another machine. Partial-order reduction relies on that. Spec code never pauses.
@@ -870,7 +881,8 @@ impl Runtime {
                 StepOutcome::SuspendReceive { .. }
                 | StepOutcome::SuspendChoose { .. }
                 | StepOutcome::SuspendYield { .. }
-                | StepOutcome::SuspendSend { .. } => {
+                | StepOutcome::SuspendSend { .. }
+                | StepOutcome::SuspendEntry { .. } => {
                     return Err(VmError::InvalidOperation(
                         "monitor cannot suspend on receive or choose".into(),
                     ));
@@ -1251,8 +1263,21 @@ impl Runtime {
             return Ok(());
         }
 
+        if self.entry_is_own_step(owner, target_state) {
+            // `run_frames` ends the step there.
+            *cont = TransitionCont::AfterTransitionFn {
+                target: target_state,
+                payload,
+            };
+            return Ok(());
+        }
         self.enter_state(owner, machine_id, target_state, payload, frames, cont, ctx);
         Ok(())
+    }
+
+    fn entry_is_own_step(&self, owner: ExecOwner, state: u32) -> bool {
+        self.code.machines[self.owner_machine_id(owner) as usize].states[state as usize]
+            .entry_is_own_step
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1405,7 +1430,8 @@ impl Runtime {
                     StepOutcome::SuspendReceive { .. }
                     | StepOutcome::SuspendChoose { .. }
                     | StepOutcome::SuspendYield { .. }
-                    | StepOutcome::SuspendSend { .. } => {
+                    | StepOutcome::SuspendSend { .. }
+                    | StepOutcome::SuspendEntry { .. } => {
                         return Err(VmError::InvalidOperation(
                             "monitor cannot suspend on receive or choose".into(),
                         ));
@@ -2431,25 +2457,18 @@ impl Runtime {
                             );
                         }
                     }
+                    cont = TransitionCont::AfterTransitionFn {
+                        target,
+                        payload: payload.clone(),
+                    };
                     if let Some(tfid) = transition_fn {
-                        cont = TransitionCont::AfterTransitionFn {
-                            target,
-                            payload: payload.clone(),
-                        };
                         frames.push(self.make_frame_with_optional_payload(tfid, payload, None)?);
-                    } else {
-                        self.enter_state(
-                            owner,
-                            machine_id,
-                            target,
-                            payload,
-                            &mut frames,
-                            &mut cont,
-                            ctx,
-                        );
                     }
                 }
                 TransitionCont::AfterTransitionFn { target, payload } => {
+                    if self.entry_is_own_step(owner, target) {
+                        return Ok(StepOutcome::SuspendEntry { target, payload });
+                    }
                     let machine_id = self.owner_machine_id(owner);
                     self.enter_state(
                         owner,
@@ -3220,6 +3239,10 @@ impl Runtime {
                         frames,
                         cont,
                     };
+                }
+                StepOutcome::SuspendEntry { target, payload } => {
+                    self.set_owner_state(ExecOwner::Actor(actor_idx), target);
+                    self.machines[actor_idx].stage = MachineStage::PendingEntry { payload };
                 }
             }
             self.mark_machine_dirty(actor_idx);

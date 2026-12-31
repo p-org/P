@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
 use p_checker::{
-    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, LimitKind, SCENARIO_COVERAGE_VERSION,
+    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, SCENARIO_COVERAGE_VERSION,
     ScenarioCoverageReport, Strategy, TimelineRepr, Verdict,
 };
 use p_driver::{CompileOptions, Host, HostProjectFs, compile};
@@ -107,10 +107,10 @@ const QUARANTINED_LEGACY_BROKEN_CORRECT: &[&str] = &[
     "Tst/RegressionTests/Feature5ModuleSystem/Correct/OSR",
 ];
 
-/// Fixtures whose failure is an endless loop inside one step. The checker cannot tell an endless
-/// loop from a long one, so it cuts the step at the instruction budget and reports `incomplete`
-/// rather than a bug.
-const ENDLESS_LOOP_IN_ONE_STEP: &[&str] =
+/// Fixtures whose failure in P 3 is a machine that goes round through its entry code for ever. In
+/// P 4 every round is a step of its own, so this is an endless run, which is no bug by itself. The
+/// compiler warns about it (`W0102`).
+const ENDLESS_ENTRY_LOOP: &[&str] =
     &["Tst/RegressionTests/Liveness/DynamicError/InfiniteLoopInAtomicBlock"];
 
 /// Fixtures that rely on a meaning P 4 changed on purpose, so a bug is expected. `chooseExpr1`
@@ -144,25 +144,20 @@ fn format_diags(out: &p_driver::CompileOutput) -> Vec<String> {
 }
 
 /// Whether some plan of the fixture fails the way it is known to fail: with a bug, or, for the
-/// [`ENDLESS_LOOP_IN_ONE_STEP`] fixtures, at the instruction budget.
+/// [`ENDLESS_ENTRY_LOOP`] fixtures, with schedules that are still running at the step bound.
 fn any_plan_fails_as_expected(
     test_dir: &str,
     code: &Arc<p_vm::code::Code>,
     registry: &Arc<ForeignRegistry>,
     cfg: &CheckConfig,
 ) -> bool {
-    let endless_loop = ENDLESS_LOOP_IN_ONE_STEP.contains(&test_dir);
+    let endless_loop = ENDLESS_ENTRY_LOOP.contains(&test_dir);
     for plan_idx in 0..code.plans.len() {
         let outcome =
             BugFindingEngine::check_plan(Arc::clone(code), plan_idx, Arc::clone(registry), cfg);
         let failed = if endless_loop {
-            outcome.report.bug.is_none()
-                && outcome.report.verdict == Verdict::Incomplete
-                && outcome
-                    .report
-                    .limits
-                    .iter()
-                    .any(|hit| hit.limit == LimitKind::Instructions)
+            outcome.report.verdict == Verdict::Pass
+                && outcome.report.exploration.schedules_cut_at_step_bound > 0
         } else {
             outcome.report.bugs_found > 0
         };
@@ -314,6 +309,17 @@ fn legacy_276_dynamic_regression_parity() {
                             format_diags(&compiled)
                         ));
                         continue;
+                    }
+                    if ENDLESS_ENTRY_LOOP.contains(&case.test_dir.as_str())
+                        && !compiled
+                            .lints
+                            .iter()
+                            .any(|d| d.code == Some(p_diag::codes::W_ENTRY_LOOP))
+                    {
+                        failures
+                            .lock()
+                            .unwrap()
+                            .push(format!("{}: no warning about the endless loop", case.test_dir));
                     }
                     let code = match compile_program(compiled.core_ir.as_ref().unwrap()) {
                         Ok(c) => c,

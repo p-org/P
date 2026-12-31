@@ -11,6 +11,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod entry_loops;
+
+pub use entry_loops::looping_entry_states;
 pub use p_sema;
 
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};

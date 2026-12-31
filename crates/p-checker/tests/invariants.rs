@@ -662,3 +662,79 @@ fn shrinking_looks_only_at_the_invariant_of_the_bug() {
     }
     assert!(seen > 0);
 }
+
+/// The message quotes the expression that fails as it could stand in the source.
+#[test]
+fn a_message_quotes_what_cannot_be_evaluated() {
+    let quoted = |value: &str| {
+        let model = model(&format!(
+            "enum Color {{ RED, GREEN }}
+            event eGo;
+            machine Main {{
+                var log: seq[int]; var ids: set[int]; var ages: map[int, int]; var x: int;
+                var pair: (a: int, b: int); var last: option[int]; var name: string; var ok: bool;
+                entry {{ send this, eGo; }}
+                on eGo do {{ x = 1; }}
+            }}
+            invariant fails: forall (m: Main) :: [{value}].slice(0, 0).last() == {value};
+            test tc {{ system {{ Main }}; main Main; }}"
+        ));
+        let out = model.search(with_invariants());
+        let message = out.check.report.bug.expect("the sequence is empty").message;
+        let (_, quoted) = message
+            .split_once(": `[")
+            .unwrap_or_else(|| panic!("{message}"));
+        let end = "].slice(0, 0)` is empty";
+        (quoted
+            .strip_suffix(end)
+            .unwrap_or_else(|| panic!("{message}")))
+        .to_string()
+    };
+    for text in [
+        "m.x",
+        "(m.x + 1) * 2",
+        "m.x + (1 * 2)",
+        "-(m.x - 1)",
+        "!(m.ok || m.ok)",
+        "!m.ok",
+        "(m.x < 1) == (m.x > 2)",
+        "[m.x, 1].last()",
+        "m.log + [1]",
+        "(m.log + [1]).slice(0, 1)",
+        "m.log.indexOf(2)",
+        "m.log.sum()",
+        "m.ids.union({1, 2})",
+        "m.ids.intersect({1})",
+        "m.ids.difference(m.ids)",
+        "m.ids.isSubsetOf(m.ages.keys())",
+        "3 in m.ids",
+        "m.ages.get(1)",
+        "m.ages.get(1, 2)",
+        "m.ages.get(1).getOr(m.x)",
+        "m.last.getOr(0)",
+        "{1: m.x}",
+        "min(m.x, 3)",
+        "max(m.x, 3)",
+        "abs(m.x)",
+        "m.pair with (b = 2)",
+        "(m.pair with (b = 2)) with (a = 1)",
+        "(m.pair with (b = 2)).a",
+        "(m.log + [1])[0]",
+        "(m is Main) && !(m is Main)",
+        "(if (m.ok) 1 else m.x)",
+        "m.name + \"a\"",
+        "GREEN",
+    ] {
+        assert_eq!(quoted(text), text);
+    }
+    // `none` and empty collections have no other text.
+    assert_eq!(
+        quoted("(if (m.ok) none else m.last)"),
+        "(if (m.ok) none else m.last)"
+    );
+    assert_eq!(quoted("(m.log == [])"), "m.log == []");
+    assert_eq!(quoted("(m.ids == {})"), "m.ids == {}");
+    assert_eq!(quoted("m.ids.contains(3)"), "3 in m.ids");
+    // Calls with several values are calls with two.
+    assert_eq!(quoted("min(m.x, 2, 3)"), "min(min(m.x, 2), 3)");
+}

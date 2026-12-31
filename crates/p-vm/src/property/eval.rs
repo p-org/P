@@ -335,6 +335,8 @@ impl<'a> Eval<'a> {
                         let key = self.show_value(&key);
                         let what = match of {
                             Value::Map(_) => format!("has no key {key}"),
+                            // `s.last()` can stand for `s[s.size() - 1]`.
+                            Value::Seq(all) if all.is_empty() => "is empty".to_string(),
                             _ => format!("has no index {key}"),
                         };
                         return Err(Stop::Failed(format!("`{}` {what}", self.text(base))));

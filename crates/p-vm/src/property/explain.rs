@@ -154,16 +154,37 @@ fn reads<'a>(eval: &mut Eval<'a>, ex: &'a Ex, env: &mut Env, outer: bool, out: &
     });
 }
 
+/// A part of an operator or of a method call: in parentheses if it has an operator itself.
+fn part(eval: &Eval, ex: &Ex) -> String {
+    match ex {
+        Ex::Bin(..)
+        | Ex::SameMessage(..)
+        | Ex::Before(..)
+        | Ex::SameState(..)
+        | Ex::IsEvent(..)
+        | Ex::IsKind(..)
+        | Ex::InState(..)
+        | Ex::SpecInState(..)
+        | Ex::Targets(..)
+        | Ex::Sent(_)
+        | Ex::Unsent(_)
+        | Ex::Inflight(_)
+        | Ex::Received(_)
+        | Ex::Collection(CollectionOp::Concat | CollectionOp::With(_), _, _) => {
+            format!("({})", text(eval, ex))
+        }
+        // An option that holds a value looks like the value.
+        Ex::Collection(CollectionOp::Some, _, value) => part(eval, &value[0]),
+        _ => text(eval, ex),
+    }
+}
+
 /// `ex` as it could stand in the source.
 pub(super) fn text(eval: &Eval, ex: &Ex) -> String {
     let code: &Code = &eval.rt.code;
     let text = |ex: &Ex| text(eval, ex);
     let list = |es: &[Ex]| es.iter().map(text).collect::<Vec<_>>().join(", ");
-    // A part of an operator, in parentheses where it has one of its own.
-    let part = |ex: &Ex| match ex {
-        Ex::Bin(..) => format!("({})", text(ex)),
-        _ => text(ex),
-    };
+    let part = |ex: &Ex| part(eval, ex);
     let method = |name: &str, es: &[Ex]| format!("{}.{name}({})", part(&es[0]), list(&es[1..]));
     let kind = |id: &u32| code.machines[*id as usize].name.as_str();
     let field =
@@ -195,9 +216,9 @@ pub(super) fn text(eval: &Eval, ex: &Ex) -> String {
         Ex::Payload(m) => format!("{}.payload", text(m)),
         Ex::Item(base, _, name) => match &**base {
             Ex::Payload(m) => format!("{}.{name}", text(m)),
-            base => format!("{}.{name}", text(base)),
+            base => format!("{}.{name}", part(base)),
         },
-        Ex::Index(a, b) => format!("{}[{}]", text(a), text(b)),
+        Ex::Index(a, b) => format!("{}[{}]", part(a), text(b)),
         Ex::Keys(a) => format!("keys({})", text(a)),
         Ex::Values(a) => format!("values({})", text(a)),
         Ex::Size(a) => format!("sizeof({})", text(a)),
@@ -215,10 +236,10 @@ pub(super) fn text(eval: &Eval, ex: &Ex) -> String {
             (CollectionOp::KeySet, _) => method("keys", es),
             (CollectionOp::Last, _) => method("last", es),
             (CollectionOp::With(place), PType::NamedTuple(fields)) => {
-                let (record, value) = (text(&es[0]), text(&es[1]));
+                let (record, value) = (part(&es[0]), text(&es[1]));
                 format!("{record} with ({} = {value})", fields[*place].0)
             }
-            (CollectionOp::With(_), _) => format!("{} with (..)", text(&es[0])),
+            (CollectionOp::With(_), _) => format!("{} with (..)", part(&es[0])),
             (CollectionOp::Contains, _) => method("contains", es),
             (CollectionOp::Some, _) => text(&es[0]),
             (CollectionOp::Value, _) => method("value", es),

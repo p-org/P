@@ -88,8 +88,14 @@ pub enum F {
     Part(Box<F>, &'static str),
     With(Box<F>, &'static str, Box<F>),
     If(Box<F>, Box<F>, Box<F>),
+    /// The option without a value.
+    Nothing,
+    /// `min`, `max` or `abs` of numbers.
+    Library(&'static str, Vec<F>),
     /// An f-string with these numbers.
     Text(Vec<F>),
+    /// The text between two numbers.
+    Bar,
     Sent(Box<F>),
     Inflight(Box<F>),
     Received(Box<F>),
@@ -210,12 +216,16 @@ impl F {
             F::If(c, x, y) => {
                 format!("(if ({}) {} else {})", c.source(), x.source(), y.source())
             }
+            F::Nothing => "none".to_string(),
+            F::Library(f, args) => format!("{f}({})", list(args)),
             F::Text(parts) => {
                 let parts: Vec<String> = (parts.iter())
-                    .map(|x| format!("{{{}}}", x.source()))
+                    // Two braces next to each other would stand for one brace of the text.
+                    .map(|x| format!("{{ {} }}", x.source()))
                     .collect();
                 format!("f\"{}\"", parts.join("|"))
             }
+            F::Bar => "\"|\"".to_string(),
             F::Sent(a) => format!("(sent {})", a.source()),
             F::Inflight(a) => format!("(inflight {})", a.source()),
             F::Received(a) => format!("(received {})", a.source()),
@@ -255,7 +265,7 @@ pub fn generate_model(rng: &mut SplitMix64, size: ModelSize) -> String {
         "{CONSTANTS}event eAsk: (n: int, who: N); event eNum: int; event eTick;\n\
          machine N(k: int, boss: Main){} {{\n  var x: int = 1; var b: bool; var fuel: int = {}; \
          var xs: seq[int]; var ms: map[int, int]; var s: set[N]; var peer: N; \
-         var hasPeer: bool; var r: (n: int, up: int) = BASE;\n",
+         var hasPeer: bool; var r: (n: int, up: int) = BASE; var o: option[int];\n",
         buffer[rng.gen_range(4)],
         size.fuel
     );
@@ -369,7 +379,7 @@ pub fn generate_model(rng: &mut SplitMix64, size: ModelSize) -> String {
 fn actions(rng: &mut SplitMix64, n: &str, who: &str, most: usize) -> String {
     let mut out = String::new();
     for _ in 0..rng.gen_range(most + 1) {
-        let text = match rng.gen_range(16) {
+        let text = match rng.gen_range(18) {
             0 | 1 => format!("x = (x + {n} + 1) % 4;"),
             2 => format!("if (sizeof(xs) < 3) {{ xs += (sizeof(xs), {n}); }}"),
             3 => format!("ms[x] = {n};"),
@@ -385,6 +395,8 @@ fn actions(rng: &mut SplitMix64, n: &str, who: &str, most: usize) -> String {
             12 => format!("r = r with (up = {n});"),
             13 => "if (fuel > 0) { fuel = fuel - 1; send all s, eNum, x; }".to_string(),
             14 => "r = if (b) RAISED else (n = x, up = r.n);".to_string(),
+            15 => format!("o = {n};"),
+            16 => "o = xs.indexOf(x);".to_string(),
             _ => "x = choose(2);".to_string(),
         };
         out.push_str(&text);
@@ -579,7 +591,10 @@ impl Gen<'_> {
             13 => F::Call("listed", vec![var(), self.node(0)]),
             14 => op("in", var(), F::Const("FEW")),
             15 => {
-                let (x, y) = (self.numbers(), self.numbers());
+                let (x, y) = match self.rng.gen_range(3) {
+                    0 => (self.set(1), self.set(0)),
+                    _ => (self.list(1), self.list(0)),
+                };
                 op("in", var(), F::If(b(self.boolean(0)), b(x), b(y)))
             }
             16 => {
@@ -600,11 +615,70 @@ impl Gen<'_> {
         }
     }
 
+    /// A collection of numbers.
     fn numbers(&mut self) -> F {
-        match self.rng.gen_range(3) {
+        match self.rng.gen_range(5) {
             0 => F::Const("FEW"),
             1 => F::Keys(b(F::Field(b(self.node(0)), "ms"))),
+            2 => self.list(1),
+            3 => self.set(1),
             _ => F::Field(b(self.node(0)), "xs"),
+        }
+    }
+
+    /// A sequence of numbers. It has no value if a part is asked for that does not exist.
+    fn list(&mut self, depth: usize) -> F {
+        match self.rng.gen_range(6) {
+            0 if depth > 0 => {
+                let (x, y) = (self.list(depth - 1), self.list(depth - 1));
+                op("+", x, y)
+            }
+            1 if depth > 0 => {
+                let of = self.list(depth - 1);
+                let end = match self.rng.gen_range(2) {
+                    0 => F::Size(b(of.clone())),
+                    _ => self.int(0),
+                };
+                F::Method(
+                    "slice",
+                    b(of),
+                    vec![F::Int(self.rng.gen_range(2) as i64), end],
+                )
+            }
+            2 => F::List((0..=self.rng.gen_range(2)).map(|_| self.int(0)).collect()),
+            3 => F::Const("FEW"),
+            _ => F::Field(b(self.node(0)), "xs"),
+        }
+    }
+
+    /// A set of numbers.
+    fn set(&mut self, depth: usize) -> F {
+        match self.rng.gen_range(5) {
+            0 | 1 if depth > 0 => {
+                let name = self.pick(&["union", "intersect", "difference"]);
+                let (x, y) = (self.set(depth - 1), self.set(depth - 1));
+                F::Method(name, b(x), vec![y])
+            }
+            2 => F::Set((0..=self.rng.gen_range(2)).map(|_| self.int(0)).collect()),
+            _ => F::Method("keys", b(F::Field(b(self.node(0)), "ms")), Vec::new()),
+        }
+    }
+
+    /// An `option[int]`, but never just `none`, which says nothing about its type.
+    fn option(&mut self, depth: usize) -> F {
+        let n = self.node(0);
+        match self.rng.gen_range(6) {
+            0 | 1 => F::Method("get", b(F::Field(b(n), "ms")), vec![self.int(0)]),
+            2 => F::Method("indexOf", b(self.list(depth)), vec![self.int(0)]),
+            3 if depth > 0 => {
+                let (x, c) = (self.option(depth - 1), self.boolean(0));
+                match self.rng.gen_range(3) {
+                    0 => F::If(b(c), b(x), b(F::Nothing)),
+                    1 => F::If(b(c), b(F::Nothing), b(x)),
+                    _ => F::If(b(c), b(x), b(self.int(0))),
+                }
+            }
+            _ => F::Field(b(n), "o"),
         }
     }
 
@@ -644,7 +718,7 @@ impl Gen<'_> {
     fn int(&mut self, depth: usize) -> F {
         let n = self.var(Ty::Node);
         for _ in 0..4 {
-            let found = match self.rng.gen_range(18) {
+            let found = match self.rng.gen_range(21) {
                 0 => Some(F::Int(self.rng.gen_range(4) as i64)),
                 1 | 2 => self.var(Ty::Int),
                 3 | 4 => n.clone().map(|n| F::Field(b(n), "x")),
@@ -668,6 +742,23 @@ impl Gen<'_> {
                     Some(F::Part(b(self.pair(depth)), field))
                 }
                 16 => self.ask().map(|e| F::Part(b(e), "n")),
+                18 if depth > 0 => {
+                    let (x, other) = (self.option(depth - 1), self.int(depth - 1));
+                    Some(F::Method("getOr", b(x), vec![other]))
+                }
+                19 if depth > 0 => Some(match self.rng.gen_range(3) {
+                    0 => F::Library("abs", vec![self.int(depth - 1)]),
+                    1 => F::Library("min", vec![self.int(0), self.int(0), self.int(0)]),
+                    _ => F::Library("max", vec![self.int(0), self.int(depth - 1)]),
+                }),
+                20 => {
+                    let of = match self.rng.gen_range(2) {
+                        0 => self.list(depth.min(1)),
+                        _ => self.set(depth.min(1)),
+                    };
+                    let name = self.pick(&["sum", "size"]);
+                    Some(F::Method(name, b(of), Vec::new()))
+                }
                 17 if depth > 0 => {
                     let (x, y) = (self.int(depth - 1), self.int(depth - 1));
                     Some(F::If(b(self.boolean(0)), b(x), b(y)))
@@ -782,7 +873,7 @@ impl Gen<'_> {
         }
         let n = self.var(Ty::Node);
         for _ in 0..6 {
-            let found = match self.rng.gen_range(23) {
+            let found = match self.rng.gen_range(29) {
                 19 => {
                     let same = self.pick(&["==", "!="]);
                     let (x, y) = (self.pair(2), self.pair(1));
@@ -790,7 +881,54 @@ impl Gen<'_> {
                 }
                 20 => {
                     let (x, y) = ([self.int(0), self.int(0)], [self.int(0), self.int(0)]);
-                    Some(op("==", F::Text(x.to_vec()), F::Text(y.to_vec())))
+                    let [first, second] = &x;
+                    let x = match self.rng.gen_range(2) {
+                        0 => F::Text(x.to_vec()),
+                        _ => {
+                            let bar = F::Text(vec![second.clone()]);
+                            op("+", F::Text(vec![first.clone()]), op("+", F::Bar, bar))
+                        }
+                    };
+                    Some(op("==", x, F::Text(y.to_vec())))
+                }
+                22 | 23 => {
+                    let same = self.pick(&["==", "!="]);
+                    let x = self.option(1);
+                    let y = match self.rng.gen_range(3) {
+                        0 => F::Nothing,
+                        1 => self.int(0),
+                        _ => self.option(0),
+                    };
+                    Some(match self.rng.gen_range(2) {
+                        0 => op(same, x, y),
+                        _ => op(same, y, x),
+                    })
+                }
+                24 => {
+                    let same = self.pick(&["==", "!="]);
+                    let (x, y) = (self.list(2), self.list(1));
+                    Some(op(same, x, y))
+                }
+                25 => {
+                    let same = self.pick(&["==", "!="]);
+                    let (x, y) = (self.set(2), self.set(1));
+                    Some(op(same, x, y))
+                }
+                26 => {
+                    let (x, y) = (self.set(1), self.set(1));
+                    Some(F::Method("isSubsetOf", b(x), vec![y]))
+                }
+                27 => {
+                    // Sets of machines.
+                    let name = self.pick(&["union", "intersect", "difference"]);
+                    let (x, y) = (self.node(0), self.node(0));
+                    let [x, y] = [x, y].map(|n| F::Field(b(n), "s"));
+                    let both = F::Method(name, b(x.clone()), vec![y.clone()]);
+                    Some(match self.rng.gen_range(3) {
+                        0 => F::Method("isSubsetOf", b(x), vec![y]),
+                        1 => op("in", self.node(0), both),
+                        _ => op("==", both, x),
+                    })
                 }
                 21 => {
                     let (x, all) = (self.int(0), self.numbers());
@@ -1074,6 +1212,19 @@ fn value(v: &Value) -> V {
     }
 }
 
+fn number(v: &V) -> i64 {
+    match v {
+        V::Int(x) => *x,
+        other => panic!("not a number: {other:?}"),
+    }
+}
+
+/// The result of a calculation. The next numbers on either side must be in the window, too.
+fn in_window(result: i64) -> Result<V, Truth> {
+    let inside = WINDOW.contains(&(result - 3)) && WINDOW.contains(&(result + 3));
+    inside.then_some(V::Int(result)).ok_or(Truth::Unknown)
+}
+
 impl<'a> Oracle<'a> {
     pub fn new(rt: &Runtime, messages: &'a Messages) -> Self {
         let code = rt.code();
@@ -1268,9 +1419,11 @@ impl<'a> Oracle<'a> {
             F::Method(_, x, parts) => {
                 self.reads_peer(x, v) || parts.iter().any(|x| self.reads_peer(x, v))
             }
-            F::List(parts) | F::Set(parts) | F::Map(parts) | F::Text(parts) => {
-                parts.iter().any(|x| self.reads_peer(x, v))
-            }
+            F::List(parts)
+            | F::Set(parts)
+            | F::Map(parts)
+            | F::Text(parts)
+            | F::Library(_, parts) => parts.iter().any(|x| self.reads_peer(x, v)),
             F::WholeAsk(x) | F::Part(x, _) => self.reads_peer(x, v),
             F::Pair(x, y) | F::With(x, _, y) => self.reads_peer(x, v) || self.reads_peer(y, v),
             F::If(c, x, y) => [c, x, y].into_iter().any(|x| self.reads_peer(x, v)),
@@ -1278,6 +1431,8 @@ impl<'a> Oracle<'a> {
             | F::Bool(_)
             | F::Var(_)
             | F::NoNode
+            | F::Nothing
+            | F::Bar
             | F::Spec(..)
             | F::SpecHigh
             | F::Const(_) => false,
@@ -1363,10 +1518,13 @@ impl<'a> Oracle<'a> {
                     ("in", x, V::Set(all)) => V::Bool(all.contains(&x)),
                     ("in", x, V::Map(all)) => V::Bool(all.contains_key(&x)),
                     ("!in", x, V::List(all)) => V::Bool(!all.contains(&x)),
+                    ("!in", x, V::Set(all)) => V::Bool(!all.contains(&x)),
                     ("<", x, y) => V::Bool(x < y),
                     ("<=", x, y) => V::Bool(x <= y),
                     (">", x, y) => V::Bool(x > y),
                     (">=", x, y) => V::Bool(x >= y),
+                    ("+", V::List(x), V::List(y)) => V::List([x, y].concat()),
+                    ("+", V::Text(x), V::Text(y)) => V::Text(x + &y),
                     (o, V::Int(x), V::Int(y)) => {
                         let result = match o {
                             "+" => x + y,
@@ -1375,11 +1533,7 @@ impl<'a> Oracle<'a> {
                             "/" => x / y,
                             _ => x % y,
                         };
-                        // The next number on either side must be in the window, too.
-                        if !WINDOW.contains(&(result - 3)) || !WINDOW.contains(&(result + 3)) {
-                            return Err(Truth::Unknown);
-                        }
-                        V::Int(result)
+                        in_window(result)?
                     }
                     (o, x, y) => panic!("cannot calculate {x:?} {o} {y:?}"),
                 }
@@ -1414,6 +1568,27 @@ impl<'a> Oracle<'a> {
                 let args = self.values(args, env)?;
                 match (*name, of, args.as_slice()) {
                     ("get", V::Map(all), [key, other]) => all.get(key).unwrap_or(other).clone(),
+                    ("get", V::Map(all), [key]) => all.get(key).cloned().unwrap_or(V::Null),
+                    ("getOr", V::Null, [other]) => other.clone(),
+                    ("getOr", x, [_]) => x,
+                    ("indexOf", V::List(all), [x]) => {
+                        let at = all.iter().position(|y| y == x);
+                        at.map_or(V::Null, |at| V::Int(at as i64))
+                    }
+                    ("slice", V::List(all), [V::Int(from), V::Int(to)]) => {
+                        if *from < 0 || to < from || *to > all.len() as i64 {
+                            return Err(Truth::Error);
+                        }
+                        V::List(all[*from as usize..*to as usize].to_vec())
+                    }
+                    ("size", V::List(all), []) => V::Int(all.len() as i64),
+                    ("size", V::Set(all), []) => V::Int(all.len() as i64),
+                    ("sum", V::List(all), []) => in_window(all.iter().map(number).sum())?,
+                    ("sum", V::Set(all), []) => in_window(all.iter().map(number).sum())?,
+                    ("union", V::Set(x), [V::Set(y)]) => V::Set(&x | y),
+                    ("intersect", V::Set(x), [V::Set(y)]) => V::Set(&x & y),
+                    ("difference", V::Set(x), [V::Set(y)]) => V::Set(&x - y),
+                    ("isSubsetOf", V::Set(x), [V::Set(y)]) => V::Bool(x.is_subset(y)),
                     ("keys", V::Map(all), []) => V::Set(all.into_keys().collect()),
                     ("first", V::List(all), []) => all.first().cloned().ok_or(Truth::Error)?,
                     ("last", V::List(all), []) => all.last().cloned().ok_or(Truth::Error)?,
@@ -1459,6 +1634,19 @@ impl<'a> Oracle<'a> {
                     self.value(y, env)?
                 }
             }
+            F::Nothing => V::Null,
+            F::Library(name, args) => {
+                let mut all = Vec::new();
+                for arg in args {
+                    all.push(self.int(arg, env)?);
+                }
+                V::Int(match *name {
+                    "abs" => all[0].abs(),
+                    "min" => all.into_iter().min().unwrap(),
+                    _ => all.into_iter().max().unwrap(),
+                })
+            }
+            F::Bar => V::Text("|".to_string()),
             F::Text(parts) => {
                 let mut texts = Vec::new();
                 for part in parts {

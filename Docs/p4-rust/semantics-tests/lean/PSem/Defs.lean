@@ -111,6 +111,8 @@ structure KindDef where
   snd : Event → Bool
   creates : Kind → Bool
   entry : State → Option (Var × List Stmt)
+  /-- after a `goto`, the entry code of this state is a segment of its own: `own(q)` in the document -/
+  own : State → Bool
   exit : State → List Stmt
   on : State → Event → Option (Var × List Stmt)
   defer : State → Event → Bool
@@ -312,7 +314,13 @@ inductive Loc (a : Addr) (r : Rec) : Rec → Prop
       Loc a r { r with st := .wait cs id κ }
   | goto {q e κ d} : r.st = .run (.goto q e :: κ) d →
       Loc a r { r with st := .run ((P.kind r.kind).exit r.q ++ [.enterNow q e]) d, i := none }
+  /- the entry code runs in the same segment -/
+  | enterIn {q e κ d v x s} : r.st = .run (.enterNow q e :: κ) d → e.ev a r.σ = some v →
+      (P.kind r.kind).entry q = some (x, s) → (P.kind r.kind).own q = false →
+      Loc a r { r with q := q, σ := (r.reset P).upd x v, st := .run (s ++ [.fin]) d }
+  /- it is a segment of its own, or there is none -/
   | enterNow {q e κ d v} : r.st = .run (.enterNow q e :: κ) d → e.ev a r.σ = some v →
+      ((P.kind r.kind).entry q = none ∨ (P.kind r.kind).own q = true) →
       Loc a r { r with q := q, σ := r.reset P, st := if ((P.kind r.kind).entry q).isSome then .enter v else .ready }
   | raiseOn {ev e κ d v x s} : r.st = .run (.raise ev e :: κ) d → e.ev a r.σ = some v →
       (P.kind r.kind).on r.q ev = some (x, s) →

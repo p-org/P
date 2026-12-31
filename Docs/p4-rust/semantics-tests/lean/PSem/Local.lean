@@ -48,7 +48,8 @@ theorem loc_b {a r r2} (h : Loc P a r r2) : BFree (Loc P a) r r2 := by
   case whileF.refine_2 h1 h2 => exact Loc.whileF (r := { r with b := b' }) h1 h2
   case receive.refine_2 h1 => exact Loc.receive (r := { r with b := b' }) h1
   case goto.refine_2 h1 => exact Loc.goto (r := { r with b := b' }) h1
-  case enterNow.refine_2 h1 h2 => exact Loc.enterNow (r := { r with b := b' }) h1 h2
+  case enterNow.refine_2 h1 h2 h3 => exact Loc.enterNow (r := { r with b := b' }) h1 h2 h3
+  case enterIn.refine_2 h1 h2 h3 h4 => exact Loc.enterIn (r := { r with b := b' }) h1 h2 h3 h4
   case raiseOn.refine_2 h1 h2 h3 => exact Loc.raiseOn (r := { r with b := b' }) h1 h2 h3
   case raiseIgnore.refine_2 h1 h2 h3 h4 => exact Loc.raiseIgnore (r := { r with b := b' }) h1 h2 h3 h4
   case raiseHalt.refine_2 h1 h2 h3 h4 h5 h6 => exact Loc.raiseHalt (r := { r with b := b' }) h1 h2 h3 h4 h5 h6

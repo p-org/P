@@ -70,6 +70,8 @@ def CrashPoint (P : Prog) (r : Rec) : Stmt → Prop
   | .fin => r.i ≠ none
   | .goto _ _ => r.i ≠ none
   | .raise ev _ => r.i ≠ none ∨ ∃ x s, (P.kind r.kind).on r.q ev = some (x, s) ∧ (P.kind r.kind).durable x = true
+  | .enterNow q _ => ∃ x s, (P.kind r.kind).entry q = some (x, s) ∧ (P.kind r.kind).own q = false ∧
+      (P.kind r.kind).durable x = true
   | _ => False
 
 /-- `→`, where a machine inside a segment crashes only at a crash point -/
@@ -183,7 +185,16 @@ theorem no_point {kd S a r κ d} (hst : r.st = .run κ d) (hn : ∀ s κ', κ = 
     cases h : e.ev a r.σ with
     | none => exact .inl (.enterNow hst h)
     | some v =>
-      refine go (.loc (.enterNow hst h)) ?_ ?_ ?_ ?_
+      by_cases h1 : (P.kind r.kind).entry q = none ∨ (P.kind r.kind).own q = true
+      case neg =>
+        simp only [not_or, Bool.not_eq_true] at h1
+        obtain ⟨⟨x, s⟩, h2⟩ := Option.ne_none_iff_exists'.1 h1.1
+        refine go (.loc (.enterIn hst h h2 h1.2)) ?_ (by simp) (by simp) rfl
+        refine (crashed_congr (r2 := { r with σ := (r.reset P).upd x v }) rfl rfl rfl rfl rfl (fun y hy => ?_))
+        have h3 : y ≠ x := fun h => hn ⟨x, s, h2, h1.2, h ▸ hy⟩
+        show (r.reset P).upd x v y = r.σ y
+        rw [upd_other h3]; unfold Rec.reset; rw [(P.kind r.kind).durable_field y hy]; rfl
+      refine go (.loc (.enterNow hst h h1)) ?_ ?_ ?_ ?_
       · exact (crashed_congr (r2 := { r with σ := r.reset P }) rfl rfl rfl rfl rfl (fun _ _ => rfl)).symm.trans reset
       all_goals (dsimp only; split <;> simp [Status.pending])
   | send et ev e => exact absurd trivial hn

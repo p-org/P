@@ -1,6 +1,11 @@
 # Formal Semantics of P 4
 
-**Status:** proposal. [`SEMANTICS.md`](SEMANTICS.md) gives the same rules in words. If the two differ, that is a bug in one of them; report it rather than choosing.
+**Status:** proposal. [`SEMANTICS.md`](SEMANTICS.md) gives the same rules in words. If the two differ, that is a bug in one of them; report it rather than choosing. Four differences are known, from decisions of 2026-12-30 that this file and the Lean model do not have yet:
+
+- **Faults are no longer in the language.** The rules below still have crashes, restarts, loss, duplicates and `durable` fields. For P 4, read them with `φ = 0`, `D = ∅` and no `restart` code. The theorems hold for every `φ`, so they cover this case.
+- **Entry code after a `goto` belongs to the same segment** (SEMANTICS 2.5). Below it is still a segment of its own, `enter`.
+- **A test has no setup code** (SEMANTICS 2.1a). Below, the setup code of `ε` may do more; for P 4, read it as one `new` that creates the main machine.
+- **`hide`, `rename` and declared interfaces** (Part B) are not in the language for now.
 
 - Part A defines machines and specs (monitors).
 - Part B defines modules, following the ModP paper.

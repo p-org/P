@@ -1,28 +1,29 @@
 # P 4 Execution Rules
 
-**Status:** proposal. [`FORMAL_SEMANTICS.md`](FORMAL_SEMANTICS.md) states the same rules formally. This is the one definition that the checker, the emitted Rust, PObserve and Lean must all follow. The language update plan (not published yet) says what the language looks like; this file says what a program does.
+**Status:** proposal. [`FORMAL_SEMANTICS.md`](FORMAL_SEMANTICS.md) states the same rules formally, except for four decisions of 2026-12-30 that it lists at the top. This is the one definition that the checker, the emitted Rust, PObserve and Lean must all follow. The language update plan (not published yet) says what the language looks like; this file says what a program does. [`P4_EXAMPLE_TWO_PHASE_COMMIT.md`](P4_EXAMPLE_TWO_PHASE_COMMIT.md) shows one model in the new syntax.
 
 **[D]** marks a decision by the project owner. **[P3]** marks behaviour taken from the P 3 checker. A rule marked **tested** held on hundreds of small random programs in a reference interpreter that explores every interleaving (`semantics-tests/`). That is evidence, not proof. The main results are also proved in Lean; see `FORMAL_SEMANTICS.md`, C4.
 
 ## 1. State
 
-- **A machine** has a kind, a name, a current state, fields, a buffer, and a status: starting, ready, running, waiting in `receive`, crashed, or halted.
+- **A machine** has a kind, a name, a current state, fields, a buffer, and a status: starting, ready, running, waiting in `receive`, or halted.
 - **A message** has a sender, target, event and payload, a position in the global send order, and a mark that says whether its target has taken it.
 - **A machine's name** is its creator plus how many machines that creator had made before. It is not a global counter, because a counter would reveal the schedule.
-- **Also part of the state:** each attached spec, the history of sends and announcements, and how many faults have been used.
+- **Also part of the state:** each attached spec, and the history of sends and announcements.
 
 ## 2. Steps
 
-- **2.1 Segments.** A machine takes input only when it starts a handler, runs entry code, fires an action, runs `on idle` or `on restart`, or resumes a `receive`. From one such point to the next is a *segment*. Nothing another machine does can change what a segment computes, except through an assertion or `assume` that reads a spec's state. **[D]**
-- **2.1a Setup code** of a test is one uninterrupted segment, and a sender of its own. It may not use `receive`. The machines it creates start afterwards.
+- **2.1 Segments.** A machine takes input only when it starts a handler, starts its first entry code, fires an action, runs `on idle`, or resumes a `receive`. From one such point to the next is a *segment*. Nothing another machine does can change what a segment computes, except through an assertion or `assume` that reads a spec's state. **[D]**
+- **2.1a Start of a test.** The test creates its main machine, with the argument the test gives, and does nothing else. The main machine is an ordinary machine: others may run while its entry code creates the system. **[D]**
 - **2.2 Interleaving.** `send`, `announce` and `new` are the *visible operations*. Other machines may run before any of them. **[D]** They may also run before an `assume`, and before an assertion that reads shared state. `choose` and `$` are not such points.
-- **2.2a `send all ts, e, x`** evaluates `ts` and `x` once, then does one `send` per machine: in order for a `seq`, in any order for a `set`. A checker may use one order for a set if the sender cannot crash any more, nobody observes `e`, and no target needs the switch in 2.4.
+- **2.2a `send all ts, e, x`** evaluates `ts` and `x` once, then does one `send` per machine: in order for a `seq`, in any order for a `set`. **[D]** A checker may use one order for a set if nobody observes `e` and no target needs the switch in 2.4.
 - **2.3 Specs at a send.** A `send` or `announce` runs every attached spec that observes the event, one after another, to completion, before anything else in the system happens. **[D] [P3]**
 - **2.4 Then the message enters the buffer.** If the target has a `queue` buffer, or its kind has `on idle` or `case idle`, other machines may run between 2.3 and this. This switch is never skipped. **[P3]**
-- **2.5 `goto s, x`** ends the handler. In the same segment, the exit code runs, then the `with` function. The entry code of `s` is a new segment, and the machine takes nothing before it.
+- **2.5 `goto s, x`** ends the handler. In the same segment, the exit code runs, then the `with` function. Then the entry code of `s` runs, still in the same segment. **[D]** **Tested:** specs see the same orders and runs end the same way as if the entry code were a segment of its own.
+- **2.5b Loops.** **[D]** If the entry code of `s` can lead back to `s` through `goto` alone, with no `receive` on the way, it is a new segment, and the machine takes nothing before it. Otherwise that segment would never end. A checker should warn about such a loop and suggest an `action`; in proofs it is fine.
 - **2.5a** `return` inside a `receive` case ends the whole handler. **[P3]**
-- **2.6 `raise e`** ends the handler. The same machine handles `e` at once, in the same segment. Specs do not see it. If the state ignores `e`, nothing happens. If the state defers `e` or has no handler for it, that is an error. (P 3 silently drops a deferred one.)
-- **2.7 `new M(x)`** gives the name at once. M's entry code is M's own first segment.
+- **2.6 `raise e`** ends the handler. The same machine handles `e` at once, in the same segment. Specs do not see it. If the state ignores `e`, nothing happens. If the state defers `e` or has no handler for it, that is an error. **[D]** (P 3 silently drops a deferred one.)
+- **2.7 `new M(x)`** gives the name at once. M's parameters have their values from then on. M's entry code is M's own first segment.
 - **2.8 `halt`.**
   - `raise halt` follows the current state's rule for `halt`. If there is none, the exit code runs and the machine stops for good. **[P3]** Its buffer is discarded. Later sends to it are dropped, but specs still see them.
   - `send m, halt` is an ordinary message. A state may handle, ignore or defer it. Otherwise the machine halts as above.
@@ -44,9 +45,9 @@ If a segment fails, a checker that skips switches may report that failure instea
 ## 3. Buffers
 
 - **3.1** Each machine has a `bag` (the default), `perSender` or `queue` buffer. **[D]**
-- **3.2 What can be taken.** Only a ready or waiting machine takes messages. Skip messages the machine cannot take now: deferred ones or, in `receive`, those that match no case and are not `halt`. Then `bag` offers any message, `perSender` the oldest from each sender, and `queue` the oldest. "Oldest" follows the order of entering the buffer.
+- **3.2 What can be taken.** Only a ready or waiting machine takes messages. Skip messages the machine cannot take now: deferred ones or, in `receive`, those that match no case and are not `halt`. Then `bag` offers any message, `perSender` the oldest from each sender, and `queue` the oldest. "Oldest" follows the order of entering the buffer. `halt` is a message like any other, so in a `bag` it can overtake messages sent before it. **[D]**
 - **3.3** Taking a message with no handler is an error, except `halt`.
-- **3.4 Each kind allows more than the one before:** `queue`, then `perSender`, then `bag`. This covers machine states, messages, errors, deadlocks and what specs see. It says nothing about liveness. **Tested**, also with crashes, loss and duplication.
+- **3.4 Each kind allows more than the one before:** `queue`, then `perSender`, then `bag`. This covers machine states, messages, errors, deadlocks and what specs see. It says nothing about liveness. **Tested.**
 - **3.5 `on idle`** and `case idle` start only if no message can be taken. A message may arrive after it starts, before its first visible operation.
 
 ## 4. Actions
@@ -57,23 +58,22 @@ If a segment fails, a checker that skips switches may report that failure instea
 
 ## 5. Specs
 
-- **5.1** Specs have no buffer and cannot send or create. They run only at 2.3 and at the start of a test, before its setup code.
+- **5.1** Specs have no buffer and cannot send or create. They run only at 2.3 and at the start of a test, before its main machine is created.
 - **5.2** A spec's own `goto` and `raise` finish at once, entry code included.
-- **5.3** A spec with no handler for an event it observes is an error, unless its state ignores the event. **[P3]** A spec sees only `send` and `announce` from the modules it is attached to. It never sees `raise`, deliveries, loss, duplicates, crashes or restarts. `check S in M` requires that M can send everything S observes. **[D]**
+- **5.3** A spec with no handler for an event it observes is an error, unless its state ignores the event. **[P3]** A spec sees only `send` and `announce` from the modules it is attached to. It never sees `raise` or deliveries. `check S in M` requires that M can send everything S observes. **[D]**
 - **5.4 `hot` and `cold`** are judged after every 2.3, not only at the end of a handler.
 
 ## 6. Invariants
 
-- **6.1** Invariants are checked when no machine is in the middle of a segment. Pending entry code does not prevent it.
-- **6.2 `forall (m: M)`** covers every machine that has been created, including halted and crashed ones, but not the test's own machine or machines with a field that was never assigned. Halted ones keep their last fields; crashed ones show the reset fields.
-- **6.3** `sent e`: sent with `send`, not `announce`. `received e`: its target took it. `inflight e`: a copy waits in a buffer. A lost message was sent and is neither of the others. The same holds for messages that `halt` discards and for messages sent to a halted machine. `unsent e`, for proofs only: a handler has sent or announced `e`, but it has not left yet, so no spec has seen it and nobody can take it. `sent e` and `inflight e` are already true for such a message. Between handlers (6.1) nothing is `unsent`.
+- **6.1** Invariants are checked when no machine is in the middle of a segment. A machine whose entry code has not started yet, because it is new or in a loop (2.5b), does not prevent it.
+- **6.2 `forall (m: M)`** covers every machine that has been created, including halted ones, but not machines with a field that was never assigned. Halted ones keep their last fields.
+- **6.3** `sent e`: sent with `send`, not `announce`. `received e`: its target took it. `inflight e`: a copy waits in a buffer. A message that `halt` discards, or that was sent to a halted machine, was sent and is neither of the others. `unsent e`, for proofs only: a handler has sent or announced `e`, but it has not left yet, so no spec has seen it and nobody can take it. `sent e` and `inflight e` are already true for such a message. Between handlers (6.1) nothing is `unsent`.
 - **6.3a `forall (e: E)` and `exists (e: E)`** in a property range over the messages sent so far (`sent e`), not over every message that could exist. The same holds for `(e: event)`. If the property already limits `e` with `sent`, `inflight`, `received` or `unsent`, only that limit applies. If it asks about `unsent e` in any other way, `e` also ranges over the announcements that wait: they are `unsent` but never `sent`. In a loop invariant, `forall new (e: E)` ranges over what the loop has sent.
 - **6.4 A handler may be treated as one step** when proving facts about machine states, `sent`, `inflight`, `received` and whether any error can occur. **Tested** for `bag` and `perSender`. It needs:
   - no `on idle` or `case idle`;
   - no `assume` after a visible operation;
   - every handler terminates;
-  - results are compared up to machine names and message positions;
-  - with crashes, a crash step that can cut the handler after any prefix.
+  - results are compared up to machine names and message positions.
 
   Two more limits:
   - It is false for `queue` taken alone. A proof for `bag` still covers `queue`, by 3.4.
@@ -82,26 +82,21 @@ If a segment fails, a checker that skips switches may report that failure instea
 
 ## 7. Faults
 
-Faults happen only where a test asks for them. Limits count the whole run. **[D]**
-
-- **7.1 A crash** can happen to any machine that is not halted or already crashed, between any two statements, also just after a message was taken and before anything else. A checker must offer one before each visible operation, each write to a `durable` field, each `assume`, each `halt`, the end of the start state's entry code, and the end of the exit code of a `halt`, **even where section 2 lets it skip a switch**. **Tested:** without this, no crash ever cuts a broadcast short under the default buffer.
-- **7.2 After a crash,** `durable` fields keep the values written so far and all others are reset. The machine is back in its start state. The unfinished handler and pending entry code are lost. Waiting messages stay in the buffer. If the sender crashes between 2.3 and 2.4, the message still arrives.
-- **7.3 Restart** runs `on restart` at any later time, or never. Without `on restart`, a crash is permanent. If the start state's entry code has never finished, a restart runs it again instead, with its original argument. Otherwise `on restart` would find durable fields that were never set.
-- **7.4 `lose e`** removes a waiting message. **`duplicate e`** adds a second copy from the same sender, at any place after the original. (At the end only, a checker that skips switches would miss the order `x, x, y` from a sender of `x` and `y`. **Tested.**) Specs see neither.
+There are none in the language. **[D]** Buffers never lose or duplicate a message, and a machine stops only by `halt`. A model that needs crashes, restarts, loss or duplicates writes them with ordinary states, events and `$`.
 
 ## 8. Fairness and liveness
 
-- **8.1 When a step counts as available.** For taking messages, `on idle`, `case idle` and `fair action`, look only at moments when the machine is ready or waiting, and only if there are infinitely many. Finishing a segment, entry code and restarts are judged at every moment. Otherwise a machine that pauses in a handler would switch off its own actions for an instant, and a `fair action` might never have to fire.
+- **8.1 When a step counts as available.** For taking messages, `on idle`, `case idle` and `fair action`, look only at moments when the machine is ready or waiting, and only if there are infinitely many. Finishing a segment and entry code are judged at every moment. Otherwise a machine that pauses in a handler would switch off its own actions for an instant, and a `fair action` might never have to fire.
 - **8.2 Weak fairness:** a step that is available at almost all of those moments is eventually taken. **Strong fairness:** a step that is available infinitely often is eventually taken.
-- **8.3 Weak:** finishing a segment, entry code, `on idle`, `case idle`, and each `fair action` counted separately. **Strong:** taking each message, unless a property names something weaker. **None:** plain actions, faults, and restarts unless a `fairness` block names them.
+- **8.3 Weak:** finishing a segment, entry code, `on idle`, `case idle`, and each `fair action` counted separately. **Strong:** taking each message, unless a property names something weaker. **[D]** **None:** plain actions.
 - **8.4** `$` and `choose` promise nothing: the same result may come up forever. `$$`, if reached infinitely often, gives each result infinitely often.
 - **8.5 A liveness bug** is a fair infinite run in which a spec is hot infinitely often and cold only finitely often, or a run that ends with a hot spec. **[P3]** Random testing may report the first kind only under a fair scheduler.
 
 ## 9. End of a run
 
-- **9.1** When no *required* step is possible, the run may end here. A checker judges every such point, and also continues with the steps that are not required. Required: finishing a segment, entry code, taking a message, `on idle`, `case idle`, and `fair action`. Not required: plain actions, crashes, restarts, loss and duplication.
-- **9.2** At the end, a machine waiting in `receive` is a deadlock, and a hot spec is a liveness bug. Deferred messages, crashed machines and ready machines are fine. **[P3]**
-- **9.3 So** a machine that waits in `receive` for something only a plain action sends, or for a crashed machine, is reported as a deadlock. **[D]** The report names what the machine waits for and the step that could have helped.
+- **9.1** When no *required* step is possible, the run may end here. A checker judges every such point, and also continues with the steps that are not required. Required: finishing a segment, entry code, taking a message, `on idle`, `case idle`, and `fair action`. Not required: plain actions.
+- **9.2** At the end, a machine waiting in `receive` is a deadlock, and a hot spec is a liveness bug. Deferred messages and ready machines are fine. **[P3]**
+- **9.3 So** a machine that waits in `receive` for something only a plain action sends is reported as a deadlock. **[D]** The report names what the machine waits for and the step that could have helped.
 - **9.4** A checker that stops at a limit has not finished. That is a separate result, never PASS.
 
 ## 10. Values
@@ -126,14 +121,13 @@ Faults happen only where a test asks for them. Limits count the whole run. **[D]
 - Not covered, and reported so: specs with loops, `announce` in a loop, sends of events held in variables, and spec assertions that quantify over machines or messages.
 - Not possible to say in an invariant: which machine sent an event. If two events of one handler wait and a spec needs them in order, the proof may need that.
 
-The outbox below is the full plan. Faults, `durable` fields and `assume` are not in PLean yet.
+The outbox below is the full plan. `assume` is not in PLean yet.
 
 PLean must reach the same states, errors and spec event orders as sections 2 to 7.
 
-- **A handler fills an ordered outbox.** Its entries are sends, announcements, new machines, writes to `durable` fields, `halt`, every `assume`, and every assertion or ghost update that reads a spec's state or other shared state.
+- **A handler fills an ordered outbox.** Its entries are sends, announcements, new machines, `halt`, every `assume`, and every assertion or ghost update that reads a spec's state or other shared state.
 - **An `emit` step** performs the next entry. For a send, it runs the specs and then puts the message in the network.
 - **Until its outbox is empty,** a machine starts no handler, resumes no `receive`, and runs no entry code or action.
-- **A crash** drops what is left in the outbox.
 - **Tested:** the outbox gives the same machine states, errors and spec orders as section 2 on 107 random programs. Treating the handler as one step gives the wrong spec order in 17 of them. Those programs had no `assume`.
 
 ## 12. Refinement and composition
@@ -143,11 +137,10 @@ PLean must reach the same states, errors and spec event orders as sections 2 to 
 - **12.2** For comparison, a machine is named by its interface and its number among the visible creations of that interface. The name of section 1 would reveal a hidden creator.
 - **12.3** Both systems must try the switches of section 2 at every visible operation, or a system may fail to refine itself.
 - **12.4** Results for components carry over to the whole for `bag`, and for `perSender` if the sender is compared, when no machine has `on idle` or `case idle`. **Tested** on small systems. They are **not** claimed for `queue` **[D]**, because 2.4 lets messages arrive in another order than the visible one.
-- **12.5** `refines` together with `faults` is an error until someone defines it.
 
 ## 13. Emitted Rust
 
-A handler returns all its effects at once, in order. The host must store `durable` fields, still-deferred messages and the effects not yet released together, before it releases any effect. After a restart it releases the rest. If a handler fails, it returns the effects so far along with the error.
+A handler returns all its effects at once, in order. A service that must survive a crash stores the machine's state, its still-deferred messages and the effects not yet released together, before it releases any effect. After a restart it releases the rest. If a handler fails, it returns the effects so far along with the error.
 
 ## Not settled
 

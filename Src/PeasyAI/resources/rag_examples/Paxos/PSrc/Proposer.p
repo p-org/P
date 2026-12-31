@@ -37,6 +37,8 @@ machine Proposer {
     state SendingAcceptRequests {
         entry SendAcceptRequestsEntry;
         on eAccepted do HandleAccepted;
+        // Promises of the acceptors that were not needed for the majority.
+        ignore ePromise;
         // BEST PRACTICE: Use goto to transition when consensus is reached.
         on eLearn goto Finished;
     }

@@ -394,9 +394,9 @@ spec BankBalanceIsAlwaysCorrect observes eWithDrawReq,  eWithDrawResp, eSpec_Ban
   }
 
   state WaitForWithDrawReqAndResp {
-    on eWithDrawReq do AftereWithDrawReq;
+    on eWithDrawReq do AfterWithDrawReq;
 
-    on eWithDrawResp do AfterWithDrawReq;
+    on eWithDrawResp do AfterWithDrawResp;
   }
 
   fun Spec_BankBalanceIsAlwaysCorrect_Init(balance: map[int, int]) {
@@ -927,7 +927,7 @@ machine EspressoCoffeeMaker
   start state WaitForRequests {
     entry WaitForRequests_Entry;
 
-    on eWarmUpReq do AftereWithDrawReq;
+    on eWarmUpReq do AfterWarmUpReq;
 
     on eGrindBeansReq do AfterGrindBeansReq;
 

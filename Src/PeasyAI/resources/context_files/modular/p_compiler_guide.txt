@@ -1,50 +1,47 @@
 P Language Compiler Guide: Common Errors and Solutions
 
 1. State Transition Function State Changes
-Error: "Method is used as a transition function, but might change state here"
-Problem: When a transition function (used in 'on' handlers) contains state-changing logic but also has conditional state transitions, it can lead to non-deterministic behavior.
-Solution: 
-- Move state-changing logic (like variable assignments) to the entry function of the target state
-- Keep transition functions focused purely on determining the next state
-- Use 'do' handlers instead of 'goto' with conditions if you need complex logic
+Error: "function 'name' cannot change state or raise events inside an exit handler or transition function"
+Problem: The function after 'with' in 'on E goto S with F' runs during the transition to S. The transition is already decided, so the function cannot use 'goto' or 'raise'. The same holds for exit functions. Both may assign variables and send events.
+Solution:
+- Use a 'do' handler with 'goto' statements if the next state depends on a condition
 Example:
 Incorrect:
-```
-on eResponse goto Working with (response) {
-    if (response.status == SUCCESS) {
-        someVar = true;  // State change!
-    } else {
-        goto Ready;  // Conditional transition
+```p incorrect
+event eResponse: bool;
+machine Client {
+    start state Waiting {
+        on eResponse goto Working with (isSuccess: bool) {
+            if (!isSuccess) {
+                goto Ready;  // Conditional transition
+            }
+        }
     }
+    state Working {}
+    state Ready {}
 }
 ```
 
 Correct:
-```
-on eResponse do (response) {
-    if (response.status == SUCCESS) {
-        goto Working;
-    } else {
-        goto Ready;
+```p
+event eResponse: bool;
+machine Client {
+    start state Waiting {
+        on eResponse do (isSuccess: bool) {
+            if (isSuccess) {
+                goto Working;
+            } else {
+                goto Ready;
+            }
+        }
     }
-}
-
-state Working {
-    entry {
-        someVar = true;  // State change moved to entry
-        // other initialization
-    }
+    state Working {}
+    state Ready {}
 }
 ```
-
-Best Practices:
-1. Keep transition functions pure - they should only determine the next state
-2. Put state-changing logic in entry/exit functions
-3. Use 'do' handlers when you need complex conditional logic
-4. Ensure state transitions are deterministic
 
 2. Duplicate Declarations
-Error: "'name' duplicates declaration 'name' at file:line:column"
+Error: "duplicate machine declaration 'name'", and the same for modules, events, types and the other declarations
 Problem: In P language, module names, machine names, and other declarations must be unique. This error occurs when the same name is declared multiple times.
 Solution:
 - Ensure each module has a unique name
@@ -52,25 +49,15 @@ Solution:
 - Remove the duplicate declaration in the current file
 Example:
 Incorrect:
-```
-module distributedLockSystem {
-  // First declaration
-}
-
-module distributedLockSystem {  // Error: Duplicate module name
-  // Second declaration
-}
+```p incorrect
+module distributedLockSystem = { LockServer };
+module distributedLockSystem = { LockClient };  // Error: Duplicate module name
 ```
 
 Correct:
-```
-module distributedLockSystem {
-  // Single declaration with unique name
-}
-
-module clientModule {  // Different name for second module
-  // Another module
-}
+```p
+module lockServerModule = { LockServer };
+module lockClientModule = { LockClient };  // Different name for second module
 ```
 
 Best Practices:
@@ -80,14 +67,14 @@ Best Practices:
 4. Consider using prefixes for related modules
 
 3. Variable Declaration Scope
-Error: "parse error: extraneous input 'var' expecting {...}"
+Error: "variable declarations must appear at the beginning of a function or handler body"
 Problem: In P language, variable declarations must appear at the start of their scope block, before any other statements.
 Solution:
 - Move all variable declarations to the beginning of the scope block
 - Declare all variables needed in a function/state at the start
 Example:
 Incorrect:
-```
+```p incorrect
 fun MyFunction() {
     DoSomething();
     var x: int;  // Error: var declaration after statements
@@ -96,7 +83,7 @@ fun MyFunction() {
 ```
 
 Correct:
-```
+```p
 fun MyFunction() {
     var x: int;  // Correct: var declaration at start of scope
     DoSomething();
@@ -104,8 +91,8 @@ fun MyFunction() {
 }
 ```
 
-3. Collection Type Operations
-Error: "expected int/float but got seq/set/map"
+4. Collection Type Operations
+Error: "add '+=(value)' requires set, found 'seq[int]'", or a type mismatch in a statement with a collection
 Problem: P language has strict type checking for collections (seq, set, map). Common errors occur when:
 - Trying to add elements of wrong type to collections
 - Using incorrect insertion syntax
@@ -113,25 +100,28 @@ Problem: P language has strict type checking for collections (seq, set, map). Co
 
 Solution:
 For sequences (seq):
-```
-var mySeq: seq[int];            // Declare sequence of integers
+```p
+var mySeq: seq[int];           // Declare sequence of integers
 mySeq += (0, 5);               // Add element 5 at index 0
 mySeq += (sizeof(mySeq), 10);  // Add element 10 at end of sequence
+```
 
-// WRONG - These are not supported:
+These are not supported, and there is no function append:
+```p incorrect
+var mySeq: seq[int];
 mySeq = mySeq + (5,);          // Wrong: Cannot concatenate with tuple
-mySeq = append(mySeq, 5);      // Wrong: No append function
+mySeq = mySeq + mySeq;         // Wrong: Cannot concatenate sequences
 ```
 
 For sets (set):
-```
+```p
 var mySet: set[string];     // Declare set of strings
 mySet += ("element");       // Add element using += with parentheses
 mySet -= ("element");       // Remove element using -=
 ```
 
 For maps (map):
-```
+```p
 var myMap: map[int, string];    // Declare map with int keys, string values
 myMap += (1, "value");          // Add using += tuple syntax
 myMap[1] = "value";            // Alternative: direct key assignment
@@ -147,37 +137,27 @@ Best Practices:
 4. Never try to concatenate sequences with +
 5. Always use parentheses around elements for set operations
 
-4. Module Visibility and Imports
-Error: "could not find variable, enum element, or event 'name'"
-Problem: Even though the type/enum/event exists in another file (like Enums_Types_Events.p), it's not visible in the current module because it hasn't been properly imported.
+5. Undefined Names
+Error: "undefined type 'name'", "undefined event 'name'", "undefined function 'name'"
+Problem: The name is not declared in any file of the project, or it is misspelled. All files of a project share one global scope: P has no import statement, and a module only lists machines.
 Solution:
-- Import the module containing the declarations
-- Use the correct module name in the import statement
-- Place imports at the top of the file
+- Declare each type, enum and event once, in one file of the project
+- Check that the file is in a folder that the .pproj file lists under InputFiles
 
 Example:
-Incorrect:
-```
-// Client.p
+```p
+// Enums_Types_Events.p
+enum tConsensusState { UNDECIDED, DECIDED }
+
+// Client.p uses the enum without an import
 machine Client {
-    var state: ConsensusState;  // Error: ConsensusState not found
+    var consensus: tConsensusState;
+
+    start state Init {}
 }
 ```
 
-Correct:
-```
-// Client.p
-module ClientModule {
-    import Enums_Types_Events;  // Import module containing ConsensusState
-
-    machine Client {
-        var state: ConsensusState;  // Now ConsensusState is visible
-    }
-}
-```
-
-Best Practices:
-1. Always import modules that contain needed declarations
-2. Place all imports at the top of the file
-3. Use consistent module names across the project
-4. Check import statements when declarations can't be found
+6. Reserved Words
+Error: "reserved keyword 'state' cannot be used as an identifier"
+Problem: Words of the P language cannot name variables, fields, parameters or declarations. Common mistakes are state, data, type, event, machine, start, values and keys.
+Solution: Choose another name, for example currentState, payload or kind.

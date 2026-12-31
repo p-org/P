@@ -23,10 +23,10 @@ logger = logging.getLogger(__name__)
 MACHINE_SYNTAX_HINTS = [
     "Variables must be declared at the very start of functions, before any executable statements.",
     "Variable declaration and assignment must be separate: `var x: int;` then `x = 5;` — NOT `var x: int = 5;`",
-    "Single-field named tuples require a trailing comma: `(field = value,)`",
+    "A single-field named tuple value requires a trailing comma: `(field = value,)`. Its type has none: `(field: int)`.",
     "Use `this` to reference the current machine (NOT `self`).",
     "State machines must have exactly one `start state`.",
-    "Entry functions for non-start states take at most 1 parameter (the goto/transition payload).",
+    "Entry functions take at most 1 parameter: the payload of `new` for the start state, and the payload of the goto or the event for the others.",
     "Exit functions cannot have parameters.",
     "Do NOT access functions contained inside other machines.",
     "Send syntax: `send target, eventName, payload;` — target must be a machine-typed variable.",
@@ -70,9 +70,8 @@ TEST_SYNTAX_HINTS = [
 
 TYPES_SYNTAX_HINTS = [
     "Named tuple types: `type tRequest = (client: machine, value: int);`",
-    "Events must use a separately declared type for payloads — NOT inline named tuples.",
-    "Correct: `type tPayload = (x: int);` then `event eMsg: tPayload;`",
-    "WRONG: `event eMsg: (x: int);` — inline payload types are not allowed.",
+    "Declare a type for each event payload that has several fields; its handlers need the type too.",
+    "Example: `type tPayload = (x: int, y: int);` then `event eMsg: tPayload;`",
     "Events without payloads: `event ePing;`",
     "Enums: `enum Status { SUCCESS, FAILURE, TIMEOUT }`",
     "Enums with values: `enum Code { OK = 200, ERROR = 500 }`",

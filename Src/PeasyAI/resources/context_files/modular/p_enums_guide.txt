@@ -16,14 +16,16 @@ type tWithDrawResp = (status: tWithDrawRespStatus, accountId: int, balance: int,
 
 Here is an example of enum declaration with values:
 <enum_declaration_with_values_example>
-enum tResponseStatus { ERROR = 500, SUCCESS = 200, TIMEOUT = 400; }
+enum tResponseStatus { ERROR = 500, SUCCESS = 200, TIMEOUT = 400 }
 
-// usage of enums
-var status: tResponseStatus;
-status = ERROR;
+fun CheckStatus() {
+  // usage of enums
+  var status: tResponseStatus;
+  status = ERROR;
 
-// you can coerce an enum to int
-assert (ERROR to int) == 500;
+  // you can coerce an enum to int
+  assert (status to int) == 500;
+}
 </enum_declaration_with_values_example>
 
 </P_enums_guide>

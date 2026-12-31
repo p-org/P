@@ -6,7 +6,7 @@ event Next : machine ;
 event Send             : machine ;
 event Ready                      ;
 
-machine Node assume 100 {
+machine Node {
 
   var NextMachine  : machine;
   var MyRing       : machine;

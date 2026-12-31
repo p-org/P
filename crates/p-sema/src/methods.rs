@@ -560,18 +560,17 @@ impl BodyChecker<'_> {
         method: &Ident,
         args: usize,
     ) -> Result<Option<Kind>, StrictAbort> {
-        let methods = match ty {
-            PType::Seq(_) => SEQ,
-            PType::Set(_) => SET,
-            PType::Map(..) => MAP,
-            PType::Option(_) => OPTION,
-            PType::Error => return Ok(None),
-            _ => {
+        let methods = match methods_of(ty) {
+            Some(methods) => methods,
+            None if ty.is_error() => return Ok(None),
+            None => {
                 let text = format!(
                     "'{}' has no methods; a seq, a set, a map and an option have them",
                     format_type(ty, self.prog)
                 );
-                self.report_method(method.span, text, None)?;
+                let is_machine = matches!(ty, PType::NamedMachine(_) | PType::Machine);
+                let help = is_machine.then(|| self.hint_for_machine_call(method.as_str()));
+                self.report_method(method.span, text, help)?;
                 return Ok(None);
             }
         };
@@ -610,11 +609,18 @@ impl BodyChecker<'_> {
         text: String,
         help: Option<String>,
     ) -> Result<(), StrictAbort> {
-        let mut error = Diagnostic::error(span, text).with_code(codes::E_INVALID_COLLECTION_OP);
-        if let Some(help) = help {
-            error = error.with_help(help);
-        }
-        self.diag.report(error)
+        let error = Diagnostic::error(span, text).with_code(codes::E_INVALID_COLLECTION_OP);
+        self.diag.report(error.with_hint(help))
+    }
+
+    /// `s.size` instead of `s.size()`, or `s.length`.
+    pub(crate) fn hint_for_missing_parentheses(&self, ty: &PType, field: &str) -> Option<String> {
+        let method = match methods_of(ty)?.iter().find(|m| m.0 == field) {
+            Some((name, 0, _)) => format!("c.{name}()"),
+            Some((name, ..)) => format!("c.{name}(..)"),
+            None => usual_name(ty, field)?.to_string(),
+        };
+        Some(format!("write '{method}'"))
     }
 }
 
@@ -640,6 +646,16 @@ pub(crate) fn no_place(place: &HirExpr, number: &HirExpr) -> bool {
 }
 
 /// The method that other languages call `name`.
+fn methods_of(ty: &PType) -> Option<&'static [Method]> {
+    Some(match ty {
+        PType::Seq(_) => SEQ,
+        PType::Set(_) => SET,
+        PType::Map(..) => MAP,
+        PType::Option(_) => OPTION,
+        _ => return None,
+    })
+}
+
 fn usual_name(ty: &PType, name: &str) -> Option<&'static str> {
     let is_seq = matches!(ty, PType::Seq(_));
     let is_set = matches!(ty, PType::Set(_));

@@ -74,8 +74,8 @@ test tcMixed {
 }
 
 test tcNoSemicolon {
-    system { Driver }
-    main Plain; //~ ERROR E0011: expected ';', found 'main'
+    system { Driver } //~ ERROR E0011: expected ';' at the end of this line
+    main Plain;
     check Done;
 }
 

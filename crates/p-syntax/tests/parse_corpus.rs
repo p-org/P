@@ -154,3 +154,112 @@ fn parses_all_p4_gap_closing_fixtures_without_errors() {
         failures.join("\n")
     );
 }
+
+/// Every `.p` file of the repository that has no syntax errors.
+fn correct_programs() -> Vec<(String, String)> {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_p_files(&root.join("Tutorial"), &mut files);
+    collect_p_files(&root.join("Tst"), &mut files);
+    let programs: Vec<(String, String)> = (files.iter())
+        .map(|path| {
+            let name = path.strip_prefix(&root).unwrap().display().to_string();
+            let bytes = std::fs::read(path).expect("read .p");
+            (name, String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .filter(|(name, src)| errors(name, src).is_empty())
+        .collect();
+    assert!(programs.len() >= 700, "found {}", programs.len());
+    programs
+}
+
+/// The code and the line of each syntax error.
+fn errors(name: &str, src: &str) -> Vec<(&'static str, usize)> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(name, src);
+    let line = |offset: u32| src[..offset as usize].matches('\n').count() + 1;
+    (p_syntax::parse(fid, src).errors.iter())
+        .map(|d| (d.code.unwrap(), line(d.primary_span().unwrap().start)))
+        .collect()
+}
+
+/// Without a `;` at the end of a line, there is one error, on this line, and none after it.
+#[test]
+fn a_missing_semicolon_is_reported_once_and_on_its_line() {
+    use p_syntax::TokenKind::{Eof, Ident, RBrace, Semi};
+    let (mut tried, mut wrong) = (0, Vec::new());
+    for (name, src) in correct_programs() {
+        // It has a variable `before`, and `x = y` with `before = 1;` below it reads `y before ..`.
+        if name.ends_with("specification_names.p") {
+            continue;
+        }
+        let mut sm = SourceMap::new();
+        let tokens = p_syntax::lex(sm.add_file(&name, &src), &src).tokens;
+        for pair in tokens.windows(2) {
+            let (semi, next) = (pair[0].span, pair[1]);
+            let is_last = src[semi.end as usize..next.span.start as usize].contains('\n');
+            let starts_line = next.kind.is_keyword() || matches!(next.kind, Ident | RBrace | Eof);
+            if pair[0].kind != Semi || !is_last || !starts_line {
+                continue;
+            }
+            let broken = format!(
+                "{} {}",
+                &src[..semi.start as usize],
+                &src[semi.end as usize..]
+            );
+            let line = src[..semi.start as usize].matches('\n').count() + 1;
+            let found = errors(&name, &broken);
+            // `machine M { };` is also right without it. The conditions of a `while` that only
+            // proofs use are ordinary names, so the parser takes a wrong one for a statement.
+            let text = src.lines().nth(line - 1).unwrap().trim_start();
+            if !found.is_empty()
+                && !text.starts_with("done_with")
+                && !text.starts_with("decreasing")
+            {
+                tried += 1;
+                if found != [("E0011", line)] {
+                    wrong.push(format!("{name}:{line}: {found:?}"));
+                }
+            }
+        }
+    }
+    assert!(tried > 20_000, "tried {tried}");
+    assert!(
+        wrong.is_empty(),
+        "{} of {tried} wrong:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(40)].join("\n")
+    );
+}
+
+/// The hints look at the tokens around an error, wherever it is. They may be useless there, but they
+/// must not crash, and the parser has to come to an end.
+#[test]
+fn a_broken_program_gives_errors_and_no_crash() {
+    let mut random = 0x2545_F491_4F6C_DD1D_u64;
+    let mut below = |n: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random % n as u64) as usize
+    };
+    let foreign = [
+        "++", "=>", "?", "{", "}", "(", ")", "for (", "elif", "=", ":", "not", "int", "",
+    ];
+    for (name, src) in correct_programs() {
+        let mut sm = SourceMap::new();
+        let tokens = p_syntax::lex(sm.add_file(&name, &src), &src).tokens;
+        for _ in 0..12 {
+            let here = tokens[below(tokens.len())].span;
+            let other = tokens[below(tokens.len())].span;
+            let word = match below(3) {
+                0 => &src[other.start as usize..other.end as usize],
+                _ => foreign[below(foreign.len())],
+            };
+            // Instead of this token, or before it.
+            let end = [here.start, here.end][below(2)] as usize;
+            let broken = format!("{} {word} {}", &src[..here.start as usize], &src[end..]);
+            errors(&name, &broken);
+        }
+    }
+}

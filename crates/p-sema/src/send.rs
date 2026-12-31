@@ -57,7 +57,11 @@ impl BodyChecker<'_> {
                         .with_code(codes::E_TYPE_MISMATCH),
                 )?;
             } else {
-                self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
+                // In `send eGo, m;`, one error about the order is enough.
+                let is_machine = matches!(hev.ty, PType::Machine | PType::NamedMachine(_));
+                if !is_machine || machine != PType::Event {
+                    self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
+                }
             }
         }
         let payload = self.payload_of_event(&hev);

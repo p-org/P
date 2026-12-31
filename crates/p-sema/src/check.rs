@@ -25,6 +25,7 @@ use crate::hir::{
 use crate::index::SymbolRef;
 use crate::literals::has_literal;
 use crate::methods::{FOUND_HELP, Pop, is_index_of, no_place};
+use crate::slips::{TEXT, hint_for_fields, hint_for_name, hint_for_record};
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
 use crate::values::plain_text;
 
@@ -65,7 +66,8 @@ fn validate_single_machine(
                 m_span,
                 format!("machine '{m_name}' does not have a start state"),
             )
-            .with_code(codes::E_MISSING_START_STATE),
+            .with_code(codes::E_MISSING_START_STATE)
+            .with_help("write `start state` for the state in which it begins"),
         )?;
         None
     } else {
@@ -683,12 +685,8 @@ impl<'a> BodyChecker<'a> {
         let act_s = format_type(actual, self.prog);
         let text = format!("type mismatch: expected '{exp_s}', found '{act_s}'");
         let error = Diagnostic::error(span, text).with_code(codes::E_TYPE_MISMATCH);
-        self.diag.report(match actual {
-            PType::Option(t) if is_assignable_from(expected, t, self.prog) => {
-                error.with_help("`if (var x = ..) { .. }` gives the value inside an option")
-            }
-            _ => error,
-        })?;
+        let hint = self.hint_for_value(expected, actual);
+        self.diag.report(error.with_hint(hint))?;
         Ok(false)
     }
 
@@ -809,7 +807,8 @@ impl<'a> BodyChecker<'a> {
                         span,
                         format!("missing payload argument: expected '{exp_s}', found none"),
                     )
-                    .with_code(codes::E_ARITY_MISMATCH),
+                    .with_code(codes::E_ARITY_MISMATCH)
+                    .with_hint(hint_for_record(payload_ty)),
                 )?;
             }
         } else if args.len() == 1 {
@@ -838,7 +837,8 @@ impl<'a> BodyChecker<'a> {
                     span,
                     format!("incorrect argument count: expected 1, found {}", args.len()),
                 )
-                .with_code(codes::E_ARITY_MISMATCH),
+                .with_code(codes::E_ARITY_MISMATCH)
+                .with_hint(hint_for_record(payload_ty)),
             )?;
         }
         Ok(())
@@ -1232,6 +1232,9 @@ impl<'a> BodyChecker<'a> {
         if self.prog.span_of_const(&name.name).is_some() {
             return error.with_help("this is a constant; write it without parentheses");
         }
+        if let Some(hint) = self.hint_for_call(name) {
+            return error.with_help(hint);
+        }
         crate::with_did_you_mean(error, name.as_str(), candidates)
     }
 
@@ -1320,7 +1323,10 @@ impl<'a> BodyChecker<'a> {
                         if is_same_type(&ret_ty, &PType::Null, self.prog) && !ret_ty.is_error() {
                             self.diag.report(
                                 Diagnostic::error(*span, "void function cannot return a value")
-                                    .with_code(codes::E_INVALID_RETURN),
+                                    .with_code(codes::E_INVALID_RETURN)
+                                    .with_help(
+                                        "a function with a result has its type: `fun f(): int`",
+                                    ),
                             )?;
                         } else {
                             self.check_assignable(&ret_ty, &he.ty, he.span)?;
@@ -2126,15 +2132,12 @@ impl<'a> BodyChecker<'a> {
                                 self.prog.machines[mid.0 as usize].var_by_name.keys()
                             }))
                             .map(SmolStr::as_str);
-                    self.diag.report(crate::with_did_you_mean(
-                        Diagnostic::error(
-                            ident.span,
-                            format!("undefined variable '{}'", ident.as_str()),
-                        )
-                        .with_code(codes::E_UNDEF_VAR),
-                        ident.as_str(),
-                        var_cands,
-                    ))?;
+                    let text = format!("undefined variable '{}'", ident.as_str());
+                    let error = Diagnostic::error(ident.span, text).with_code(codes::E_UNDEF_VAR);
+                    self.diag.report(match hint_for_name(ident.as_str()) {
+                        Some(hint) => error.with_help(hint),
+                        None => crate::with_did_you_mean(error, ident.as_str(), var_cands),
+                    })?;
                     Ok(HirLValue {
                         kind: HirLValueKind::Error,
                         ty: PType::Error,
@@ -2168,7 +2171,8 @@ impl<'a> BodyChecker<'a> {
                                     field.span,
                                     format!("unknown field '{}' on named tuple", field.as_str()),
                                 )
-                                .with_code(codes::E_INVALID_FIELD),
+                                .with_code(codes::E_INVALID_FIELD)
+                                .with_hint(hint_for_fields(&hb.ty)),
                             )?;
                             Ok(HirLValue {
                                 kind: HirLValueKind::Error,
@@ -2414,8 +2418,11 @@ impl<'a> BodyChecker<'a> {
                     format!("undefined identifier '{}'", ident.as_str()),
                 )
                 .with_code(codes::E_UNDEF_VAR);
-                self.diag.report(match self.example_call(ident) {
-                    Some(call) => error.with_help(format!("this is a function; write `{call}`")),
+                let hint = (self.example_call(ident))
+                    .map(|call| format!("this is a function; write `{call}`"))
+                    .or_else(|| hint_for_name(ident.as_str()).map(str::to_string));
+                self.diag.report(match hint {
+                    Some(hint) => error.with_help(hint),
                     None => crate::with_did_you_mean(error, ident.as_str(), id_cands),
                 })?;
                 Ok(err_expr(ident.span))
@@ -2693,7 +2700,8 @@ impl<'a> BodyChecker<'a> {
                                     field.span,
                                     format!("unknown field '{}' on named tuple", field.as_str()),
                                 )
-                                .with_code(codes::E_INVALID_FIELD),
+                                .with_code(codes::E_INVALID_FIELD)
+                                .with_hint(hint_for_fields(&hb.ty)),
                             )?;
                             Ok(err_expr(*span))
                         }
@@ -2773,6 +2781,7 @@ impl<'a> BodyChecker<'a> {
                     }),
                     PType::Error => Ok(err_expr(*span)),
                     other => {
+                        let hint = self.hint_for_field(base, &other, field.as_str());
                         self.diag.report(
                             Diagnostic::error(
                                 field.span,
@@ -2782,7 +2791,8 @@ impl<'a> BodyChecker<'a> {
                                     format_type(&other, self.prog)
                                 ),
                             )
-                            .with_code(codes::E_INVALID_FIELD),
+                            .with_code(codes::E_INVALID_FIELD)
+                            .with_hint(hint),
                         )?;
                         Ok(err_expr(*span))
                     }
@@ -2826,7 +2836,8 @@ impl<'a> BodyChecker<'a> {
                                     format_type(&other, self.prog)
                                 ),
                             )
-                            .with_code(codes::E_INVALID_INDEX),
+                            .with_code(codes::E_INVALID_INDEX)
+                            .with_hint(hint_for_fields(&other)),
                         )?;
                         Ok(err_expr(*span))
                     }
@@ -2879,7 +2890,8 @@ impl<'a> BodyChecker<'a> {
                                     format_type(&other, self.prog)
                                 ),
                             )
-                            .with_code(codes::E_INVALID_INDEX),
+                            .with_code(codes::E_INVALID_INDEX)
+                            .with_hint(hint_for_fields(&other)),
                         )?;
                         Ok(err_expr(*span))
                     }
@@ -3167,14 +3179,12 @@ impl<'a> BodyChecker<'a> {
                                 (PType::Set(_), PType::Set(_)) => {
                                     Some("for the elements of both, write 'a.union(b)'")
                                 }
+                                (PType::String, _) | (_, PType::String) => Some(TEXT),
                                 _ => None,
                             };
-                            let mut error =
+                            let error =
                                 Diagnostic::error(*span, text).with_code(codes::E_TYPE_MISMATCH);
-                            if let Some(help) = help {
-                                error = error.with_help(help);
-                            }
-                            self.diag.report(error)?;
+                            self.diag.report(error.with_hint(help))?;
                             return Ok(err_expr(*span));
                         }
                     }

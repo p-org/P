@@ -206,6 +206,7 @@ pub enum TokenKind {
     Comma,      // ,
     Dot,        // .
     DotDot,     // .. (only to report it)
+    Question,   // ? (only to report it)
     DotDotLt,   // ..<
     Colon,      // :
 
@@ -380,6 +381,7 @@ impl TokenKind {
                 | Comma
                 | Dot
                 | DotDot
+                | Question
                 | DotDotLt
                 | Colon
                 | Eof
@@ -529,6 +531,7 @@ impl TokenKind {
             Comma => "','",
             Dot => "'.'",
             DotDot => "'..'",
+            Question => "'?'",
             DotDotLt => "'..<'",
             Colon => "':'",
             Eof => "end of file",

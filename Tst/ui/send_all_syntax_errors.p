@@ -11,6 +11,6 @@ machine Main {
         send all nodes; //~ ERROR E0010: expected ',', found ';'
         send all; //~ ERROR E0010: expected ',', found ';'
         send all nodes ePing; //~ ERROR E0010: expected ',', found identifier
-        send all nodes, ePing
-    } //~ ERROR E0011: expected ';', found '}'
+        send all nodes, ePing //~ ERROR E0011: expected ';' at the end of this line
+    }
 }

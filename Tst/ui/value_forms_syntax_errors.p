@@ -10,7 +10,6 @@ machine Main {
         x = if (x > 1) else 3; //~ ERROR E0010: expected expression, found 'else'
         x = 1 + if (x > 1) 2 else; //~ ERROR E0010: expected expression, found ';'
         x = x > 1 ? 2 : 3; //~ ERROR E0001: unexpected character '?'
-        //~ ERROR E0011: expected ';', found integer literal
         r = r with x = 1; //~ ERROR E0010: write the new values in parentheses: `with (field = value)`
         r = r with (); //~ ERROR E0010: expected identifier, found ')'
         r = r with (x + 1); //~ ERROR E0010: expected '=', found '+'

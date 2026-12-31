@@ -28,7 +28,7 @@ machine Main {
             //~ HELP write 'forall (x in s) :: ..' or 'forall (x: T) :: ..'
             ok = exists k, v in ages :: v > 0; //~ ERROR E0010: the variables of 'exists' are in parentheses
             ok = forall x: int :: x > 0; //~ ERROR E0010: the variables of 'forall' are in parentheses
-            ok = forall (x in nums) x > 0; //~ ERROR E0010: expected ':', found identifier
+            ok = forall (x in nums) x > 0; //~ ERROR E0010: expected '::', found identifier 'x'
             ok = exists (x in nums, 3) :: x > 0; //~ ERROR E0010: expected identifier, found integer literal
             ok = exists (i in 0 .. 3) :: i > 0; //~ ERROR E0010: a range is written with '..<', as its end is not a part of it
             ok = 3 in 0 ..< 4; //~ ERROR E0010: a range such as '0 ..< n' only works in 'for', 'forall' and 'exists'

@@ -19,6 +19,7 @@ mod options;
 pub mod param;
 mod queries;
 mod send;
+mod slips;
 mod switch;
 mod test_block;
 mod test_system;

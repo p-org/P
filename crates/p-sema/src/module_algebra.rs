@@ -2,16 +2,21 @@
 //! (`Primitive`/bind, `Named`, `Compose`, `Union`, `HideEvents`, `HideInterfaces`,
 //! `Assert`, `Rename`, `Main`, `Test`, `Implementation`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
-use p_syntax::ast::{BindExpr, Ident, ModExpr, ProgramFile, TestBlock, TopDecl};
+use p_syntax::ast::{BufferKind, Ident, ModExpr, ProgramFile, TopDecl};
 
+use crate::effects::taken_events;
 use crate::env::{AstIndex, resolve_event_ref_flags};
 use crate::hir::{EVENT_HALT, EventId, InterfaceId, MachineId, ModuleId, ModuleInfo, Program};
 use crate::index::SymbolRef;
-use crate::ty::{PType, allowed_permissions, is_assignable_from, is_same_type};
+use crate::test_system::{
+    attach_specs, check_all_clauses, check_spec_group, check_system, event_names, missing_machine,
+    warn_about_unused,
+};
+use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
 
 /// Returns a conflicting event from `forbidden` if `payload`'s embedded permissions include it.
 ///
@@ -39,6 +44,12 @@ pub fn check_modules_and_tests(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
+    for decl in files.iter().flat_map(|f| &f.decls) {
+        if let TopDecl::SpecGroup(group) = decl {
+            check_spec_group(group, prog, diag)?;
+        }
+    }
+
     // 1. Elaborate all named modules (with cycle detection).
     let mut mod_state: Vec<u8> = vec![0; prog.modules.len()]; // 0=unvisited, 1=visiting, 2=done
     for idx in 0..prog.modules.len() {
@@ -98,44 +109,33 @@ pub fn check_modules_and_tests(
             continue;
         };
         if let Some(block) = &test_ast.block {
-            if !info.monitor_map.is_empty() {
-                let message = "`system` only names machines, but this module also attaches specs with `assert`";
-                diag.report(
-                    Diagnostic::error(test_ast.expr.span(), message)
-                        .with_code(codes::E_MODULE_ERROR)
-                        .with_help("name the specs of a test with `check S, T;`"),
-                )?;
+            let (system, driver) = (&test_ast.expr, &test_ast.main);
+            let Some(with_driver) = check_system(system, driver, info, prog, diag)? else {
                 continue;
-            }
-            // `main` already names the driver, so `system` need not do it.
-            let driver = &test_ast.main;
-            if let Some(&mid) = prog.machine_by_name.get(&driver.name)
-                && !prog.machines[mid.0 as usize].is_monitor()
-                && !info.interface_def.values().any(|&m| m == mid)
-            {
-                let bind = BindExpr {
-                    machine: driver.clone(),
-                    interface: None,
-                    span: driver.span,
+            };
+            info = with_driver;
+            for (clause, check) in block.checks.iter().enumerate() {
+                let part = match &check.within {
+                    None => None,
+                    Some(expr) => {
+                        match eval_mod_expr(expr, files, ast_index, prog, &mut mod_state, diag)? {
+                            None => continue,
+                            Some(part) => Some((expr, part)),
+                        }
+                    }
                 };
-                let parts = vec![
-                    test_ast.expr.clone(),
-                    ModExpr::Primitive(vec![bind], driver.span),
-                ];
-                let all = ModExpr::Union(parts, test_ast.expr.span());
-                let Some(with_driver) =
-                    eval_mod_expr(&all, files, ast_index, prog, &mut mod_state, diag)?
-                else {
-                    continue;
-                };
-                info = with_driver;
+                attach_specs(idx, clause, check, part.as_ref(), &info, prog, diag)?;
             }
-            attach_specs(idx, block, &info, prog, diag)?;
+            check_all_clauses(idx, prog, diag)?;
         }
 
         // Test module must be closed with respect to created interfaces.
         for &cid in &info.creates {
             if !info.interface_def.contains_key(&cid) {
+                if test_ast.block.is_some() {
+                    diag.report(missing_machine(test_ast, cid, &info, prog))?;
+                    continue;
+                }
                 let iname = prog.interfaces[cid.0 as usize].name.clone();
                 diag.report(
                     Diagnostic::error(
@@ -156,6 +156,9 @@ pub fn check_modules_and_tests(
         prog.tests[idx].info = Some(info);
     }
 
+    if !diag.has_errors() {
+        warn_about_unused(files, ast_index, prog, diag);
+    }
     Ok(())
 }
 
@@ -228,57 +231,12 @@ fn check_main_machine(
     Ok(Some(mid))
 }
 
-/// Attaches the specs of the `check` clauses to all machines of the test.
-fn attach_specs(
-    idx: usize,
-    block: &TestBlock,
-    info: &ModuleInfo,
-    prog: &mut Program,
-    diag: &mut DiagnosticBag,
-) -> Result<(), StrictAbort> {
-    let interfaces: Vec<InterfaceId> = info.interface_def.keys().copied().collect();
-    let mut plain: BTreeMap<MachineId, Span> = BTreeMap::new();
-    for used in block.checks.iter().flat_map(|clause| &clause.specs) {
-        let Some((mid, _)) = resolve_spec(&used.machine, info, prog, diag)? else {
-            continue;
-        };
-        if used.args.is_empty()
-            && let Some(first) = plain.insert(mid, used.span)
-        {
-            let message = format!("the test already checks '{}'", used.machine.as_str());
-            diag.report(
-                Diagnostic::error(used.span, message)
-                    .with_code(codes::E_MODULE_ERROR)
-                    .with_secondary(first, "here"),
-            )?;
-        }
-    }
-    for used in &mut prog.tests[idx].checks {
-        used.interfaces.clone_from(&interfaces);
-    }
-    if block.checks.is_empty()
-        && (prog.machines.iter()).any(|m| m.kind == p_syntax::ast::MachineKind::Spec)
-    {
-        let name = &prog.tests[idx].name;
-        diag.warn(
-            Diagnostic::warning(
-                prog.tests[idx].span,
-                format!("test '{name}' checks no spec"),
-            )
-            .with_help("name the specs that it should check: `check S, T;`"),
-        );
-    }
-    Ok(())
-}
-
-/// The spec or scenario called `mon`, and whether the machines of `info` can send all that it
-/// observes. Reports what is wrong.
-fn resolve_spec(
+/// The spec or scenario called `mon`. Reports what is wrong.
+pub(crate) fn find_spec(
     mon: &Ident,
-    info: &ModuleInfo,
     prog: &mut Program,
     diag: &mut DiagnosticBag,
-) -> Result<Option<(MachineId, bool)>, StrictAbort> {
+) -> Result<Option<MachineId>, StrictAbort> {
     let Some(&mid) = prog.machine_by_name.get(&mon.name) else {
         diag.report(crate::with_did_you_mean(
             Diagnostic::error(
@@ -305,26 +263,33 @@ fn resolve_spec(
         )?;
         return Ok(None);
     }
+    Ok(Some(mid))
+}
+
+/// Whether a spec, named at `span`, observes only what is in `can_send`. Reports what is not.
+pub(crate) fn check_observed(
+    mid: MachineId,
+    span: Span,
+    can_send: &BTreeSet<EventId>,
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<bool, StrictAbort> {
     // `halt` is in no send set, because every machine may send it.
     let unsent: Vec<EventId> = prog.machines[mid.0 as usize]
         .observes
-        .difference(&info.can_send)
+        .difference(can_send)
         .copied()
         .filter(|&eid| eid != EVENT_HALT)
         .collect();
     if !unsent.is_empty() {
-        let names: Vec<String> = unsent
-            .iter()
-            .map(|eid| format!("'{}'", prog.events[eid.0 as usize].name))
-            .collect();
-        let noun = if names.len() == 1 { "event" } else { "events" };
+        let noun = if unsent.len() == 1 { "event" } else { "events" };
         diag.report(
             Diagnostic::error(
-                mon.span,
+                span,
                 format!(
                     "monitor '{}' observes {noun} {}, which no machine in the monitored module can send or announce",
-                    mon.as_str(),
-                    names.join(", ")
+                    prog.machines[mid.0 as usize].name,
+                    event_names(unsent.iter().copied(), prog)
                 ),
             )
             .with_code(codes::E_MODULE_ERROR)
@@ -332,9 +297,216 @@ fn resolve_spec(
                 "attach the monitor to the module that sends what it observes, or remove the event from its observes list",
             ),
         )?;
-        return Ok(Some((mid, false)));
     }
-    Ok(Some((mid, true)))
+    Ok(unsent.is_empty())
+}
+
+/// The machine called `name`, for a module.
+fn find_machine(
+    name: &Ident,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<Option<MachineId>, StrictAbort> {
+    let Some(&mid) = prog.machine_by_name.get(&name.name) else {
+        diag.report(crate::with_did_you_mean(
+            Diagnostic::error(name.span, format!("undefined machine '{}'", name.as_str()))
+                .with_code(codes::E_UNDEF_MACHINE),
+            name.as_str(),
+            prog.machines
+                .iter()
+                .filter(|m| !m.is_monitor())
+                .map(|m| m.name.as_str()),
+        ))?;
+        return Ok(None);
+    };
+    prog.index.record_ref(SymbolRef::Machine(mid), name.span);
+    if prog.machines[mid.0 as usize].is_monitor() {
+        diag.report(
+            Diagnostic::error(
+                name.span,
+                format!(
+                    "spec/scenario monitor '{}' cannot be bound in a primitive module (use 'assert')",
+                    name.as_str()
+                ),
+            )
+            .with_code(codes::E_MODULE_ERROR),
+        )?;
+        return Ok(None);
+    }
+    Ok(Some(mid))
+}
+
+/// Whether machine `mid` can stand behind the name `iid`.
+fn check_binding(
+    iid: InterfaceId,
+    mid: MachineId,
+    span: Span,
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<bool, StrictAbort> {
+    // Check interface receives subset of machine receives.
+    let iface_recvs = &prog.interfaces[iid.0 as usize].receives;
+    let mach_recvs = &prog.machines[mid.0 as usize].receives;
+    if !iface_recvs.is_subset(mach_recvs) {
+        let iname = prog.interfaces[iid.0 as usize].name.clone();
+        let mname = prog.machines[mid.0 as usize].name.clone();
+        diag.report(
+            Diagnostic::error(
+                span,
+                format!("receive set of interface '{iname}' is not a subset of machine '{mname}'"),
+            )
+            .with_code(codes::E_MODULE_ERROR),
+        )?;
+        return Ok(false);
+    }
+
+    // Check machine payload assignable from interface payload.
+    let mach_payload = prog.machines[mid.0 as usize].payload.clone();
+    let iface_payload = prog.interfaces[iid.0 as usize].payload.clone();
+    if !is_assignable_from(&mach_payload, &iface_payload, prog) {
+        let iname = prog.interfaces[iid.0 as usize].name.clone();
+        let mname = prog.machines[mid.0 as usize].name.clone();
+        diag.report(
+            Diagnostic::error(
+                span,
+                format!(
+                    "payload type of interface '{iname}' is not compatible with machine '{mname}'"
+                ),
+            )
+            .with_code(codes::E_MODULE_ERROR),
+        )?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Puts machine `mid` behind the name `iid`.
+pub(crate) fn bind(info: &mut ModuleInfo, iid: InterfaceId, mid: MachineId, prog: &Program) {
+    info.interface_def.insert(iid, mid);
+    let creates = &prog.machines[mid.0 as usize].creates;
+    let links = creates.iter().map(|&created| (created, created)).collect();
+    info.link_map.insert(iid, links);
+}
+
+/// Works out what the machines of a module send, receive and create.
+pub(crate) fn summarize(info: &mut ModuleInfo, prog: &Program) {
+    info.sends.clear();
+    info.can_send.clear();
+    info.receives.clear();
+    for mid in info.interface_def.values() {
+        let machine = &prog.machines[mid.0 as usize];
+        info.sends.extend(if machine.has_explicit_sends {
+            &machine.sends
+        } else {
+            &machine.can_send
+        });
+        info.can_send.extend(&machine.can_send);
+        info.receives.extend(&machine.receives);
+    }
+    for hidden in &info.private_events {
+        info.sends.remove(hidden);
+        info.receives.remove(hidden);
+    }
+    info.creates = (info.link_map.values())
+        .flat_map(|links| links.values().copied())
+        .collect();
+}
+
+/// `replace old with new in M`: machine `new` stands behind the name `old`.
+fn replace_machine(
+    old: &Ident,
+    new: &Ident,
+    mut info: ModuleInfo,
+    span: Span,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<Option<ModuleInfo>, StrictAbort> {
+    let name = |iid: &InterfaceId| prog.interfaces[iid.0 as usize].name.as_str();
+    let old_iid = (prog.interface_by_name.get(&old.name)).copied();
+    let Some(iid) = old_iid.filter(|iid| info.interface_def.contains_key(iid)) else {
+        let message = format!("the module has no machine '{}' to replace", old.as_str());
+        diag.report(crate::with_did_you_mean(
+            Diagnostic::error(old.span, message).with_code(codes::E_UNDEF_MACHINE),
+            old.as_str(),
+            info.interface_def.keys().map(name),
+        ))?;
+        return Ok(None);
+    };
+    let Some(&old_mid) = prog.machine_by_name.get(&old.name) else {
+        let message = format!("'{}' is no machine", old.as_str());
+        diag.report(Diagnostic::error(old.span, message).with_code(codes::E_UNDEF_MACHINE))?;
+        return Ok(None);
+    };
+    prog.index.record_ref(SymbolRef::Machine(old_mid), old.span);
+    if let Some(&spec) = prog.machine_by_name.get(&new.name)
+        && prog.machines[spec.0 as usize].is_monitor()
+    {
+        let message = format!("'{}' is a spec, not a machine", new.as_str());
+        diag.report(Diagnostic::error(new.span, message).with_code(codes::E_MODULE_ERROR))?;
+        return Ok(None);
+    }
+    let Some(new_mid) = find_machine(new, prog, diag)? else {
+        return Ok(None);
+    };
+
+    let machine = |mid: MachineId| &prog.machines[mid.0 as usize];
+    let (needs, gets) = (&machine(new_mid).payload, &machine(old_mid).payload);
+    let cannot = format!("'{}' cannot replace '{}'", new.as_str(), old.as_str());
+    if !is_same_type(needs, gets, prog) {
+        let params = |ty: &PType| match ty {
+            PType::Null => "no parameters".to_string(),
+            ty => format!("the parameters {}", format_type(ty, prog)),
+        };
+        let message = format!(
+            "{cannot}: it has {}, and '{}' has {}",
+            params(needs),
+            old.as_str(),
+            params(gets)
+        );
+        diag.report(Diagnostic::error(new.span, message).with_code(codes::E_MODULE_ERROR))?;
+        return Ok(None);
+    }
+    let mut missing = taken_events(prog, old_mid);
+    for event in taken_events(prog, new_mid).into_iter().chain([EVENT_HALT]) {
+        missing.remove(&event);
+    }
+    if !missing.is_empty() {
+        let message = format!(
+            "{cannot}: '{}' takes {}, and '{}' never does",
+            old.as_str(),
+            event_names(missing, prog),
+            new.as_str()
+        );
+        diag.report(
+            Diagnostic::error(new.span, message)
+                .with_code(codes::E_MODULE_ERROR)
+                .with_help(
+                    "add a handler, or `ignore` the event if nobody sends it to this machine",
+                ),
+        )?;
+        return Ok(None);
+    }
+    if !check_binding(iid, new_mid, span, prog, diag)? {
+        return Ok(None);
+    }
+    let strictness = |kind: BufferKind| match kind {
+        BufferKind::Bag => 0,
+        BufferKind::PerSender => 1,
+        BufferKind::Queue => 2,
+    };
+    if let (Some(had), Some(has)) = (machine(old_mid).buffer, machine(new_mid).buffer)
+        && strictness(has) > strictness(had)
+    {
+        let message = format!(
+            "'{}' takes its messages in fewer orders than '{}', so tests with it can miss bugs",
+            new.as_str(),
+            old.as_str()
+        );
+        diag.warn(Diagnostic::warning(new.span, message));
+    }
+    bind(&mut info, iid, new_mid, prog);
+    summarize(&mut info, prog);
+    Ok(Some(info))
 }
 
 fn eval_named_module(
@@ -383,36 +555,9 @@ fn eval_mod_expr(
         ModExpr::Primitive(binds, sp) => {
             let mut info = ModuleInfo::default();
             for b in binds {
-                let Some(&mid) = prog.machine_by_name.get(&b.machine.name) else {
-                    diag.report(crate::with_did_you_mean(
-                        Diagnostic::error(
-                            b.machine.span,
-                            format!("undefined machine '{}'", b.machine.as_str()),
-                        )
-                        .with_code(codes::E_UNDEF_MACHINE),
-                        b.machine.as_str(),
-                        prog.machines
-                            .iter()
-                            .filter(|m| !m.is_monitor())
-                            .map(|m| m.name.as_str()),
-                    ))?;
+                let Some(mid) = find_machine(&b.machine, prog, diag)? else {
                     return Ok(None);
                 };
-                prog.index
-                    .record_ref(SymbolRef::Machine(mid), b.machine.span);
-                if prog.machines[mid.0 as usize].is_monitor() {
-                    diag.report(
-                        Diagnostic::error(
-                            b.machine.span,
-                            format!(
-                                "spec/scenario monitor '{}' cannot be bound in a primitive module (use 'assert')",
-                                b.machine.as_str()
-                            ),
-                        )
-                        .with_code(codes::E_MODULE_ERROR),
-                    )?;
-                    return Ok(None);
-                }
                 let iid = match &b.interface {
                     Some(iface_ident) => {
                         let Some(&id) = prog.interface_by_name.get(&iface_ident.name) else {
@@ -461,60 +606,13 @@ fn eval_mod_expr(
                     return Ok(None);
                 }
 
-                // Check interface receives subset of machine receives.
-                let iface_recvs = &prog.interfaces[iid.0 as usize].receives;
-                let mach_recvs = &prog.machines[mid.0 as usize].receives;
-                if !iface_recvs.is_subset(mach_recvs) {
-                    let iname = prog.interfaces[iid.0 as usize].name.clone();
-                    let mname = prog.machines[mid.0 as usize].name.clone();
-                    diag.report(
-                        Diagnostic::error(
-                            b.span,
-                            format!(
-                                "receive set of interface '{iname}' is not a subset of machine '{mname}'"
-                            ),
-                        )
-                        .with_code(codes::E_MODULE_ERROR),
-                    )?;
+                if !check_binding(iid, mid, b.span, prog, diag)? {
                     return Ok(None);
                 }
-
-                // Check machine payload assignable from interface payload.
-                let mach_payload = prog.machines[mid.0 as usize].payload.clone();
-                let iface_payload = prog.interfaces[iid.0 as usize].payload.clone();
-                if !is_assignable_from(&mach_payload, &iface_payload, prog) {
-                    let iname = prog.interfaces[iid.0 as usize].name.clone();
-                    let mname = prog.machines[mid.0 as usize].name.clone();
-                    diag.report(
-                        Diagnostic::error(
-                            b.span,
-                            format!(
-                                "payload type of interface '{iname}' is not compatible with machine '{mname}'"
-                            ),
-                        )
-                        .with_code(codes::E_MODULE_ERROR),
-                    )?;
-                    return Ok(None);
-                }
-
-                info.interface_def.insert(iid, mid);
-                let mut local_links = BTreeMap::new();
-                for &cr in &prog.machines[mid.0 as usize].creates {
-                    local_links.insert(cr, cr);
-                }
-                info.link_map.insert(iid, local_links);
-                let machine = &prog.machines[mid.0 as usize];
-                info.sends.extend(if machine.has_explicit_sends {
-                    &machine.sends
-                } else {
-                    &machine.can_send
-                });
-                info.can_send.extend(&machine.can_send);
-                info.receives
-                    .extend(prog.machines[mid.0 as usize].receives.iter().copied());
-                info.creates
-                    .extend(prog.machines[mid.0 as usize].creates.iter().copied());
+                bind(&mut info, iid, mid, prog);
+                info.listed.insert(iid, 1);
             }
+            summarize(&mut info, prog);
             let _ = sp;
             Ok(Some(info))
         }
@@ -688,10 +786,10 @@ fn eval_mod_expr(
             let monitored: Vec<InterfaceId> = inner_info.interface_def.keys().copied().collect();
             let mut all_sent = true;
             for mon in monitors {
-                let Some((mid, sent)) = resolve_spec(mon, &inner_info, prog, diag)? else {
+                let Some(mid) = find_spec(mon, prog, diag)? else {
                     return Ok(None);
                 };
-                all_sent &= sent;
+                all_sent &= check_observed(mid, mon.span, &inner_info.can_send, prog, diag)?;
                 if !prog.machines[mid.0 as usize].params.is_empty() {
                     let message = format!("spec '{}' has parameters", mon.as_str());
                     let help = "give their values in a test: `test T { system M; main Driver; check S(1); }`";
@@ -835,6 +933,9 @@ fn eval_mod_expr(
                 receives: inner_info.receives,
                 ..Default::default()
             };
+            for (k, n) in inner_info.listed {
+                out.listed.insert(subst(k), n);
+            }
             for (k, v) in inner_info.interface_def {
                 out.interface_def.insert(subst(k), v);
             }
@@ -853,6 +954,17 @@ fn eval_mod_expr(
                 out.creates.insert(subst(ci));
             }
             Ok(Some(out))
+        }
+        ModExpr::Replace {
+            old,
+            new,
+            inner,
+            span,
+        } => {
+            let Some(info) = eval_mod_expr(inner, files, ast_index, prog, mod_state, diag)? else {
+                return Ok(None);
+            };
+            replace_machine(old, new, info, *span, prog, diag)
         }
         ModExpr::Main { main, inner, .. } => {
             let Some(info) = eval_mod_expr(inner, files, ast_index, prog, mod_state, diag)? else {
@@ -883,27 +995,51 @@ fn eval_compose_or_union(
             None => return Ok(None),
         }
     }
+    combine(infos, is_compose, span, prog, diag)
+}
 
+pub(crate) fn combine(
+    infos: Vec<ModuleInfo>,
+    is_compose: bool,
+    span: Span,
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<Option<ModuleInfo>, StrictAbort> {
     for i in 0..infos.len() {
         for j in (i + 1)..infos.len() {
             let m1 = &infos[i];
             let m2 = &infos[j];
 
-            // 1) Bound interfaces must be disjoint.
-            for &iid in m1.interface_def.keys() {
-                if m2.interface_def.contains_key(&iid) {
-                    let iname = prog.interfaces[iid.0 as usize].name.clone();
-                    diag.report(
-                        Diagnostic::error(
-                            span,
-                            format!(
-                                "interface '{iname}' is bound in multiple modules being combined"
-                            ),
-                        )
-                        .with_code(codes::E_DUP_BINDING),
-                    )?;
-                    return Ok(None);
+            // 1) A name stands for one machine. `union` allows the same machine in both modules.
+            for (&iid, &mid) in &m1.interface_def {
+                let Some(&other) = m2.interface_def.get(&iid) else {
+                    continue;
+                };
+                let is_watched = |m: &ModuleInfo| m.monitor_map.values().any(|w| w.contains(&iid));
+                let is_same = other == mid && m1.link_map.get(&iid) == m2.link_map.get(&iid);
+                if is_same && !is_compose && !is_watched(m1) && !is_watched(m2) {
+                    continue;
                 }
+                let iname = &prog.interfaces[iid.0 as usize].name;
+                let mut d = Diagnostic::error(
+                    span,
+                    format!("interface '{iname}' is bound in multiple modules being combined"),
+                )
+                .with_code(codes::E_DUP_BINDING);
+                if is_same && is_compose {
+                    d = d.with_help(format!(
+                        "take '{iname}' out of both modules and list it once: `compose A, B, {{ {iname} }}`"
+                    ));
+                } else if other != mid {
+                    let name = |m: MachineId| &prog.machines[m.0 as usize].name;
+                    d = d.with_help(format!(
+                        "it stands for machine '{}' in one module and for '{}' in the other",
+                        name(mid),
+                        name(other)
+                    ));
+                }
+                diag.report(d)?;
+                return Ok(None);
             }
 
             let all_private: BTreeSet<EventId> = m1
@@ -1077,6 +1213,9 @@ fn eval_compose_or_union(
         out.can_send.extend(m.can_send);
         out.receives.extend(m.receives);
         out.creates.extend(m.creates);
+        for (k, n) in m.listed {
+            *out.listed.entry(k).or_default() += n;
+        }
         for (k, v) in m.interface_def {
             out.interface_def.insert(k, v);
         }

@@ -26,6 +26,7 @@
 - **2.5a** `return` inside a `receive` case ends the whole handler. **[P3]**
 - **2.6 `raise e`** ends the handler. The same machine handles `e` at once, in the same segment. Specs do not see it. If the state ignores `e`, nothing happens. If the state defers `e` or has no handler for it, that is an error. **[D]** (P 3 silently drops a deferred one.)
 - **2.7 `new M(x)`** gives the name at once. M's parameters have their values from then on, and never change. Arguments are evaluated from left to right as written; named arguments may be in another order than the parameters only if they just read. M's entry code is M's own first segment.
+- **2.7a Replaced machines.** In a test whose system has `replace A with B in M`, `new A(x)` creates a B. It has the type `A` and the name `A` for everyone else, and it counts as an `A` wherever machines are listed by name (5.1b). B's code runs, with B's buffer. **[D]**
 - **2.8 `halt`.**
   - `raise halt` follows the current state's rule for `halt`. If there is none, the exit code runs and the machine stops for good. **[P3]** Its buffer is discarded. Later sends to it are dropped, but specs still see them.
   - `send m, halt` is an ordinary message. A state may handle, ignore or defer it. Otherwise the machine halts as above.
@@ -64,6 +65,8 @@ If a segment fails, a checker that skips switches may report that failure instea
 
 - **5.1** Specs have no buffer and cannot send or create. They run only at 2.3 and at the start of a test, before its main machine is created.
 - **5.1a** `check S(1), S(2);` runs two instances of `S`. Each has its own state, and its own parameters, which never change. A test runs only the specs that it checks, and the compiler warns about a test without any. **[D]**
+- **5.1b `check S in M;`** runs S only for what the machines listed in M send or announce. Machines are matched by the name they were created under, so if the system has a replacement for one of them (2.7a), S sees what the replacement sends. If a machine of M is also listed in another module of the system, and it can send something that S observes, that is an error, because its instances cannot be told apart. A log does not say who sent an event, so `p observe` refuses such a spec. **[D]**
+- **5.1c `specs G = S, T(1);`** gives a list of specs a name. `check G;` means `check S, T(1);`. **[D]**
 - **5.2** A spec's own `goto` and `raise` finish at once, entry code included.
 - **5.3** A spec with no handler for an event it observes is an error, unless its state ignores the event. **[P3]** A spec sees only `send` and `announce` from the modules it is attached to. It never sees `raise` or deliveries. `check S in M` requires that M can send everything S observes. **[D]**
 - **5.4 `hot` and `cold`** are judged after every 2.3, not only at the end of a handler.

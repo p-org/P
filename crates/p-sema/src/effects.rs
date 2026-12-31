@@ -27,7 +27,10 @@ struct Effects {
     sends_unknown: bool,
     raises: BTreeSet<EventId>,
     raises_unknown: bool,
-    creates: BTreeSet<InterfaceId>,
+    /// The machines that it creates, each with one place.
+    creates: BTreeMap<InterfaceId, Span>,
+    /// Events with a case in some `receive`.
+    receives: BTreeSet<EventId>,
     /// Global `param`s, each with one place that reads it.
     param_reads: BTreeMap<VarId, Span>,
     undeclared_sends: Vec<UndeclaredSend>,
@@ -135,7 +138,29 @@ pub fn params_read(
             reads.entry(vid).or_insert((mid, span));
         }
     };
+    each_creatable(prog, main, info, &assigned, &mut note);
+    for mon in (info.monitor_map.keys().copied()).chain(checks.iter().map(|used| used.spec)) {
+        note(mon, &machine_effects(prog, mon, &assigned));
+    }
+    reads
+}
 
+/// The machines of a module that a run starting with `main` can create, and `main`.
+pub fn creatable(
+    prog: &Program,
+    main: Option<MachineId>,
+    info: &ModuleInfo,
+) -> BTreeSet<InterfaceId> {
+    each_creatable(prog, main, info, &assigned_vars(prog), &mut |_, _| {})
+}
+
+fn each_creatable(
+    prog: &Program,
+    main: Option<MachineId>,
+    info: &ModuleInfo,
+    assigned: &BTreeSet<VarId>,
+    visit: &mut dyn FnMut(MachineId, &Effects),
+) -> BTreeSet<InterfaceId> {
     let mut pending: Vec<InterfaceId> = info
         .interface_def
         .iter()
@@ -147,10 +172,10 @@ pub fn params_read(
         let Some(&mid) = info.interface_def.get(&iid) else {
             continue;
         };
-        let effects = machine_effects(prog, mid, &assigned);
-        note(mid, &effects);
+        let effects = machine_effects(prog, mid, assigned);
+        visit(mid, &effects);
         let links = info.link_map.get(&iid);
-        for created in effects.creates {
+        for &created in effects.creates.keys() {
             let bound = links
                 .and_then(|l| l.get(&created))
                 .copied()
@@ -160,10 +185,23 @@ pub fn params_read(
             }
         }
     }
-    for mon in (info.monitor_map.keys().copied()).chain(checks.iter().map(|used| used.spec)) {
-        note(mon, &machine_effects(prog, mon, &assigned));
+    seen
+}
+
+/// A place in the code of machine `mid` that creates `created`.
+pub fn creation_site(prog: &Program, mid: MachineId, created: InterfaceId) -> Option<Span> {
+    let effects = machine_effects(prog, mid, &assigned_vars(prog));
+    effects.creates.get(&created).copied()
+}
+
+/// The events that a machine takes from its buffer in some state: with a handler, `defer`, `ignore`
+/// or `receive`.
+pub fn taken_events(prog: &Program, mid: MachineId) -> BTreeSet<EventId> {
+    let mut taken = machine_effects(prog, mid, &assigned_vars(prog)).receives;
+    for state in &prog.machines[mid.0 as usize].states {
+        taken.extend(state.handlers.keys());
     }
-    reads
+    taken
 }
 
 fn machine_effects(prog: &Program, mid: MachineId, assigned: &BTreeSet<VarId>) -> Effects {
@@ -245,7 +283,9 @@ impl Walker<'_> {
         let prog = self.prog;
         let f = &prog.funs[call.fun.0 as usize];
         // Foreign code cannot send. What it may create is declared.
-        self.out.creates.extend(f.declared_creates);
+        if let Some(created) = f.declared_creates {
+            self.out.creates.entry(created).or_insert(f.span);
+        }
         self.stmts(&f.body, call);
     }
 
@@ -357,9 +397,11 @@ impl Walker<'_> {
                 }
             }
             HirStmt::Ctor {
-                interface, args, ..
+                interface,
+                args,
+                span,
             } => {
-                self.out.creates.insert(*interface);
+                self.out.creates.entry(*interface).or_insert(*span);
                 self.exprs(args, call);
             }
             HirStmt::FunCall { fun, args, span } => {
@@ -397,6 +439,7 @@ impl Walker<'_> {
             HirStmt::Receive { cases, .. } => {
                 let prog = self.prog;
                 for c in cases {
+                    self.out.receives.extend(&c.events);
                     self.stmts(&prog.funs[c.handler.0 as usize].body, call);
                 }
             }
@@ -444,7 +487,7 @@ impl Walker<'_> {
                 }
             }
             HirExprKind::New { interface, args } => {
-                self.out.creates.insert(*interface);
+                self.out.creates.entry(*interface).or_insert(expr.span);
                 self.exprs(args, call);
             }
             HirExprKind::Tuple(args)

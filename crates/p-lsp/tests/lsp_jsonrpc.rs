@@ -1394,6 +1394,146 @@ test tcPlain { system { Driver }; main Driver(1, true); }
     }
 }
 
+#[test]
+fn spec_groups_and_modules_have_hover_definition_rename_and_symbols() {
+    let uri = "file:///virtual/p_lsp_groups/sample.p";
+    let text = "\
+event eGo: int;
+machine Server(size: int) { ignore eGo; }
+machine Fake(size: int) { ignore eGo; }
+machine Driver { entry { send new Server(1), eGo, 2; } }
+spec AtMost(most: int) observes eGo { ignore eGo; }
+spec Quiet observes eGo { ignore eGo; }
+specs Safety = Quiet, AtMost(3);
+module Servers = { Server };
+module Faked = replace Server with Fake in Servers;
+test tcSome {
+    system union Faked, { Driver };
+    main Driver;
+    check Safety in { Driver };
+}
+test tcOther { system union Servers, { Driver }; main Driver; check Safety; }
+";
+    let ask = |id: i64, method: &str, needle: &str, new_name: &str| {
+        let (line, character) = pos_of(text, needle);
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": format!("textDocument/{method}"),
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "newName": new_name
+            }
+        })
+    };
+    let typed_uri = "file:///virtual/p_lsp_typed/typed.p";
+    let typed = format!("{text}specs Typed = Quiet, AtMost(|");
+    let (line, character) = pos_of(&typed, "|");
+    let open = |uri: &str, text: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument":
+                { "uri": uri, "languageId": "p", "version": 1, "text": text } }
+        })
+    };
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_groups", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        open(uri, text),
+        ask(2, "hover", "Safety in", ""),
+        ask(3, "definition", "Safety in", ""),
+        ask(4, "rename", "Safety = ", "Checks"),
+        ask(5, "rename", "Safety = ", "Quiet"),
+        ask(6, "rename", "Quiet observes", "Safety"),
+        ask(7, "definition", "Fake in", ""),
+        ask(8, "rename", "Server(size", "Host"),
+        ask(9, "rename", "Servers = ", "Hosts"),
+        ask(10, "documentSymbol", "event", ""),
+        ask(11, "completion", "test tcSome", ""),
+        ask(12, "rename", "Quiet observes", "Calm"),
+        open(typed_uri, &typed.replace('|', "")),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": typed_uri },
+                "position": { "line": line, "character": character }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 14, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+    let result = |id| &find_response(&responses, id)["result"];
+    assert_eq!(
+        result(2)["contents"]["value"],
+        "```p\nspecs Safety = Quiet, AtMost;\n```"
+    );
+    for (id, declared) in [(3, "Safety = "), (7, "Fake(size")] {
+        let (line, character) = pos_of(text, declared);
+        assert_eq!(
+            result(id)["range"]["start"],
+            json!({ "line": line, "character": character })
+        );
+    }
+    let renamed = |id| {
+        let mut places: Vec<(u64, u64)> = (result(id)["changes"][uri].as_array().unwrap().iter())
+            .map(|e| {
+                let start = &e["range"]["start"];
+                (
+                    start["line"].as_u64().unwrap(),
+                    start["character"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        places.sort_unstable();
+        places
+    };
+    let at = |needles: &[&str]| -> Vec<(u64, u64)> {
+        (needles.iter())
+            .map(|needle| pos_of(text, needle))
+            .map(|(line, character)| (u64::from(line), u64::from(character)))
+            .collect()
+    };
+    assert_eq!(renamed(4), at(&["Safety = ", "Safety in", "Safety; }"]));
+    assert_eq!(
+        renamed(8),
+        at(&["Server(size", "Server(1)", "Server };", "Server with"])
+    );
+    assert_eq!(
+        renamed(9),
+        at(&["Servers = ", "Servers;", "Servers, { Driver"])
+    );
+    assert_eq!(renamed(12), at(&["Quiet observes", "Quiet, AtMost(3)"]));
+    for (id, message) in [
+        (5, "machine 'Quiet' is already declared"),
+        (6, "spec group 'Safety' is already declared"),
+    ] {
+        let error = find_response(&responses, id)["error"]["message"].to_string();
+        assert!(error.contains(message), "{error}");
+    }
+    let symbols = result(10).as_array().unwrap();
+    let group = (symbols.iter()).find(|s| s["name"] == "Safety").unwrap();
+    assert_eq!(group["detail"], "specs");
+    let details = |id: i64, label: &str| -> Vec<Value> {
+        (result(id).as_array().unwrap().iter())
+            .filter(|item| item["label"] == label)
+            .map(|item| item["detail"].clone())
+            .collect()
+    };
+    assert_eq!(details(11, "Safety"), [json!("specs")]);
+    assert_eq!(details(11, "specs").len(), 1);
+    assert_eq!(details(11, "replace").len(), 1);
+    assert_eq!(details(13, "most ="), [json!("AtMost: int")]);
+}
+
 fn escape_ptr(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")
 }

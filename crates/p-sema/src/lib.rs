@@ -13,6 +13,7 @@ mod methods;
 pub mod module_algebra;
 pub mod param;
 mod test_block;
+mod test_system;
 pub mod ty;
 pub mod verif;
 
@@ -38,7 +39,7 @@ pub(crate) fn with_did_you_mean<'a>(
 pub use crate::hir::{
     AxiomId, ConstVal, EVENT_HALT, EVENT_NULL, EnumElemId, EnumId, EventId, EventSetId,
     ForeignTypeId, FunId, GroupId, ImplId, InitId, InterfaceId, InvariantId, MachineId, ModuleId,
-    ModuleInfo, Program, ProofId, PureId, StateId, TestId, TypeDefId, VarId,
+    ModuleInfo, Program, ProofId, PureId, SpecGroupId, StateId, TestId, TypeDefId, VarId,
 };
 pub use crate::index::{SemanticIndex, SymbolRef};
 pub use crate::ty::{PType, TypeId};

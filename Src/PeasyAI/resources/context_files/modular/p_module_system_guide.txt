@@ -23,6 +23,7 @@ modExpr :
 | ( modExpr )                          # AnnonymousModuleExpr
 | { bindExpr (, bindExpr)* }           # PrimitiveModuleExpr
 | union modExpr (, modExpr)+           # UnionModuleExpr
+| replace iden with iden in modExpr    # ReplaceModuleExpr
 | assert idenList in modExpr           # AssertModuleExpr
 | iden                                 # NamedModule
 ;
@@ -80,6 +81,19 @@ module serverAbs = { AbstractServer -> Server, Timer };
 
 The binding in `serverAbs` means that whenever the module is used and a `Server` machine would be created (with `new Server(...)`), the `AbstractServer` machine will be created instead. This is particularly useful for replacing concrete implementations with abstractions for testing or verification.
 
+### Replace Module
+
+A replace module is the same module with another machine in the place of one of its machines.
+
+**Syntax**: `replace aName with bName in modExpr`
+
+**Example**:
+```p
+module serverAbs = replace Server with AbstractServer in server;
+```
+
+Now `new Server(...)` creates an `AbstractServer`. It must take every event that `Server` takes and must have the same parameters. Prefer this to the `->` binding.
+
 ### Union Module
 
 Union modules combine multiple modules to create larger, more complex modules.
@@ -96,6 +110,8 @@ module system = (union client, server);
 // Combine client with abstract server
 module systemAbs = (union client, serverAbs);
 ```
+
+Two modules that share a machine can be in one union, if it is the same machine in both. `compose` needs modules without a common machine.
 
 In the `system` module, `Client` interacts with `Server`, while in the `systemAbs` module, `Client` interacts with `AbstractServer` because of the binding in `serverAbs`.
 

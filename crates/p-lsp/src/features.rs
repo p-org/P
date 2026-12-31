@@ -362,6 +362,16 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
             let m = &prog.modules[mod_id.0 as usize];
             format_md_block(&format!("module {}", m.name), &[])
         }
+        SymbolRef::SpecGroup(id) => {
+            let group = &prog.spec_groups[id.0 as usize];
+            let specs: Vec<&str> = (group.specs.iter())
+                .map(|used| prog.machines[used.spec.0 as usize].name.as_str())
+                .collect();
+            format_md_block(
+                &format!("specs {} = {};", group.name, specs.join(", ")),
+                &[],
+            )
+        }
         SymbolRef::Test(tid) => {
             let t = &prog.tests[tid.0 as usize];
             let main_str = t
@@ -822,6 +832,7 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
                 return Err(format!("module '{new_name}' already exists"));
             }
         }
+        SymbolRef::SpecGroup(_) => check_type_ns_conflict(prog, new_name, sym)?,
         SymbolRef::Test(id) => {
             if prog
                 .test_by_name
@@ -905,6 +916,11 @@ fn check_type_ns_conflict(prog: &Program, new_name: &str, ignore: SymbolRef) -> 
         && ignore != SymbolRef::Machine(id)
     {
         return Err(format!("machine '{new_name}' is already declared"));
+    }
+    if let Some(&id) = prog.spec_group_by_name.get(new_name)
+        && ignore != SymbolRef::SpecGroup(id)
+    {
+        return Err(format!("spec group '{new_name}' is already declared"));
     }
     Ok(())
 }
@@ -1647,6 +1663,7 @@ fn symbol_name(prog: &Program, sym: SymbolRef) -> Option<&str> {
         SymbolRef::Pure(id) => prog.pures[id.0 as usize].name.as_str(),
         SymbolRef::Var(id) => prog.vars[id.0 as usize].name.as_str(),
         SymbolRef::Module(id) => prog.modules[id.0 as usize].name.as_str(),
+        SymbolRef::SpecGroup(id) => prog.spec_groups[id.0 as usize].name.as_str(),
         SymbolRef::Test(id) => prog.tests[id.0 as usize].name.as_str(),
         SymbolRef::Impl(id) => prog.impls[id.0 as usize].name.as_str(),
         SymbolRef::Invariant(id) => prog.verif.invariants[id.0 as usize].name.as_str(),
@@ -2694,6 +2711,19 @@ pub fn document_symbols(snap: &AnalysisSnapshot, uri: &str) -> Vec<DocumentSymbo
                     symbols.push(sym);
                 }
             }
+            TopDecl::SpecGroup(g) => {
+                if let Some(sym) = make_doc_symbol(
+                    sf,
+                    g.name.as_str(),
+                    Some("specs".to_string()),
+                    symbol_kind::MODULE,
+                    g.span,
+                    g.name.span,
+                    None,
+                ) {
+                    symbols.push(sym);
+                }
+            }
             TopDecl::Test(t) => {
                 if let Some(sym) = make_doc_symbol(
                     sf,
@@ -3011,6 +3041,7 @@ const P_KEYWORDS: &[&str] = &[
     "raise",
     "receive",
     "receives",
+    "replace",
     "return",
     "scenario",
     "send",
@@ -3019,6 +3050,7 @@ const P_KEYWORDS: &[&str] = &[
     "set",
     "sizeof",
     "spec",
+    "specs",
     "start",
     "state",
     "string",
@@ -3093,7 +3125,7 @@ fn machine_with_arguments(sf: &SourceFile, offset: u32) -> Option<&str> {
     if (name.kind, paren.kind) != (Ident, LParen) {
         return None;
     }
-    // `check A(1), B(2), ...`: any of its specs.
+    // `check A(1), B(2), ...` or `specs G = A(1), B(2), ...`: any of the specs.
     let in_check = || {
         let mut depth = 0usize;
         let mut tokens = before_name.iter().rev();
@@ -3104,7 +3136,9 @@ fn machine_with_arguments(sf: &SourceFile, offset: u32) -> Option<&str> {
                 Comma | Semi | LParen | LBrack | LBrace | New | Main => {
                     return depth == 0 && t.kind != Comma;
                 }
-                Ident => return depth == 0 && text(t.span) == Some("check"),
+                Ident => {
+                    return depth == 0 && matches!(text(t.span), Some("check" | "specs"));
+                }
                 _ => {}
             }
             false
@@ -3278,6 +3312,13 @@ pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<Com
                 p.name.to_string(),
                 completion_item_kind::FUNCTION,
                 Some(format!("pure -> {}", format_type(&p.ret, prog))),
+            );
+        }
+        for group in &prog.spec_groups {
+            push_item(
+                group.name.to_string(),
+                completion_item_kind::MODULE,
+                Some("specs".to_string()),
             );
         }
         for m in &prog.modules {

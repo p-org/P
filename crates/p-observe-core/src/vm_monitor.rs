@@ -934,14 +934,28 @@ impl VmMonitorFactory {
         if plan.monitors.is_empty() {
             return Err(format!("test '{test}' checks no spec"));
         }
+        let is_selected = |spec: &str| {
+            selected_monitors.is_empty() || selected_monitors.iter().any(|s| s == spec)
+        };
+        for m in plan
+            .monitors
+            .iter()
+            .filter(|m| is_selected(name(m.machine_id)))
+        {
+            if let Some(module) = &m.within {
+                let spec = name(m.machine_id);
+                return Err(format!(
+                    "test '{test}' checks '{spec}' only in '{module}', and a log does not say which \
+                     machine sent an event"
+                ));
+            }
+        }
         let (args, strings) =
             Runtime::spec_arguments(Arc::clone(&code), plan_idx, Arc::clone(&registry))
                 .map_err(vm_err_to_string)?;
         let specs: Vec<(u32, Value)> = (plan.monitors.iter().zip(args))
             .map(|(m, args)| (m.machine_id, args))
-            .filter(|(mid, _)| {
-                selected_monitors.is_empty() || selected_monitors.iter().any(|s| name(*mid) == s)
-            })
+            .filter(|(mid, _)| is_selected(name(*mid)))
             .collect();
         let param_values = plan.param_values.clone();
         Ok(Self::with_specs(

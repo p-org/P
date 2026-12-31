@@ -213,6 +213,41 @@ fn a_trace_shows_the_arguments_of_specs_and_of_the_driver() {
 }
 
 #[test]
+fn a_trace_shows_which_machines_a_spec_watches() {
+    let src = "event eGo: int;
+        spec AtMost(most: int) observes eGo { on eGo do (n: int) { assert n <= most; } }
+        spec Never observes eGo { on eGo do { assert false; } }
+        machine Other { entry { announce eGo, 1; } }
+        machine Driver { entry { announce eGo, 7; } }
+        module Drivers = { Driver };
+        test tcA {
+            system union Drivers, { Other };
+            main Driver;
+            check Never, AtMost(1) in { Other };
+            check AtMost(5) in Drivers;
+            check AtMost(9);
+        }";
+    let (rc, host) = check_model(src, &["--json", "-s", "1"]);
+    assert_eq!(rc, 1, "{}", host.stdout);
+    let bug = only_report(&host.stdout).bug.unwrap();
+    assert_eq!(bug.failing_machine.as_deref(), Some("AtMost(1)"));
+    let created: Vec<(&str, &str)> = (bug.shrunk_trace_summary.iter())
+        .filter(|s| s.kind.starts_with("create"))
+        .map(|s| (s.machine.as_str(), s.payload.as_deref().unwrap_or("")))
+        .collect();
+    assert_eq!(
+        created,
+        [
+            ("AtMost(0)", "(most = 1) in { Other }"),
+            ("AtMost(1)", "(most = 5) in Drivers"),
+            ("AtMost(2)", "(most = 9)"),
+            ("Never(3)", "in { Other }"),
+            ("Driver(4)", "")
+        ]
+    );
+}
+
+#[test]
 fn all_four_report_views_on_buggy_program_via_memhost() {
     let src = r#"
         event eCancel;
@@ -356,6 +391,31 @@ fn all_four_report_views_on_buggy_program_via_memhost() {
     assert!(host.stdout.contains("->>"));
     assert!(host.stdout.contains("eCancel"));
     assert!(host.stdout.contains("ERROR"));
+}
+
+#[test]
+fn a_missing_machine_is_shown_where_it_is_created() {
+    let src = "machine Timer { entry {} }
+machine Server { fun Start() { new Timer(); } entry { Start(); } }
+machine Driver { entry { new Server(); } }
+test tcA { system { Server }; main Driver; }
+";
+    let mut host = MemHost::new();
+    host.add_file("/work/A.p", src);
+    let rc = run_cli(args(&["compile", "--json", "-pf", "/work/A.p"]), &mut host);
+    assert_eq!(rc, 1, "{}", host.stdout);
+    let report: serde_json::Value = serde_json::from_str(&host.stdout).unwrap();
+    let labels = report["diagnostics"][0]["labels"].as_array().unwrap();
+    let places: Vec<(&str, u64, u64)> = (labels.iter())
+        .map(|l| {
+            (
+                l["style"].as_str().unwrap(),
+                l["line"].as_u64().unwrap(),
+                l["col"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(places, [("primary", 4, 19), ("secondary", 2, 32)]);
 }
 
 #[test]

@@ -11,8 +11,8 @@ use p_ir::p_sema::{MachineKind, Temperature};
 use crate::VmStepper;
 use crate::buffer::{self, BufferKind};
 use crate::code::{
-    CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeAction, CodeState, FuncId, Instr, Pc, RecvCaseCode,
-    Reg, StateActionCode,
+    CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeAction, CodePlanMonitor, CodeState, FuncId, Instr,
+    Pc, RecvCaseCode, Reg, StateActionCode,
 };
 use crate::codec;
 use crate::foreign::ForeignRegistry;
@@ -395,7 +395,7 @@ impl Runtime {
         let main_args = rt.code.plans[plan_idx].main_args;
         for monitor in rt.code.plans[plan_idx].monitors.clone() {
             let args = rt.test_arguments(monitor.machine_id, monitor.args)?;
-            let mon_idx = rt.instantiate_monitor(monitor.machine_id, monitor.interfaces, &args)?;
+            let mon_idx = rt.instantiate_monitor(monitor, &args)?;
             rt.run_monitor_start_entry(mon_idx)?;
         }
 
@@ -908,10 +908,10 @@ impl Runtime {
 
     fn instantiate_monitor(
         &mut self,
-        machine_id: u32,
-        monitored_interfaces: Vec<u32>,
+        monitor: CodePlanMonitor,
         args: &Value,
     ) -> Result<usize, VmError> {
+        let machine_id = monitor.machine_id;
         let mut fields = self.init_fields(machine_id)?;
         self.set_params(machine_id, &mut fields, args)?;
         let start_state = self.code.machines[machine_id as usize].start_state;
@@ -921,7 +921,7 @@ impl Runtime {
         self.monitors.push(MonitorInstance {
             id,
             machine_id,
-            monitored_interfaces,
+            monitored_interfaces: monitor.interfaces,
             fields,
             state: start_state,
             hashed_contrib: None,
@@ -932,12 +932,19 @@ impl Runtime {
         }
         if let Some(ref mut trace) = self.trace {
             let mdef = &self.code.machines[machine_id as usize];
+            let mut payload = args.format_display(&self.strings, &self.code);
+            if let Some(module) = &monitor.within {
+                payload = match args {
+                    Value::Null => format!("in {module}"),
+                    _ => format!("{payload} in {module}"),
+                };
+            }
             trace.record(
                 self.step_count,
                 TraceEventKind::CreateMonitor {
                     monitor_name: mdef.name.to_string(),
                     monitor_id: id,
-                    payload: args.format_display(&self.strings, &self.code),
+                    payload,
                 },
                 Some(mdef.span),
             );

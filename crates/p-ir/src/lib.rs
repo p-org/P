@@ -198,6 +198,8 @@ pub struct PlanMonitor {
     pub args: Option<FunId>,
     /// It watches what the machines behind these interfaces send.
     pub interfaces: Vec<InterfaceId>,
+    /// The name of the module with these machines, if the test says `check S in M`.
+    pub within: Option<SmolStr>,
 }
 
 /// Concrete, module-flattened execution plan for a single test case (or parametric instance).
@@ -522,6 +524,7 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
                 machine: used.spec,
                 args: used.args,
                 interfaces: used.interfaces.clone(),
+                within: used.within.clone(),
             })
             .collect();
         checks.sort_by_key(|m| m.machine);
@@ -612,6 +615,7 @@ fn plan_from_module_info(
                 machine,
                 args: None,
                 interfaces: interfaces.clone(),
+                within: None,
             })
             .collect(),
         private_events: info.private_events.clone(),

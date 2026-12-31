@@ -858,6 +858,9 @@ test tcMany(most: int in [1, 2]) {
     check AtMost(10 / (most - 1), "divided");
 }
 test tcNothing { system { Driver }; main Driver; }
+specs Both = Positive, AtMost(3, "group");
+test tcGroup { system { Driver }; main Driver; check Both; }
+test tcPart { system { Driver }; main Driver; check AtMost(3, "all"); check Positive in { Driver }; }
 "#;
 
 #[test]
@@ -919,6 +922,21 @@ fn a_test_gives_the_specs_of_a_log_their_arguments() {
         error("tcOne", &["Unused"]),
         "test 'tcOne' does not check 'Unused'"
     );
+
+    // A group stands for its specs.
+    let (_, errors) = ok(run("tcGroup", &[], &[0, 4]));
+    let group = "AtMost(most = 3, name = group)".to_string();
+    let positive = ("Positive".to_string(), "not positive".to_string());
+    assert_eq!(errors, [(group, "group: 4".to_string()), positive]);
+
+    // Nobody knows which machine wrote a line, so a spec that only watches some machines cannot run.
+    let only_some = "test 'tcPart' checks 'Positive' only in '{ Driver }', and a log does not say \
+                     which machine sent an event";
+    assert_eq!(error("tcPart", &[]), only_some);
+    assert_eq!(error("tcPart", &["Positive"]), only_some);
+    let (_, errors) = ok(run("tcPart", &["AtMost"], &[0, 4]));
+    let all = "AtMost(most = 3, name = all)".to_string();
+    assert_eq!(errors, [(all, "all: 4".to_string())]);
 
     // Without a test there are no arguments.
     let without_test = |only: &[&str]| {

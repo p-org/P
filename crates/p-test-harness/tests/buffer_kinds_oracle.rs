@@ -804,7 +804,7 @@ fn check(
             workers,
             ..ExplicitConfig::default()
         };
-        let out = run_explicit_engine_with(&core, Arc::clone(&code), 0, engine, limits);
+        let out = run_explicit_engine_with(&core, Arc::clone(&code), 0, engine, limits, None);
         let report = out.check.report;
         let context = || {
             format!(

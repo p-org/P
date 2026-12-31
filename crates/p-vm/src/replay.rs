@@ -114,6 +114,8 @@ pub enum TraceEventKind {
     },
     Error {
         error: VmError,
+        /// Whose code failed, if it was code.
+        machine: Option<MachineInstanceId>,
     },
 }
 
@@ -137,8 +139,8 @@ pub struct RecordedTrace {
 pub struct TraceRecorder {
     plan_name: String,
     events: Vec<TraceEvent>,
-    /// Source position of the failure about to be recorded, if the VM knows it.
-    fault: Option<Span>,
+    /// Whose code failed and where it stands, for the failure about to be recorded.
+    fault: Option<(MachineInstanceId, Span)>,
 }
 
 impl TraceRecorder {
@@ -150,11 +152,12 @@ impl TraceRecorder {
         }
     }
 
-    pub(crate) fn note_fault(&mut self, span: Span) {
-        self.fault = Some(span);
+    /// The first call counts: when a spec fails, so does the `send` that it observes.
+    pub(crate) fn note_fault(&mut self, machine: MachineInstanceId, span: Span) {
+        self.fault.get_or_insert((machine, span));
     }
 
-    pub(crate) fn take_fault(&mut self) -> Option<Span> {
+    pub(crate) fn take_fault(&mut self) -> Option<(MachineInstanceId, Span)> {
         self.fault.take()
     }
 
@@ -380,7 +383,10 @@ impl ReplayDriver {
                 };
                 trace.events.push(TraceEvent {
                     step: 0,
-                    kind: TraceEventKind::Error { error: err.clone() },
+                    kind: TraceEventKind::Error {
+                        error: err.clone(),
+                        machine: None,
+                    },
                     span: None,
                 });
                 return (trace, CoverageSnapshot::default(), Err(err));

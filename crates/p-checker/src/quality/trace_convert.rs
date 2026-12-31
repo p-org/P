@@ -452,6 +452,17 @@ fn extract_vm_error_details(
         VmError::QueueOverflow { machine } => (Some(*machine), None, None),
         VmError::Deadlock | VmError::InvalidOperation(_) => (None, None, None),
     };
+    // The place of the statement that failed. Without one, no code failed, for example because a
+    // state has no handler for an event.
+    let (at_fault, fault) = match events.last() {
+        Some(TraceEvent {
+            kind: TraceEventKind::Error { machine, .. },
+            span,
+            ..
+        }) => (*machine, span.filter(|s| !s.is_dummy())),
+        _ => (None, None),
+    };
+    let machine_id = machine_id.or(at_fault);
 
     let failing_machine = machine_id.map(|id| format_instance(rt, id));
     let mut span = None;
@@ -534,7 +545,7 @@ fn extract_vm_error_details(
         state,
         event,
         sender,
-        span,
+        fault.or(span),
     )
 }
 
@@ -820,7 +831,10 @@ fn convert_recorded_events(code: &Code, rt: &Runtime, events: &[TraceEvent]) -> 
                 payload: None,
                 detail: None,
             },
-            TraceEventKind::Error { error } => {
+            TraceEventKind::Error {
+                error,
+                machine: at_fault,
+            } => {
                 let (m_label, st_name, ev_name) = match error {
                     VmError::AssertionFailed { machine, .. }
                     | VmError::NullTarget { machine }
@@ -837,9 +851,13 @@ fn convert_recorded_events(code: &Code, rt: &Runtime, events: &[TraceEvent]) -> 
                         Some(state.clone()),
                         Some(event.clone()),
                     ),
-                    VmError::Deadlock | VmError::InvalidOperation(_) => {
-                        ("System".to_string(), None, None)
-                    }
+                    VmError::Deadlock | VmError::InvalidOperation(_) => match at_fault {
+                        Some(id) => {
+                            let (st, _) = instance_state_and_span(code, rt, *id);
+                            (format_instance(rt, *id), st, None)
+                        }
+                        None => ("System".to_string(), None, None),
+                    },
                 };
                 TraceStep {
                     step,

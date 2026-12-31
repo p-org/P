@@ -46,6 +46,7 @@ Supported header directives: `mode` (`compile-pass | compile-fail | lint | check
 
 - A `<verdict>` is `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)` (the check stopped at this limit: `depth`, `states`, `memory`, `time`, `queue`, `instructions` or `state_restore`) or `discarded` (a false `assume` ended every run). An explicit engine that stops at a limit is never a `pass`: give the test a larger limit, or expect `incomplete`.
 - `max-depth` (default: `max-steps`, at most 1000), `max-states` (default 100000) and `max-queue-size` bound the explicit engines. `liveness: false` is `--no-liveness`.
+- `//~ BUG` marks the line where `p check` has to report the bug, in every engine. If a file with several tests marks several lines, each has to be found.
 - `expect-note` is a part of one of the sentences that the text report prints below the verdict.
 - `pex+ample` is `--dpor`. `pex+dpor` is `--dpor --no-liveness` (source sets), except for models with hot states, where it needs the cycle check and is `--dpor` too.
 

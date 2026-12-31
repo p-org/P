@@ -1728,9 +1728,31 @@ impl Runtime {
     fn run_frames(
         &mut self,
         owner: ExecOwner,
+        frames: Vec<CallFrame>,
+        cont: TransitionCont,
+        ctx: &mut StepCtx,
+    ) -> Result<StepOutcome, VmError> {
+        let mut at = None;
+        let result = self.run_instructions(owner, frames, cont, ctx, &mut at);
+        if result.is_err()
+            && let Some(span) = at
+        {
+            let machine = self.owner_id(owner);
+            if let Some(trace) = &mut self.trace {
+                trace.note_fault(machine, span);
+            }
+        }
+        result
+    }
+
+    /// `at` is where the last instruction stands in the source.
+    fn run_instructions(
+        &mut self,
+        owner: ExecOwner,
         mut frames: Vec<CallFrame>,
         mut cont: TransitionCont,
         ctx: &mut StepCtx,
+        at: &mut Option<p_span::Span>,
     ) -> Result<StepOutcome, VmError> {
         loop {
             while let Some(frame) = frames.last_mut() {
@@ -1757,6 +1779,7 @@ impl Runtime {
                 }
 
                 let instr_span = fun.spans[pc as usize];
+                *at = Some(instr_span);
                 let instr = fun.instructions[pc as usize].clone();
                 frame.pc = pc + 1;
 
@@ -2647,9 +2670,6 @@ impl Runtime {
                     Instr::Assert(cond_reg, opt_msg) => {
                         let ok = frame.regs[cond_reg as usize].as_bool()?;
                         if !ok {
-                            if let Some(ref mut trace) = self.trace {
-                                trace.note_fault(instr_span);
-                            }
                             let message = opt_msg
                                 .map(|r| {
                                     frame.regs[r as usize].format_display(&self.strings, &self.code)
@@ -3008,12 +3028,12 @@ impl Runtime {
 
     fn record_error_if_tracing(&mut self, err: &VmError) {
         if let Some(ref mut trace) = self.trace {
-            let span = trace.take_fault();
-            trace.record(
-                self.step_count,
-                TraceEventKind::Error { error: err.clone() },
-                span,
-            );
+            let (machine, span) = trace.take_fault().unzip();
+            let kind = TraceEventKind::Error {
+                error: err.clone(),
+                machine,
+            };
+            trace.record(self.step_count, kind, span);
         }
     }
 

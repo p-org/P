@@ -531,6 +531,29 @@ test param (n in [1, 2]) tcSized [main=Sized]: { Sized };
         last_check = proj / ".peasyai" / "last_check"
         assert {f.name for f in last_check.iterdir()} == {"tcSized_n_1.report.json", "tcSized_n_2.report.json"}
 
+    def test_live_rust_p_check_of_a_model_without_tests_is_no_pass(self, tmp_path):
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        (tmp_path / "NoTests.pproj").write_text(
+            "<Project><ProjectName>NoTests</ProjectName><InputFiles><PFile>./</PFile></InputFiles></Project>",
+            encoding="utf-8",
+        )
+        (tmp_path / "NoTests.p").write_text("machine Worker { start state S { } }\n", encoding="utf-8")
+
+        with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
+            res = CompilationService().run_checker(str(tmp_path), schedules=5)
+        assert res.success is False
+        assert res.test_results == {} and res.passed_tests == []
+        assert "No test cases found" in res.error
+
+        run = subprocess.run([str(rust_p), "check", "--json"], cwd=tmp_path, capture_output=True, text=True)
+        assert run.returncode == 3
+        report = parse_check_report(run.stdout)
+        assert (report.ok, report.verdict, report.inconclusive) == (False, "no_tests", True)
+        assert "no `test`" in describe_inconclusive(json.loads(run.stdout)["reports"][0])
+
     def test_live_rust_p_check_failing_project_returns_the_bug(self, tmp_path):
         from ui.mcp.contracts import with_metadata
         from ui.mcp.tools.compilation import PCheckParams, register_compilation_tools

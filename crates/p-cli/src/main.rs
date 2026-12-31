@@ -774,6 +774,10 @@ fn run_check(args: &[String], host: &mut NativeHost) -> i32 {
                     "miss"
                 };
                 for report in &res.reports {
+                    if report.verdict == p_foreign_abi::Verdict::NoTests {
+                        host.write_stdout(&p_driver::render_check_text(report, None));
+                        continue;
+                    }
                     host.write_stdout(&format!(
                         "Foreign check ({}): {} ({} schedule(s), {} bug(s), cache={cache})\n",
                         report.test_case,

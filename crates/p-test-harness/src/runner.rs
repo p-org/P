@@ -751,7 +751,7 @@ fn run_check_or_conformance_mode(
     let core = compiled.core_ir.as_ref().expect("core_ir checked");
     let code = compile_program(core)
         .map_err(|diags| format!("p-vm compile failed for '{name}': {diags:?}"))?;
-    if code.plans.is_empty() {
+    if code.plans.iter().all(|p| p.main.is_none()) {
         return Err(format!(
             "{} test '{name}' has no executable test plan or Main machine",
             dirs.mode.as_str()

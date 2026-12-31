@@ -101,6 +101,8 @@ pub enum Verdict {
     ExpectedBugNotFound,
     /// The check did not run: compile error, unknown test, or blocking lints (see `lints`).
     NotRun,
+    /// The model compiles but declares no test, so nothing was checked.
+    NoTests,
 }
 
 /// How much a check covered. Counts that an engine does not have are left out.
@@ -172,6 +174,11 @@ impl CheckReport {
             Verdict::Bug if self.ok => {
                 notes.push("A bug was expected (--expect-bug) and found.".to_string());
             }
+            Verdict::NoTests => notes.push(
+                "The model declares no `test`, and no machine `Main` without a parameter that \
+                 could be run instead, so nothing was checked."
+                    .to_string(),
+            ),
             Verdict::Bug | Verdict::NotRun => {}
         }
         for hit in &self.limits {
@@ -330,6 +337,15 @@ impl CheckReport {
         }
     }
 
+    /// The report for a model without tests. It has no test case to name.
+    pub fn no_tests(mode: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            verdict: Verdict::NoTests,
+            ..Self::new("", mode)
+        }
+    }
+
     /// Sets `verdict` and `ok` from what was found, in order of what the user must know first:
     /// a bug stands even if the search was cut short; nothing else counts if it was.
     #[must_use]
@@ -362,7 +378,8 @@ impl CheckReport {
             Verdict::Incomplete
             | Verdict::AllRunsDiscarded
             | Verdict::ExpectedBugNotFound
-            | Verdict::NotRun => {}
+            | Verdict::NotRun
+            | Verdict::NoTests => {}
         }
     }
 }
@@ -389,7 +406,8 @@ impl CheckRunReport {
 /// Exit code of `p check` for a finished set of reports.
 ///
 /// `0`: every report is ok. `1`: a bug, an expected bug that is missing, or a check that did not
-/// run. `3`: none of these, but at least one check did not finish or checked nothing.
+/// run. `3`: none of these, but at least one check did not finish or checked nothing, or the model
+/// has no tests.
 pub fn exit_code_for<'a>(reports: impl IntoIterator<Item = &'a CheckReport>) -> i32 {
     let mut code = 0;
     for report in reports {
@@ -397,7 +415,9 @@ pub fn exit_code_for<'a>(reports: impl IntoIterator<Item = &'a CheckReport>) -> 
             continue;
         }
         match report.verdict {
-            Verdict::Incomplete | Verdict::AllRunsDiscarded => code = EXIT_INCONCLUSIVE,
+            Verdict::Incomplete | Verdict::AllRunsDiscarded | Verdict::NoTests => {
+                code = EXIT_INCONCLUSIVE;
+            }
             _ => return 1,
         }
     }

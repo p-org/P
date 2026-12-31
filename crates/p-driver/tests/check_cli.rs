@@ -892,3 +892,65 @@ fn mutation_json_reports_every_selected_test() {
     assert_eq!(names.len(), 5, "{names:?}");
     assert_eq!(names[1], "tcBad");
 }
+
+fn check_model(src: &str, extra: &[&str]) -> (i32, MemHost) {
+    let mut host = MemHost::new();
+    host.add_file("/work/Model.p", src);
+    let mut all = args(&["check", "-pf", "/work/Model.p", "-s", "5"]);
+    all.extend(args(extra));
+    let rc = run_cli(all, &mut host);
+    (rc, host)
+}
+
+#[test]
+fn a_model_without_tests_is_not_a_pass() {
+    // Without a test, only a machine `Main` without a parameter says what to run.
+    let worker = "machine Worker { start state S { entry { assert false; } } }";
+    let main_with_parameter = "machine Main { start state S { entry (n: int) {} } }";
+    let no_named_main = "machine Main { start state S {} } implementation I: { Worker };";
+    for extra in ["", main_with_parameter, "implementation I: { Worker };"] {
+        let src = format!("{worker} {extra}");
+        for mode in ["bugfinding", "pex", "feedbackpct"] {
+            let (rc, host) = check_model(&src, &["--mode", mode]);
+            assert_eq!(rc, 3, "{src} {mode}: {}", host.stdout);
+            assert!(
+                host.stdout
+                    .starts_with("[NOTHING CHECKED] The model declares no `test`")
+            );
+
+            let (rc, host) = check_model(&src, &["--mode", mode, "--json"]);
+            assert_eq!(rc, 3);
+            let run = all_reports(&host.stdout);
+            assert!(!run.ok);
+            let report = only_report(&host.stdout);
+            assert_eq!((report.ok, report.verdict), (false, Verdict::NoTests));
+            assert_eq!(
+                (report.schedules_explored, report.exploration.states),
+                (0, None)
+            );
+        }
+        let (rc, host) = check_model(&src, &["--list-tests", "--json"]);
+        assert_eq!(rc, 0);
+        assert!(host.stdout.contains("\"tests\": []"), "{}", host.stdout);
+        let (rc, host) = check_model(&src, &["-tc", "Default"]);
+        assert_eq!((rc, host.stdout.as_str()), (1, ""));
+        assert!(host.stderr.contains("the model declares no test"));
+    }
+    let (rc, _) = check_model(&format!("{worker} {no_named_main}"), &[]);
+    assert_eq!(rc, 3, "`Main` is not part of the implementation");
+
+    // A machine `Main` is run as before, and so is every declared test.
+    let main = "machine Main { start state S { entry { new Worker(); } } }";
+    for (test, name) in [
+        ("", "Default"),
+        ("test tc [main=Main]: { Main, Worker };", "tc"),
+    ] {
+        let (rc, host) = check_model(&format!("{worker} {main} {test}"), &["--json"]);
+        assert_eq!(rc, 1);
+        let report = only_report(&host.stdout);
+        assert_eq!(
+            (report.test_case.as_str(), report.verdict),
+            (name, Verdict::Bug)
+        );
+    }
+}

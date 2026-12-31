@@ -512,8 +512,11 @@ Exit codes:
   0  pass (with --expect-bug: a bug was found)
   1  bug found, expected bug not found, or compile error
   2  command-line usage error
-  3  no bug, but no pass either: the check stopped at a limit (INCOMPLETE), or every run
-     was discarded by a false `assume` (NOTHING CHECKED)
+  3  no bug, but no pass either: the check stopped at a limit (INCOMPLETE), every run was
+     discarded by a false `assume`, or the model declares no test (NOTHING CHECKED)
+
+A model without a `test` is checked only if it has a machine `Main` without a parameter. That
+check starts with this machine, includes every machine and spec, and is called `Default`.
 
 Foreign Rust options:
   --allow-foreign                Opt-in to compiling and executing external Rust .rs foreign modules
@@ -522,7 +525,8 @@ Foreign Rust options:
 ";
 
 /// Runs `p check` purely over `host`, returning exit code `0` (pass), `1` (bug/compile error),
-/// `2` (CLI usage error) or `3` (no bug, but the check did not finish or checked nothing).
+/// `2` (CLI usage error) or `3` (no bug, but the check did not finish or checked nothing; see
+/// `EXIT_INCONCLUSIVE`).
 pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     let opts = match parse_check_args(args) {
         Ok(Some(o)) => o,
@@ -555,7 +559,9 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
 
     // 3. Handle `--list-tests`.
     if opts.list_tests {
-        let names: Vec<String> = code.plans.iter().map(|p| p.name.to_string()).collect();
+        let names: Vec<String> = runnable_plans(&code)
+            .map(|(_, p)| p.name.to_string())
+            .collect();
         if opts.json {
             let payload = ListTestsJson {
                 schema_version: CHECK_SCHEMA_VERSION,
@@ -593,6 +599,16 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             return 1;
         }
     };
+
+    if selected_indices.is_empty() {
+        let report = CheckReport::no_tests(opts.mode.clone());
+        emit_report(host, &opts, &report, None, false);
+        let exit_code = exit_code_for([&report]);
+        if opts.json {
+            host.write_stdout(&format!("{}\n", render_check_json(vec![report])));
+        }
+        return exit_code;
+    }
 
     // 5. Run selected verification engine on each selected plan.
     let registry = Arc::new(ForeignRegistry::new());
@@ -893,30 +909,37 @@ fn run_explicit_plan(
     exp.check
 }
 
+/// The plans that can be run. A model without tests has a plan that starts nothing, unless it has a
+/// machine `Main`.
+fn runnable_plans(code: &p_vm::code::Code) -> impl Iterator<Item = (usize, &p_vm::code::CodePlan)> {
+    let plans = code.plans.iter().enumerate();
+    plans.filter(|(_, p)| p.main.is_some())
+}
+
 /// The plans to check: all, or those that `requested` names. A parametric test has one plan for
-/// each variant, and its name selects all of them.
+/// each variant, and its name selects all of them. Without `requested`, the result is empty if the
+/// model has no test; see [`CheckReport::no_tests`].
 pub fn select_plans(
     code: &p_vm::code::Code,
     requested: Option<&str>,
 ) -> Result<Vec<usize>, String> {
-    if code.plans.is_empty() {
-        return Err("no test cases or runnable Main machine found in project".to_string());
-    }
     let Some(name) = requested else {
-        return Ok((0..code.plans.len()).collect());
+        return Ok(runnable_plans(code).map(|(idx, _)| idx).collect());
     };
-    if let Some((idx, _)) = code.plan_by_name(name) {
+    if let Some((idx, _)) = runnable_plans(code).find(|(_, p)| p.name == name) {
         return Ok(vec![idx]);
     }
-    let variants: Vec<usize> = code
-        .plans
-        .iter()
-        .enumerate()
+    let variants: Vec<usize> = runnable_plans(code)
         .filter(|(_, p)| p.base_test.as_deref() == Some(name))
         .map(|(idx, _)| idx)
         .collect();
     if variants.is_empty() {
-        let available: Vec<&str> = code.plans.iter().map(|p| p.name.as_str()).collect();
+        let available: Vec<&str> = runnable_plans(code).map(|(_, p)| p.name.as_str()).collect();
+        if available.is_empty() {
+            return Err(format!(
+                "test case '{name}' not found: the model declares no test"
+            ));
+        }
         return Err(format!(
             "test case '{name}' not found (available: {})",
             available.join(", ")
@@ -957,7 +980,7 @@ fn mermaid_note(report: &CheckReport) -> String {
     let result = match report.verdict {
         Verdict::Pass => "passed",
         Verdict::Incomplete => "did not finish",
-        Verdict::AllRunsDiscarded => "checked nothing",
+        Verdict::AllRunsDiscarded | Verdict::NoTests => "checked nothing",
         Verdict::Bug | Verdict::ExpectedBugNotFound | Verdict::NotRun => "failed",
     };
     let covered = match report.exploration.states {

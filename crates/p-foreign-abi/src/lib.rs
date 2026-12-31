@@ -6,7 +6,7 @@ pub mod sdk;
 
 pub use p_checker::{
     BugCategory, BugFindingEngine, CheckConfig, CheckOutcome, CheckReport, CheckRunReport,
-    ExplicitConfig, ExplicitMode, ExplicitOutcome, StateKeyMode,
+    ExplicitConfig, ExplicitMode, ExplicitOutcome, StateKeyMode, Verdict,
 };
 pub use p_checker::{EXIT_INCONCLUSIVE, exit_code_for};
 pub use p_vm::value::StringInterner;

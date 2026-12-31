@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ForeignRunnerOptions, require_allow_foreign};
 
 /// Format tag hashed into every content key so runner template upgrades invalidate old binaries.
-const RUNNER_FORMAT_TAG: &str = "p4-foreign-runner-v2";
+const RUNNER_FORMAT_TAG: &str = "p4-foreign-runner-v3";
 
 /// Process-local monotonic counter preventing temp-file races across concurrent threads in the same PID.
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -884,16 +884,14 @@ fn generate_runner_main_rs(mod_decls: &str, register_calls: &str) -> String {
                  seed,\n\
                  ..p_foreign_abi::CheckConfig::default()\n\
              }};\n\n\
-             let outcomes = match harness.check_selected_bugfinding(test_case.as_deref(), &config) {{\n\
-                 Ok(o) => o,\n\
+             let reports = match harness.check_selected_bugfinding(test_case.as_deref(), &config) {{\n\
+                 Ok(r) => r,\n\
                  Err(e) => {{\n\
                      eprintln!(\"{{e}}\");\n\
                      std::process::exit(2);\n\
                  }}\n\
              }};\n\
-             let report = p_foreign_abi::CheckRunReport::new(\n\
-                 outcomes.into_iter().map(|o| o.report).collect(),\n\
-             );\n\n\
+             let report = p_foreign_abi::CheckRunReport::new(reports);\n\n\
              let json = p_foreign_abi::serde_json::to_string(&report)\n\
                  .expect(\"CheckReport serialization cannot fail\");\n\
              if let Some(ref out_path) = report_out {{\n\

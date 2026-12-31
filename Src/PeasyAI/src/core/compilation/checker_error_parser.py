@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 CHECK_REPORT_SCHEMA_VERSIONS = (1, 2, 3)
 
 # Verdicts of a check that found no bug and is no pass either.
-INCONCLUSIVE_VERDICTS = ("incomplete", "all_runs_discarded")
+INCONCLUSIVE_VERDICTS = ("incomplete", "all_runs_discarded", "no_tests")
 
 
 def is_check_report(data: Any) -> bool:
@@ -53,6 +53,8 @@ def describe_inconclusive(data: Any) -> Optional[str]:
             "The check is inconclusive: every run was discarded by a false `assume`, "
             "so nothing was checked. Weaken the assumptions of the model."
         )
+    if data["verdict"] == "no_tests":
+        return "Nothing was checked: the model declares no `test`."
     reached = []
     for hit in data.get("limits") or []:
         text = str(hit.get("limit"))
@@ -283,7 +285,8 @@ class CheckReport:
     analysis: Optional[TraceAnalysis] = None
     coverage: Optional[CoverageSummary] = None
     scenarios: Optional[Any] = None
-    # "pass", "bug", "incomplete", "all_runs_discarded", "expected_bug_not_found" or "not_run".
+    # "pass", "bug", "incomplete", "all_runs_discarded", "expected_bug_not_found", "not_run" or
+    # "no_tests".
     verdict: str = ""
     limits: List[Dict[str, Any]] = field(default_factory=list)
     exploration: Dict[str, Any] = field(default_factory=dict)

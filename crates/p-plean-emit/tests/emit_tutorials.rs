@@ -1109,7 +1109,7 @@ fn a_range_loop_brings_its_own_invariants() {
         "(next_i ≥ 0)",
         "(1 ≤ next_i)",
         "((1 ≤ end_i) → (next_i ≤ end_i))",
-        "decreasing ((end_i - next_i)).toNat",
+        "decreasing ((end_i - next_i : Int)).toNat",
     ] {
         assert!(plain.contains(part), "no '{part}' in {plain}");
     }
@@ -1553,4 +1553,92 @@ fn the_library_in_a_spec_and_an_invariant_in_lean() {
     ] {
         assert!(lean.contains(text), "{text}\n{lean}");
     }
+}
+
+/// The handler, function or property around each step, without the lines that say where it is.
+fn lines(emitted: &EmittedLean) -> String {
+    let lines = emitted.protocol_lean.lines().map(str::trim);
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn model_with(functions: &str, steps: &str, properties: &str) -> String {
+    format!(
+        "event ePut: (n: int, votes: map[int, int]);
+        {functions}
+        machine Main {{
+            var s: set[int]; var q: seq[int]; var n: int; var ok: bool;
+            entry {{ send this, ePut, (n = 1, votes = {{1: 1}}); }}
+            on ePut do (p) {{ {steps} }}
+        }}
+        {properties}
+        test tc {{ system {{ Main }}; main Main; }}"
+    )
+}
+
+/// A `pure` function is a term in Lean, and a term has no way to fail. Whoever calls one that can
+/// fail in P has to show that it does not.
+#[test]
+fn a_call_of_a_function_that_can_fail_is_checked_in_lean() {
+    let functions = "pure half(n: int, d: int): int = n / d;
+        pure deep(n: int): int = if (n > 0) half(4, n) else 0;
+        pure first(q: seq[int]): int = q[0];
+        pure fine(n: int): int = n / 2;";
+    for (step, expected) in [
+        ("n = half(4, p.n);", "assert (p.n ≠ 0)\n"),
+        ("n = deep(p.n);", "assert ((p.n > 0) → (p.n ≠ 0))\n"),
+        ("n = first(q);", "Int.ofNat (q).length"),
+    ] {
+        let emitted = emit_with_diagnostics(&model_with(functions, step, ""));
+        assert!(error_messages(&emitted).is_empty(), "{step}");
+        let lean = lines(&emitted);
+        assert!(lean.contains(expected), "{step}\n{expected}\n{lean}");
+    }
+    let safe = lines(&emit_with_diagnostics(&model_with(
+        functions,
+        "n = fine(p.n);",
+        "",
+    )));
+    assert!(!safe.contains("assert"), "{safe}");
+
+    let endless = "pure down(n: int): int = if (n == 0) 0 else 4 / n + down(n - 1);";
+    let emitted = emit_with_diagnostics(&model_with(endless, "n = down(p.n);", ""));
+    let errors = error_messages(&emitted);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("cannot check that 'down' does not fail")),
+        "{errors:?}"
+    );
+}
+
+/// Two sets are equal in P if they have the same elements. Inside another collection, Lean would
+/// also look at the order in which they were filled.
+#[test]
+fn a_collection_of_sets_is_refused_in_lean() {
+    for step in [
+        "n = { {1, 2}, {2, 1} }.size();",
+        "n = { {1, 2}: 1 }.size();",
+    ] {
+        let emitted = emit_with_diagnostics(&model_with("", step, ""));
+        let errors = error_messages(&emitted);
+        assert!(
+            errors.len() == 1 && errors[0].contains("the order in which it was filled"),
+            "{step}: {errors:?}"
+        );
+    }
+}
+
+/// Lean takes numbers for natural ones unless something says otherwise, and there `3 - 5` is 0.
+#[test]
+fn a_difference_is_an_integer_in_lean() {
+    for (step, expected) in [
+        ("assert 3 - 5 == 0;", "assert (((3 - 5 : Int) = 0))"),
+        ("n = p.n - 1;", "n = (p.n - 1 : Int)"),
+    ] {
+        let lean = lines(&emit_with_diagnostics(&model_with("", step, "")));
+        assert!(lean.contains(expected), "{step}\n{expected}\n{lean}");
+    }
+    let property = "invariant I: forall (m: Main) :: 3 - 5 < m.n;";
+    let lean = lines(&emit_with_diagnostics(&model_with("", "", property)));
+    assert!(lean.contains("((3 - 5 : Int) < m.n)"), "{lean}");
 }

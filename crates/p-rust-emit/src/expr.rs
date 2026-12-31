@@ -172,7 +172,7 @@ fn expr_uses_ghost_or_verif_inner(
     expr: &HirExpr,
     visited_pures: &mut BTreeSet<PureId>,
 ) -> bool {
-    match &expr.kind {
+    let here = match &expr.kind {
         HirExprKind::SpecRef(_)
         | HirExprKind::MachineFieldAccess { .. }
         | HirExprKind::EventPayloadAccess { .. }
@@ -184,87 +184,36 @@ fn expr_uses_ghost_or_verif_inner(
         | HirExprKind::Received(_)
         | HirExprKind::StateOf(_)
         | HirExprKind::NewSends { .. }
-        | HirExprKind::Quant { .. } => true,
-        HirExprKind::Var(vid) => core.vars.get(vid.0 as usize).is_some_and(|v| v.is_ghost),
-        HirExprKind::EventRef(eid) => core.events.get(eid.0 as usize).is_some_and(|e| e.is_ghost),
-        HirExprKind::PureCall { pure, args } => {
-            if args
-                .iter()
-                .any(|a| expr_uses_ghost_or_verif_inner(core, a, visited_pures))
-            {
-                return true;
-            }
-            if let Some(pdef) = core.pures.get(pure.0 as usize)
-                && let Some(body) = &pdef.body
-                && visited_pures.insert(*pure)
-            {
-                let res = expr_uses_ghost_or_verif_inner(core, body, visited_pures);
-                visited_pures.remove(pure);
-                return res;
-            }
-            false
-        }
-        HirExprKind::Unary { expr: e, .. }
-        | HirExprKind::Cast { expr: e, .. }
-        | HirExprKind::FieldAccess { base: e, .. }
-        | HirExprKind::TupleAccess { base: e, .. }
-        | HirExprKind::Keys(e)
-        | HirExprKind::Values(e)
-        | HirExprKind::Sizeof(e) => expr_uses_ghost_or_verif_inner(core, e, visited_pures),
-        HirExprKind::Binary {
+        | HirExprKind::Quant { .. }
+        | HirExprKind::Binary {
             op: BinOp::Precedes,
             ..
         } => true,
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        } => {
-            expr_uses_ghost_or_verif_inner(core, lhs, visited_pures)
-                || expr_uses_ghost_or_verif_inner(core, rhs, visited_pures)
+        HirExprKind::Var(vid) => core.vars.get(vid.0 as usize).is_some_and(|v| v.is_ghost),
+        HirExprKind::EventRef(eid) => core.events.get(eid.0 as usize).is_some_and(|e| e.is_ghost),
+        HirExprKind::PureCall { pure, .. } => {
+            let body = (core.pures.get(pure.0 as usize)).and_then(|p| p.body.as_ref());
+            body.is_some_and(|body| {
+                visited_pures.insert(*pure) && {
+                    let res = expr_uses_ghost_or_verif_inner(core, body, visited_pures);
+                    visited_pures.remove(pure);
+                    res
+                }
+            })
         }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. } => es
-            .iter()
-            .any(|e| expr_uses_ghost_or_verif_inner(core, e, visited_pures)),
-        HirExprKind::NamedTuple(fs) => fs
-            .iter()
-            .any(|(_, e)| expr_uses_ghost_or_verif_inner(core, e, visited_pures)),
-        HirExprKind::Choose(Some(e)) => expr_uses_ghost_or_verif_inner(core, e, visited_pures),
         _ => false,
-    }
+    };
+    here || (expr.children().into_iter())
+        .any(|e| expr_uses_ghost_or_verif_inner(core, e, visited_pures))
 }
 
 /// Returns `true` if evaluating `expr` can do more than give a value or an error: it calls a
 /// function or creates a machine.
 pub(crate) fn expr_has_effects(expr: &HirExpr) -> bool {
-    match &expr.kind {
-        HirExprKind::Call { .. } | HirExprKind::New { .. } => true,
-        HirExprKind::Unary { expr: e, .. }
-        | HirExprKind::Cast { expr: e, .. }
-        | HirExprKind::FieldAccess { base: e, .. }
-        | HirExprKind::TupleAccess { base: e, .. }
-        | HirExprKind::Keys(e)
-        | HirExprKind::Values(e)
-        | HirExprKind::Sizeof(e)
-        | HirExprKind::Choose(Some(e)) => expr_has_effects(e),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        } => expr_has_effects(lhs) || expr_has_effects(rhs),
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_has_effects),
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_has_effects(e)),
-        _ => false,
-    }
+    matches!(
+        expr.kind,
+        HirExprKind::Call { .. } | HirExprKind::New { .. }
+    ) || expr.children().into_iter().any(expr_has_effects)
 }
 
 /// Returns `true` if `src` is structurally assignable to `dst` under P's subtyping rules.

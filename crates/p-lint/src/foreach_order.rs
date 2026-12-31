@@ -200,41 +200,8 @@ fn body_has_order_sensitive_effect(stmt: &HirStmt, vars: &[IrVar], round: Span) 
 }
 
 fn expr_has_side_effect(expr: &HirExpr) -> bool {
-    match &expr.kind {
-        HirExprKind::Call { .. } | HirExprKind::New { .. } => true,
-        HirExprKind::Unary { expr: inner, .. }
-        | HirExprKind::FieldAccess { base: inner, .. }
-        | HirExprKind::MachineFieldAccess { base: inner, .. }
-        | HirExprKind::EventPayloadAccess { base: inner, .. }
-        | HirExprKind::TupleAccess { base: inner, .. }
-        | HirExprKind::Keys(inner)
-        | HirExprKind::Values(inner)
-        | HirExprKind::Sizeof(inner)
-        | HirExprKind::Cast { expr: inner, .. }
-        | HirExprKind::Inflight(inner)
-        | HirExprKind::Unsent(inner)
-        | HirExprKind::Sent(inner)
-        | HirExprKind::Received(inner)
-        | HirExprKind::StateOf(inner)
-        | HirExprKind::Is { expr: inner, .. }
-        | HirExprKind::NewSends { body: inner, .. }
-        | HirExprKind::Quant { body: inner, .. } => expr_has_side_effect(inner),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => expr_has_side_effect(lhs) || expr_has_side_effect(rhs),
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_has_side_effect),
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_has_side_effect(e)),
-        HirExprKind::Choose(inner) => inner.as_deref().is_some_and(expr_has_side_effect),
-        _ => false,
-    }
+    matches!(
+        expr.kind,
+        HirExprKind::Call { .. } | HirExprKind::New { .. }
+    ) || expr.children().into_iter().any(expr_has_side_effect)
 }

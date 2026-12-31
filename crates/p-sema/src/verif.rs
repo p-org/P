@@ -807,55 +807,7 @@ fn expr_reads_ghost(expr: &HirExpr, prog: &Program) -> bool {
     match &expr.kind {
         HirExprKind::Var(vid) => prog.vars[vid.0 as usize].is_ghost,
         HirExprKind::EventRef(eid) => prog.events[eid.0 as usize].is_ghost,
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. } => expr_reads_ghost(expr, prog),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => expr_reads_ghost(lhs, prog) || expr_reads_ghost(rhs, prog),
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => es.iter().any(|e| expr_reads_ghost(e, prog)),
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_reads_ghost(e, prog)),
-        HirExprKind::Choose(Some(e)) => expr_reads_ghost(e, prog),
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            expr_reads_ghost(body, prog)
-        }
-        HirExprKind::EnumElem(_, _)
-        | HirExprKind::Bool(_)
-        | HirExprKind::Int(_)
-        | HirExprKind::Float(_)
-        | HirExprKind::Null
-        | HirExprKind::String(_)
-        | HirExprKind::This(_)
-        | HirExprKind::SpecRef(_)
-        | HirExprKind::Nondet
-        | HirExprKind::FairNondet
-        | HirExprKind::Default(_)
-        | HirExprKind::Choose(None)
-        | HirExprKind::Error => false,
+        _ => (expr.children().into_iter()).any(|e| expr_reads_ghost(e, prog)),
     }
 }
 
@@ -865,107 +817,24 @@ fn forbid_side_effects_in_ghost_expr(
     prog: &Program,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
-    match &expr.kind {
-        HirExprKind::Call { fun, args } => {
-            let fname = &prog.funs[fun.0 as usize].name;
-            diag.report(
-                Diagnostic::error(
-                    expr.span,
-                    format!("{context} cannot call non-pure function '{fname}'"),
-                )
-                .with_code(codes::E_GHOST_ISOLATION),
-            )?;
-            for a in args {
-                forbid_side_effects_in_ghost_expr(a, context, prog, diag)?;
-            }
+    let what = match &expr.kind {
+        HirExprKind::Call { fun, .. } => {
+            let name = &prog.funs[fun.0 as usize].name;
+            Some(format!("call non-pure function '{name}'"))
         }
-        HirExprKind::New { args, .. } => {
-            diag.report(
-                Diagnostic::error(expr.span, format!("{context} cannot allocate with 'new'"))
-                    .with_code(codes::E_GHOST_ISOLATION),
-            )?;
-            for a in args {
-                forbid_side_effects_in_ghost_expr(a, context, prog, diag)?;
-            }
-        }
+        HirExprKind::New { .. } => Some("allocate with 'new'".to_string()),
         HirExprKind::Nondet | HirExprKind::FairNondet => {
-            diag.report(
-                Diagnostic::error(
-                    expr.span,
-                    format!("{context} cannot use nondeterministic choice"),
-                )
-                .with_code(codes::E_GHOST_ISOLATION),
-            )?;
+            Some("use nondeterministic choice".to_string())
         }
-        HirExprKind::Choose(opt) => {
-            diag.report(
-                Diagnostic::error(expr.span, format!("{context} cannot use 'choose'"))
-                    .with_code(codes::E_GHOST_ISOLATION),
-            )?;
-            if let Some(e) = opt {
-                forbid_side_effects_in_ghost_expr(e, context, prog, diag)?;
-            }
-        }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. } => {
-            forbid_side_effects_in_ghost_expr(expr, context, prog, diag)?;
-        }
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => {
-            forbid_side_effects_in_ghost_expr(lhs, context, prog, diag)?;
-            forbid_side_effects_in_ghost_expr(rhs, context, prog, diag)?;
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::PureCall { args: es, .. } => {
-            for e in es {
-                forbid_side_effects_in_ghost_expr(e, context, prog, diag)?;
-            }
-        }
-        HirExprKind::NamedTuple(fs) => {
-            for (_, e) in fs {
-                forbid_side_effects_in_ghost_expr(e, context, prog, diag)?;
-            }
-        }
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            forbid_side_effects_in_ghost_expr(body, context, prog, diag)?;
-        }
-        HirExprKind::Var(_)
-        | HirExprKind::EnumElem(_, _)
-        | HirExprKind::EventRef(_)
-        | HirExprKind::Bool(_)
-        | HirExprKind::Int(_)
-        | HirExprKind::Float(_)
-        | HirExprKind::Null
-        | HirExprKind::String(_)
-        | HirExprKind::This(_)
-        | HirExprKind::SpecRef(_)
-        | HirExprKind::Default(_)
-        | HirExprKind::Error => {}
+        HirExprKind::Choose(_) => Some("use 'choose'".to_string()),
+        _ => None,
+    };
+    if let Some(what) = what {
+        let error = Diagnostic::error(expr.span, format!("{context} cannot {what}"));
+        diag.report(error.with_code(codes::E_GHOST_ISOLATION))?;
     }
-    Ok(())
+    (expr.children().into_iter())
+        .try_for_each(|e| forbid_side_effects_in_ghost_expr(e, context, prog, diag))
 }
 
 fn forbid_ghost_reads(
@@ -974,98 +843,20 @@ fn forbid_ghost_reads(
     prog: &Program,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
-    match &expr.kind {
+    let what = match &expr.kind {
         HirExprKind::Var(vid) => {
             let v = &prog.vars[vid.0 as usize];
-            if v.is_ghost {
-                diag.report(
-                    Diagnostic::error(
-                        expr.span,
-                        format!("concrete {context} cannot read ghost variable '{}'", v.name),
-                    )
-                    .with_code(codes::E_GHOST_ISOLATION),
-                )?;
-            }
+            (v.is_ghost).then(|| format!("read ghost variable '{}'", v.name))
         }
         HirExprKind::EventRef(eid) => {
             let ev = &prog.events[eid.0 as usize];
-            if ev.is_ghost {
-                diag.report(
-                    Diagnostic::error(
-                        expr.span,
-                        format!(
-                            "concrete {context} cannot reference ghost event '{}'",
-                            ev.name
-                        ),
-                    )
-                    .with_code(codes::E_GHOST_ISOLATION),
-                )?;
-            }
+            (ev.is_ghost).then(|| format!("reference ghost event '{}'", ev.name))
         }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::MachineFieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. } => {
-            forbid_ghost_reads(expr, context, prog, diag)?;
-        }
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => {
-            forbid_ghost_reads(lhs, context, prog, diag)?;
-            forbid_ghost_reads(rhs, context, prog, diag)?;
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => {
-            for e in es {
-                forbid_ghost_reads(e, context, prog, diag)?;
-            }
-        }
-        HirExprKind::NamedTuple(fs) => {
-            for (_, e) in fs {
-                forbid_ghost_reads(e, context, prog, diag)?;
-            }
-        }
-        HirExprKind::Choose(Some(e)) => {
-            forbid_ghost_reads(e, context, prog, diag)?;
-        }
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            forbid_ghost_reads(body, context, prog, diag)?;
-        }
-        HirExprKind::EnumElem(_, _)
-        | HirExprKind::Bool(_)
-        | HirExprKind::Int(_)
-        | HirExprKind::Float(_)
-        | HirExprKind::Null
-        | HirExprKind::String(_)
-        | HirExprKind::This(_)
-        | HirExprKind::SpecRef(_)
-        | HirExprKind::Nondet
-        | HirExprKind::FairNondet
-        | HirExprKind::Default(_)
-        | HirExprKind::Choose(None)
-        | HirExprKind::Error => {}
+        _ => None,
+    };
+    if let Some(what) = what {
+        let error = Diagnostic::error(expr.span, format!("concrete {context} cannot {what}"));
+        diag.report(error.with_code(codes::E_GHOST_ISOLATION))?;
     }
-    Ok(())
+    (expr.children().into_iter()).try_for_each(|e| forbid_ghost_reads(e, context, prog, diag))
 }

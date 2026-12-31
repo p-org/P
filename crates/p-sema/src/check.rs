@@ -947,7 +947,9 @@ impl<'a> BodyChecker<'a> {
             }
             if !in_test
                 && places.last().is_some_and(|&last| last > place)
-                && args.iter().any(|arg| !only_reads(arg))
+                && args
+                    .iter()
+                    .any(|arg| !crate::desugar::can_repeat(arg, false, self.prog))
             {
                 let message = "these arguments are not in the order of the parameters, and one of \
                                them calls a function, creates a machine or makes a choice";
@@ -4266,36 +4268,4 @@ pub fn format_num_args(message: &str) -> Option<usize> {
         }
     }
     Some(max)
-}
-
-/// Whether `e` clearly has no effect and makes no choice, so that it does not matter when it runs.
-fn only_reads(e: &HirExpr) -> bool {
-    match &e.kind {
-        HirExprKind::Var(_)
-        | HirExprKind::EnumElem(..)
-        | HirExprKind::EventRef(_)
-        | HirExprKind::Bool(_)
-        | HirExprKind::Int(_)
-        | HirExprKind::Float(_)
-        | HirExprKind::Null
-        | HirExprKind::String(_)
-        | HirExprKind::This(_)
-        | HirExprKind::Default(_)
-        // It is reported already.
-        | HirExprKind::Error => true,
-        HirExprKind::FieldAccess { base: e, .. }
-        | HirExprKind::TupleAccess { base: e, .. }
-        | HirExprKind::Keys(e)
-        | HirExprKind::Values(e)
-        | HirExprKind::Sizeof(e)
-        | HirExprKind::Unary { expr: e, .. }
-        | HirExprKind::Cast { expr: e, .. } => only_reads(e),
-        HirExprKind::Index { base, index } => only_reads(base) && only_reads(index),
-        HirExprKind::Binary { lhs, rhs, .. } => only_reads(lhs) && only_reads(rhs),
-        HirExprKind::Tuple(es)
-        | HirExprKind::If(es)
-        | HirExprKind::Collection { args: es, .. } => es.iter().all(only_reads),
-        HirExprKind::NamedTuple(es) => es.iter().all(|(_, e)| only_reads(e)),
-        _ => false,
-    }
 }

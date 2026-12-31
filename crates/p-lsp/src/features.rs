@@ -1211,59 +1211,12 @@ fn collect_lvalue_quant_binders(lv: &HirLValue, out: &mut Vec<VarId>) {
 
 fn collect_expr_quant_binders(expr: &HirExpr, out: &mut Vec<VarId>) {
     match &expr.kind {
-        HirExprKind::Quant { binders, body, .. } => {
-            out.extend_from_slice(binders);
-            collect_expr_quant_binders(body, out);
-        }
-        HirExprKind::NewSends { binder, body } => {
-            out.push(*binder);
-            collect_expr_quant_binders(body, out);
-        }
-        HirExprKind::Unary { expr: inner, .. }
-        | HirExprKind::FieldAccess { base: inner, .. }
-        | HirExprKind::MachineFieldAccess { base: inner, .. }
-        | HirExprKind::EventPayloadAccess { base: inner, .. }
-        | HirExprKind::TupleAccess { base: inner, .. }
-        | HirExprKind::Keys(inner)
-        | HirExprKind::Values(inner)
-        | HirExprKind::Sizeof(inner)
-        | HirExprKind::Cast { expr: inner, .. }
-        | HirExprKind::Inflight(inner)
-        | HirExprKind::Unsent(inner)
-        | HirExprKind::Sent(inner)
-        | HirExprKind::Received(inner)
-        | HirExprKind::StateOf(inner)
-        | HirExprKind::Is { expr: inner, .. } => collect_expr_quant_binders(inner, out),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => {
-            collect_expr_quant_binders(lhs, out);
-            collect_expr_quant_binders(rhs, out);
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => {
-            for e in es {
-                collect_expr_quant_binders(e, out);
-            }
-        }
-        HirExprKind::NamedTuple(fs) => {
-            for (_, e) in fs {
-                collect_expr_quant_binders(e, out);
-            }
-        }
-        HirExprKind::Choose(Some(inner)) => collect_expr_quant_binders(inner, out),
+        HirExprKind::Quant { binders, .. } => out.extend_from_slice(binders),
+        HirExprKind::NewSends { binder, .. } => out.push(*binder),
         _ => {}
+    }
+    for e in expr.children() {
+        collect_expr_quant_binders(e, out);
     }
 }
 
@@ -1540,61 +1493,21 @@ fn lvalue_references_sym(lv: &HirLValue, sym: SymbolRef) -> bool {
 }
 
 fn expr_references_sym(expr: &HirExpr, sym: SymbolRef) -> bool {
-    match &expr.kind {
+    use p_sema::hir::IsTarget;
+    let here = match &expr.kind {
         HirExprKind::Var(vid) => sym == SymbolRef::Var(*vid),
         HirExprKind::EventRef(eid) => sym == SymbolRef::Event(*eid),
         HirExprKind::EnumElem(eid, elid) => sym == SymbolRef::EnumElem(*eid, *elid),
         HirExprKind::SpecRef(mid) => sym == SymbolRef::Machine(*mid),
-        HirExprKind::Unary { expr: inner, .. }
-        | HirExprKind::FieldAccess { base: inner, .. }
-        | HirExprKind::MachineFieldAccess { base: inner, .. }
-        | HirExprKind::EventPayloadAccess { base: inner, .. }
-        | HirExprKind::TupleAccess { base: inner, .. }
-        | HirExprKind::Keys(inner)
-        | HirExprKind::Values(inner)
-        | HirExprKind::Sizeof(inner)
-        | HirExprKind::Cast { expr: inner, .. }
-        | HirExprKind::Inflight(inner)
-        | HirExprKind::Unsent(inner)
-        | HirExprKind::Sent(inner)
-        | HirExprKind::Received(inner)
-        | HirExprKind::StateOf(inner)
-        | HirExprKind::NewSends { body: inner, .. }
-        | HirExprKind::Quant { body: inner, .. } => expr_references_sym(inner, sym),
-        HirExprKind::Is {
-            expr: inner,
-            target,
-        } => {
-            let target_matches = match (target, sym) {
-                (p_sema::hir::IsTarget::Event(eid), SymbolRef::Event(s)) => *eid == s,
-                (p_sema::hir::IsTarget::Machine(mid), SymbolRef::Machine(s)) => *mid == s,
-                (p_sema::hir::IsTarget::State(mid, sid), SymbolRef::State(sm, ss)) => {
-                    *mid == sm && *sid == ss
-                }
-                _ => false,
-            };
-            target_matches || expr_references_sym(inner, sym)
-        }
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => expr_references_sym(lhs, sym) || expr_references_sym(rhs, sym),
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => es.iter().any(|e| expr_references_sym(e, sym)),
-        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_references_sym(e, sym)),
-        HirExprKind::Choose(Some(inner)) => expr_references_sym(inner, sym),
+        HirExprKind::Is { target, .. } => match target {
+            IsTarget::Event(eid) => sym == SymbolRef::Event(*eid),
+            IsTarget::Machine(mid) => sym == SymbolRef::Machine(*mid),
+            IsTarget::State(mid, sid) => sym == SymbolRef::State(*mid, *sid),
+            IsTarget::Unresolved(_) => false,
+        },
         _ => false,
-    }
+    };
+    here || (expr.children().into_iter()).any(|e| expr_references_sym(e, sym))
 }
 
 /// Validates that `ident` is a legal non-keyword P identifier.

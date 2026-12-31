@@ -467,18 +467,32 @@ impl Walker<'_> {
     }
 
     fn expr(&mut self, expr: &HirExpr, call: &Call) {
+        // Only proofs evaluate these.
+        if matches!(
+            expr.kind,
+            HirExprKind::MachineFieldAccess { .. }
+                | HirExprKind::EventPayloadAccess { .. }
+                | HirExprKind::Is { .. }
+                | HirExprKind::Targets { .. }
+                | HirExprKind::Inflight(_)
+                | HirExprKind::Sent(_)
+                | HirExprKind::Received(_)
+                | HirExprKind::Unsent(_)
+                | HirExprKind::StateOf(_)
+                | HirExprKind::NewSends { .. }
+                | HirExprKind::Quant { .. }
+        ) {
+            return;
+        }
+        self.exprs(expr.children(), call);
         match &expr.kind {
             HirExprKind::Var(vid) => {
                 if self.prog.vars[vid.0 as usize].role == VarRole::GlobalParam {
                     self.out.param_reads.entry(*vid).or_insert(expr.span);
                 }
             }
-            HirExprKind::Call { fun, args } => {
-                self.exprs(args, call);
-                self.enter_call(*fun, args, expr.span, call);
-            }
-            HirExprKind::PureCall { pure, args } => {
-                self.exprs(args, call);
+            HirExprKind::Call { fun, args } => self.enter_call(*fun, args, expr.span, call),
+            HirExprKind::PureCall { pure, .. } => {
                 let prog = self.prog;
                 if let Some(body) = &prog.pures[pure.0 as usize].body
                     && self.seen_pures.insert(*pure)
@@ -486,53 +500,10 @@ impl Walker<'_> {
                     self.expr(body, call);
                 }
             }
-            HirExprKind::New { interface, args } => {
+            HirExprKind::New { interface, .. } => {
                 self.out.creates.entry(*interface).or_insert(expr.span);
-                self.exprs(args, call);
             }
-            HirExprKind::Tuple(args)
-            | HirExprKind::Format { args, .. }
-            | HirExprKind::If(args)
-            | HirExprKind::Collection { args, .. } => self.exprs(args, call),
-            HirExprKind::NamedTuple(fields) => {
-                self.exprs(fields.iter().map(|(_, e)| e), call);
-            }
-            HirExprKind::FieldAccess { base: e, .. }
-            | HirExprKind::TupleAccess { base: e, .. }
-            | HirExprKind::Unary { expr: e, .. }
-            | HirExprKind::Cast { expr: e, .. }
-            | HirExprKind::Keys(e)
-            | HirExprKind::Values(e)
-            | HirExprKind::Sizeof(e)
-            | HirExprKind::Choose(Some(e)) => self.expr(e, call),
-            HirExprKind::Binary { lhs, rhs, .. } => self.exprs([&**lhs, &**rhs], call),
-            HirExprKind::Index { base, index } => self.exprs([&**base, &**index], call),
-            HirExprKind::EnumElem(..)
-            | HirExprKind::EventRef(_)
-            | HirExprKind::Bool(_)
-            | HirExprKind::Int(_)
-            | HirExprKind::Float(_)
-            | HirExprKind::Null
-            | HirExprKind::String(_)
-            | HirExprKind::This(_)
-            | HirExprKind::SpecRef(_)
-            | HirExprKind::Nondet
-            | HirExprKind::FairNondet
-            | HirExprKind::Default(_)
-            | HirExprKind::Choose(None)
-            | HirExprKind::Error => {}
-            // Only proofs evaluate these.
-            HirExprKind::MachineFieldAccess { .. }
-            | HirExprKind::EventPayloadAccess { .. }
-            | HirExprKind::Is { .. }
-            | HirExprKind::Targets { .. }
-            | HirExprKind::Inflight(_)
-            | HirExprKind::Sent(_)
-            | HirExprKind::Received(_)
-            | HirExprKind::Unsent(_)
-            | HirExprKind::StateOf(_)
-            | HirExprKind::NewSends { .. }
-            | HirExprKind::Quant { .. } => {}
+            _ => {}
         }
     }
 }

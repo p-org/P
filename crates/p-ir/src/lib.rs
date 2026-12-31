@@ -1183,129 +1183,17 @@ fn subst_vars_lv(lv: &HirLValue, map: &FxHashMap<VarId, VarId>) -> HirLValue {
 }
 
 fn subst_vars_expr(e: &HirExpr, map: &FxHashMap<VarId, VarId>) -> HirExpr {
-    let kind = match &e.kind {
-        HirExprKind::Var(v) => HirExprKind::Var(map.get(v).copied().unwrap_or(*v)),
-        HirExprKind::Unary { op, expr } => HirExprKind::Unary {
-            op: *op,
-            expr: Box::new(subst_vars_expr(expr, map)),
-        },
-        HirExprKind::Binary { op, lhs, rhs } => HirExprKind::Binary {
-            op: *op,
-            lhs: Box::new(subst_vars_expr(lhs, map)),
-            rhs: Box::new(subst_vars_expr(rhs, map)),
-        },
-        HirExprKind::FieldAccess { base, field, index } => HirExprKind::FieldAccess {
-            base: Box::new(subst_vars_expr(base, map)),
-            field: field.clone(),
-            index: *index,
-        },
-        HirExprKind::MachineFieldAccess { base, machine, var } => HirExprKind::MachineFieldAccess {
-            base: Box::new(subst_vars_expr(base, map)),
-            machine: *machine,
-            var: map.get(var).copied().unwrap_or(*var),
-        },
-        HirExprKind::EventPayloadAccess { base, field } => HirExprKind::EventPayloadAccess {
-            base: Box::new(subst_vars_expr(base, map)),
-            field: field.clone(),
-        },
-        HirExprKind::TupleAccess { base, index } => HirExprKind::TupleAccess {
-            base: Box::new(subst_vars_expr(base, map)),
-            index: *index,
-        },
-        HirExprKind::Index { base, index } => HirExprKind::Index {
-            base: Box::new(subst_vars_expr(base, map)),
-            index: Box::new(subst_vars_expr(index, map)),
-        },
-        HirExprKind::Keys(x) => HirExprKind::Keys(Box::new(subst_vars_expr(x, map))),
-        HirExprKind::Values(x) => HirExprKind::Values(Box::new(subst_vars_expr(x, map))),
-        HirExprKind::Sizeof(x) => HirExprKind::Sizeof(Box::new(subst_vars_expr(x, map))),
-        HirExprKind::Cast { expr, kind, target } => HirExprKind::Cast {
-            expr: Box::new(subst_vars_expr(expr, map)),
-            kind: *kind,
-            target: target.clone(),
-        },
-        HirExprKind::Choose(x) => HirExprKind::Choose(
-            x.as_ref()
-                .map(|inner| Box::new(subst_vars_expr(inner, map))),
-        ),
-        HirExprKind::Tuple(es) => {
-            HirExprKind::Tuple(es.iter().map(|x| subst_vars_expr(x, map)).collect())
+    fn rename(e: &mut HirExpr, map: &FxHashMap<VarId, VarId>) {
+        if let HirExprKind::Var(v) | HirExprKind::MachineFieldAccess { var: v, .. } = &mut e.kind {
+            *v = map.get(v).copied().unwrap_or(*v);
         }
-        HirExprKind::If(es) => {
-            HirExprKind::If(es.iter().map(|x| subst_vars_expr(x, map)).collect())
+        for x in e.children_mut() {
+            rename(x, map);
         }
-        HirExprKind::Collection { op, args } => HirExprKind::Collection {
-            op: *op,
-            args: args.iter().map(|x| subst_vars_expr(x, map)).collect(),
-        },
-        HirExprKind::NamedTuple(fs) => HirExprKind::NamedTuple(
-            fs.iter()
-                .map(|(n, x)| (n.clone(), subst_vars_expr(x, map)))
-                .collect(),
-        ),
-        HirExprKind::Format { template, args } => HirExprKind::Format {
-            template: template.clone(),
-            args: args.iter().map(|x| subst_vars_expr(x, map)).collect(),
-        },
-        HirExprKind::New { interface, args } => HirExprKind::New {
-            interface: *interface,
-            args: args.iter().map(|x| subst_vars_expr(x, map)).collect(),
-        },
-        HirExprKind::Call { fun, args } => HirExprKind::Call {
-            fun: *fun,
-            args: args.iter().map(|x| subst_vars_expr(x, map)).collect(),
-        },
-        HirExprKind::PureCall { pure, args } => HirExprKind::PureCall {
-            pure: *pure,
-            args: args.iter().map(|x| subst_vars_expr(x, map)).collect(),
-        },
-        HirExprKind::Is { expr, target } => HirExprKind::Is {
-            expr: Box::new(subst_vars_expr(expr, map)),
-            target: target.clone(),
-        },
-        HirExprKind::Targets { expr, target } => HirExprKind::Targets {
-            expr: Box::new(subst_vars_expr(expr, map)),
-            target: Box::new(subst_vars_expr(target, map)),
-        },
-        HirExprKind::Inflight(x) => HirExprKind::Inflight(Box::new(subst_vars_expr(x, map))),
-        HirExprKind::Unsent(x) => HirExprKind::Unsent(Box::new(subst_vars_expr(x, map))),
-        HirExprKind::Sent(x) => HirExprKind::Sent(Box::new(subst_vars_expr(x, map))),
-        HirExprKind::Received(x) => HirExprKind::Received(Box::new(subst_vars_expr(x, map))),
-        HirExprKind::StateOf(x) => HirExprKind::StateOf(Box::new(subst_vars_expr(x, map))),
-        HirExprKind::NewSends { binder, body } => HirExprKind::NewSends {
-            binder: *binder,
-            body: Box::new(subst_vars_expr(body, map)),
-        },
-        HirExprKind::Quant {
-            kind,
-            diff,
-            binders,
-            body,
-        } => HirExprKind::Quant {
-            kind: *kind,
-            diff: *diff,
-            binders: binders.clone(),
-            body: Box::new(subst_vars_expr(body, map)),
-        },
-        HirExprKind::EnumElem(_, _)
-        | HirExprKind::EventRef(_)
-        | HirExprKind::Bool(_)
-        | HirExprKind::Int(_)
-        | HirExprKind::Float(_)
-        | HirExprKind::Null
-        | HirExprKind::String(_)
-        | HirExprKind::This(_)
-        | HirExprKind::SpecRef(_)
-        | HirExprKind::Nondet
-        | HirExprKind::FairNondet
-        | HirExprKind::Default(_)
-        | HirExprKind::Error => e.kind.clone(),
-    };
-    HirExpr {
-        kind,
-        ty: e.ty.clone(),
-        span: e.span,
     }
+    let mut out = e.clone();
+    rename(&mut out, map);
+    out
 }
 
 /// Computes per-machine write-only / dead-field masks across all function bodies, pure
@@ -1489,74 +1377,11 @@ fn collect_reads_lv_full(lv: &HirLValue, reads: &mut FxHashSet<VarId>) {
 }
 
 fn collect_reads_expr(e: &HirExpr, reads: &mut FxHashSet<VarId>) {
-    match &e.kind {
-        HirExprKind::Var(v) => {
-            reads.insert(*v);
-        }
-        HirExprKind::MachineFieldAccess { base, var, .. } => {
-            collect_reads_expr(base, reads);
-            reads.insert(*var);
-        }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::FieldAccess { base: expr, .. }
-        | HirExprKind::EventPayloadAccess { base: expr, .. }
-        | HirExprKind::TupleAccess { base: expr, .. }
-        | HirExprKind::Keys(expr)
-        | HirExprKind::Values(expr)
-        | HirExprKind::Sizeof(expr)
-        | HirExprKind::Cast { expr, .. }
-        | HirExprKind::Inflight(expr)
-        | HirExprKind::Unsent(expr)
-        | HirExprKind::Sent(expr)
-        | HirExprKind::Received(expr)
-        | HirExprKind::StateOf(expr)
-        | HirExprKind::Is { expr, .. } => collect_reads_expr(expr, reads),
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | HirExprKind::Targets {
-            expr: lhs,
-            target: rhs,
-        } => {
-            collect_reads_expr(lhs, reads);
-            collect_reads_expr(rhs, reads);
-        }
-        HirExprKind::Tuple(es)
-        | HirExprKind::Format { args: es, .. }
-        | HirExprKind::Collection { args: es, .. }
-        | HirExprKind::If(es)
-        | HirExprKind::New { args: es, .. }
-        | HirExprKind::Call { args: es, .. }
-        | HirExprKind::PureCall { args: es, .. } => {
-            for x in es {
-                collect_reads_expr(x, reads);
-            }
-        }
-        HirExprKind::NamedTuple(fs) => {
-            for (_, x) in fs {
-                collect_reads_expr(x, reads);
-            }
-        }
-        HirExprKind::Choose(Some(x)) => collect_reads_expr(x, reads),
-        HirExprKind::NewSends { body, .. } | HirExprKind::Quant { body, .. } => {
-            collect_reads_expr(body, reads);
-        }
-        HirExprKind::EnumElem(_, _)
-        | HirExprKind::EventRef(_)
-        | HirExprKind::Bool(_)
-        | HirExprKind::Int(_)
-        | HirExprKind::Float(_)
-        | HirExprKind::Null
-        | HirExprKind::String(_)
-        | HirExprKind::This(_)
-        | HirExprKind::SpecRef(_)
-        | HirExprKind::Nondet
-        | HirExprKind::FairNondet
-        | HirExprKind::Default(_)
-        | HirExprKind::Choose(None)
-        | HirExprKind::Error => {}
+    if let HirExprKind::Var(v) | HirExprKind::MachineFieldAccess { var: v, .. } = &e.kind {
+        reads.insert(*v);
+    }
+    for x in e.children() {
+        collect_reads_expr(x, reads);
     }
 }
 

@@ -9,6 +9,7 @@
 event eReq;
 event eResp;
 event eSpin;
+event eStop;
 
 spec Reply observes eReq, eResp {
     start cold state Idle {
@@ -27,6 +28,10 @@ machine Main {
         }
         on eSpin do {
             send this, eSpin;
+        }
+        // Nobody sends eStop, so the answer never comes.
+        on eStop do {
+            announce eResp;
         }
     }
 }

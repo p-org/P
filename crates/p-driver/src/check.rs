@@ -879,9 +879,13 @@ fn select_plans(
     opts: &CheckCliOptions,
 ) -> Result<Vec<usize>, SelectPlanError> {
     if code.plans.is_empty() {
-        return Err(SelectPlanError::NotFound(
-            "no test cases or runnable Main machine found in project".to_string(),
-        ));
+        let mut msg = "no test cases or runnable Main machine found in project".to_string();
+        if !code.global_params.is_empty() {
+            msg.push_str(
+                " (a machine that reads a global param needs a test that gives it a value)",
+            );
+        }
+        return Err(SelectPlanError::NotFound(msg));
     }
 
     let single_doc_flag = if opts.json {

@@ -24,7 +24,6 @@ PPROJ_TEMPLATE = """<Project>
     <PFile>./PSpec/</PFile>
     <PFile>./PTst/</PFile>
   </InputFiles>
-  <OutputDir>./PGenerated/</OutputDir>
 </Project>
 """
 

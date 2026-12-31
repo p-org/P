@@ -350,6 +350,15 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Skips the rest of a malformed `var`, but not a `var` that follows a missing `;`.
+    fn sync_var_decl(&mut self) {
+        while !self.at_eof() && !self.at(TokenKind::RBrace) && !self.at(TokenKind::Var) {
+            if self.bump().kind == TokenKind::Semi {
+                return;
+            }
+        }
+    }
+
     // ---- Top-level declarations ----
 
     fn parse_program(&mut self) -> Vec<TopDecl> {
@@ -1014,11 +1023,15 @@ impl<'a> Parser<'a> {
                 || ((self.at(TokenKind::Ghost) || self.at_ident_text("ghost"))
                     && self.peek_at(1).kind == TokenKind::Var)
             {
-                if self.at(TokenKind::Ghost) || self.at_ident_text("ghost") {
-                    let g = self.bump();
-                    vars.push(self.parse_var_decl(true, Some(g.span))?);
+                let var = if self.at(TokenKind::Var) {
+                    self.parse_var_decl(false, None)
                 } else {
-                    vars.push(self.parse_var_decl(false, None)?);
+                    let g = self.bump();
+                    self.parse_var_decl(true, Some(g.span))
+                };
+                match var {
+                    Ok(v) => vars.push(v),
+                    Err(()) => self.sync_var_decl(),
                 }
             }
             let mut stmts = Vec::new();

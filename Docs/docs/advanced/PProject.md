@@ -18,7 +18,6 @@ The project file below is from the [TwoPhaseCommit](https://github.com/p-org/P/b
     <PFile>./PTst/</PFile>
     <PFile>./PForeign/</PFile>
   </InputFiles>
-  <OutputDir>./PGenerated/</OutputDir>
   <!-- Add the dependencies for the Timer machine -->
   <IncludeProject>../Common/Timer/Timer.pproj</IncludeProject>
   <!-- Add the dependencies for the FailureInjector machine -->
@@ -32,9 +31,8 @@ The project file below is from the [TwoPhaseCommit](https://github.com/p-org/P/b
 
 | Element | Description |
 |---------|-------------|
-| **`<ProjectName>`** | Name for the project, used as the output file name |
+| **`<ProjectName>`** | Name of the project |
 | **`<InputFiles>` / `<PFile>`** | P files or folders to compile. When a folder is specified, all `*.p` files in it are included |
-| **`<OutputDir>`** | Output directory for the generated code |
 | **`<IncludeProject>`** | Path to other `.pproj` files to include as dependencies. The compiler recursively copies all P files from dependency projects and compiles them together |
 
 !!! tip ""

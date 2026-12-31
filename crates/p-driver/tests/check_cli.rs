@@ -583,11 +583,13 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
     // 5. `--no-liveness` turns the search for hot cycles off, and the report says so.
     let hot_src = r#"
         event eNever;
+        event eStop;
         event eTick;
         machine Main {
             start state S {
                 entry { send this, eTick; }
                 on eTick do { send this, eTick; }
+                on eStop do { announce eNever; }
             }
         }
         spec HotMon observes eNever {
@@ -786,5 +788,46 @@ fn fa6_10_to_14_cli_driver_hardening_regressions() {
             serde_json::from_str(&host.stdout).expect("valid MutationReportJson");
         assert_eq!(v["schema_version"], p_checker::CHECK_SCHEMA_VERSION);
         assert!(v["ok"].is_boolean());
+    }
+}
+
+#[test]
+fn param_without_a_test_is_not_run() {
+    // Only a test gives a `param` a value. Without one the model compiles but cannot be checked.
+    let model = |system: &str| {
+        format!(
+            "param n: int;\n\
+             machine Main {{ start state S {{ entry {{ assert n > 0; }} }} }}\n\
+             machine Idle {{ start state S {{}} }}\n{system}"
+        )
+    };
+    for (system, has_plan) in [
+        ("", false),
+        ("implementation Impl [main=Main]: { Main, Idle };", false),
+        // Main is not part of what runs.
+        ("implementation Impl [main=Idle]: { Main, Idle };", true),
+    ] {
+        let mut host = MemHost::new();
+        host.add_file("/app/Main.p", model(system));
+        assert_eq!(
+            run_cli(args(&["compile", "-pf", "/app/Main.p"]), &mut host),
+            0
+        );
+        let mut host = MemHost::new();
+        host.add_file("/app/Main.p", model(system));
+        let code = run_cli(args(&["check", "-pf", "/app/Main.p", "-s", "2"]), &mut host);
+        assert_eq!(
+            code == 0,
+            has_plan,
+            "{system}: {}{}",
+            host.stdout,
+            host.stderr
+        );
+        assert_eq!(
+            host.stderr.contains("needs a test that gives it a value"),
+            !has_plan,
+            "{}",
+            host.stderr
+        );
     }
 }

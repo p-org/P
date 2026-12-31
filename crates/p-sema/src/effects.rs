@@ -1,0 +1,495 @@
+//! What the code of a machine can do when it runs: the events it can send or announce, the
+//! machines it can create, and the global `param`s it reads.
+//!
+//! The analysis starts from the entry, exit, event and transition code of every state and follows
+//! calls. An event passed as a constant to a helper that sends it (`broadcast(all, eDone)`) is
+//! followed into that call, separately for each calling machine. Any other event value counts as
+//! every event, so the result is never too small.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use p_diag::{Diagnostic, DiagnosticBag, StrictAbort};
+use p_span::Span;
+use rustc_hash::FxHashSet;
+
+use crate::check::{action_span, undeclared_send};
+use crate::hir::{
+    EVENT_HALT, EventId, FunId, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction,
+    HirStmt, InterfaceId, MachineId, ModuleInfo, Program, PureId, VarId, VarRole,
+};
+
+/// Effects of one machine or monitor, over all its states.
+#[derive(Debug, Default)]
+struct Effects {
+    /// Events whose name is known at a `send` or `announce`.
+    sends: BTreeSet<EventId>,
+    /// Some `send` or `announce` has an event that is known only when the program runs.
+    sends_unknown: bool,
+    raises: BTreeSet<EventId>,
+    raises_unknown: bool,
+    creates: BTreeSet<InterfaceId>,
+    /// Global `param`s, each with one place that reads it.
+    param_reads: BTreeMap<VarId, Span>,
+    undeclared_sends: Vec<UndeclaredSend>,
+}
+
+/// A `send` or `announce` of a known event that is not in the machine's `sends` list.
+#[derive(Debug)]
+struct UndeclaredSend {
+    event: EventId,
+    /// Where the event leaves the machine's own code: the call of a helper, or the send itself.
+    span: Span,
+    /// The `send` or `announce` inside the helper.
+    inner: Option<Span>,
+}
+
+/// One call to analyze. `args` holds the parameters whose value is a known event.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Call {
+    fun: FunId,
+    args: BTreeMap<VarId, EventId>,
+    /// The last call made by the machine's own code on the way here.
+    via: Option<Span>,
+}
+
+struct Walker<'a> {
+    prog: &'a Program,
+    mid: MachineId,
+    /// Variables that some statement assigns, so their value at a `send` is not the argument.
+    assigned: &'a BTreeSet<VarId>,
+    seen_calls: FxHashSet<Call>,
+    seen_pures: BTreeSet<PureId>,
+    pending: Vec<Call>,
+    out: Effects,
+}
+
+/// Infers [`HirMachine::can_send`](crate::hir::HirMachine::can_send) for every machine, and
+/// reports sends through helpers that a `sends` list does not allow.
+pub fn infer_send_sets(prog: &mut Program, diag: &mut DiagnosticBag) -> Result<(), StrictAbort> {
+    let assigned = assigned_vars(prog);
+    for idx in 0..prog.machines.len() {
+        if prog.machines[idx].is_monitor() {
+            continue;
+        }
+        let mid = MachineId(idx as u32);
+        let effects = machine_effects(prog, mid, &assigned);
+        for u in &effects.undeclared_sends {
+            let mut d = undeclared_send(prog, mid, u.event, u.span);
+            if let Some(inner) = u.inner {
+                d = d.with_secondary(inner, "the event is sent here");
+            }
+            diag.report(d)?;
+        }
+        let m = &mut prog.machines[idx];
+        m.can_send = if effects.sends_unknown {
+            m.sends.clone()
+        } else {
+            effects.sends.intersection(&m.sends).copied().collect()
+        };
+    }
+    Ok(())
+}
+
+/// Warns about handlers that a monitor can never run: it neither observes nor raises the event.
+pub fn check_monitor_handlers(prog: &Program, diag: &mut DiagnosticBag) {
+    let assigned = assigned_vars(prog);
+    for m in prog.machines.iter().filter(|m| m.is_monitor()) {
+        let unobserved = |eid: &EventId| !m.observes.contains(eid);
+        if !m.states.iter().any(|st| st.handlers.keys().any(unobserved)) {
+            continue;
+        }
+        let effects = machine_effects(prog, m.id, &assigned);
+        if effects.raises_unknown {
+            continue;
+        }
+        for (eid, action) in m.states.iter().flat_map(|st| &st.handlers) {
+            if unobserved(eid) && !effects.raises.contains(eid) {
+                diag.warn(Diagnostic::warning(
+                    action_span(action),
+                    format!(
+                        "spec '{}' handles event '{}' which is not in its observes set",
+                        m.name, prog.events[eid.0 as usize].name
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+/// Global `param`s read by the machines that a run starting with `main` can create, and by the
+/// monitors attached to the module. Each comes with a machine that reads it and the place.
+pub fn params_read(
+    prog: &Program,
+    main: Option<MachineId>,
+    info: &ModuleInfo,
+) -> BTreeMap<VarId, (MachineId, Span)> {
+    if prog.global_params.is_empty() {
+        return BTreeMap::new();
+    }
+    let assigned = assigned_vars(prog);
+    let mut reads = BTreeMap::new();
+    let mut note = |mid: MachineId, effects: &Effects| {
+        for (&vid, &span) in &effects.param_reads {
+            reads.entry(vid).or_insert((mid, span));
+        }
+    };
+
+    let mut pending: Vec<InterfaceId> = info
+        .interface_def
+        .iter()
+        .filter(|&(_, &mid)| Some(mid) == main)
+        .map(|(&iid, _)| iid)
+        .collect();
+    let mut seen: BTreeSet<InterfaceId> = pending.iter().copied().collect();
+    while let Some(iid) = pending.pop() {
+        let Some(&mid) = info.interface_def.get(&iid) else {
+            continue;
+        };
+        let effects = machine_effects(prog, mid, &assigned);
+        note(mid, &effects);
+        let links = info.link_map.get(&iid);
+        for created in effects.creates {
+            let bound = links
+                .and_then(|l| l.get(&created))
+                .copied()
+                .unwrap_or(created);
+            if seen.insert(bound) {
+                pending.push(bound);
+            }
+        }
+    }
+    for &mon in info.monitor_map.keys() {
+        note(mon, &machine_effects(prog, mon, &assigned));
+    }
+    reads
+}
+
+fn machine_effects(prog: &Program, mid: MachineId, assigned: &BTreeSet<VarId>) -> Effects {
+    let mut walker = Walker {
+        prog,
+        mid,
+        assigned,
+        seen_calls: FxHashSet::default(),
+        seen_pures: BTreeSet::new(),
+        pending: Vec::new(),
+        out: Effects::default(),
+    };
+    for st in &prog.machines[mid.0 as usize].states {
+        let handlers = st.handlers.values().filter_map(|a| match a {
+            HirStateAction::Do { handler, .. } => Some(*handler),
+            HirStateAction::Goto { transition_fn, .. } => *transition_fn,
+            HirStateAction::Defer(_) | HirStateAction::Ignore(_) => None,
+        });
+        for fun in st.entry.into_iter().chain(st.exit).chain(handlers) {
+            walker.call(Call {
+                fun,
+                args: BTreeMap::new(),
+                via: None,
+            });
+        }
+    }
+    while let Some(call) = walker.pending.pop() {
+        walker.function(&call);
+    }
+    walker.out
+}
+
+/// All variables that are the target of an assignment or the variable of a `foreach`.
+fn assigned_vars(prog: &Program) -> BTreeSet<VarId> {
+    fn root(lv: &HirLValue) -> Option<VarId> {
+        match &lv.kind {
+            HirLValueKind::Var(vid) => Some(*vid),
+            HirLValueKind::NamedField(base, _, _)
+            | HirLValueKind::TupleIndex(base, _)
+            | HirLValueKind::Index(base, _) => root(base),
+            HirLValueKind::Error => None,
+        }
+    }
+    fn stmt(s: &HirStmt, out: &mut BTreeSet<VarId>) {
+        match s {
+            HirStmt::Assign { lhs, .. }
+            | HirStmt::Insert { lhs, .. }
+            | HirStmt::Add { lhs, .. }
+            | HirStmt::Remove { lhs, .. } => out.extend(root(lhs)),
+            HirStmt::Foreach { item, body, .. } => {
+                out.insert(*item);
+                stmt(body, out);
+            }
+            HirStmt::While { body, .. } => stmt(body, out),
+            HirStmt::Block(stmts, _) => stmts.iter().for_each(|s| stmt(s, out)),
+            HirStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                stmt(then_branch, out);
+                if let Some(eb) = else_branch {
+                    stmt(eb, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    for f in &prog.funs {
+        f.body.iter().for_each(|s| stmt(s, &mut out));
+    }
+    out
+}
+
+impl Walker<'_> {
+    fn call(&mut self, call: Call) {
+        if self.seen_calls.insert(call.clone()) {
+            self.pending.push(call);
+        }
+    }
+
+    fn function(&mut self, call: &Call) {
+        let prog = self.prog;
+        let f = &prog.funs[call.fun.0 as usize];
+        // Foreign code cannot send. What it may create is declared.
+        self.out.creates.extend(f.declared_creates);
+        self.stmts(&f.body, call);
+    }
+
+    fn in_own_code(&self, call: &Call) -> bool {
+        self.prog.funs[call.fun.0 as usize].owner == Some(self.mid)
+    }
+
+    /// The event that `expr` stands for in this call, if it is the same in every run.
+    fn known_event(&self, expr: &HirExpr, call: &Call) -> Option<EventId> {
+        match &expr.kind {
+            HirExprKind::EventRef(eid) => Some(*eid),
+            HirExprKind::Var(vid) => call.args.get(vid).copied(),
+            HirExprKind::Cast { expr, .. } => self.known_event(expr, call),
+            _ => None,
+        }
+    }
+
+    fn enter_call(&mut self, fun: FunId, args: &[HirExpr], span: Span, call: &Call) {
+        let prog = self.prog;
+        let args = prog.funs[fun.0 as usize]
+            .params
+            .iter()
+            .zip(args)
+            .filter(|(vid, _)| !self.assigned.contains(vid))
+            .filter_map(|(&vid, a)| self.known_event(a, call).map(|eid| (vid, eid)))
+            .collect();
+        let via = if self.in_own_code(call) {
+            Some(span)
+        } else {
+            call.via
+        };
+        self.call(Call { fun, args, via });
+    }
+
+    /// Records a `send` or `announce` of `event`.
+    fn emit(&mut self, event: &HirExpr, span: Span, call: &Call) {
+        let Some(eid) = self.known_event(event, call) else {
+            self.out.sends_unknown = true;
+            return;
+        };
+        self.out.sends.insert(eid);
+        let m = &self.prog.machines[self.mid.0 as usize];
+        // The type checker has already reported a constant in the machine's own functions.
+        let reported = matches!(event.kind, HirExprKind::EventRef(_)) && self.in_own_code(call);
+        if !m.has_explicit_sends || m.sends.contains(&eid) || eid == EVENT_HALT || reported {
+            return;
+        }
+        let at = call.via.unwrap_or(span);
+        if (self.out.undeclared_sends.iter()).any(|u| u.event == eid && u.span == at) {
+            return;
+        }
+        self.out.undeclared_sends.push(UndeclaredSend {
+            event: eid,
+            span: at,
+            inner: call.via.map(|_| span),
+        });
+    }
+
+    fn stmts(&mut self, stmts: &[HirStmt], call: &Call) {
+        for s in stmts {
+            self.stmt(s, call);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &HirStmt, call: &Call) {
+        match stmt {
+            HirStmt::Block(stmts, _) => self.stmts(stmts, call),
+            HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
+                self.expr(cond, call);
+                self.exprs(msg, call);
+            }
+            HirStmt::Print { msg, .. } => self.expr(msg, call),
+            HirStmt::Return { value, .. } => self.exprs(value, call),
+            HirStmt::Assign { lhs, rhs, .. } => {
+                self.lvalue(lhs, call);
+                self.expr(rhs, call);
+            }
+            HirStmt::Insert {
+                lhs, index, value, ..
+            } => {
+                self.lvalue(lhs, call);
+                self.exprs([index, value], call);
+            }
+            HirStmt::Add { lhs, value: e, .. } | HirStmt::Remove { lhs, key: e, .. } => {
+                self.lvalue(lhs, call);
+                self.expr(e, call);
+            }
+            // Loop invariants are only for proofs: they do not run.
+            HirStmt::While { cond, body, .. } => {
+                self.expr(cond, call);
+                self.stmt(body, call);
+            }
+            HirStmt::Foreach {
+                collection, body, ..
+            } => {
+                self.expr(collection, call);
+                self.stmt(body, call);
+            }
+            HirStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.expr(cond, call);
+                self.stmt(then_branch, call);
+                if let Some(eb) = else_branch {
+                    self.stmt(eb, call);
+                }
+            }
+            HirStmt::Ctor {
+                interface, args, ..
+            } => {
+                self.out.creates.insert(*interface);
+                self.exprs(args, call);
+            }
+            HirStmt::FunCall { fun, args, span } => {
+                self.exprs(args, call);
+                self.enter_call(*fun, args, *span, call);
+            }
+            HirStmt::Raise { event, args, .. } => {
+                self.expr(event, call);
+                self.exprs(args, call);
+                match self.known_event(event, call) {
+                    Some(eid) => _ = self.out.raises.insert(eid),
+                    None => self.out.raises_unknown = true,
+                }
+            }
+            HirStmt::Send {
+                target,
+                event,
+                args,
+                span,
+                ..
+            } => {
+                self.exprs([target, event], call);
+                self.exprs(args, call);
+                self.emit(event, *span, call);
+            }
+            HirStmt::Announce {
+                event, args, span, ..
+            } => {
+                self.expr(event, call);
+                self.exprs(args, call);
+                self.emit(event, *span, call);
+            }
+            HirStmt::Goto { args, .. } => self.exprs(args, call),
+            // A case is a function of its own, but it sees the parameters around it.
+            HirStmt::Receive { cases, .. } => {
+                let prog = self.prog;
+                for c in cases {
+                    self.stmts(&prog.funs[c.handler.0 as usize].body, call);
+                }
+            }
+            HirStmt::Break(_) | HirStmt::Continue(_) | HirStmt::Empty(_) | HirStmt::Error(_) => {}
+        }
+    }
+
+    fn lvalue(&mut self, lv: &HirLValue, call: &Call) {
+        match &lv.kind {
+            HirLValueKind::NamedField(base, _, _) | HirLValueKind::TupleIndex(base, _) => {
+                self.lvalue(base, call);
+            }
+            HirLValueKind::Index(base, index) => {
+                self.lvalue(base, call);
+                self.expr(index, call);
+            }
+            HirLValueKind::Var(_) | HirLValueKind::Error => {}
+        }
+    }
+
+    fn exprs<'e>(&mut self, exprs: impl IntoIterator<Item = &'e HirExpr>, call: &Call) {
+        for e in exprs {
+            self.expr(e, call);
+        }
+    }
+
+    fn expr(&mut self, expr: &HirExpr, call: &Call) {
+        match &expr.kind {
+            HirExprKind::Var(vid) => {
+                if self.prog.vars[vid.0 as usize].role == VarRole::GlobalParam {
+                    self.out.param_reads.entry(*vid).or_insert(expr.span);
+                }
+            }
+            HirExprKind::Call { fun, args } => {
+                self.exprs(args, call);
+                self.enter_call(*fun, args, expr.span, call);
+            }
+            HirExprKind::PureCall { pure, args } => {
+                self.exprs(args, call);
+                let prog = self.prog;
+                if let Some(body) = &prog.pures[pure.0 as usize].body
+                    && self.seen_pures.insert(*pure)
+                {
+                    self.expr(body, call);
+                }
+            }
+            HirExprKind::New { interface, args } => {
+                self.out.creates.insert(*interface);
+                self.exprs(args, call);
+            }
+            HirExprKind::Tuple(args) | HirExprKind::Format { args, .. } => self.exprs(args, call),
+            HirExprKind::NamedTuple(fields) => {
+                self.exprs(fields.iter().map(|(_, e)| e), call);
+            }
+            HirExprKind::FieldAccess { base: e, .. }
+            | HirExprKind::TupleAccess { base: e, .. }
+            | HirExprKind::Unary { expr: e, .. }
+            | HirExprKind::Cast { expr: e, .. }
+            | HirExprKind::Keys(e)
+            | HirExprKind::Values(e)
+            | HirExprKind::Sizeof(e)
+            | HirExprKind::Choose(Some(e)) => self.expr(e, call),
+            HirExprKind::Binary { lhs, rhs, .. } => self.exprs([&**lhs, &**rhs], call),
+            HirExprKind::Index { base, index } => self.exprs([&**base, &**index], call),
+            HirExprKind::EnumElem(..)
+            | HirExprKind::EventRef(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Int(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::Null
+            | HirExprKind::String(_)
+            | HirExprKind::This(_)
+            | HirExprKind::SpecRef(_)
+            | HirExprKind::Nondet
+            | HirExprKind::FairNondet
+            | HirExprKind::Default(_)
+            | HirExprKind::Choose(None)
+            | HirExprKind::Error => {}
+            // Only proofs evaluate these.
+            HirExprKind::MachineFieldAccess { .. }
+            | HirExprKind::EventPayloadAccess { .. }
+            | HirExprKind::Is { .. }
+            | HirExprKind::Targets { .. }
+            | HirExprKind::Inflight(_)
+            | HirExprKind::Sent(_)
+            | HirExprKind::Received(_)
+            | HirExprKind::Unsent(_)
+            | HirExprKind::StateOf(_)
+            | HirExprKind::NewSends { .. }
+            | HirExprKind::Quant { .. } => {}
+        }
+    }
+}

@@ -48,7 +48,6 @@ pub const E_INVALID_CHOOSE: &str = "E0212";
 pub const E_NULL_TARGET: &str = "E0220";
 
 // ---- E0300–E0399: p-sema (Machines, specs, scenarios & capabilities) ----
-pub const E_UNHANDLED_EVENT: &str = "E0301";
 pub const E_MISSING_START_STATE: &str = "E0302";
 pub const E_MULTIPLE_START_STATES: &str = "E0303";
 pub const E_DUP_HANDLER: &str = "E0304";
@@ -56,9 +55,7 @@ pub const E_INVALID_HANDLER_SIG: &str = "E0305";
 pub const E_INVALID_TEMPERATURE: &str = "E0306";
 pub const E_SPEC_PURITY: &str = "E0310";
 pub const E_FUN_CAPABILITY: &str = "E0311";
-pub const E_INVALID_CREATES: &str = "E0312";
 pub const E_UNDECLARED_SEND: &str = "E0313";
-pub const E_UNDECLARED_RECEIVE: &str = "E0314";
 
 // ---- E0400–E0449: p-sema (Module algebra, param & twise) ----
 pub const E_MODULE_ERROR: &str = "E0401";

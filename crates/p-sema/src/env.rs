@@ -272,6 +272,7 @@ pub fn collect_declarations(
                         payload: PType::Null,
                         receives: BTreeSet::new(),
                         sends: BTreeSet::new(),
+                        can_send: BTreeSet::new(),
                         observes: BTreeSet::new(),
                         creates: BTreeSet::new(),
                         has_explicit_receives: !m.receives.is_empty(),

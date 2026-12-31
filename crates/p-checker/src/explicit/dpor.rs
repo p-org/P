@@ -413,7 +413,8 @@ fn analyze_reg_provenance(code: &Code, fun_idx: usize) -> Vec<Vec<RegProv>> {
             | Instr::Call(dst, _, _, _)
             | Instr::Create(dst, _, _)
             | Instr::Nondet(dst, _)
-            | Instr::Choose(dst, _) => set_reg(&mut out, dst, RegProv::Unknown),
+            | Instr::Choose(dst, _)
+            | Instr::PickTarget(dst, _, _) => set_reg(&mut out, dst, RegProv::Unknown),
             Instr::Receive(ref cases) => {
                 for c in cases {
                     let target = c.target_pc as usize;
@@ -520,7 +521,9 @@ fn has_nondet_in_loop(code: &Code, fun_idx: usize, fun_has_nondet: &[bool]) -> b
         if let Some(start) = back_target {
             for body_instr in &fun.instructions[start..=pc] {
                 match *body_instr {
-                    Instr::Choose(_, _) | Instr::Nondet(_, _) => return true,
+                    Instr::Choose(..) | Instr::Nondet(..) | Instr::PickTarget(..) => {
+                        return true;
+                    }
                     Instr::Call(_, callee, _, _)
                         if fun_has_nondet.get(callee as usize).copied().unwrap_or(true) =>
                     {
@@ -906,9 +909,12 @@ fn analyze_plan_profile(code: &Code, plan_idx: usize) -> PlanDporProfile {
         .funs
         .iter()
         .map(|f| {
-            f.instructions
-                .iter()
-                .any(|i| matches!(i, Instr::Choose(_, _) | Instr::Nondet(_, _)))
+            f.instructions.iter().any(|i| {
+                matches!(
+                    i,
+                    Instr::Choose(..) | Instr::Nondet(..) | Instr::PickTarget(..)
+                )
+            })
         })
         .collect();
     loop {

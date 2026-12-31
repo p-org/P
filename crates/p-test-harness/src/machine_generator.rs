@@ -1266,7 +1266,39 @@ impl Gen {
             event = var;
         }
         let machines = self.places(&Ty::Machine, false);
-        if self.chance(35) || machines.is_empty() {
+        if self.chance(25) {
+            let mut guard = "fuel > 0".to_string();
+            let list = self.chance(50);
+            let targets = if self.chance(30) {
+                // This may hold a `null`, which fails in each engine.
+                let machine = Box::new(Ty::Machine);
+                let ty = if list {
+                    Ty::Seq(machine)
+                } else {
+                    Ty::Set(machine)
+                };
+                self.typed(&ty, 2)
+            } else {
+                let mut targets = vec!["this".to_string()];
+                for _ in 0..2 {
+                    if !machines.is_empty() && self.chance(60) {
+                        let target = self.pick(&machines).clone();
+                        guard = format!("{target} != null && {guard}");
+                        targets.insert(self.rng.gen_range(targets.len() + 1), target);
+                    }
+                }
+                let targets = targets.join(", ");
+                if list {
+                    format!("[{targets}]")
+                } else {
+                    format!("{{{targets}}}")
+                }
+            };
+            let text = format!(
+                "if ({guard}) {{ fuel = fuel - 1; send all {targets}, {event}{payload}; }}"
+            );
+            self.line(out, indent, &text);
+        } else if self.chance(35) || machines.is_empty() {
             // The fuel makes sure that a machine does not keep itself busy forever.
             let text = format!("if (fuel > 0) {{ fuel = fuel - 1; send this, {event}{payload}; }}");
             self.line(out, indent, &text);

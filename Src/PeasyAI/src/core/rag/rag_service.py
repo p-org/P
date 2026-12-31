@@ -30,6 +30,7 @@ MACHINE_SYNTAX_HINTS = [
     "Exit functions cannot have parameters.",
     "Do NOT access functions contained inside other machines.",
     "Send syntax: `send target, eventName, payload;` — target must be a machine-typed variable.",
+    "Send to each machine of a set or a sequence: `send all targets, eventName, payload;` — no loop needed.",
     "Collections are empty by default on declaration — do NOT redundantly re-initialize them.",
     "Sequence insert: `seq += (index, value)` — NOT `seq += (value)`.",
     "Set insert: `set += (element)` — parentheses required around element.",

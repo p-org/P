@@ -318,6 +318,7 @@ impl BodyChecker<'_> {
         out.push(HirStmt::Foreach {
             item: key,
             collection,
+            is_send_all: false,
             invariants,
             body: Box::new(body),
             span,

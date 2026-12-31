@@ -51,6 +51,10 @@ fn visit_stmt(
     diags: &mut Vec<Diagnostic>,
 ) {
     match stmt {
+        // A `send all` tries every order.
+        HirStmt::Foreach {
+            is_send_all: true, ..
+        } => {}
         HirStmt::Foreach {
             collection,
             body,

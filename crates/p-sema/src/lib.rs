@@ -14,6 +14,7 @@ pub mod literals;
 mod methods;
 pub mod module_algebra;
 pub mod param;
+mod send;
 mod switch;
 mod test_block;
 mod test_system;

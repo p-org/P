@@ -73,6 +73,8 @@ pub struct RuntimeConfig {
     pub default_buffer: BufferKind,
     /// If set, notes which specs received an event.
     pub spec_events: Option<SpecEventLog>,
+    /// A `send all` over a set always goes in the order of the set, as in generated Rust.
+    pub send_all_in_order: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -82,6 +84,7 @@ impl Default for RuntimeConfig {
             max_instructions_per_step: Some(DEFAULT_MAX_INSTRUCTIONS_PER_STEP),
             default_buffer: BufferKind::Queue,
             spec_events: None,
+            send_all_in_order: false,
         }
     }
 }
@@ -1079,6 +1082,26 @@ impl Runtime {
         self.monitors
             .iter()
             .any(|mon| self.monitor_observes(mon, sender_iface, event_id))
+    }
+
+    /// The first of `targets` to which a handler sends `event` without a pause, that is, where it
+    /// makes no difference when the message arrives. A `send all` sends to those first, which is
+    /// no choice: for every run in which such a message comes later, there is one with the same
+    /// result in which it comes now.
+    fn target_without_pause(
+        &self,
+        sender_iface: Option<u32>,
+        event: &Value,
+        targets: &[Value],
+    ) -> Option<usize> {
+        if matches!(event, Value::Event(id) if self.is_observed(sender_iface, *id)) {
+            return None;
+        }
+        targets.iter().position(|target| match target {
+            Value::Machine(id) => (self.actor_index(*id))
+                .is_none_or(|i| !self.arrival_order_matters(self.machines[i].machine_id)),
+            _ => true,
+        })
     }
 
     fn find_next_dequeue_index(&self, m: &MachineInstance) -> Option<usize> {
@@ -2570,6 +2593,47 @@ impl Runtime {
                             cont,
                             dst,
                             choices,
+                            fair: false,
+                        });
+                    }
+                    Instr::PickTarget(dst, set, ev_reg) => {
+                        let ExecOwner::Actor(actor_idx) = owner else {
+                            return Err(VmError::InvalidOperation(
+                                "monitor cannot execute 'send'".into(),
+                            ));
+                        };
+                        let sender_iface = self.machines[actor_idx].interface_id;
+                        let targets = match &frame.regs[set as usize] {
+                            Value::Set(targets) if !targets.is_empty() => targets.clone(),
+                            other => {
+                                return Err(VmError::InvalidOperation(format!(
+                                    "'send all' needs a set with a machine, found tag {}",
+                                    other.tag()
+                                )));
+                            }
+                        };
+                        let next = match self.config.send_all_in_order || targets.len() == 1 {
+                            true => Some(0),
+                            false => {
+                                let event = &frame.regs[ev_reg as usize];
+                                self.target_without_pause(sender_iface, event, &targets)
+                            }
+                        };
+                        if let Some(next) = next {
+                            frame.regs[dst as usize] = targets[next].clone();
+                            continue;
+                        }
+                        if targets.len() > MAX_CHOICES {
+                            return Err(VmError::InvalidOperation(format!(
+                                "'send all' to a set of {} machines exceeds maximum allowed choices ({MAX_CHOICES})",
+                                targets.len()
+                            )));
+                        }
+                        return Ok(StepOutcome::SuspendChoose {
+                            frames,
+                            cont,
+                            dst,
+                            choices: ChooseDomain::Values(targets.as_ref().clone()),
                             fair: false,
                         });
                     }

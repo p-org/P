@@ -827,16 +827,8 @@ Here is an example of named function:
 <named_function_example>
   fun BroadcastToAllParticipants(message: event, payload: any)
   {
-    // function body is a sequence of variable declarations followed by a sequence of statements
-    var isComplete: bool;
-    var i: int;
-
-    isComplete = true;
-    i = 1;
-    while (i < sizeof(participants)) {
-      send participants[i], message, payload;
-      i = i + 1;
-    }
+    broadcasts += 1;
+    send all participants, message, payload;
   }
 </named_function_example>
 
@@ -1300,8 +1292,10 @@ state HandleRequest {
 3. Sends in P are asynchronous and non-blocking. Statement send t, e, v enqueues the event e with payload v into the target machine t's message buffer.
 4. Within EACH machine where you write the send statement, declare variable for the target machine t with the same type as the target machine. If the type for target machine does not exist, declare t as a machine.
 5. t should ALWAYS be a machine and v should ALWAYS be of the same type as the payload type defined for the event e. Do NOT use nested named tuples as the payload v when the payload type is a single field named tuple.
+6. To send the same message to several machines, write `send all ts, e, v;`, where ts is a set or a sequence of machines. The targets, the event and the payload are computed once. The machines of a sequence get the message in order, and `p check` tries every order for a set. The sender gets one too if it is in the collection. Prefer this to a loop.
 
 Syntax:: send lvalue, expr (, rvalue)?;
+send all collection, expr (, rvalue)?;
 lvalue should STRICTLY be of the same type as the target machine t.
 rvalue should STRICTLY be of the same type as the payload type defined for the event. Do NOT use nested named tuples as the payload when the payload type is a single field named tuple.
 
@@ -1328,6 +1322,19 @@ Here is an example of send event with payload:
 var server: BankServer;
 send server, eReadQueryResp, (accountId = query.accountId, balance = balance[query.accountId]);
 </send_event_with_payload_example>
+
+Here is an example of a message to several machines:
+<send_all_example>
+machine Proposer {
+    var acceptors: set[Acceptor];
+    var ballot: int;
+
+    entry {
+      ballot += 1;
+      send all acceptors, ePrepare, (from = this, ballot = ballot);
+    }
+}
+</send_all_example>
 
 Here is an INCORRECT example of send event with payload:
 <send_event_with_payload_incorrect_example>

@@ -585,6 +585,7 @@ pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
     enc.write_opt_usize(rt.config.max_queue_size);
     enc.write_opt_usize(rt.config.max_instructions_per_step);
     enc.write_u8(rt.config.default_buffer as u8);
+    enc.write_u8(u8::from(rt.config.send_all_in_order));
 
     // Encode dynamic strings appended after the compile-time interner seed.
     let base_len = if rt.code.strings.is_empty() {
@@ -1062,6 +1063,7 @@ pub fn decode_canonical_with(
         max_queue_size,
         max_instructions_per_step,
         default_buffer,
+        send_all_in_order: dec.read_u8()? != 0,
         spec_events: None,
     };
 

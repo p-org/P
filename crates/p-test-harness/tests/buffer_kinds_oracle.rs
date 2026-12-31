@@ -36,10 +36,20 @@ enum Num {
     X,
 }
 
+/// At least two different machines.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Targets {
+    /// In this order.
+    Seq(Vec<usize>),
+    /// In any order.
+    Set(Vec<usize>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Stmt {
     /// Machine 0 is the collector.
     Send(usize, usize, Num),
+    SendAll(Targets, usize, Num),
     SendHalt(usize),
     Set(i64),
     Choose(Vec<Stmt>, Vec<Stmt>),
@@ -109,6 +119,19 @@ impl Gen {
         }
     }
 
+    fn targets(&mut self) -> Targets {
+        let mut all: Vec<usize> = (0..self.machines).collect();
+        for i in (1..all.len()).rev() {
+            all.swap(i, self.rng.gen_range(i + 1));
+        }
+        all.truncate(2 + self.rng.gen_range(all.len() - 1));
+        if self.rng.gen_bool(2, 3) {
+            Targets::Set(all)
+        } else {
+            Targets::Seq(all)
+        }
+    }
+
     /// Up to two actions of a state, if the program has any.
     fn some_actions(&mut self, state: usize) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -145,6 +168,10 @@ impl Gen {
                 self.rng.gen_range(100)
             };
             match pick {
+                0..70 if event < EVENTS && !self.focus && self.rng.gen_bool(1, 5) => {
+                    let event = event + self.rng.gen_range(EVENTS - event);
+                    out.push(Stmt::SendAll(self.targets(), event, num));
+                }
                 0..70 if event < EVENTS => {
                     let to = if self.focus {
                         usize::from(self.rng.gen_bool(2, 3))
@@ -256,14 +283,24 @@ fn annotation(buffer: Option<BufferKind>) -> String {
 
 fn text(body: &[Stmt]) -> String {
     let mut out = String::new();
+    let text_of = |num: &Num| match num {
+        Num::Lit(n) => n.to_string(),
+        Num::X => "x".to_string(),
+    };
     for stmt in body {
         let _ = match stmt {
             Stmt::Send(to, event, num) => {
-                let num = match num {
-                    Num::Lit(n) => n.to_string(),
-                    Num::X => "x".to_string(),
+                write!(out, "send peers[{to}], e{event}, {}; ", text_of(num))
+            }
+            Stmt::SendAll(targets, event, num) => {
+                let (all, open, close) = match targets {
+                    Targets::Seq(all) => (all, "[", "]"),
+                    Targets::Set(all) => (all, "{", "}"),
                 };
-                write!(out, "send peers[{to}], e{event}, {num}; ")
+                let all: Vec<String> = all.iter().map(|to| format!("peers[{to}]")).collect();
+                let all = all.join(", ");
+                let num = text_of(num);
+                write!(out, "send all {open}{all}{close}, e{event}, {num}; ")
             }
             Stmt::SendHalt(to) => write!(out, "send peers[{to}], halt; "),
             Stmt::Set(n) => write!(out, "x = {n}; "),
@@ -472,6 +509,26 @@ impl Explorer<'_> {
                         .state(w, state)
                         .map(|s| s.entry.iter().cloned().collect())
                         .unwrap_or_default();
+                }
+                // One send to a target that may be the next one, and then the others.
+                Stmt::SendAll(targets, event, num) => {
+                    let nexts = match &targets {
+                        Targets::Seq(_) => 0..1,
+                        Targets::Set(all) => 0..all.len(),
+                    };
+                    for i in nexts {
+                        let mut targets = targets.clone();
+                        let (Targets::Seq(all) | Targets::Set(all)) = &mut targets;
+                        let to = all.remove(i);
+                        let is_last = all.is_empty();
+                        let mut rest = body.clone();
+                        if !is_last {
+                            rest.push_front(Stmt::SendAll(targets, event, num));
+                        }
+                        rest.push_front(Stmt::Send(to, event, num));
+                        self.run(world.clone(), w, rest, out);
+                    }
+                    return;
                 }
                 Stmt::Send(..) | Stmt::SendHalt(_) => {
                     let (to, event, value) = match stmt {
@@ -981,6 +1038,7 @@ fn pool(seed: u64, forbidden: Option<&[i64]>) -> (String, BufferKind) {
         "send c, eLog, 50 + m.n; ",
         "last = m.from; ",
         "if (last != default(machine)) { send last, eAnswer, 7; } ",
+        "known.add(m.from); send all known, eAnswer, 8; ",
     ];
     let on_one = body(&hub, 2);
     let on_two = body(&hub, 2);
@@ -1012,7 +1070,7 @@ machine C{} {{
   start state S {{ on eLog do (n: int) {{ log += (sizeof(log), n); {check} }} }}
 }}
 machine Hub{} {{
-  var c: machine; var last: machine;
+  var c: machine; var last: machine; var known: set[machine];
   start state First {{
     entry (x: machine) {{ c = x; }}
     {first}

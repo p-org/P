@@ -1375,7 +1375,7 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                                 }
                             }
                         }
-                        Instr::Choose(dst, Some(arg)) => {
+                        Instr::Choose(dst, Some(arg)) | Instr::PickTarget(dst, arg, _) => {
                             let arg_t = regs.get(arg as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(dst as usize) {
                                 local_changed |= r.merge(&arg_t);
@@ -1651,7 +1651,8 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::Call(d, _, _, _)
         | Instr::Create(d, _, _)
         | Instr::Nondet(d, _)
-        | Instr::Choose(d, _) => Some(d),
+        | Instr::Choose(d, _)
+        | Instr::PickTarget(d, _, _) => Some(d),
         Instr::StoreField(_, _)
         | Instr::TupleSet(_, _, _)
         | Instr::IndexSet(_, _, _)
@@ -1739,6 +1740,10 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
             if let Some(r) = opt {
                 out.push(r);
             }
+        }
+        Instr::PickTarget(_, set, ev) => {
+            out.push(set);
+            out.push(ev);
         }
         Instr::Send(t, ev, opt) => {
             out.push(t);

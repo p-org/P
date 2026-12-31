@@ -1939,6 +1939,11 @@ impl<'a> Parser<'a> {
     fn parse_send_stmt(&mut self, is_ghost: bool, ghost_span: Option<Span>) -> Result<Stmt, ()> {
         let sspan = self.expect(TokenKind::Send)?.span;
         let start = ghost_span.unwrap_or(sspan);
+        let all = self.at_all().then(|| self.bump().span);
+        if let (Some(all), Some(ghost)) = (all, ghost_span) {
+            let text = "`send all` cannot be `ghost`; write a loop with a `ghost send`";
+            self.error(ghost.merge(all), text);
+        }
         let target = self.parse_expr()?;
         self.expect(TokenKind::Comma)?;
         let event = self.parse_expr()?;
@@ -1950,11 +1955,26 @@ impl<'a> Parser<'a> {
         let end = self.expect(TokenKind::Semi)?.span;
         Ok(Stmt::Send {
             is_ghost,
+            all,
             target,
             event,
             args,
             span: start.merge(end),
         })
+    }
+
+    /// `all` is not a reserved word. In `send all, e;` it is a variable, and so it is in
+    /// `send all[0], e;` and `send all(1), e;`, but not with a space after it.
+    fn at_all(&self) -> bool {
+        use TokenKind::*;
+        let next = self.peek_at(1);
+        self.at_ident_text("all")
+            && match next.kind {
+                LParen | LBrack => next.span.start > self.peek().span.end,
+                Ident | LBrace | This | New | If | Default | Choose | Keys | Values | Null
+                | IntLit | StringLit => true,
+                _ => false,
+            }
     }
 
     fn parse_announce_stmt(

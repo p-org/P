@@ -1808,7 +1808,8 @@ impl VmMonitor {
                     | Instr::Announce(..)
                     | Instr::Receive(..)
                     | Instr::Nondet(..)
-                    | Instr::Choose(..) => {
+                    | Instr::Choose(..)
+                    | Instr::PickTarget(..) => {
                         return Err(format!(
                             "monitor '{}' cannot execute actor/nondet instruction {:?}",
                             self.name(),

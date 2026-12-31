@@ -13,7 +13,7 @@ use crate::hir::{
     AxiomId, FunId, GroupId, HirAxiom, HirExpr, HirExprKind, HirInitCondition, HirInvariant,
     HirInvariantGroup, HirLValue, HirLValueKind, HirProofBlock, HirProofItem, HirReachable,
     HirStateAction, HirStmt, InitId, InvariantId, IsTarget, MachineId, Program, ProofId, PureId,
-    ReachableId, VarId,
+    ReachableId, TestId, VarId,
 };
 use crate::index::SymbolRef;
 use crate::ty::{PType, format_type, is_assignable_from, is_same_type};
@@ -172,16 +172,33 @@ pub fn check_verification_and_ghosts(
         });
     }
 
+    let mut reachables = Vec::new();
     for &(file_idx, decl_idx) in &ast_index.reachable_asts {
-        let TopDecl::Reachable(r) = &files[file_idx].decls[decl_idx] else {
-            continue;
-        };
-        let body = check_bool_verif_expr(&r.body, "reachable", prog, diag)?;
+        if let TopDecl::Reachable(r) = &files[file_idx].decls[decl_idx] {
+            reachables.push((r, None));
+        }
+    }
+    for idx in 0..prog.tests.len() {
+        let id = TestId(idx as u32);
+        let ast = (ast_index.test_ast.get(&id)).map(|&(file, decl)| &files[file].decls[decl]);
+        if let Some(TopDecl::Test(test)) = ast {
+            let block = test.block.iter();
+            reachables.extend(block.flat_map(|b| &b.reachables).map(|r| (r, Some(id))));
+        }
+    }
+    for (r, test) in reachables {
+        let mut locals = FxHashMap::default();
+        for &param in test.iter().flat_map(|t| &prog.tests[t.0 as usize].params) {
+            locals.insert(prog.vars[param.0 as usize].name.clone(), param);
+        }
+        let (kind, fid) = ("reachable", FunId(0));
+        let body = check_bool_verif_expr_with_owner(&r.body, kind, fid, None, locals, prog, diag)?;
         let id = ReachableId(prog.verif.reachables.len() as u32);
         prog.index.record_def(SymbolRef::Reachable(id), r.name.span);
         prog.verif.reachables.push(HirReachable {
             id,
             name: r.name.name.clone(),
+            test,
             body,
             span: r.span,
         });

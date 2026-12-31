@@ -151,6 +151,10 @@ pub enum ExpectVerdict {
     InvariantsNotChecked,
     /// No bug, but the check got to no state that satisfies some `reachable`.
     NotReached,
+    /// The test has `expect violation X;` and the check found it.
+    Expected(ExpectedBug),
+    /// The test has `expect violation X;` and the check did not find it.
+    ExpectedNotFound,
 }
 
 impl ExpectVerdict {
@@ -161,6 +165,15 @@ impl ExpectVerdict {
         }
         if let Some(rest) = s.strip_prefix("bug(").and_then(|r| r.strip_suffix(')')) {
             return Ok(Self::Bug(ExpectedBug::parse(rest)?));
+        }
+        if let Some(rest) = s
+            .strip_prefix("expected(")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            return Ok(Self::Expected(ExpectedBug::parse(rest)?));
+        }
+        if s.eq_ignore_ascii_case("expected-not-found") {
+            return Ok(Self::ExpectedNotFound);
         }
         if s.eq_ignore_ascii_case("discarded") {
             return Ok(Self::Discarded);
@@ -180,7 +193,7 @@ impl ExpectVerdict {
                 .ok_or_else(|| format!("unknown limit '{rest}' in `incomplete(..)`"));
         }
         Err(format!(
-            "invalid expectation '{s}' (expected `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)`, `discarded`, `invariants-not-checked` or `not-reached`)"
+            "invalid expectation '{s}' (expected `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)`, `discarded`, `invariants-not-checked`, `not-reached`, `expected(<BugCategory>)` or `expected-not-found`)"
         ))
     }
 }

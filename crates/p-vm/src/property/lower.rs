@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use p_ir::p_sema::hir::{
-    CollectionOp, EVENT_NULL, EventId, HirExpr, HirExprKind, HirStmt, IsTarget, MachineId, PureId,
-    QueryOver, VarId,
+    CollectionOp, EVENT_NULL, EventId, HirExpr, HirExprKind, HirReachable, HirStmt, IsTarget,
+    MachineId, PureId, QueryOver, VarId,
 };
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, MachineKind, QuantKind, UnaryOp};
-use p_ir::{CoreProgram, IrVar};
+use p_ir::{CoreProgram, Expected, IrVar};
 use p_span::Span;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
@@ -63,8 +63,23 @@ fn is_message_type(ty: &PType) -> bool {
 }
 
 impl Properties {
-    /// Prepares the declarations of `core` for the test at `plan_idx`.
+    /// Prepares what `p check --invariants` evaluates in the test at `plan_idx`.
     pub fn compile(core: &CoreProgram, code: &Code, plan_idx: usize) -> Self {
+        Self::for_test(core, code, plan_idx, true).unwrap_or_default()
+    }
+
+    /// Prepares what the test at `plan_idx` looks at, or `None` if that is nothing. `all` stands
+    /// for `--invariants`. Without it, only what the block of the test names is evaluated.
+    ///
+    /// A test that expects a violation evaluates nothing else: it may break other declarations
+    /// too, also an axiom, and that is no news.
+    pub fn for_test(core: &CoreProgram, code: &Code, plan_idx: usize, all: bool) -> Option<Self> {
+        let plan = &core.plans[plan_idx];
+        let wanted = |kind: PropertyKind, name: &SmolStr| match &plan.expect {
+            Some(Expected::Invariant(it)) => kind == PropertyKind::Invariant && name == it,
+            Some(Expected::Spec(..)) => false,
+            None => all,
+        };
         let mut lower = Lower {
             core,
             code,
@@ -93,17 +108,29 @@ impl Properties {
         });
         let invariants = (verif.invariants.iter())
             .map(|i| (i.name.clone(), PropertyKind::Invariant, i.span, &i.body));
-        let reachables = (verif.reachables.iter())
-            .map(|r| (r.name.clone(), PropertyKind::Reachable, r.span, &r.body));
-        let all: Vec<(SmolStr, PropertyKind, Span, &HirExpr)> =
-            (axioms.chain(inits).chain(invariants).chain(reachables)).collect();
+        let (of_tests, global): (Vec<&HirReachable>, Vec<&HirReachable>) =
+            (verif.reachables.iter()).partition(|r| r.test.is_some());
+        let mut chosen: Vec<(SmolStr, PropertyKind, Span, &HirExpr)> = (axioms.chain(inits))
+            .chain(invariants)
+            .chain(global.into_iter().map(reachable))
+            .filter(|(name, kind, ..)| wanted(*kind, name))
+            .collect();
+        let global = chosen.len();
+        let of_this_test = of_tests
+            .into_iter()
+            .filter(|r| plan.reachables.contains(&r.id));
+        chosen.extend(of_this_test.map(reachable));
+        if chosen.is_empty() && (!all || plan.expect.is_some()) {
+            return None;
+        }
 
         let mut lowered = Vec::new();
-        for (name, kind, span, body) in all {
+        for (i, (name, kind, span, body)) in chosen.into_iter().enumerate() {
             // A name order that only an unchecked property looks at does not matter.
             let by_name = lower.by_name;
             let missing = lower.missing_spec(body, &mut BTreeSet::new());
-            let needs_other_test = missing.is_some();
+            // What a test expects or has in its block is about this test.
+            let needs_other_test = missing.is_some() && plan.expect.is_none() && i < global;
             let ready = missing.map_or(Ok(()), |spec| {
                 Err(format!(
                     "it reads spec `{}`, which test `{}` does not check",
@@ -120,6 +147,7 @@ impl Properties {
                         name,
                         kind,
                         span,
+                        of_this_test: i >= global,
                         specs: Vec::new(),
                         needs: Vec::new(),
                         body,
@@ -184,7 +212,7 @@ impl Properties {
         out.plans = plans;
         out.by_name = lower.by_name;
         out.note_needs(code);
-        out
+        Some(out)
     }
 
     /// Finds out what the runs have to remember for the properties.
@@ -223,6 +251,10 @@ impl Properties {
         }
         self.history = history;
     }
+}
+
+fn reachable(r: &HirReachable) -> (SmolStr, PropertyKind, Span, &HirExpr) {
+    (r.name.clone(), PropertyKind::Reachable, r.span, &r.body)
 }
 
 /// The functions that `ex` calls, directly or not.

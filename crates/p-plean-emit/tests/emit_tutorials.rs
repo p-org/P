@@ -1029,6 +1029,25 @@ invariant fine: forall (m: M) :: m is S;
     assert!(!with_reachable.not_covered[0].blocks_pass);
     assert!((with_reachable.not_covered[0].what).contains("reachable 'started'"));
 
+    // What a test says about itself is for `p check` alone. A proof covers every run, whatever a
+    // test does, so there is nothing to report either.
+    let with_test = |clauses: &str| {
+        emit_with_diagnostics(&format!(
+            "{one}machine D {{ start state S {{ entry {{ new M(); }} }} }}
+test tc {{ system {{ M }}; main D; {clauses} }}
+"
+        ))
+    };
+    let plain = with_test("");
+    for clauses in [
+        "expect violation fine;",
+        "reachable started: exists (x: e) :: sent x;",
+    ] {
+        let emitted = with_test(clauses);
+        assert_eq!(emitted.protocol_lean, plain.protocol_lean, "{clauses}");
+        assert_eq!(emitted.not_covered.len(), plain.not_covered.len());
+    }
+
     let looping_spec = emit_with_diagnostics(
         "event e;
 spec W observes e { var n: int; start state S { on e do { while (n < 3) { n = n + 1; } } } }

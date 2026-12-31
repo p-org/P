@@ -3519,11 +3519,14 @@ impl<'a> Formatter<'a> {
         let mut prev_end = trail;
         let mut checks = block.checks.iter();
         let mut defines = block.defines.iter();
+        let mut reachables = block.reachables.iter();
         for (i, item) in block.order.iter().enumerate() {
             let next_start = (block.order.get(i + 1)).map_or(rbrace_start, |n| n.span().start);
             let span = item.span();
             self.prepare_item(span.start, prev_end, false, i > 0);
-            self.write_indent();
+            if !matches!(item, TestItem::Reachable(_)) {
+                self.write_indent();
+            }
             let last = match item {
                 TestItem::System(_) => {
                     self.out.push_str("system ");
@@ -3554,8 +3557,24 @@ impl<'a> Formatter<'a> {
                         end
                     }
                 }
-                TestItem::Define(_) => {
-                    self.format_definition(defines.next().expect("one for each item"));
+                TestItem::Expect(_) => {
+                    let name = block.expect.as_ref().expect("there is such an item");
+                    self.out.push_str("expect ");
+                    let word = token(self, TokenKind::Ident, span.start + 6, name.span.start);
+                    let start = word - "violation".len() as u32;
+                    self.flush_inline_comments(start, Some(span.start + 6), true, false);
+                    self.out.push_str("violation ");
+                    self.flush_inline_comments(name.span.start, Some(word), true, false);
+                    self.out.push_str(name.as_str());
+                    name.span.end
+                }
+                TestItem::Define(_) | TestItem::Reachable(_) => {
+                    if matches!(item, TestItem::Define(_)) {
+                        self.format_definition(defines.next().expect("one for each item"));
+                    } else {
+                        let property = reachables.next().expect("one for each item");
+                        self.format_named_property("reachable", property);
+                    }
                     let trail = self.flush_trailing_same_line_comments(span.end, next_start, false);
                     self.out.push('\n');
                     prev_end = Some(trail.unwrap_or(span.end));

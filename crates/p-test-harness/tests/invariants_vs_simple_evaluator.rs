@@ -70,6 +70,7 @@ impl Case {
         let mut core = self.only(i);
         let formula = core.verif.invariants.remove(0);
         core.verif.reachables = vec![HirReachable {
+            test: None,
             id: ReachableId(0),
             name: formula.name,
             body: formula.body,

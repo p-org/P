@@ -1132,3 +1132,37 @@ test tc {
     let formatted = assert_format_invariants("trailing", src, &FormatOptions::default());
     assert_eq!(formatted, want);
 }
+
+#[test]
+fn formats_what_a_test_expects() {
+    let src = "machine M { start state S { } } invariant a : true ;
+test tcOne { system { M } ; main M ; // main
+expect /* 1 */ violation /* 2 */ a /* 3 */ ; // expect
+}
+test tcTwo { system { M }; main M; reachable   one : exists (m : M) :: m is S ; // one
+// two
+reachable /* 4 */ two : true ; }
+";
+    let want = "machine M {
+    start state S {}
+}
+
+invariant a: true;
+
+test tcOne {
+    system { M };
+    main M; // main
+    expect /* 1 */ violation /* 2 */ a /* 3 */; // expect
+}
+
+test tcTwo {
+    system { M };
+    main M;
+    reachable one: exists (m: M) :: m is S; // one
+    // two
+    reachable /* 4 */ two: true;
+}
+";
+    let formatted = assert_format_invariants("expect", src, &FormatOptions::default());
+    assert_eq!(formatted, want);
+}

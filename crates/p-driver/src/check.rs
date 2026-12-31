@@ -506,8 +506,10 @@ Options:
   --invariants                   Also evaluate each `invariant` in every state in which no handler is running, look for
                                  such a state that satisfies each `reachable`, and evaluate each `init-condition` and
                                  `axiom` when the main machine has created the system; the report says how often, and
-                                 names those that cannot be checked (switches --dpor off)
-  --mutation                     Run bytecode mutation testing on the selected plan
+                                 names those that cannot be checked (switches --dpor off).
+                                 A `reachable` or `expect violation` inside a test needs no option
+  --mutation                     Run bytecode mutation testing on the selected tests, without those that have an
+                                 `expect violation`
   --timeout <secs>               Maximum checking duration in seconds
   --max-queue-size <N>           Bound per-machine inbox queue length; runs that need more are cut (incomplete)
   --liveness-threshold <N>       In fair schedules, report a spec hot for more than N steps since it was last cold
@@ -524,9 +526,9 @@ Options:
   -h, --help                     Show this help text
 
 Exit codes:
-  0  pass (with --expect-bug: a bug was found)
-  1  bug found, expected bug not found, compile error, or no test that ran got to a state that
-     satisfies some `reachable` (NOT REACHED, only with --invariants)
+  0  pass (with --expect-bug: a bug was found; for a test with `expect violation X;`: X failed)
+  1  bug found, expected bug or violation not found, compile error, or no test that ran got to a
+     state that satisfies some `reachable` (NOT REACHED)
   2  command-line usage error
   3  no bug, but no pass either: the check stopped at a limit (INCOMPLETE), every run was
      discarded by a false `assume`, the model declares no test (NOTHING CHECKED), or some
@@ -534,6 +536,9 @@ Exit codes:
 
 Without --invariants, `p check` does not evaluate `invariant`, `init-condition`, `axiom` and
 `reachable`, and says so if the model has any. `p verify` uses the first three in proofs.
+What a test itself says is evaluated in any case: `reachable name: e;` has to be reached by this
+test, and `expect violation X;`, for an invariant or a spec X, has to be found. A test with
+`expect violation` looks for nothing else, and reports the other bugs that it meets as notes.
 
 A model without a `test` is checked only if it has a machine `Main` without a parameter. That
 check starts with this machine, includes every machine and spec, and is called `Default`.
@@ -629,6 +634,39 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             host.write_stdout(&format!("{}\n", render_check_json(vec![report])));
         }
         return exit_code;
+    }
+
+    // Mutation testing asks which changes of the model the specs notice, and a test that expects a
+    // violation fails without any change.
+    let mut selected_indices = selected_indices;
+    if opts.mutation {
+        selected_indices.retain(|&i| {
+            let test = &core.plans[i];
+            if test.expect.is_some() {
+                host.write_stderr(&format!(
+                    "note: mutation testing leaves out test '{}', which expects a violation\n",
+                    test.name
+                ));
+            }
+            test.expect.is_none()
+        });
+        if selected_indices.is_empty() {
+            host.write_stderr("error: no test is left for mutation testing\n");
+            return 2;
+        }
+    } else if opts.mode == "feedbackpct" {
+        let own = |i: &&usize| {
+            let test = &core.plans[**i];
+            test.expect.is_some() || !test.reachables.is_empty()
+        };
+        if let Some(&i) = selected_indices.iter().find(own) {
+            host.write_stderr(&format!(
+                "error: test '{}' has an `expect violation` or a `reachable`, which does not work \
+                 with --mode feedbackpct; use bugfinding, pex, bfs, iddfs or auto\n",
+                core.plans[i].name
+            ));
+            return 2;
+        }
     }
 
     // 5. Run selected verification engine on each selected plan.
@@ -769,7 +807,9 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             }
         };
 
-        if !opts.config.invariants {
+        outcome.report.with_invariants = opts.config.invariants;
+        // The report of a test that expects a violation says that nothing else was checked.
+        if !opts.config.invariants && outcome.report.expected_violation.is_none() {
             outcome.report.not_evaluated = NotEvaluated::of(core);
         }
 

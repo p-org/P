@@ -1144,11 +1144,21 @@ pub struct HirTestDecl {
     pub info: Option<ModuleInfo>,
     /// The `define` clauses. Nothing is captured.
     pub defines: Vec<HirDefinition>,
+    /// `expect violation X;`
+    pub expect: Option<HirExpected>,
     /// The parameters that a test with a block declares.
     pub params: Vec<VarId>,
     pub param_assignments: Vec<BTreeMap<VarId, ConstVal>>,
     pub twise: Option<TWise>,
     pub span: Span,
+}
+
+/// What a test with `expect violation X;` has to break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HirExpected {
+    Invariant(InvariantId),
+    /// One of the specs that the test checks.
+    Spec(MachineId),
 }
 
 /// A spec that a test checks. One spec can be there several times, with other arguments.
@@ -1228,6 +1238,8 @@ pub struct HirInitCondition {
 pub struct HirReachable {
     pub id: ReachableId,
     pub name: SmolStr,
+    /// The test that has it in its block. It is about that test only.
+    pub test: Option<TestId>,
     pub body: HirExpr,
     pub span: Span,
 }

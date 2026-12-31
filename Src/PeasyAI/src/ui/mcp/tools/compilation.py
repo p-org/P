@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 import logging
 
+from core.compilation.checker_error_parser import describe_missing_violation
 from core.security import validate_project_path, PathSecurityError, sanitize_error
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,11 @@ def _describe_failures(result) -> Dict[str, Any]:
             failures[test] = {"output": result.trace_logs.get(test, "")[-4000:]}
         elif report.get("bug"):
             failures[test] = {**report["bug"], "replay": report.get("replay")}
+        elif describe_missing_violation(report):
+            failures[test] = {
+                "message": describe_missing_violation(report),
+                "expected_violation": report.get("expected_violation"),
+            }
         else:
             failures[test] = {"lints": report.get("lints", [])}
     return failures
@@ -123,7 +129,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
 
     @mcp.tool(
         name="peasy-ai-check",
-        description="Run PChecker on a compiled P project to verify correctness via model checking. The project must compile successfully first (use peasy-ai-compile). Explores random schedules to find concurrency bugs like deadlocks, assertion failures, and unhandled events. For each failed test, 'bugs' has the message, the place in the code, the steps that lead to the bug and a replay string. For each test, also a passed one, 'unchecked' names what the check says nothing about. Set 'invariants' for a model with `invariant`, `init-condition`, `axiom` or `reachable` declarations; without it they are ignored."
+        description="Run PChecker on a compiled P project to verify correctness via model checking. The project must compile successfully first (use peasy-ai-compile). Explores random schedules to find concurrency bugs like deadlocks, assertion failures, and unhandled events. For each failed test, 'bugs' has the message, the place in the code, the steps that lead to the bug and a replay string. For each test, also a passed one, 'unchecked' names what the check says nothing about. Set 'invariants' for a model with `invariant`, `init-condition`, `axiom` or `reachable` declarations; without it they are ignored, except for a `reachable` inside a test. A test with `expect violation X;` passes if X fails."
     )
     def p_check(params: PCheckParams) -> Dict[str, Any]:
         logger.info(f"[TOOL] peasy-ai-check: {params.path}")
@@ -158,8 +164,10 @@ def register_compilation_tools(mcp, get_services, with_metadata):
         coverage = getattr(result, "coverage", None)
         if coverage:
             payload["coverage"] = coverage
-        if params.invariants:
-            payload["properties"] = _results_of_properties(result)
+        # A test can also have a `reachable` of its own, which needs no option.
+        properties = _results_of_properties(result)
+        if params.invariants or any(properties.values()):
+            payload["properties"] = properties
         return with_metadata("peasy-ai-check", payload)
 
     return {"p_compile": p_compile, "p_check": p_check}

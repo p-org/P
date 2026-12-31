@@ -10,6 +10,7 @@ use p_vm::replay::{CoverageSnapshot, CoverageTracker, TraceEvent, TraceEventKind
 use p_vm::runtime::{FailedStart, MachineStage, Runtime, RuntimeConfig};
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmError, VmStepper};
 
+use crate::expectation::{expected, is_instance};
 use crate::quality::shrink::{LivenessTracker, classify_vm_error};
 use crate::report::{BugCategory, BugSummary, ExecutionTrace, TraceStep};
 
@@ -330,7 +331,12 @@ pub fn find_hot_monitor_info(
     code: &Code,
     rt: &Runtime,
 ) -> (Option<String>, Option<String>, Option<Span>) {
-    for mon in rt.monitors() {
+    // The one that the test expects comes first.
+    let expected = expected(code, rt.plan_idx());
+    let is_other = |m: MachineInstanceId| !expected.is_some_and(|it| is_instance(it, rt, m));
+    let mut monitors: Vec<_> = rt.monitors().iter().collect();
+    monitors.sort_by_key(|mon| is_other(mon.id));
+    for mon in monitors {
         let mdef = &code.machines[mon.machine_id as usize];
         if mdef.kind == p_ir::p_sema::MachineKind::Scenario {
             continue;

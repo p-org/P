@@ -138,7 +138,9 @@ jobs:
       - name: High-iteration structured differential protocol fuzzing (200 generated models)
         env:
           P4_FUZZ_CASES: "200"
-        run: cargo test -p p-test-harness --release --test structured_differential -- --nocapture
+        run: >-
+          cargo test -p p-test-harness --release --test structured_differential
+          --test invariants_vs_simple_evaluator --test expected_violations_random -- --nocapture
       - name: Release throughput smoke benchmark (ClientServer s=500 & Raft s=200)
         run: |
           cargo build --release --bin p

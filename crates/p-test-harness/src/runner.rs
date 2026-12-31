@@ -784,8 +784,7 @@ fn run_check_or_conformance_mode(
     for plan_idx in 0..code.plans.len() {
         // Verify `hash_incremental == hash_full` and `decode(encode(s)) == s` codec round-trip.
         verify_vm_invariants(&code, plan_idx)?;
-        if dirs.invariants {
-            let properties = Properties::compile(core, &code, plan_idx);
+        if let Some(properties) = Properties::for_test(core, &code, plan_idx, dirs.invariants) {
             verify_vm_invariants_with(&code, plan_idx, Some(&properties))?;
         }
         report.vm_invariants_verified = true;
@@ -909,7 +908,8 @@ fn run_check_or_conformance_mode(
             }
 
             // Replay & shrink verification for buggy tests.
-            if let ExpectVerdict::Bug(expected_bug) = expected_verdict
+            if let ExpectVerdict::Bug(expected_bug) | ExpectVerdict::Expected(expected_bug) =
+                expected_verdict
                 && (dirs.verify_replay || dirs.verify_shrink)
             {
                 verify_bug_replay_and_shrink(
@@ -1020,7 +1020,7 @@ pub fn run_explicit_engine_with(
         }
         EngineKind::PexDpor | EngineKind::PexAmple => {
             cfg.enable_dpor = true;
-            if cfg.invariants {
+            if Properties::for_test(core, &code, plan_idx, cfg.invariants).is_some() {
                 // The engine has to notice by itself that it cannot use the reduction.
                 cfg.check_liveness &= engine == EngineKind::PexAmple;
                 ExplicitEngine::run_with_context(core, code, plan_idx, reg, sm, &cfg)
@@ -1076,6 +1076,7 @@ fn verify_outcome_matches(
         ExpectVerdict::Incomplete(_)
         | ExpectVerdict::Discarded
         | ExpectVerdict::InvariantsNotChecked
+        | ExpectVerdict::ExpectedNotFound
         | ExpectVerdict::NotReached => {
             let as_expected = match expected {
                 ExpectVerdict::Incomplete(limit) => {
@@ -1086,6 +1087,7 @@ fn verify_outcome_matches(
                     report.verdict == Verdict::InvariantsNotChecked
                 }
                 ExpectVerdict::NotReached => report.verdict == Verdict::NotReached,
+                ExpectVerdict::ExpectedNotFound => report.verdict == Verdict::ExpectedBugNotFound,
                 _ => report.verdict == Verdict::AllRunsDiscarded,
             };
             if !as_expected || report.ok {
@@ -1112,16 +1114,18 @@ fn verify_outcome_matches(
             }
             Ok(())
         }
-        ExpectVerdict::Bug(exp_bug) => {
+        ExpectVerdict::Bug(exp_bug) | ExpectVerdict::Expected(exp_bug) => {
             let Some(ref bug) = outcome.report.bug else {
                 return Err(format!(
                     "'{name}' [{engine_label}, {buffer:?}] expected {exp_bug:?}, but PASSED (ok={})",
                     outcome.report.ok
                 ));
             };
-            if outcome.report.ok {
+            let is_fine = matches!(expected, ExpectVerdict::Expected(_));
+            if outcome.report.ok != is_fine {
                 return Err(format!(
-                    "'{name}' [{engine_label}] reported bug {bug:?} yet ok=true"
+                    "'{name}' [{engine_label}] reported bug {bug:?} with ok={}",
+                    outcome.report.ok
                 ));
             }
             if !exp_bug.matches(bug.category) {
@@ -1302,9 +1306,8 @@ fn verify_bug_replay_and_shrink(
 ) -> Result<(), String> {
     let runtime_config = RuntimeConfig {
         default_buffer: buffer,
-        properties: dirs
-            .invariants
-            .then(|| PropertyWatch::new(Arc::new(Properties::compile(core, code, plan_idx)))),
+        properties: Properties::for_test(core, code, plan_idx, dirs.invariants)
+            .map(|p| PropertyWatch::new(Arc::new(p))),
         ..RuntimeConfig::default()
     };
     let reg = Arc::new(ForeignRegistry::new());

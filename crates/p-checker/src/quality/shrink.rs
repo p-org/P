@@ -10,6 +10,7 @@ use p_vm::replay::TraceRecorder;
 use p_vm::runtime::{Runtime, RuntimeConfig};
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, TransitionMeta, VmError, VmStepper};
 
+use crate::expectation::{expected, is_instance};
 use crate::limits::LimitKind;
 use crate::quality::trace_convert::{
     failing_machine, find_deadlocked_machine_info, find_hot_monitor_info, format_vm_error,
@@ -239,13 +240,29 @@ pub fn shrink_bug_trace(
 #[derive(Debug, Clone)]
 pub struct LivenessTracker {
     hot_steps_since_cold: Vec<usize>,
+    /// The specs whose count matters.
+    watched: Vec<bool>,
 }
 
 impl LivenessTracker {
-    /// Starts at the initial configuration of `rt`, with every count at zero.
+    /// Starts at the initial configuration of `rt`, with every count at zero. If the test expects
+    /// a violation, only its spec matters.
     pub fn new(rt: &Runtime) -> Self {
+        let expected = expected(rt.code(), rt.plan_idx());
+        Self::watching(rt, |m| expected.is_none_or(|it| is_instance(it, rt, m)))
+    }
+
+    /// For the specs that [`Self::new`] leaves out.
+    pub(crate) fn of_other_specs(rt: &Runtime) -> Option<Self> {
+        let expected = expected(rt.code(), rt.plan_idx())?;
+        Some(Self::watching(rt, |m| !is_instance(expected, rt, m)))
+    }
+
+    fn watching(rt: &Runtime, watched: impl Fn(MachineInstanceId) -> bool) -> Self {
+        let specs = rt.spec_monitor_temperatures();
         Self {
-            hot_steps_since_cold: vec![0; rt.spec_monitor_temperatures().len()],
+            hot_steps_since_cold: vec![0; specs.len()],
+            watched: specs.into_iter().map(|(m, _)| watched(m)).collect(),
         }
     }
 
@@ -260,11 +277,13 @@ impl LivenessTracker {
             return None;
         }
         let mut worst: Option<(MachineInstanceId, usize)> = None;
-        for ((mon_id, temp), count) in rt
-            .spec_monitor_temperatures()
-            .into_iter()
-            .zip(&mut self.hot_steps_since_cold)
+        let counts = self.hot_steps_since_cold.iter_mut().zip(&self.watched);
+        for ((mon_id, temp), (count, watched)) in
+            rt.spec_monitor_temperatures().into_iter().zip(counts)
         {
+            if !watched {
+                continue;
+            }
             if meta.cold_visited_monitors.contains(&mon_id) {
                 *count = 0;
             }

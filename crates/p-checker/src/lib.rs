@@ -2,6 +2,7 @@
 //! Unified P BugFinding, structural coverage, trace shrinking, explicit PEx/DPOR, and Fest checker.
 
 pub mod bugfinding;
+pub mod expectation;
 pub mod explicit;
 pub mod fest;
 pub mod limits;
@@ -12,6 +13,7 @@ pub mod report;
 pub use crate::bugfinding::{
     BugFindingEngine, CheckConfig, CheckOutcome, FoundBug, ProgressEvent, Strategy,
 };
+pub use crate::expectation::{OtherBug, OtherBugs};
 pub use crate::explicit::{
     ExplicitConfig, ExplicitMode, ExplicitOutcome, ExplicitStats, NoReduction, Reduction,
     ScalarsetConfig, ScalarsetSymmetry, StateKeyMode,
@@ -25,7 +27,7 @@ pub use crate::properties::{NamedValue, PropertyReport, PropertyStatus, Violated
 pub use crate::quality::{CoverageAggregator, LintOutcome, ShrinkResult};
 pub use crate::report::{
     BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CheckRunReport, CoverageSummary,
-    EXIT_INCONCLUSIVE, ExecutionTrace, Exploration, InfiniteRunCheck, LivenessSummary,
-    NotEvaluated, ReductionWithoutEffect, TraceStep, Verdict, exit_code_for,
+    EXIT_INCONCLUSIVE, ExecutionTrace, ExpectedViolation, Exploration, InfiniteRunCheck,
+    LivenessSummary, NotEvaluated, ReductionWithoutEffect, TraceStep, Verdict, exit_code_for,
 };
 pub use p_vm::BufferKind;

@@ -3512,7 +3512,7 @@ impl<'a> Parser<'a> {
 
         self.expect(TokenKind::LBrace)?;
         let (mut system, mut main, mut checks, mut order) = (None, None, Vec::new(), Vec::new());
-        let mut defines = Vec::new();
+        let (mut defines, mut expect, mut reachables) = (Vec::new(), None, Vec::new());
         let errors_before = self.errors.len();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let first = self.peek().span;
@@ -3542,11 +3542,25 @@ impl<'a> Parser<'a> {
                     defines.push(definition);
                     None
                 })
+            } else if self.at_ident_text("expect") {
+                self.parse_expect_clause().map(|name| {
+                    order.push(TestItem::Expect(first.merge(self.prev_span())));
+                    let again = expect.is_some();
+                    expect.get_or_insert(name);
+                    again.then_some("expect violation")
+                })
+            } else if self.at_ident_text("reachable") {
+                self.bump();
+                self.parse_named_property(first).map(|property| {
+                    order.push(TestItem::Reachable(property.span));
+                    reachables.push(property);
+                    None
+                })
             } else {
                 self.error(
                     first,
-                    "a test contains only `system`, `main`, `check` and `define`; code belongs in \
-                     the machine that `main` names",
+                    "a test contains only `system`, `main`, `check`, `define`, `reachable` and \
+                     `expect violation`; code belongs in the machine that `main` names",
                 );
                 Err(())
             };
@@ -3585,6 +3599,8 @@ impl<'a> Parser<'a> {
                 main,
                 checks,
                 defines,
+                expect,
+                reachables,
                 order,
             }),
             span: start.merge(end),
@@ -3619,6 +3635,27 @@ impl<'a> Parser<'a> {
         let driver = self.parse_test_use()?;
         self.expect(TokenKind::Semi)?;
         Ok(driver)
+    }
+
+    /// `expect violation X;`
+    fn parse_expect_clause(&mut self) -> Result<Ident, ()> {
+        let expect = self.bump().span;
+        if !self.at_ident_text("violation") {
+            let message = "write `expect violation X;`, where `X` is the invariant or the spec that \
+                           this test has to break";
+            self.error(expect.merge(self.peek().span), message);
+            return Err(());
+        }
+        self.bump();
+        let name = self.expect_ident()?;
+        if self.at(TokenKind::Comma) {
+            let message =
+                "a test expects only one violation; write another test for each other one";
+            self.error(self.peek().span, message);
+            return Err(());
+        }
+        self.expect(TokenKind::Semi)?;
+        Ok(name)
     }
 
     fn parse_check_clause(&mut self) -> Result<CheckClause, ()> {

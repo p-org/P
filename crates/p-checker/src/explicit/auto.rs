@@ -195,6 +195,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
 
     let mut specs_without_events = explicit_out.check.report.specs_without_events.clone();
     let mut properties = explicit_out.check.report.properties.clone();
+    let mut expected_violation = explicit_out.check.report.expected_violation.take();
     let mut cut_at_step_bound = 0usize;
     let mut winning_arm: Option<CheckOutcome> = None;
     let mut timed_out = explicit_out.check.timed_out;
@@ -270,6 +271,11 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
         total_schedules += arm_out.report.schedules_explored;
         total_pruned += arm_out.pruned_schedules;
         add_reports(&mut properties, &arm_out.report.properties);
+        if let (Some(all), Some(arm)) =
+            (&mut expected_violation, &arm_out.report.expected_violation)
+        {
+            all.add(&arm.other_bugs);
+        }
         specs_without_events.retain(|s| arm_out.report.specs_without_events.contains(s));
         cut_at_step_bound += arm_out.report.exploration.schedules_cut_at_step_bound;
         cov_agg.merge_snapshot(&arm_out.coverage_snapshot);
@@ -316,6 +322,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
             ..phase1.exploration
         },
         liveness: phase1.liveness,
+        expected_violation,
         specs_without_events,
         properties,
         bugs_found,
@@ -577,7 +584,9 @@ pub fn run_mutation_check(
     mutant_cfg.shrink_bug_trace = false;
 
     // What this test reaches without a mutation. Another test may have to reach the rest.
-    let reached: Vec<String> = if config.invariants && !core.verif.reachables.is_empty() {
+    let reached: Vec<String> = if (config.invariants && !core.verif.reachables.is_empty())
+        || !core.plans[plan_idx].reachables.is_empty()
+    {
         let registry = Arc::clone(&registry);
         let original =
             ExplicitEngine::run(core, Arc::clone(&code), plan_idx, registry, &mutant_cfg);

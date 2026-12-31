@@ -15,10 +15,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_ir::BufferKind;
 use p_ir::p_sema::hir::{CollectionOp, EventId, FunRole};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{MachineKind, Temperature};
+use p_ir::{BufferKind, Expected};
 use p_span::Span;
 use smol_str::SmolStr;
 
@@ -476,6 +476,8 @@ pub struct CodePlan {
     pub main_args: Option<FuncId>,
     /// Open functions, each with the one that the test defines for it.
     pub defines: Vec<(FuncId, FuncId)>,
+    /// The violation that this test is there to show. Every engine looks for it and nothing else.
+    pub expect: Option<Expected>,
     pub monitors: Vec<CodePlanMonitor>,
     /// Dense non-ghost hidden event IDs
     pub private_events: BTreeSet<u32>,

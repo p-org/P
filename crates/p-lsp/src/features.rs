@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use p_diag::{Diagnostic, LabelStyle, Severity, codes};
 use p_sema::constants::constant_text;
 use p_sema::hir::{
-    EVENT_HALT, EVENT_NULL, FunId, FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind,
-    HirStmt, HirTestDecl, MachineId, Program, PureId, VarId, VarRole,
+    EVENT_HALT, EVENT_NULL, FunId, FunRole, HirExpected, HirExpr, HirExprKind, HirLValue,
+    HirLValueKind, HirStmt, HirTestDecl, MachineId, Program, PureId, TestId, VarId, VarRole,
 };
 use p_sema::ty::{PType, format_type};
 use p_sema::{BufferKind, InvariantGroupKind, MachineKind, SymbolRef, Temperature};
@@ -388,7 +388,11 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
                 .main
                 .map(|mid| format!(" [main={}]", prog.machines[mid.0 as usize].name))
                 .unwrap_or_default();
-            if t.main_args.is_none() && t.checks.is_empty() && t.params.is_empty() {
+            let is_plain = t.main_args.is_none()
+                && t.checks.is_empty()
+                && t.params.is_empty()
+                && t.expect.is_none();
+            if is_plain {
                 return format_md_block(&format!("test {}{main_str}", t.name), &[]);
             }
             let mut header = format!("test {}", t.name);
@@ -406,6 +410,13 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
                     .collect();
                 extra.push(format!("checks `{}`", specs.join("`, `")));
             }
+            extra.extend(t.expect.map(|expected| {
+                let name = match expected {
+                    HirExpected::Invariant(id) => &prog.verif.invariants[id.0 as usize].name,
+                    HirExpected::Spec(id) => &prog.machines[id.0 as usize].name,
+                };
+                format!("expects a violation of `{name}`")
+            }));
             format_md_block(&header, &extra)
         }
         SymbolRef::Impl(iid) => {
@@ -417,8 +428,12 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
             format_md_block(&format!("implementation {}{main_str}", imp.name), &[])
         }
         SymbolRef::Reachable(id) => {
-            let name = &prog.verif.reachables[id.0 as usize].name;
-            format_md_block(&format!("reachable {name}"), &[])
+            let reachable = &prog.verif.reachables[id.0 as usize];
+            let test = reachable
+                .test
+                .map(|test| format!("in test `{}`", prog.tests[test.0 as usize].name));
+            let header = format!("reachable {}", reachable.name);
+            format_md_block(&header, test.as_slice())
         }
         SymbolRef::Invariant(inv_id) => {
             let inv = &prog.verif.invariants[inv_id.0 as usize];
@@ -896,11 +911,24 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
         }
         SymbolRef::Invariant(_) | SymbolRef::Reachable(_) | SymbolRef::Group(_) => {
             let v = &prog.verif;
+            // A `reachable` of a test meets those of the same test and what is outside of tests.
+            let test_of = |sym| match sym {
+                SymbolRef::Reachable(id) => v.reachables[id.0 as usize].test,
+                _ => None,
+            };
+            let meets = |other: Option<TestId>| match (test_of(sym), other) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
             let taken = (v
                 .invariants
                 .iter()
                 .map(|i| (SymbolRef::Invariant(i.id), &i.name)))
-            .chain((v.reachables.iter()).map(|r| (SymbolRef::Reachable(r.id), &r.name)))
+            .chain(
+                (v.reachables.iter())
+                    .filter(|r| meets(r.test))
+                    .map(|r| (SymbolRef::Reachable(r.id), &r.name)),
+            )
             .chain((v.groups.iter()).map(|g| (SymbolRef::Group(g.id), &g.name)))
             .any(|(other, name)| other != sym && name == new_name)
                 || (v.axioms.iter()).any(|a| a.name.as_deref() == Some(new_name));
@@ -1774,6 +1802,18 @@ fn find_enclosing_scope_at(sf: &SourceFile, offset: u32, prog: &Program) -> Encl
                 scope.in_verif_top_decl = true;
                 return scope;
             }
+            TopDecl::Test(t) if span_contains(t.span, offset) => {
+                let mut reachables = t.block.iter().flat_map(|b| &b.reachables);
+                if reachables.any(|r| span_contains(r.span, offset)) {
+                    scope.in_verif_top_decl = true;
+                    scope.locals = t
+                        .params
+                        .iter()
+                        .map(|p| p.name.as_str().to_string())
+                        .collect();
+                }
+                return scope;
+            }
             TopDecl::InvariantGroup(g) if span_contains(g.span, offset) => {
                 scope.in_verif_top_decl = true;
                 return scope;
@@ -2615,6 +2655,20 @@ pub fn document_symbols(snap: &AnalysisSnapshot, uri: &str) -> Vec<DocumentSymbo
                 }
             }
             TopDecl::Test(t) => {
+                let reachables = t.block.iter().flat_map(|b| &b.reachables);
+                let children: Vec<DocumentSymbol> = reachables
+                    .filter_map(|r| {
+                        make_doc_symbol(
+                            sf,
+                            r.name.as_str(),
+                            Some("reachable".to_string()),
+                            symbol_kind::PROPERTY,
+                            r.span,
+                            r.name.span,
+                            None,
+                        )
+                    })
+                    .collect();
                 if let Some(sym) = make_doc_symbol(
                     sf,
                     t.name.as_str(),
@@ -2622,7 +2676,7 @@ pub fn document_symbols(snap: &AnalysisSnapshot, uri: &str) -> Vec<DocumentSymbo
                     symbol_kind::MODULE,
                     t.span,
                     t.name.span,
-                    None,
+                    (!children.is_empty()).then_some(children),
                 ) {
                     symbols.push(sym);
                 }
@@ -2927,6 +2981,7 @@ const P_KEYWORDS: &[&str] = &[
     "for",
     "forall",
     "foreach",
+    "expect",
     "format",
     "fun",
     "ghost",
@@ -2987,6 +3042,7 @@ const P_KEYWORDS: &[&str] = &[
     "type",
     "values",
     "var",
+    "violation",
     "when",
     "where",
     "while",

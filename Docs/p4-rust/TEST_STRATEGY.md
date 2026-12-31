@@ -90,4 +90,4 @@ Each file states both verdicts:
 
 A pair `verify: pass` and `check: fail` is rejected. The Lean half needs PLean (`PLEAN_REQUIRED=1`).
 
-`Docs/p4-rust/semantics-tests/scripts/verify_vs_check.py` makes the same comparison on random models. `verify_formulas.py`, next to it, checks random nested formulas whose truth is known. Run both after any change to `p-plean-emit`.
+`Docs/p4-rust/semantics-tests/scripts/verify_vs_check.py` makes the same comparison on random models. `verify_formulas.py`, next to it, checks random nested formulas whose truth is known. `verify_expressions.py` runs the generated Lean text of random expressions, with collections, queries and functions that can fail, and compares the values with those of `p check`. Run all three after any change to `p-plean-emit`.

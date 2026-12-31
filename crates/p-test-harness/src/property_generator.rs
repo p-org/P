@@ -102,6 +102,33 @@ pub enum F {
     Targets(Box<F>, Box<F>),
     Call(&'static str, Vec<F>),
     Quant(bool, Vec<(String, Ty)>, Box<F>),
+    Query(Box<Query>),
+}
+
+/// An expression about all elements of a collection.
+#[derive(Clone, Debug)]
+pub struct Query {
+    gives: Gives,
+    /// An element, or a key with its value.
+    vars: Vec<String>,
+    /// The collection, or the two ends of a range.
+    over: Vec<F>,
+    cond: Option<F>,
+    body: F,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gives {
+    All,
+    Any,
+    List,
+    Set,
+}
+
+impl Query {
+    fn parts(&self) -> impl Iterator<Item = &F> {
+        self.over.iter().chain(&self.cond).chain([&self.body])
+    }
 }
 
 /// The constants that every model has.
@@ -237,6 +264,21 @@ impl F {
                     .collect();
                 let word = if *all { "forall" } else { "exists" };
                 format!("({word} ({}) :: {})", vars.join(", "), body.source())
+            }
+            F::Query(q) => {
+                let over: Vec<String> = q.over.iter().map(F::source).collect();
+                let over = format!("{} in {}", q.vars.join(", "), over.join(" ..< "));
+                let cond = match &q.cond {
+                    Some(cond) => format!(" if {}", cond.source()),
+                    None => String::new(),
+                };
+                let body = q.body.source();
+                match q.gives {
+                    Gives::All => format!("(forall ({over}) :: {body})"),
+                    Gives::Any => format!("(exists ({over}) :: {body})"),
+                    Gives::List => format!("[{body} for {over}{cond}]"),
+                    Gives::Set => format!("{{{body} for {over}{cond}}}"),
+                }
             }
         }
     }
@@ -504,6 +546,79 @@ impl Gen<'_> {
         F::Quant(all, vars, b(body))
     }
 
+    /// Something about the elements of a collection.
+    fn query(&mut self, gives: Gives, depth: usize) -> F {
+        let before = self.vars.len();
+        let mut ty = Ty::Int;
+        let mut names = 1;
+        let kinds = if gives == Gives::List { 3 } else { 8 };
+        let over = match self.rng.gen_range(kinds) {
+            0 => vec![F::Int(self.rng.gen_range(3) as i64 - 1), self.int(1)],
+            1 | 2 => vec![self.list(depth.min(1))],
+            3 => vec![self.set(depth.min(1))],
+            4 => vec![self.numbers()],
+            5 => {
+                names = 1 + self.rng.gen_range(2);
+                vec![F::Field(b(self.node(0)), "ms")]
+            }
+            _ => {
+                ty = Ty::Node;
+                vec![F::Field(b(self.node(0)), "s")]
+            }
+        };
+        let mut vars = Vec::new();
+        for _ in 0..names {
+            let name = format!("v{}", self.next);
+            self.next += 1;
+            self.vars.push((name.clone(), ty));
+            vars.push(name);
+        }
+        let less = depth.saturating_sub(1);
+        let (cond, body) = match gives {
+            Gives::All | Gives::Any => (None, self.boolean(less)),
+            Gives::List | Gives::Set => (
+                self.rng.gen_bool(1, 2).then(|| self.boolean(0)),
+                self.int(less),
+            ),
+        };
+        self.vars.truncate(before);
+        F::Query(Box::new(Query {
+            gives,
+            vars,
+            over,
+            cond,
+            body,
+        }))
+    }
+
+    /// `exists (x in s) :: x == v`, or a similar way to say that `v` is one of the elements.
+    fn is_an_element(&mut self, v: &str) -> F {
+        let x = format!("v{}", self.next);
+        self.next += 1;
+        let element = match self.rng.gen_range(2) {
+            0 => F::Var(x.clone()),
+            _ => op("-", F::Var(x.clone()), F::Int(1)),
+        };
+        let over = match self.rng.gen_range(3) {
+            0 => vec![F::Int(0), F::Spec("W", "limit")],
+            _ => vec![self.numbers()],
+        };
+        let not = self.rng.gen_bool(1, 2);
+        let same = op(
+            if not { "!=" } else { "==" },
+            element,
+            F::Var(v.to_string()),
+        );
+        let found = F::Query(Box::new(Query {
+            gives: if not { Gives::All } else { Gives::Any },
+            vars: vec![x],
+            over,
+            cond: None,
+            body: same,
+        }));
+        if not { F::Not(b(found)) } else { found }
+    }
+
     /// What two messages of one event have to do with each other, which chance rarely finds.
     fn two_messages(&mut self) -> F {
         let ty = self.pick(&[Ty::Ask, Ty::Num, Ty::Tick, Ty::Tick]);
@@ -526,7 +641,7 @@ impl Gen<'_> {
     fn limit(&mut self, v: &str) -> F {
         let var = || F::Var(v.to_string());
         let kind = if self.var(Ty::Node).is_some() {
-            self.rng.gen_range(19)
+            self.rng.gen_range(22)
         } else {
             self.rng.gen_range(4)
         };
@@ -602,6 +717,11 @@ impl Gen<'_> {
                 let (x, y) = (self.limit(v), self.limit(v));
                 F::If(b(c), b(x), b(y))
             }
+            18 => self.is_an_element(v),
+            19 => {
+                let gives = self.pick(&[Gives::List, Gives::Set]);
+                op("in", var(), self.query(gives, 1))
+            }
             17 => {
                 // The condition is a limit as well.
                 let (c, x, y) = (self.numbers(), self.boolean(0), self.int(1));
@@ -628,7 +748,8 @@ impl Gen<'_> {
 
     /// A sequence of numbers. It has no value if a part is asked for that does not exist.
     fn list(&mut self, depth: usize) -> F {
-        match self.rng.gen_range(6) {
+        match self.rng.gen_range(7) {
+            6 if depth > 0 => self.query(Gives::List, depth - 1),
             0 if depth > 0 => {
                 let (x, y) = (self.list(depth - 1), self.list(depth - 1));
                 op("+", x, y)
@@ -653,7 +774,8 @@ impl Gen<'_> {
 
     /// A set of numbers.
     fn set(&mut self, depth: usize) -> F {
-        match self.rng.gen_range(5) {
+        match self.rng.gen_range(6) {
+            5 if depth > 0 => self.query(Gives::Set, depth - 1),
             0 | 1 if depth > 0 => {
                 let name = self.pick(&["union", "intersect", "difference"]);
                 let (x, y) = (self.set(depth - 1), self.set(depth - 1));
@@ -848,7 +970,11 @@ impl Gen<'_> {
 
     fn boolean(&mut self, depth: usize) -> F {
         if depth > 0 {
-            match self.rng.gen_range(10) {
+            match self.rng.gen_range(12) {
+                10 | 11 => {
+                    let gives = self.pick(&[Gives::All, Gives::Any]);
+                    return self.query(gives, depth);
+                }
                 9 => {
                     let (x, y) = (self.boolean(depth - 1), self.boolean(depth - 1));
                     return F::If(b(self.boolean(depth - 1)), b(x), b(y));
@@ -1413,6 +1539,7 @@ impl<'a> Oracle<'a> {
             | F::Inflight(x)
             | F::Received(x)
             | F::Quant(_, _, x) => self.reads_peer(x, v),
+            F::Query(q) => q.parts().any(|x| self.reads_peer(x, v)),
             F::Op(_, x, y) | F::At(x, y) | F::Targets(x, y) => {
                 self.reads_peer(x, v) || self.reads_peer(y, v)
             }
@@ -1472,6 +1599,46 @@ impl<'a> Oracle<'a> {
 
     fn values(&mut self, fs: &[F], env: &mut Env) -> Result<Vec<V>, Truth> {
         fs.iter().map(|f| self.value(f, env)).collect()
+    }
+
+    fn query(&mut self, q: &Query, env: &mut Env) -> Result<V, Truth> {
+        let one = |x| vec![x];
+        let elements: Vec<Vec<V>> = match self.values(&q.over, env)?.as_slice() {
+            [V::Int(from), V::Int(to)] => (*from..*to).map(V::Int).map(one).collect(),
+            [V::List(all)] => all.iter().cloned().map(one).collect(),
+            [V::Set(all)] => all.iter().cloned().map(one).collect(),
+            [V::Map(all)] => (all.iter().map(|(k, v)| vec![k.clone(), v.clone()])).collect(),
+            other => panic!("no elements: {other:?}"),
+        };
+        let mut results = Vec::new();
+        for element in elements {
+            if self.left == 0 {
+                return Err(Truth::Unknown);
+            }
+            self.left -= 1;
+            let before = env.len();
+            env.extend(q.vars.iter().cloned().zip(element));
+            let included = match &q.cond {
+                Some(cond) => self.truth(cond, env),
+                None => Ok(true),
+            };
+            match included {
+                Ok(true) => results.push(self.value(&q.body, env)),
+                Ok(false) => {}
+                Err(stop) => results.push(Err(stop)),
+            }
+            env.truncate(before);
+        }
+        if results.contains(&Err(Truth::Unknown)) {
+            return Err(Truth::Unknown);
+        }
+        let results: Vec<V> = results.into_iter().collect::<Result<_, _>>()?;
+        Ok(match q.gives {
+            Gives::All => V::Bool(!results.contains(&V::Bool(false))),
+            Gives::Any => V::Bool(results.contains(&V::Bool(true))),
+            Gives::List => V::List(results),
+            Gives::Set => V::Set(results.into_iter().collect()),
+        })
     }
 
     fn value(&mut self, f: &F, env: &mut Env) -> Result<V, Truth> {
@@ -1673,6 +1840,7 @@ impl<'a> Oracle<'a> {
                 }
                 self.value(&body, &mut inner)?
             }
+            F::Query(q) => self.query(q, env)?,
             F::Quant(all, vars, body) => {
                 let mut results = Vec::new();
                 self.all_values(vars, body, env, &mut results);

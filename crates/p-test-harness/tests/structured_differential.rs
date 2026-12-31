@@ -4,13 +4,17 @@
 //! Defaults to `40` multi-actor protocols (7-way explicit `PEx` equivalence + `p fmt` + VM
 //! hash/codec round-trip) and `6` deterministic `p-vm` <-> `p-rust-emit` / `PObserve` live
 //! `rustc --edition 2024 -D warnings` lockstep protocols so PR `cargo test` finishes in < 12s.
-//! Override via `P4_FUZZ_CASES=200` in nightly CI.
+//! Override via `P4_FUZZ_CASES=200` in nightly CI. `P4_FUZZ_FROM=112` starts the random machines
+//! and specs at number 112.
 
 use std::time::Instant;
 
-use p_test_harness::diff_rust::{verify_machine_lockstep_cases, verify_monitor_vm_and_rust};
+use p_test_harness::diff_rust::{
+    compile_p_to_core, verify_machine_lockstep_cases, verify_monitor_vm_and_rust,
+};
 use p_test_harness::generator::{
-    fuzz_case_counts, run_multi_actor_differential_case, run_rust_lockstep_differential_case,
+    first_random_program, fuzz_case_counts, run_multi_actor_differential_case,
+    run_rust_lockstep_differential_case,
 };
 use p_test_harness::machine_generator::{generate_machines, generate_spec};
 
@@ -94,6 +98,22 @@ fn structured_random_deterministic_rust_emit_and_observe_lockstep() {
     );
 }
 
+/// The programs of the next test, and many more, are what the compiler accepts. Compiling is much
+/// faster than running, so a mistake in the generator shows here first.
+#[test]
+fn random_machines_and_specs_compile() {
+    let (_, rust_cases) = fuzz_case_counts();
+    let first = first_random_program();
+    for i in first..first + 20 * rust_cases as u64 {
+        let (program, spec) = (generate_machines(i, 4), generate_spec(i));
+        for (kind, source) in [("program", program.source), ("spec", spec.source)] {
+            if let Err(e) = compile_p_to_core(&format!("{kind}_{i}"), &source) {
+                panic!("{kind} {i}:\n{source}\n{e}");
+            }
+        }
+    }
+}
+
 /// Random machines and specs that use most of the language, each run in the VM and as generated
 /// Rust.
 #[test]
@@ -104,7 +124,8 @@ fn random_machines_and_specs_do_the_same_in_the_vm_and_in_generated_rust() {
     let mut actions = 0usize;
     let mut failed_runs = 0usize;
     let mut runs = 0usize;
-    for i in 0..rust_cases as u64 {
+    let first = first_random_program();
+    for i in first..first + rust_cases as u64 {
         let program = generate_machines(i, 4);
         let mut reports =
             verify_machine_lockstep_cases(&format!("random_{i}"), &program.source, &program.cases)

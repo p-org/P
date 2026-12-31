@@ -115,6 +115,14 @@ jobs:
           PVERIFY_JOBS: "2"
         run: |
           cargo test -p p-backend-plean -- --nocapture
+      - name: Compare the generated Lean text with `p check` on random expressions and formulas
+        working-directory: P
+        env:
+          PLEAN_ROOT: "${{ github.workspace }}/PLean"
+        run: |
+          cargo build --bin p
+          python3 Docs/p4-rust/semantics-tests/scripts/verify_expressions.py --p target/debug/p --to 40
+          python3 Docs/p4-rust/semantics-tests/scripts/verify_formulas.py --p target/debug/p --to 8
 
   # ============================================================================
   # Tier 3: Nightly Stress Differential Fuzzing & Deterministic Perf Gate

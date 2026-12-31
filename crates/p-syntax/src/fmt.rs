@@ -892,7 +892,10 @@ impl<'a> Formatter<'a> {
 
             self.prepare_item(sp.start, prev_end, force_blank, i > 0);
             match item {
-                MachineItem::Var(v) => self.format_var_decl(v),
+                MachineItem::Var(v) => {
+                    self.write_indent();
+                    self.format_var_decl(v);
+                }
                 MachineItem::Fun(f) => self.format_fun_decl(f),
                 MachineItem::State(s) => self.format_state_decl(s),
                 MachineItem::Handler(h) => self.format_state_item(h),
@@ -910,7 +913,6 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_var_decl(&mut self, v: &VarDecl) {
-        self.write_indent();
         if v.is_ghost {
             self.out.push_str("ghost ");
         }
@@ -924,17 +926,34 @@ impl<'a> Formatter<'a> {
             self.out.push_str(name.as_str());
             prev_end = Some(name.span.end);
         }
-        let colon = prev_end.and_then(|pe| {
-            self.find_token_in_range(TokenKind::Colon, pe, v.ty.span().start)
-                .map(|t| t.span)
-        });
-        if let Some(c) = colon {
-            self.flush_inline_comments(c.start, prev_end, false, false);
+        if let Some(ty) = &v.ty {
+            let colon = prev_end.and_then(|pe| {
+                self.find_token_in_range(TokenKind::Colon, pe, ty.span().start)
+                    .map(|t| t.span)
+            });
+            if let Some(c) = colon {
+                self.flush_inline_comments(c.start, prev_end, false, false);
+            }
+            self.out.push_str(": ");
+            self.flush_inline_comments(ty.span().start, colon.map(|s| s.end), true, false);
+            self.format_type(ty);
+            prev_end = Some(ty.span().end);
         }
-        self.out.push_str(": ");
-        self.flush_inline_comments(v.ty.span().start, colon.map(|s| s.end), true, false);
-        self.format_type(&v.ty);
-        self.flush_inline_comments(v.span.end, Some(v.ty.span().end), false, true);
+        if let Some(init) = &v.init {
+            let eq = prev_end.and_then(|pe| {
+                self.find_token_in_range(TokenKind::Eq, pe, init.span().start)
+                    .map(|t| t.span)
+            });
+            if let Some(e) = eq {
+                self.flush_inline_comments(e.start, prev_end, false, false);
+            }
+            self.push_space_unless_line_indent();
+            self.out.push_str("= ");
+            self.flush_inline_comments(init.span().start, eq.map(|s| s.end), true, false);
+            self.format_expr(init, 0, true);
+            prev_end = Some(init.span().end);
+        }
+        self.flush_inline_comments(v.span.end, prev_end, false, true);
         self.out.push(';');
     }
 
@@ -1154,6 +1173,7 @@ impl<'a> Formatter<'a> {
                 .or_else(|| body.stmts.first().map(|s| s.span().start))
                 .unwrap_or(rbrace_start);
             self.prepare_item(v.span.start, prev_end, false, !first);
+            self.write_indent();
             self.format_var_decl(v);
             let vtrail = self.flush_trailing_same_line_comments(v.span.end, next_start, false);
             self.out.push('\n');
@@ -1458,6 +1478,7 @@ impl<'a> Formatter<'a> {
         }
         match stmt {
             Stmt::Block(stmts, sp) => self.format_block_stmt(stmts, *sp),
+            Stmt::Var(v) => self.format_var_decl(v),
             Stmt::Assert { cond, msg, span } => {
                 self.out.push_str("assert ");
                 self.flush_inline_comments(cond.span().start, Some(span.start + 6), true, false);

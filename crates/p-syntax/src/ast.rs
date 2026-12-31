@@ -177,7 +177,10 @@ pub struct MachineDecl {
 pub struct VarDecl {
     pub is_ghost: bool,
     pub names: Vec<Ident>,
-    pub ty: TypeExpr,
+    /// `None` when the type is that of `init`.
+    pub ty: Option<TypeExpr>,
+    /// Only a declaration of one name has a value.
+    pub init: Option<Expr>,
     pub span: Span,
 }
 
@@ -204,6 +207,7 @@ pub struct FunDecl {
 
 #[derive(Debug, Clone)]
 pub struct FunBody {
+    /// The declarations without a value at the start. Any other one is a statement.
     pub vars: Vec<VarDecl>,
     pub stmts: Vec<Stmt>,
     pub span: Span,
@@ -352,6 +356,7 @@ pub struct LoopInvariant {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Block(Vec<Stmt>, Span),
+    Var(VarDecl),
     Assert {
         cond: Expr,
         msg: Option<Expr>,
@@ -461,6 +466,7 @@ impl Stmt {
     pub fn span(&self) -> Span {
         match self {
             Stmt::Block(_, s)
+            | Stmt::Var(VarDecl { span: s, .. })
             | Stmt::Assert { span: s, .. }
             | Stmt::Assume { span: s, .. }
             | Stmt::Print { span: s, .. }

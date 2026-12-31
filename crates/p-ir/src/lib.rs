@@ -104,6 +104,8 @@ pub struct IrVar {
     pub is_ghost: bool,
     pub role: VarRole,
     pub owner_machine: Option<MachineId>,
+    /// The constant a field starts with, if not the default of its type.
+    pub init: Option<HirExpr>,
     pub span: Span,
 }
 
@@ -316,6 +318,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
                 is_ghost: v.is_ghost,
                 role: v.role,
                 owner_machine: v.owner_machine,
+                init: v.init.clone(),
                 span: v.span,
             })
             .collect(),

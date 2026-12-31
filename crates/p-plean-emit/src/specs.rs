@@ -335,7 +335,14 @@ impl<'a> Lowering<'a> {
 
         // Entry code of the start state, from the default values.
         // `default` is state 0.
-        let first = self.enter(self.env(StateId(0)), start_state, None)?;
+        let mut env = self.env(StateId(0));
+        for v in (self.spec.fields.iter()).filter_map(|f| self.core.vars.get(f.0 as usize)) {
+            if let Some(init) = &v.init {
+                let value = self.cx(&env).emit_val(init);
+                env.vars.insert(v.id, value);
+            }
+        }
+        let first = self.enter(env, start_state, None)?;
         if first.ok != "True" {
             return unsupported("the entry code of its start state can fail", self.spec.span);
         }

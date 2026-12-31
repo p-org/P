@@ -9,7 +9,7 @@ use p_ir::p_sema::hir::{
     HirLValueKind, HirStateAction, HirStmt, PureId, VarId, VarRole,
 };
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, CastKind, MachineKind, UnaryOp};
+use p_ir::p_sema::{BinOp, CastKind, EnumElemId, EnumId, MachineKind, UnaryOp};
 use p_ir::{CoreProgram, IrFun, IrPure};
 use p_span::Span;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -18,7 +18,7 @@ use smol_str::SmolStr;
 use crate::code::{
     CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeAction, CodeConst, CodeEnum, CodeEvent, CodeField,
     CodeFun, CodeGlobalParam, CodeInterface, CodeMachine, CodePlan, CodePlanMonitor, CodeState,
-    ConstIdx, FuncId, Instr, Pc, RecvCaseCode, Reg, StateActionCode, TypeIdx,
+    ConstIdx, FieldInit, FuncId, Instr, Pc, RecvCaseCode, Reg, StateActionCode, TypeIdx,
 };
 use crate::value::{EMPTY_STR_ID, StrId, StringInterner, Value};
 
@@ -357,6 +357,55 @@ impl<'a> CodeBuilder<'a> {
         }
     }
 
+    fn enum_const(&mut self, eid: EnumId, elem: EnumElemId, span: Span) -> Option<CodeConst> {
+        let value = self.core.enums[eid.0 as usize].elements[elem.0 as usize].1;
+        let Ok(value) = i32::try_from(value) else {
+            self.errors.push(
+                Diagnostic::error(
+                    span,
+                    format!("enum element value {value} overflows 32-bit signed integer"),
+                )
+                .with_code(codes::E_IR_LOWERING),
+            );
+            return None;
+        };
+        Some(CodeConst::Enum(eid.0, value))
+    }
+
+    fn field_init(&mut self, e: &HirExpr) -> Option<FieldInit> {
+        let scalar = match &e.kind {
+            HirExprKind::Bool(b) => CodeConst::Bool(*b),
+            HirExprKind::Int(n) => CodeConst::Int(*n),
+            HirExprKind::Float(x) => CodeConst::Float(Value::canonical_f64_bits(*x)),
+            HirExprKind::String(s) => CodeConst::Str(self.intern_str(s)),
+            HirExprKind::EventRef(eid) => CodeConst::Event(self.map_event_id(*eid)?),
+            HirExprKind::EnumElem(eid, elem) => self.enum_const(*eid, *elem, e.span)?,
+            HirExprKind::Tuple(es) => {
+                let elems = es
+                    .iter()
+                    .map(|x| self.field_init(x))
+                    .collect::<Option<_>>()?;
+                return Some(FieldInit::Tuple(self.intern_type(&e.ty), elems));
+            }
+            HirExprKind::NamedTuple(fs) => {
+                let elems = fs.iter().map(|(_, x)| self.field_init(x));
+                let elems = elems.collect::<Option<_>>()?;
+                return Some(FieldInit::Tuple(self.intern_type(&e.ty), elems));
+            }
+            _ => {
+                self.errors.push(
+                    Diagnostic::error(
+                        e.span,
+                        "internal error: the value of a field is not constant",
+                    )
+                    .with_code(codes::E_IR_LOWERING),
+                );
+                return None;
+            }
+        };
+        Some(FieldInit::Scalar(scalar))
+    }
+
     fn build_machines_and_unhashed(&mut self) {
         self.machines.reserve(self.core.machines.len());
         self.unhashed.reserve(self.core.machines.len());
@@ -375,9 +424,11 @@ impl<'a> CodeBuilder<'a> {
                 let dense_slot = fields.len() as u16;
                 let ty_idx = self.intern_type(&var.ty);
                 self.field_slot.insert(vid, dense_slot);
+                let init = var.init.as_ref().and_then(|e| self.field_init(e));
                 fields.push(CodeField {
                     name: var.name.clone(),
                     ty: ty_idx,
+                    init,
                 });
                 mask.push(self.core.unhashed.is_field_unhashed(m.id, orig_slot));
             }
@@ -1753,19 +1804,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 }
             }
             HirExprKind::EnumElem(eid, elem_id) => {
-                let raw_val =
-                    self.builder.core.enums[eid.0 as usize].elements[elem_id.0 as usize].1;
-                let Ok(val) = i32::try_from(raw_val) else {
-                    self.builder.errors.push(
-                        Diagnostic::error(
-                            span,
-                            format!("enum element value {raw_val} overflows 32-bit signed integer"),
-                        )
-                        .with_code(codes::E_IR_LOWERING),
-                    );
+                let Some(c) = self.builder.enum_const(*eid, *elem_id, span) else {
                     return Err(());
                 };
-                let c = self.builder.intern_const(CodeConst::Enum(eid.0, val));
+                let c = self.builder.intern_const(c);
                 let dst = self.alloc_reg(span)?;
                 self.emit(Instr::LoadConst(dst, c), span);
                 Ok(dst)

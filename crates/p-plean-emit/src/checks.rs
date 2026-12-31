@@ -16,7 +16,9 @@ use p_ir::{CoreProgram, IrFun};
 use p_span::Span;
 
 use crate::expr::{Cast, PureMeta, cast_of, resolve_interface_machine};
+use crate::stmt::uses_plean_spec;
 use crate::types::sanitize_ident;
+use crate::verif::fields_with_init_condition;
 
 /// The Lean names a P name must not hide: everything the module declares at its top level.
 pub(crate) fn global_names(core: &CoreProgram) -> BTreeMap<String, (&'static str, Span)> {
@@ -120,6 +122,8 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
         );
     }
 
+    c.check_field_values(core);
+
     for m in (core.machines.iter()).filter(|m| m.kind == MachineKind::Machine) {
         for (event, action) in m.states.iter().flat_map(|st| &st.handlers) {
             let span = match action {
@@ -220,6 +224,35 @@ impl Checker<'_> {
                     self.report(
                         v.span,
                         format!("parameter '{}' has the same name as a {kind}", v.name),
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_field_values(&mut self, core: &CoreProgram) {
+        let given = fields_with_init_condition(core);
+        for m in &core.machines {
+            let own_spec = uses_plean_spec(m);
+            for v in (m.fields.iter()).filter_map(|id| core.vars.get(id.0 as usize)) {
+                let Some(init) = &v.init else { continue };
+                if given.contains(&v.id) {
+                    // Together they could be false, and then every proof would succeed.
+                    self.report(
+                        init.span,
+                        format!(
+                            "field '{}' has a value here and an 'init-condition'; remove one",
+                            v.name
+                        ),
+                    );
+                } else if own_spec {
+                    self.report(
+                        init.span,
+                        format!(
+                            "PLean starts '{}' with its default in a spec with hot or cold \
+                             states; set it in the entry of the start state instead",
+                            v.name
+                        ),
                     );
                 }
             }

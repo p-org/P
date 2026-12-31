@@ -132,6 +132,8 @@ struct Var {
     ty: Ty,
     /// Loop counters and the like are not assigned to.
     read_only: bool,
+    /// Declared in the middle of a block, so it is gone after the block.
+    in_block: bool,
 }
 
 struct Fun {
@@ -740,9 +742,36 @@ impl Gen {
     // ---- Statements ----
 
     fn block(&mut self, out: &mut String, indent: usize, n: usize, depth: usize) {
+        let outer = self.scope.len();
         for _ in 0..n {
             self.stmt(out, indent, depth);
         }
+        let inner = self.scope.split_off(outer);
+        self.scope.extend(inner.into_iter().filter(|v| !v.in_block));
+    }
+
+    /// A declaration in the middle of a block: with a type, a value, or both.
+    fn declare(&mut self, out: &mut String, indent: usize) {
+        let ty = self.pool_ty();
+        let name = self.fresh("v");
+        // The type of 'this' is its own machine, and 'null' has none.
+        let exact = (ty != Ty::Machine && self.chance(40))
+            .then(|| self.exact_expr(&ty, 2))
+            .flatten();
+        let text = match exact {
+            Some(value) => format!("var {name} = {value};"),
+            None if self.chance(70) => {
+                format!("var {name}: {} = {};", ty.syntax(), self.expr(&ty, 3))
+            }
+            None => format!("var {name}: {};", ty.syntax()),
+        };
+        self.line(out, indent, &text);
+        self.scope.push(Var {
+            name,
+            ty,
+            read_only: false,
+            in_block: true,
+        });
     }
 
     fn line(&self, out: &mut String, indent: usize, text: &str) {
@@ -750,7 +779,7 @@ impl Gen {
     }
 
     fn stmt(&mut self, out: &mut String, indent: usize, depth: usize) {
-        match self.rng.gen_range(24) {
+        match self.rng.gen_range(26) {
             0..=4 => self.assign(out, indent),
             5..=9 => self.update_container(out, indent),
             10 | 11 if !self.spec => self.send(out, indent),
@@ -836,6 +865,7 @@ impl Gen {
                 let word = self.pick(&["break", "continue"]).to_string();
                 self.line(out, indent, &format!("if ({cond}) {{ {word}; }}"));
             }
+            24 | 25 => self.declare(out, indent),
             _ => self.assign(out, indent),
         }
     }
@@ -890,6 +920,11 @@ impl Gen {
     /// Stores a key in a local, so that it can be tested before it is used.
     fn key_variable(&mut self, out: &mut String, indent: usize, ty: &Ty, key: String) -> String {
         let name = self.fresh("k");
+        if self.chance(50) {
+            let text = format!("var {name}: {} = {key};", ty.syntax());
+            self.line(out, indent, &text);
+            return name;
+        }
         self.locals.push((name.clone(), ty.clone()));
         self.line(out, indent, &format!("{name} = {key};"));
         name
@@ -1024,13 +1059,18 @@ impl Gen {
 
     fn while_loop(&mut self, out: &mut String, indent: usize, depth: usize) {
         let i = self.fresh("i");
-        self.locals.push((i.clone(), Ty::Int));
+        let in_block = self.chance(50);
+        if !in_block {
+            self.locals.push((i.clone(), Ty::Int));
+        }
         self.scope.push(Var {
             name: i.clone(),
             ty: Ty::Int,
             read_only: true,
+            in_block,
         });
-        self.line(out, indent, &format!("{i} = 0;"));
+        let var = if in_block { "var " } else { "" };
+        self.line(out, indent, &format!("{var}{i} = 0;"));
         self.line(out, indent, &format!("while ({i} < 3) {{"));
         self.line(out, indent + 1, &format!("{i} = {i} + 1;"));
         let outer = std::mem::replace(&mut self.in_loop, true);
@@ -1061,6 +1101,7 @@ impl Gen {
             name: x,
             ty: elem,
             read_only: true,
+            in_block: false,
         });
         let outer = std::mem::replace(&mut self.in_loop, true);
         self.block(out, indent + 1, 2, depth - 1);
@@ -1069,6 +1110,26 @@ impl Gen {
     }
 
     // ---- Declarations ----
+
+    /// A constant that a field can start with, if there is one for this type.
+    fn field_value(&mut self, ty: &Ty) -> Option<String> {
+        Some(match ty {
+            Ty::Machine | Ty::Any | Ty::Seq(_) | Ty::Set(_) | Ty::Map(_, _) => return None,
+            Ty::Int => self.pick(&["3", "-2", "0"]).to_string(),
+            Ty::Tuple(ts) => {
+                let parts: Option<Vec<String>> = ts.iter().map(|t| self.field_value(t)).collect();
+                format!("({})", parts?.join(", "))
+            }
+            Ty::Named(fs) => {
+                let parts: Option<Vec<String>> = fs
+                    .iter()
+                    .map(|(n, t)| Some(format!("{n} = {}", self.field_value(t)?)))
+                    .collect();
+                format!("({})", parts?.join(", "))
+            }
+            _ => self.literal(ty, 0),
+        })
+    }
 
     /// The inside of a function: its locals, then its statements.
     fn body(&mut self, params: &[(String, Ty)], n: usize, indent: usize) -> String {
@@ -1083,6 +1144,7 @@ impl Gen {
                 name: name.clone(),
                 ty: ty.clone(),
                 read_only: false,
+                in_block: false,
             })
             .collect();
         self.locals.clear();
@@ -1094,6 +1156,7 @@ impl Gen {
                 name,
                 ty,
                 read_only: false,
+                in_block: false,
             });
         }
         let mut stmts = String::new();
@@ -1115,18 +1178,21 @@ impl Gen {
                 name: format!("f{i}"),
                 ty: self.pool_ty(),
                 read_only: false,
+                in_block: false,
             })
             .collect();
         self.fields.push(Var {
             name: "count".to_string(),
             ty: Ty::Int,
             read_only: false,
+            in_block: false,
         });
         let declared = self.fields.len();
         self.fields.extend(params.iter().map(|(name, ty)| Var {
             name: name.clone(),
             ty: ty.clone(),
             read_only: true,
+            in_block: false,
         }));
         self.state_payloads = vec![arg.clone()];
         for _ in 1..STATES {
@@ -1141,8 +1207,14 @@ impl Gen {
             format!("machine {name}{}", param_list(params))
         };
         let mut out = format!("{head} {{\n    var fuel: int;\n    var begun: bool;\n");
-        for f in &self.fields[..declared] {
-            let _ = writeln!(out, "    var {}: {};", f.name, f.ty.syntax());
+        for i in 0..declared {
+            let ty = self.fields[i].ty.clone();
+            let value = match self.field_value(&ty) {
+                Some(v) if self.chance(50) => format!(" = {v}"),
+                _ => String::new(),
+            };
+            let name = &self.fields[i].name;
+            let _ = writeln!(out, "    var {name}: {}{value};", ty.syntax());
         }
         out.push('\n');
 

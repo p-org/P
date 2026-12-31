@@ -281,6 +281,9 @@ pub fn check_function_bodies(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
+    // The bodies need the types that these give to fields.
+    check_field_values(files, ast_index, prog, diag)?;
+
     let fun_count = prog.funs.len();
     for f_idx in 0..fun_count {
         let fid = FunId(f_idx as u32);
@@ -297,6 +300,120 @@ pub fn check_function_bodies(
         check_single_fun_body(fid, body, prog, diag)?;
     }
     Ok(())
+}
+
+/// Checks the constants that machine and spec fields start with.
+fn check_field_values(
+    files: &[ProgramFile],
+    ast_index: &AstIndex,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    for m_idx in 0..prog.machines.len() {
+        let mid = MachineId(m_idx as u32);
+        let Some(&(file, decl)) = ast_index.machine_asts.get(&mid) else {
+            continue;
+        };
+        let ast::TopDecl::Machine(m) = &files[file].decls[decl] else {
+            continue;
+        };
+        for vd in &m.vars {
+            let (Some(name), Some(init)) = (vd.names.first(), &vd.init) else {
+                continue;
+            };
+            let vid = prog.machines[m_idx].var_by_name.get(&name.name).copied();
+            let Some(vid) = vid.filter(|v| prog.vars[v.0 as usize].span == name.span) else {
+                continue; // reported as a duplicate
+            };
+            let mut ctx = BodyChecker {
+                fid: FunId(0),
+                owner: Some(mid),
+                locals: FxHashMap::default(),
+                loop_depth: 0,
+                verif_mode: false,
+                quant_binders: Vec::new(),
+                prog,
+                diag,
+            };
+            if let Some((what, span)) = ctx.taken_by_constant(&name.name) {
+                ctx.report_taken(name, what, span)?;
+            }
+            let value = match is_constant_syntax(init) {
+                true => constant_value(ctx.check_expr(init)?),
+                false => Err(init.span()),
+            };
+            let value = match value {
+                Ok(value) => value,
+                Err(span) => {
+                    diag.report(
+                        Diagnostic::error(
+                            span,
+                            format!(
+                                "the value of field '{}' must be a constant, such as a number, a \
+                                 string or an enum value",
+                                name.as_str()
+                            ),
+                        )
+                        .with_code(codes::E_FIELD_VALUE)
+                        .with_help("set the field in the entry of the start state instead"),
+                    )?;
+                    continue;
+                }
+            };
+            if vd.ty.is_none() {
+                ctx.prog.vars[vid.0 as usize].ty = value.ty.clone();
+                ctx.record_expr_type(name.span, &value.ty);
+            } else {
+                let ty = ctx.prog.vars[vid.0 as usize].ty.clone();
+                ctx.check_assignable(&ty, &value.ty, value.span)?;
+            }
+            prog.vars[vid.0 as usize].init = Some(value);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `e` can be a constant. A name can still turn out to be a variable.
+fn is_constant_syntax(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_)
+        | Expr::Bool(..)
+        | Expr::Int(..)
+        | Expr::Float(..)
+        | Expr::String(..)
+        | Expr::Halt(_) => true,
+        Expr::Unary { op, expr, .. } => {
+            *op == UnaryOp::Neg && matches!(**expr, Expr::Int(..) | Expr::Float(..))
+        }
+        Expr::Tuple(es, _) => es.iter().all(is_constant_syntax),
+        Expr::NamedTuple(fs, _) => fs.iter().all(|(_, e)| is_constant_syntax(e)),
+        _ => false,
+    }
+}
+
+/// `e` as a value that every backend can write without computing anything, or the part of it that
+/// is a variable.
+fn constant_value(mut e: HirExpr) -> Result<HirExpr, Span> {
+    e.kind = match e.kind {
+        HirExprKind::Var(_) => return Err(e.span),
+        HirExprKind::Unary { op, expr } => match expr.kind {
+            HirExprKind::Int(n) => HirExprKind::Int(-n),
+            HirExprKind::Float(x) => HirExprKind::Float(-x),
+            _ => HirExprKind::Unary { op, expr },
+        },
+        HirExprKind::Tuple(es) => HirExprKind::Tuple(
+            es.into_iter()
+                .map(constant_value)
+                .collect::<Result<_, _>>()?,
+        ),
+        HirExprKind::NamedTuple(fs) => HirExprKind::NamedTuple(
+            fs.into_iter()
+                .map(|(n, e)| constant_value(e).map(|e| (n, e)))
+                .collect::<Result<_, _>>()?,
+        ),
+        kind => kind,
+    };
+    Ok(e)
 }
 
 /// Runs Pass 2C: call-graph capability propagation, capability restrictions, and `creates` inference.
@@ -524,7 +641,7 @@ fn check_single_fun_body(
     // Declare local variables.
     let mut local_ids = Vec::new();
     for vd in &body.vars {
-        let ty = resolve_type_expr(&vd.ty, prog, diag)?;
+        let ty = leading_var_type(vd, prog, diag)?;
         for name in &vd.names {
             if check_global_param_collision(name, "local variable", prog, diag)? {
                 continue;
@@ -594,6 +711,18 @@ fn check_single_fun_body(
 
     ctx.prog.funs[fid.0 as usize].body = hir_stmts;
     Ok(())
+}
+
+/// The type of a declaration without a value, which the parser rejects if it has no type either.
+fn leading_var_type(
+    vd: &ast::VarDecl,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<PType, StrictAbort> {
+    match &vd.ty {
+        Some(ty) => resolve_type_expr(ty, prog, diag),
+        None => Ok(PType::Error),
+    }
 }
 
 /// Shared expression & statement checker (also reused by `verif.rs` with `verif_mode = true`).
@@ -905,6 +1034,120 @@ impl<'a> BodyChecker<'a> {
         None
     }
 
+    /// What else has this name: an event, an enum value or a global param.
+    fn taken_by_constant(&self, name: &SmolStr) -> Option<(&'static str, Span)> {
+        let prog = &*self.prog;
+        if let Some(vid) = prog.global_param_by_name.get(name) {
+            return Some(("a global param", prog.vars[vid.0 as usize].span));
+        }
+        if let Some(eid) = prog.event_by_name.get(name) {
+            return Some(("an event", prog.events[eid.0 as usize].span));
+        }
+        let (eid, elem) = prog.enum_elem_by_name.get(name)?;
+        let elem = &prog.enums[eid.0 as usize].elements[elem.0 as usize];
+        Some(("an enum value", elem.span))
+    }
+
+    fn report_taken(&mut self, name: &Ident, what: &str, span: Span) -> Result<(), StrictAbort> {
+        let mut d = Diagnostic::error(
+            name.span,
+            format!("'{}' is already {what}; choose another name", name.as_str()),
+        )
+        .with_code(codes::E_DUP_DECL);
+        if !span.is_dummy() {
+            d = d.with_secondary(span, "declared here");
+        }
+        self.diag.report(d)
+    }
+
+    /// Declares a variable that is visible from here on. It must not hide another name.
+    fn declare_local(
+        &mut self,
+        name: &Ident,
+        ty: PType,
+        is_ghost: bool,
+    ) -> Result<VarId, StrictAbort> {
+        let field = |mid: MachineId| {
+            let vid = self.prog.machines[mid.0 as usize]
+                .var_by_name
+                .get(&name.name);
+            vid.copied()
+        };
+        let var = (self.locals.get(&name.name).copied()).or_else(|| self.owner.and_then(field));
+        let taken = match var.map(|v| &self.prog.vars[v.0 as usize]) {
+            Some(v) => {
+                let what = match v.role {
+                    VarRole::Field => "a field",
+                    VarRole::Param => "a parameter",
+                    _ => "a variable",
+                };
+                Some((what, v.span))
+            }
+            None => self.taken_by_constant(&name.name),
+        };
+        if let Some((what, span)) = taken {
+            self.report_taken(name, what, span)?;
+        }
+        let vid = alloc_var(
+            self.prog,
+            name.name.clone(),
+            ty,
+            is_ghost,
+            VarRole::Local,
+            self.owner,
+            name.span,
+        );
+        self.locals.insert(name.name.clone(), vid);
+        self.prog.funs[self.fid.0 as usize].locals.push(vid);
+        Ok(vid)
+    }
+
+    /// Lowers a declaration to an assignment, so that it gives a new value each time it runs.
+    #[inline(never)]
+    fn check_var_decl(&mut self, decl: &ast::VarDecl) -> Result<HirStmt, StrictAbort> {
+        let declared = match &decl.ty {
+            Some(ty) => Some(resolve_type_expr(ty, self.prog, self.diag)?),
+            None => None,
+        };
+        let init = match &decl.init {
+            Some(e) => Some(self.check_expr(e)?),
+            None => None,
+        };
+        let ty = match (declared, &init) {
+            (Some(ty), Some(value)) => {
+                self.check_assignable(&ty, &value.ty, value.span)?;
+                ty
+            }
+            (Some(ty), None) => ty,
+            (None, Some(value)) if value.ty == PType::Null => {
+                let name = decl.names[0].as_str();
+                self.diag.report(
+                    Diagnostic::error(
+                        value.span,
+                        format!("this gives '{name}' no type; write 'var {name}: <type> = ...;'"),
+                    )
+                    .with_code(codes::E_TYPE_MISMATCH),
+                )?;
+                PType::Error
+            }
+            (None, value) => value.as_ref().map_or(PType::Error, |v| v.ty.clone()),
+        };
+        let mut out = Vec::with_capacity(decl.names.len());
+        for name in &decl.names {
+            let vid = self.declare_local(name, ty.clone(), decl.is_ghost)?;
+            let rhs = init.clone().unwrap_or_else(|| HirExpr {
+                kind: HirExprKind::Default(ty.clone()),
+                ty: ty.clone(),
+                span: name.span,
+            });
+            out.push(assign_var(vid, ty.clone(), rhs, name.span, decl.span));
+        }
+        Ok(match out.len() {
+            1 => out.remove(0),
+            _ => HirStmt::Block(out, decl.span),
+        })
+    }
+
     fn lookup_fun(&mut self, ident: &Ident) -> Option<FunId> {
         if let Some(mid) = self.owner
             && let Some(&fid) = self.prog.machines[mid.0 as usize]
@@ -933,12 +1176,18 @@ impl<'a> BodyChecker<'a> {
     pub fn check_stmt(&mut self, stmt: &Stmt) -> Result<HirStmt, StrictAbort> {
         match stmt {
             Stmt::Block(stmts, sp) => {
+                let declares = stmts.iter().any(|s| matches!(s, Stmt::Var(_)));
+                let outer = declares.then(|| self.locals.clone());
                 let mut out = Vec::with_capacity(stmts.len());
                 for s in stmts {
                     out.push(self.check_stmt(s)?);
                 }
+                if let Some(outer) = outer {
+                    self.locals = outer;
+                }
                 Ok(HirStmt::Block(out, *sp))
             }
+            Stmt::Var(decl) => self.check_var_decl(decl),
             Stmt::Assert { cond, msg, span } => {
                 let prev_vm = self.verif_mode;
                 if self.expr_uses_verif_syntax(cond) {
@@ -1736,7 +1985,7 @@ impl<'a> BodyChecker<'a> {
                         local_names.insert(p.name.name.clone());
                     }
                     for vd in &c.handler.body.vars {
-                        let ty = resolve_type_expr(&vd.ty, self.prog, self.diag)?;
+                        let ty = leading_var_type(vd, self.prog, self.diag)?;
                         for name in &vd.names {
                             if check_global_param_collision(
                                 name,
@@ -3786,6 +4035,18 @@ pub(crate) fn undeclared_send(
         ),
     )
     .with_code(codes::E_UNDECLARED_SEND)
+}
+
+fn assign_var(vid: VarId, ty: PType, rhs: HirExpr, name: Span, span: Span) -> HirStmt {
+    HirStmt::Assign {
+        lhs: HirLValue {
+            kind: HirLValueKind::Var(vid),
+            ty,
+            span: name,
+        },
+        rhs,
+        span,
+    }
 }
 
 fn err_expr(span: Span) -> HirExpr {

@@ -1944,8 +1944,18 @@ fn collect_fun_body_locals(body: &FunBody, offset: u32, out: &mut Vec<String>) {
             out.push(name.as_str().to_string());
         }
     }
-    for stmt in &body.stmts {
-        collect_stmt_nested_locals(stmt, offset, out);
+    collect_block_locals(&body.stmts, offset, out);
+}
+
+/// A declaration in a block is visible after it, up to the end of the block.
+fn collect_block_locals(stmts: &[Stmt], offset: u32, out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Var(vd) if vd.span.end <= offset => {
+                out.extend(vd.names.iter().map(|n| n.as_str().to_string()));
+            }
+            _ => collect_stmt_nested_locals(stmt, offset, out),
+        }
     }
 }
 
@@ -1954,11 +1964,7 @@ fn collect_stmt_nested_locals(stmt: &Stmt, offset: u32, out: &mut Vec<String>) {
         return;
     }
     match stmt {
-        Stmt::Block(stmts, _) => {
-            for s in stmts {
-                collect_stmt_nested_locals(s, offset, out);
-            }
-        }
+        Stmt::Block(stmts, _) => collect_block_locals(stmts, offset, out),
         Stmt::If {
             then_branch,
             else_branch,

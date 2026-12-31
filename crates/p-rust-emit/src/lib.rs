@@ -179,6 +179,7 @@ fn emit_lib_rs() -> String {
     w.writeln("unused_imports,");
     w.writeln("unreachable_code,");
     w.writeln("unreachable_patterns,");
+    w.writeln("while_true,");
     w.writeln("non_camel_case_types,");
     w.writeln("non_snake_case,");
     w.writeln("unexpected_cfgs,");

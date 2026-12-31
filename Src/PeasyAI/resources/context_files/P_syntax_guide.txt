@@ -675,26 +675,26 @@ name is the name of the named function, funParamList is the optional function pa
 
 <about_function_body>
 Here are the P syntax rules to follow when writing any function body:
-1. Function body in P is a sequence of variable declarations followed by a sequence of statements. Syntax:: { varDecl* statement* }. 
-2. Declare ALL local variables at the beginning of the function body before any other statements.
-3. Do NOT combine variable declaration with variable initialization or variable assignment in the same line. 
-4. To initialize/assign a variable to a value, you can do it in a separate statement after ALL variables in the function body are declared.
+1. Function body in P is a sequence of variable declarations and statements. Syntax:: { (varDecl | statement)* }. 
+2. A local variable can be declared anywhere in a block, before its first use, and is gone after the block.
+3. A declaration can give the variable a value: `var i: int = 0;`. Without a type, `var i = 0;`, the variable has the type of the value.
+4. A local variable must not have the name of a parameter, a field, another variable, an event or an enum value.
 5. If a function has a returnType, the function should necessarily return a value using the return statement described in <about_return_statement></about_return_statement> tags.
 
 Here is a correct example of function body:
 <function_body_correct_example>
-var availableServer: machine;
-var i: int;
-availableServer = ChooseAvailableServer();
-i = 0;
+var availableServer = ChooseAvailableServer();
+var i: int = 0;
 // other statements
 </function_body_correct_example>
 
 Here is an incorrect example of a function body:
 <function_body_incorrect_example>
-// Do not combine variable declaration and initialization
-var availableServer: machine = ChooseAvailableServer();
-// other statements
+// Do not use a name again
+var i: int = 0;
+if (i == 0) {
+  var i = 1;
+}
 </function_body_incorrect_example>
 </about_function_body>
 
@@ -1092,8 +1092,7 @@ t = foo();
 Here is an INCORRECT example of assignment:
 <assignment_incorrect_example>
 var i: int;
-var requestId = 5;  // a declaration needs a type, and no value
-var availableServer: machine = ChooseAvailableServer(); // Incorrect to combine declaration and assignment
+var requestId;  // a declaration needs a type or a value
 i += 1; // operator += not supported for int
 </assignment_incorrect_example>
 </about_assignment>
@@ -1305,8 +1304,8 @@ fun WaitForTime(timer: Timer, time: int)
 7. to string is NOT supported in P. Use format to make a string.
 
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
-1. Variable declaration and assignment must be done in separate statements.
-2. All variables in a function body must be declared at the top before any other statements.
+1. A variable can get its value where it is declared: `var x: int = 5;`, or `var x = 5;`, which takes the type of the value.
+2. A variable can be declared anywhere in a block, before its first use. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.
 3. The `foreach` loop must declare the iteration variable at the top of the function body.
 4. Do not use 'self' or 'this' for accessing variables inside a machine. 
 5. Named function at entry CANNOT take more than 1 parameter, as described in <about_functions_in_machine></about_functions_in_machine> tags.
@@ -1358,11 +1357,9 @@ machine BankServer {
   }
 
   fun WithDraw(wReq: tWithDrawReq) {
-    // all variables of the function are declared at the top of its body
-    var currentBalance: int;
+    // a variable can get its value where it is declared
+    var currentBalance = bankBalance[wReq.accountId];
 
-    // variables are assigned a value in separate statements after all variables are declared
-    currentBalance = bankBalance[wReq.accountId];
     if (currentBalance - wReq.amount >= 10) {
       bankBalance[wReq.accountId] = currentBalance - wReq.amount;
     }

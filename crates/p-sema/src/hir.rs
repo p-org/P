@@ -191,6 +191,8 @@ pub struct HirVar {
     pub is_ghost: bool,
     pub role: VarRole,
     pub owner_machine: Option<MachineId>,
+    /// The constant a field starts with, if not the default of its type.
+    pub init: Option<HirExpr>,
     pub span: Span,
 }
 

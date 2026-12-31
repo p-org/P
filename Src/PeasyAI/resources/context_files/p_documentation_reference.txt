@@ -232,8 +232,9 @@ SECTION 3: Common Compilation Pitfalls
 
 <pitfalls>
 1. Variable declaration with initialization:
-   WRONG: var x: int = 5;
-   CORRECT: var x: int; x = 5;
+   CORRECT: var x: int = 5;
+   CORRECT: var x = 5;
+   WRONG: var x;  // needs a type or a value
 
 2. Sequence append:
    WRONG: var mySeq: seq[int]; mySeq += (5);
@@ -260,12 +261,14 @@ SECTION 3: Common Compilation Pitfalls
 7. Duplicate declarations across files:
    Events, types, enums must be declared exactly once across all files.
 
-8. Variable declarations after statements:
-   WRONG: fun F() { doSomething(); var x: int; }
-   CORRECT: fun F() { var x: int; doSomething(); }
+8. Scope of a variable:
+   A variable can be declared anywhere in a block, and is gone after the block.
+   CORRECT: fun F() { doSomething(); var x = 1; }
+   WRONG: fun F() { { var x = 1; } x = 2; }
+   WRONG: fun F(x: int) { var x = 1; }  // 'x' is already a parameter
 
 9. Foreach iteration variable:
-   The loop variable is declared at the top of the function, not in the loop.
+   The loop variable is declared before the loop, not in the loop.
    WRONG: foreach(var x: int in collection) { total = total + x; }
    CORRECT: var x: int; foreach(x in collection) { total = total + x; }
 

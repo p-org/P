@@ -839,8 +839,10 @@ impl Runtime {
             })?;
         let mut fields = Vec::with_capacity(mdef.fields.len());
         for f in &mdef.fields {
-            let ty = &self.code.types[f.ty as usize];
-            fields.push(self.default_value_for_type(ty));
+            fields.push(match &f.init {
+                Some(init) => init.to_value(&self.code),
+                None => self.default_value_for_type(&self.code.types[f.ty as usize]),
+            });
         }
         Ok(fields)
     }

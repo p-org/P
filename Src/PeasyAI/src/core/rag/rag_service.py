@@ -21,8 +21,8 @@ logger = logging.getLogger(__name__)
 # These are drawn from the official P docs and common generation pitfalls.
 
 MACHINE_SYNTAX_HINTS = [
-    "Variables must be declared at the very start of functions, before any executable statements.",
-    "Variable declaration and assignment must be separate: `var x: int;` then `x = 5;` — NOT `var x: int = 5;`",
+    "A variable can be declared anywhere in a block, and is gone after the block. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.",
+    "A declaration can have a type, a value, or both: `var x: int;`, `var x = 5;`, `var x: int = 5;`. The value of a machine's field must be a constant.",
     "A single-field named tuple value requires a trailing comma: `(field = value,)`. Its type has none: `(field: int)`.",
     "Use `this` to reference the current machine (NOT `self`).",
     "State machines must have exactly one `start state`.",
@@ -33,7 +33,7 @@ MACHINE_SYNTAX_HINTS = [
     "Collections are empty by default on declaration — do NOT redundantly re-initialize them.",
     "Sequence insert: `seq += (index, value)` — NOT `seq += (value)`.",
     "Set insert: `set += (element)` — parentheses required around element.",
-    "The `foreach` iteration variable must be declared at the top of the function body.",
+    "The `foreach` iteration variable must be declared before the loop.",
     "Switch/case is NOT supported — use if/else chains.",
     "`const` keyword is NOT supported in P.",
     "Compound assignment operators `+=`, `-=` are only for collections, NOT for `int`/`float`.",

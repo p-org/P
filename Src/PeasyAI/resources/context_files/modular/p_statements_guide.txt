@@ -217,8 +217,7 @@ t = foo();
 Here is an INCORRECT example of assignment:
 <assignment_incorrect_example>
 var i: int;
-var requestId = 5;  // a declaration needs a type, and no value
-var availableServer: machine = ChooseAvailableServer(); // Incorrect to combine declaration and assignment
+var requestId;  // a declaration needs a type or a value
 i += 1; // operator += not supported for int
 </assignment_incorrect_example>
 </about_assignment>
@@ -430,8 +429,8 @@ fun WaitForTime(timer: Timer, time: int)
 7. to string is NOT supported in P. Use format to make a string.
 
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
-1. Variable declaration and assignment must be done in separate statements.
-2. All variables in a function body must be declared at the top before any other statements.
+1. A variable can get its value where it is declared: `var x: int = 5;`, or `var x = 5;`, which takes the type of the value.
+2. A variable can be declared anywhere in a block, before its first use. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.
 3. The `foreach` loop must declare the iteration variable at the top of the function body.
 4. Do not use 'self' or 'this' for accessing variables inside a machine. 
 5. Named function at entry CANNOT take more than 1 parameter, as described in <about_functions_in_machine></about_functions_in_machine> tags.
@@ -451,6 +450,6 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 19. $, $$, this, new, send, announce, receive, and pop are not allowed in monitor.
 20. All events referenced in the code must be declared and make sure duplicate enum declarations are not present across multiple files.
 21. Ensure all type definitions are available before they are used.
-22. Inside a function, all variable declarations must come at the very beginning of a function, before any executable statements.
+22. A variable that is declared inside `{` and `}` cannot be used after the `}`.
 </additional_instructions>
 </P_statements_guide>

@@ -18,6 +18,12 @@ use crate::expr::{
 use crate::types::{TypeRegistry, sanitize_ident};
 use crate::writer::LeanWriter;
 
+/// Whether this becomes a `spec` of PLean, which only serves liveness proofs written by hand.
+pub(crate) fn uses_plean_spec(machine: &IrMachine) -> bool {
+    machine.kind != MachineKind::Machine
+        && (machine.states.iter()).any(|s| s.temperature != Temperature::Warm)
+}
+
 pub(crate) fn emit_machine(
     w: &mut LeanWriter<'_>,
     core: &CoreProgram,
@@ -27,13 +33,7 @@ pub(crate) fn emit_machine(
     diags: &mut Vec<Diagnostic>,
 ) {
     let m_name = sanitize_ident(&machine.name);
-    // PLean's own specs only serve liveness proofs written by hand.
-    if machine.kind != MachineKind::Machine
-        && machine
-            .states
-            .iter()
-            .all(|s| s.temperature == Temperature::Warm)
-    {
+    if machine.kind != MachineKind::Machine && !uses_plean_spec(machine) {
         return;
     }
     w.blank();

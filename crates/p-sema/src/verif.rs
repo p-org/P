@@ -332,6 +332,11 @@ pub fn check_verification_and_ghosts(
         }
     }
 
+    for v in &prog.vars {
+        if let (false, Some(init)) = (v.is_ghost, &v.init) {
+            forbid_ghost_reads(init, "field value", prog, diag)?;
+        }
+    }
     for f_idx in 0..prog.funs.len() {
         let body = prog.funs[f_idx].body.clone();
         for stmt in &body {

@@ -10,7 +10,7 @@ use p_ir::p_sema::hir::{EVENT_NULL, EventId, FunId, HirStateAction, VarId};
 use p_ir::p_sema::{MachineKind, Temperature};
 use p_ir::{CoreProgram, IrMachine};
 
-use crate::expr::{EmitCtx, EmitLog, adapt_event_payload, fun_uses_flow};
+use crate::expr::{EmitCtx, EmitLog, adapt_event_payload, field_start_value, fun_uses_flow};
 use crate::stmt::{HELP_BODY, build_local_names, emit_fun_body, state_entry_param_type};
 use crate::types::{RustTypeRegistry, claim_unique, sanitize_ident};
 use crate::writer::RustWriter;
@@ -315,7 +315,8 @@ fn emit_monitor(
                     if param_ids.contains(&vid) {
                         w.writeln(&format!("{fname},"));
                     } else {
-                        w.writeln(&format!("{fname}: {},", reg.default_expr(&v.ty, true)));
+                        let start = field_start_value(core, reg, v, log);
+                        w.writeln(&format!("{fname}: {start},"));
                     }
                 }
             }

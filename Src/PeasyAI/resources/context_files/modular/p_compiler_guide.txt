@@ -67,27 +67,30 @@ Best Practices:
 4. Consider using prefixes for related modules
 
 3. Variable Declaration Scope
-Error: "variable declarations must appear at the beginning of a function or handler body"
-Problem: In P language, variable declarations must appear at the start of their scope block, before any other statements.
+Error: "undefined variable 'x'", or "'x' is already a variable; choose another name"
+Problem: A variable can be used only after its declaration, and only inside the block that declares it. A block cannot declare a name that is already the name of a parameter, a field, another variable, an event or an enum value.
 Solution:
-- Move all variable declarations to the beginning of the scope block
-- Declare all variables needed in a function/state at the start
+- Declare the variable before its first use, in the block that contains all its uses
+- Give each variable its own name
 Example:
 Incorrect:
 ```p incorrect
-fun MyFunction() {
-    DoSomething();
-    var x: int;  // Error: var declaration after statements
-    x = 5;
+fun MyFunction(ready: bool) {
+    if (ready) {
+        var x = 5;
+    }
+    x = 6;  // Error: x is gone after the block
 }
 ```
 
 Correct:
 ```p
-fun MyFunction() {
-    var x: int;  // Correct: var declaration at start of scope
-    DoSomething();
-    x = 5;
+fun MyFunction(ready: bool) {
+    var x: int;  // Correct: declared in the block that contains all its uses
+    if (ready) {
+        x = 5;
+    }
+    x = 6;
 }
 ```
 

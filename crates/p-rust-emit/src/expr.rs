@@ -9,7 +9,7 @@ use p_ir::p_sema::hir::{
 };
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind, UnaryOp};
-use p_ir::{CoreProgram, IrFun};
+use p_ir::{CoreProgram, IrFun, IrVar};
 use p_span::Span;
 
 use crate::types::{NormType, RustTypeRegistry, normalize_type};
@@ -115,6 +115,36 @@ impl<'a> EmitCtx<'a> {
         }
         None
     }
+}
+
+/// The value that a field starts with, in the constructor of its machine or monitor.
+pub(crate) fn field_start_value(
+    core: &CoreProgram,
+    reg: &RustTypeRegistry,
+    field: &IrVar,
+    log: &mut EmitLog,
+) -> String {
+    let Some(init) = &field.init else {
+        return reg.default_expr(&field.ty, true);
+    };
+    let mut ctx = EmitCtx {
+        core,
+        reg,
+        qualify_types: true,
+        current_machine: None,
+        is_monitor: false,
+        has_effects: false,
+        flow_enum: None,
+        goto_enum: None,
+        field_names: BTreeMap::new(),
+        method_names: BTreeMap::new(),
+        local_names: BTreeMap::new(),
+        ret_var: None,
+        ret_ty: PType::Null,
+        tmp_counter: 0,
+        log,
+    };
+    emit_expr(&mut ctx, init, Some(&field.ty))
 }
 
 pub(crate) fn alloc_tmp(counter: &mut usize, tag: &str) -> String {

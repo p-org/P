@@ -154,6 +154,8 @@ fn says_what_is_wrong_with_the_name() {
         assert!(parse(&format!("[project]\nname = \"{name}\"")).is_ok());
     }
     assert_mistake("[project]", "project", "a project needs a name", EXAMPLE);
+    let taken = "'std' is the library that comes with p, so no project can have this name";
+    assert_mistake("[project]\nname = \"std\"", "\"std\"", taken, "");
     assert_mistake(
         "[project]\nname = 5",
         "5",
@@ -259,6 +261,13 @@ fn reads_the_other_projects() {
             "5",
             "'path' has to be a text in quotes",
             "",
+        ),
+        (
+            // Whatever it says: this is the only thing to correct.
+            "std = \"../std\"",
+            "std",
+            "'std' comes with p, and every project can use it",
+            "leave out this line",
         ),
         (
             "b = { version = \"1\" }",

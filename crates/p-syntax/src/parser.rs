@@ -1,7 +1,7 @@
 //! Clean-room recursive-descent and Pratt parser for the P modeling language
 //! (including module system and PLean verification extensions).
 
-use p_diag::Diagnostic;
+use p_diag::{Diagnostic, STD};
 use p_span::{FileId, Span};
 use smol_str::SmolStr;
 
@@ -73,6 +73,39 @@ fn join_names(src: &str, tokens: Vec<Token>, projects: &[&str]) -> Vec<Token> {
         i += 1;
     }
     joined
+}
+
+/// The names of a project that `src` has, such as `Timer` and `eTimeOut` for
+/// `import std.{Timer}; .. on std.eTimeOut do ..`.
+pub fn names_used<'a>(src: &'a str, project: &str) -> Vec<&'a str> {
+    if !src.contains(project) {
+        return Vec::new();
+    }
+    let tokens = lex(FileId(0), src).tokens;
+    let text = |token: &Token| &src[token.span.start as usize..token.span.end as usize];
+    let mut names = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let is_field = i > 0 && tokens[i - 1].kind == TokenKind::Dot;
+        let rest = &tokens[i + 1..];
+        if text(token) != project
+            || is_field
+            || rest.first().map(|t| t.kind) != Some(TokenKind::Dot)
+        {
+            continue;
+        }
+        let in_list = |t: &&Token| matches!(t.kind, TokenKind::Ident | TokenKind::Comma);
+        let listed = match rest.get(1).map(|t| t.kind) {
+            Some(TokenKind::LBrace) => rest[2..].iter().take_while(in_list).count(),
+            _ => 0,
+        };
+        let used = if listed > 0 {
+            &rest[2..2 + listed]
+        } else {
+            &rest[1..2]
+        };
+        names.extend(used.iter().filter(|t| t.kind == TokenKind::Ident).map(text));
+    }
+    names
 }
 
 /// The parameters of a test with a block, its `where` and its `cover`.
@@ -393,9 +426,14 @@ impl<'a> Parser<'a> {
         let id = self.expect_joined_name()?;
         let project = id.as_str().split('.').next().unwrap_or_default();
         if self.projects.contains(&project) {
-            let text =
-                format!("'{project}' is another project, so nothing else can have this name");
-            let help = "it is in the [dependencies] of the p.toml";
+            let (text, help) = match project == STD {
+                true => ("the library of p", "`std.Timer` is a timer, for example"),
+                false => (
+                    "another project",
+                    "it is in the [dependencies] of the p.toml",
+                ),
+            };
+            let text = format!("'{project}' is {text}, so nothing else can have this name");
             self.report(id.span, p_diag::codes::E_DUP_DECL, text, Some(help.into()));
         }
         Ok(id)

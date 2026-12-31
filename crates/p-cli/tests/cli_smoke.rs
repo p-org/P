@@ -398,6 +398,89 @@ fn a_log_has_the_full_names_of_other_projects() {
 /// Two paths to one folder lead to one project, also with a link.
 #[cfg(unix)]
 #[test]
+fn a_log_can_have_events_of_the_library() {
+    let model = "event eDown: machine;
+        spec OneFailure observes std.eNodeFailed {
+            var failed: int;
+            start state S {
+                on std.eNodeFailed do { failed += 1; assert failed < 2, \"two failures\"; }
+            }
+        }";
+    let line = |time: u32| {
+        format!("{{\"timestamp_ns\":{time},\"event\":\"std.eNodeFailed\",\"payload\":{time}}}\n")
+    };
+    let (one, two) = (line(1), line(1) + &line(2));
+    let files = [
+        ("Spec.p", model),
+        ("one.jsonl", one.as_str()),
+        ("two.jsonl", two.as_str()),
+    ];
+    let dir = folder_with("observe_library", &files);
+    for (log, expected) in [("one.jsonl", 0), ("two.jsonl", 1)] {
+        let (code, stdout, stderr) = run_in(&dir, &["observe", "Spec.p", "--input", log]);
+        let said = stdout + &stderr;
+        assert_eq!(code, expected, "{said}");
+        assert_eq!(said.contains("two failures"), expected == 1, "{said}");
+    }
+}
+
+/// An editor opens the file that has the definition, so it has to be on the disk.
+#[test]
+fn the_language_server_writes_the_library_into_the_cache() {
+    let dir = folder_with("lsp_library", &[("home/x", ""), ("cache/x", "")]);
+    let text = "machine M { var t: std.Timer; start state S { } }";
+    let uri = "file:///nowhere/M.p";
+    let document = format!(r#""uri":"{uri}","languageId":"p","version":1,"text":"{text}""#);
+    let request = |id: u32, method: &str, params: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#)
+    };
+    let notice = |method: &str, params: &str| {
+        format!(r#"{{"jsonrpc":"2.0","method":"{method}","params":{params}}}"#)
+    };
+    let place =
+        format!(r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":0,"character":24}}}}"#);
+    let messages = [
+        request(1, "initialize", "{}"),
+        notice(
+            "textDocument/didOpen",
+            &format!(r#"{{"textDocument":{{{document}}}}}"#),
+        ),
+        request(2, "textDocument/definition", &place),
+        request(3, "shutdown", "null"),
+        notice("exit", "null"),
+    ];
+    let definition = |cache: &str| {
+        let child = Command::new(p_bin())
+            .arg("lsp")
+            .env("HOME", dir.join("home"))
+            .env("XDG_CACHE_HOME", cache)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        for message in &messages {
+            let mut stdin = child.stdin.as_ref().unwrap();
+            write!(stdin, "Content-Length: {}\r\n\r\n{message}", message.len()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let version = concat!("std-", env!("CARGO_PKG_VERSION"));
+    let cache = dir.join("cache");
+    for (set, folder) in [
+        (cache.to_str().unwrap(), cache.clone()),
+        ("", dir.join("home/.cache")),
+    ] {
+        let said = definition(set);
+        let file = folder.join("p4").join(version).join("Timer.p");
+        assert!(said.contains(file.to_str().unwrap()), "{said}");
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("machine Timer("), "{written}");
+    }
+}
+
+#[test]
 fn a_project_behind_a_link_is_there_once() {
     let uses = |name: &str, others: &str| format!("[project]\nname = \"{name}\"\n{others}");
     let lib = uses("lib", "[dependencies]\nbase = { path = \"../link\" }\n");

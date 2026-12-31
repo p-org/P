@@ -19,7 +19,7 @@ use p_ir::p_sema::hir::{CollectionOp, EventId, FunRole};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{MachineKind, Temperature};
 use p_ir::{BufferKind, Expected};
-use p_span::Span;
+use p_span::{FileId, Span};
 use smol_str::SmolStr;
 
 use crate::value::{StrId, StringInterner, Value};
@@ -520,9 +520,17 @@ pub struct Code {
     pub plans: Vec<CodePlan>,
     /// Per-machine non-ghost field write-only/unhashed mask projected from `CoreProgram::unhashed`.
     pub unhashed: Vec<Vec<bool>>,
+    /// The files of other projects and of the library.
+    pub files_of_others: Vec<FileId>,
 }
 
 impl Code {
+    /// Whether something at this place is of the project itself. How well its tests cover the code
+    /// is only asked for that part.
+    pub fn is_own(&self, place: Span) -> bool {
+        !self.files_of_others.contains(&place.file)
+    }
+
     /// Resolves a compile-time interned string ID.
     #[inline]
     pub fn resolve_str(&self, id: StrId) -> Option<&str> {

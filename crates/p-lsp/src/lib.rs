@@ -10,6 +10,7 @@ pub mod protocol;
 pub mod server;
 
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 
 pub use server::LspServer;
 
@@ -26,6 +27,16 @@ pub fn run_stdio_server_with_exit_code<R: BufRead, W: Write>(
     writer: W,
 ) -> Result<i32, String> {
     let mut srv = LspServer::new();
+    srv.workspace.library_folder = library_folder();
     srv.run(reader, writer)?;
     Ok(srv.exit_code())
+}
+
+/// `~/.cache/p4/std-4.0.0`, or the same in `$XDG_CACHE_HOME`.
+fn library_folder() -> Option<PathBuf> {
+    let folder = |name: &str| std::env::var_os(name).filter(|folder| !folder.is_empty());
+    let cache = (folder("XDG_CACHE_HOME").map(PathBuf::from))
+        .or_else(|| Some(PathBuf::from(folder("HOME")?).join(".cache")))?;
+    let name = concat!("std-", env!("CARGO_PKG_VERSION"));
+    Some(cache.join("p4").join(name))
 }

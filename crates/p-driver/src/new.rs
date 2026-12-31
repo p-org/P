@@ -1,5 +1,6 @@
 //! `p new`: a small project that works, to start from.
 
+use p_diag::STD;
 use p_project::is_project_name;
 use p_syntax::TokenKind;
 
@@ -48,6 +49,11 @@ pub fn run_new_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         _ => return usage_error("p new creates one project"),
     };
     let name = folder.rsplit('/').next().unwrap_or(folder);
+    if name == STD {
+        return usage_error(
+            "'std' is the library that comes with p, so no project can have this name",
+        );
+    }
     if !is_project_name(name) || TokenKind::keyword(name).is_some() {
         return usage_error(&format!(
             "'{name}' cannot be the name of a project: use letters, digits and '_', no digit at \

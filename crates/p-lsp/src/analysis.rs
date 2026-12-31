@@ -1,14 +1,16 @@
 //! Overlay workspace state, project discovery, and full-project analysis snapshots.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use p_diag::Diagnostic;
+use p_diag::{Diagnostic, STD};
+use p_driver::library::{LIBRARY, LibraryFile};
 use p_driver::{CompileOptions, Host, HostProjectFs, compile};
 use p_ir::CoreProgram;
 use p_project::{LoadOptions, PROJECT_FILE, Package, ResolvedProject, load_project};
 use p_sema::Program;
 use p_span::{FileId, SourceFile, SourceMap};
+use p_syntax::ast::TopDecl;
 use rustc_hash::FxHashMap;
 
 use crate::protocol::{
@@ -50,19 +52,36 @@ impl AnalysisSnapshot {
             .map(|sf| sf.id)
     }
 
-    /// The projects whose names this file can use.
-    pub fn projects_used_in(&self, file: &SourceFile) -> Vec<&Package> {
-        let packages = self.project.iter().flat_map(|p| &p.packages);
-        let has_file = |p: &&Package| {
+    /// The names of the projects that this file can use, with the library.
+    pub fn projects_used_in(&self, file: &SourceFile) -> Vec<&str> {
+        let mut packages = self.project.iter().flat_map(|p| &p.packages);
+        let own = packages.find(|p| {
             let mut files = p.shared_files.iter().chain(&p.test_files);
             files.any(|path| *path == file.name)
+        });
+        let listed = own.into_iter().flat_map(Package::dependencies);
+        listed.chain([STD]).collect()
+    }
+
+    /// What another project or the library declares, for the files that can use it.
+    pub fn declarations_of(&self, project: &str) -> Vec<TopDecl> {
+        let parse = |file, text: &str, others: &[&str]| {
+            let parsed = p_syntax::parse_with_projects(file, text, others);
+            parsed.file.decls
         };
-        let Some(own) = packages.clone().find(has_file) else {
+        if project == STD {
+            let files = LIBRARY.iter();
+            return files.flat_map(|f| parse(FileId(0), f.text, &[])).collect();
+        }
+        let mut packages = self.project.iter().flat_map(|p| &p.packages);
+        let Some(package) = packages.find(|p| p.name == project) else {
             return Vec::new();
         };
-        let used: Vec<&str> = own.dependencies().collect();
-        packages
-            .filter(|p| used.contains(&p.name.as_str()))
+        let others: Vec<&str> = package.dependencies().chain([STD]).collect();
+        let files = self.source_map.files().iter();
+        files
+            .filter(|file| package.shared_files.contains(&file.name))
+            .flat_map(|file| parse(file.id, &file.text, &others))
             .collect()
     }
 
@@ -211,6 +230,8 @@ pub struct WorkspaceState {
     pub path_to_uri: FxHashMap<String, String>,
     pub published_uris: BTreeSet<String>,
     pub snapshot: Option<AnalysisSnapshot>,
+    /// Where the files of the library are written, so that an editor can show them.
+    pub library_folder: Option<PathBuf>,
 }
 
 impl WorkspaceState {
@@ -311,6 +332,17 @@ impl WorkspaceState {
         std::fs::read_to_string(path).ok()
     }
 
+    /// Writes a file of the library, unless it is there, and says where.
+    fn write_library_file(&self, file: &LibraryFile) -> Option<String> {
+        let folder = self.library_folder.as_ref()?;
+        let path = folder.join(file.path.rsplit('/').next()?);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(file.text) {
+            std::fs::create_dir_all(folder).ok()?;
+            std::fs::write(&path, file.text).ok()?;
+        }
+        Some(path.to_string_lossy().into_owned())
+    }
+
     /// The projects whose names the document can use. `None`: its `p.toml` is wrong.
     pub fn projects_used_by(&self, uri: &str) -> Option<Vec<String>> {
         let Some(path) = uri_to_path(uri) else {
@@ -364,6 +396,12 @@ impl WorkspaceState {
             let mut file_to_uri = FxHashMap::default();
             let mut uri_to_file = FxHashMap::default();
             for sf in out.source_map.files() {
+                if let Some(file) = LIBRARY.iter().find(|file| file.path == sf.name) {
+                    if let Some(path) = self.write_library_file(file) {
+                        file_to_uri.insert(sf.id, path_to_uri(&path));
+                    }
+                    continue;
+                }
                 let norm = normalize_path(&sf.name);
                 let canon = canonical_or_normalized(&norm);
                 let uri = self

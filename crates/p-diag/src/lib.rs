@@ -6,6 +6,9 @@ mod suggest;
 
 pub use suggest::did_you_mean;
 
+/// The library that comes with `p`. Every file can use its names, such as `std.Timer`.
+pub const STD: &str = "std";
+
 use p_span::{SourceMap, Span};
 use serde::{Deserialize, Serialize};
 

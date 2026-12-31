@@ -8,7 +8,7 @@ use p_span::Span;
 use rustc_hash::FxHashSet;
 
 use crate::VmStepper;
-use crate::code::{Code, CodeFun, FuncId, Instr, Pc};
+use crate::code::{Code, CodeFun, CodeMachine, FuncId, Instr, Pc};
 use crate::foreign::ForeignRegistry;
 use crate::meta::{MachineInstanceId, StepAction, VmError};
 use crate::runtime::{Runtime, RuntimeConfig};
@@ -260,12 +260,16 @@ pub struct CoverageSnapshot {
     pub branches: BTreeSet<(FuncId, Pc, bool)>,
 }
 
-fn is_counted(f: &CodeFun) -> bool {
-    !f.is_foreign && !f.is_open && !f.role.is_test_code()
+fn is_counted(code: &Code, f: &CodeFun) -> bool {
+    !f.is_foreign && !f.is_open && !f.role.is_test_code() && code.is_own(f.span)
 }
 
 fn counted_funs(code: &Code) -> impl Iterator<Item = &CodeFun> {
-    code.funs.iter().filter(|f| is_counted(f))
+    code.funs.iter().filter(|f| is_counted(code, f))
+}
+
+fn counted_machines(code: &Code) -> impl Iterator<Item = &CodeMachine> {
+    code.machines.iter().filter(|m| code.is_own(m.span))
 }
 
 impl CoverageSnapshot {
@@ -280,7 +284,7 @@ impl CoverageSnapshot {
     /// Lists uncovered states formatted as `"Machine.State"`.
     pub fn uncovered_states(&self, code: &Code) -> Vec<String> {
         let mut out = Vec::new();
-        for m in &code.machines {
+        for m in counted_machines(code) {
             for s in &m.states {
                 if !self.states.contains(&(m.id, s.id)) {
                     out.push(format!("{}.{}", m.name, s.name));
@@ -294,7 +298,7 @@ impl CoverageSnapshot {
     /// ran as `"Machine.State.action name"`.
     pub fn uncovered_handlers(&self, code: &Code) -> Vec<String> {
         let mut out = Vec::new();
-        for m in &code.machines {
+        for m in counted_machines(code) {
             for s in &m.states {
                 for &ev_id in s.handlers.keys() {
                     if !self.handlers.contains(&(m.id, s.id, ev_id)) {
@@ -317,7 +321,8 @@ impl CoverageSnapshot {
         if total == 0 {
             return 100.0;
         }
-        let run = (self.instructions.iter()).filter(|(f, _)| is_counted(&code.funs[*f as usize]));
+        let run =
+            (self.instructions.iter()).filter(|(f, _)| is_counted(code, &code.funs[*f as usize]));
         (run.count() as f64 * 100.0) / (total as f64)
     }
 
@@ -331,7 +336,8 @@ impl CoverageSnapshot {
         if total_edges == 0 {
             return 100.0;
         }
-        let run = (self.branches.iter()).filter(|(f, ..)| is_counted(&code.funs[*f as usize]));
+        let run =
+            (self.branches.iter()).filter(|(f, ..)| is_counted(code, &code.funs[*f as usize]));
         (run.count() as f64 * 100.0) / (total_edges as f64)
     }
 }

@@ -3971,7 +3971,7 @@ fn names_of_another_project_are_completed() {
     assert_eq!(detail("RED"), (20, "value of Color of common"));
     assert_eq!(detail("positive"), (10, "invariant of common"));
 
-    assert_eq!(labels(&complete("import |")), ["common"]);
+    assert_eq!(labels(&complete("import |")), ["common", "std"]);
     for text in [
         // Here, `common` is a field, and the import has ended.
         "machine M { start state S { entry { x = r.common.| } } }",
@@ -4139,6 +4139,152 @@ fn names_of_another_project_have_hover_definition_and_references() {
     assert_eq!(found, expected);
 }
 
+const USES_STD: &str = "\
+import std.{Timer};
+machine M {
+    var t: Timer;
+    start state S {
+        entry { t = new Timer(this); std.StartTimer(t); }
+        on std.eTimeOut do { }
+    }
+}
+test tc { system { std.Timer }; main M; }
+";
+
+/// `std` is there for each file, in a project or not, and before anything uses it.
+#[test]
+fn names_of_the_library_are_completed() {
+    let library = [
+        "CancelTimer",
+        "FailureInjector",
+        "StartTimer",
+        "Timer",
+        "eCancelTimer",
+        "eNodeFailed",
+        "eStartTimer",
+        "eTimeOut",
+    ];
+    let loose: [(&str, &str); 0] = [];
+    for files in [&PROJECTS[..], &loose] {
+        let complete = |text: &str| {
+            let position = json!({ "position": { "line": 0, "character": text.len() } });
+            let requests = [("textDocument/completion", position)];
+            let (_, responses) = ask_in_project("std", files, "app/src/Main.p", text, &requests);
+            find_response(&responses, 10)["result"].clone()
+        };
+        for text in [
+            "machine M { var t: std.",
+            "import std.{",
+            "import std.{Timer, ",
+        ] {
+            assert_eq!(labels(&complete(text)), library, "{text}");
+        }
+        let found = complete("event eA: std.");
+        assert_eq!(found[3]["detail"], "machine of std");
+        let found = complete("machine M { var t: ");
+        assert!(labels(&found).contains(&"std"), "{found}");
+        assert!(!labels(&found).contains(&"std.Timer"), "{found}");
+    }
+}
+
+#[test]
+fn names_of_the_library_have_hover_and_references_but_no_rename() {
+    let at = |needle: &str| json!({ "position": position(USES_STD, needle) });
+    let mut references = at("Timer;");
+    references["context"] = json!({ "includeDeclaration": true });
+    let mut rename = at("Timer;");
+    rename["newName"] = json!("Clock");
+    let requests = [
+        ("textDocument/hover", at("Timer;")),
+        ("textDocument/hover", at("std.StartTimer")),
+        ("textDocument/references", references),
+        ("textDocument/rename", rename),
+        ("textDocument/prepareRename", at("Timer;")),
+        ("textDocument/definition", at("Timer;")),
+    ];
+    let (_, responses) = ask_in_project("std_uses", &[], "Main.p", USES_STD, &requests);
+    let response = |i: i64| find_response(&responses, 10 + i);
+    let hover = |i: i64| response(i)["result"]["contents"]["value"].clone();
+    let text = hover(0).as_str().unwrap().to_string();
+    assert!(text.contains("machine std.Timer"), "{text}");
+    let text = hover(1).as_str().unwrap().to_string();
+    assert!(text.contains("std.StartTimer"), "{text}");
+    let lines: Vec<u64> = (response(2)["result"].as_array().unwrap().iter())
+        .map(|place| place["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [0, 2, 4, 8]);
+    let refused = "this belongs to 'std', the library that comes with p";
+    assert_eq!(response(3)["error"]["message"], refused);
+    assert_eq!(response(4)["result"], Value::Null);
+    // This server has no folder for the library, so there is no file to show.
+    assert_eq!(response(5)["result"], Value::Null);
+
+    // Its own mistakes and warnings would be ours, and nothing about it is published.
+    let published = (responses.iter())
+        .filter(|r| r["method"] == "textDocument/publishDiagnostics")
+        .map(|r| {
+            (
+                r["params"]["uri"].clone(),
+                r["params"]["diagnostics"].clone(),
+            )
+        });
+    for (uri, diagnostics) in published {
+        assert!(uri.as_str().unwrap().ends_with("/Main.p"), "{uri}");
+        assert_eq!(diagnostics, json!([]));
+    }
+}
+
+#[test]
+fn another_project_that_uses_the_library_is_completed() {
+    let common = "event eA: std.Timer;
+fun F(x: any): std.Timer { return x as std.Timer; }
+machine M { var t: std.Timer; start state S { on std.eTimeOut do { } } }
+type T = (timer: std.Timer);
+";
+    let files = [
+        ("common/p.toml", "[project]\nname = \"common\"\n"),
+        ("common/src/C.p", common),
+        ("app/p.toml", APP_TOML),
+    ];
+    let text = "machine M { var t: common.";
+    let position = json!({ "position": { "line": 0, "character": text.len() } });
+    let requests = [("textDocument/completion", position)];
+    let (_, responses) = ask_in_project("std_there", &files, "app/src/Main.p", text, &requests);
+    let found = find_response(&responses, 10)["result"].clone();
+    assert_eq!(labels(&found), ["F", "M", "T", "eA"]);
+}
+
+/// An editor can only show files, so the server writes those of the library that a program uses.
+#[test]
+fn the_definition_of_a_library_name_is_in_a_file() {
+    let folder = std::env::temp_dir().join(format!("p4-lsp-library-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let mut server = p_lsp::LspServer::new();
+    server.workspace.library_folder = Some(folder.clone());
+    let uri = "file:///nowhere/Main.p";
+    let mut place = |text: &str| {
+        let docs = &mut server.workspace;
+        docs.open_document(uri.to_string(), 1, text.to_string());
+        let snapshot = docs.analyze(Some(uri));
+        let (line, character) = pos_of(text, "Timer;");
+        let position = p_lsp::protocol::Position { line, character };
+        let found = p_lsp::features::goto_definition(snapshot, uri, position);
+        found.map(|found| (found.uri, found.range.start.line))
+    };
+    let file = folder.join("Timer.p");
+    let text = p_driver::library::LIBRARY[1].text;
+    let line = text.lines().position(|l| l.starts_with("machine Timer"));
+    let expected = (path_to_uri(&file.to_string_lossy()), line.unwrap() as u32);
+    assert_eq!(place(USES_STD), Some(expected.clone()));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    assert!(!folder.join("FailureInjector.p").exists());
+    // Whatever somebody writes there, it shows what `p` uses.
+    std::fs::write(&file, "event eOther;").unwrap();
+    assert_eq!(place(USES_STD), Some(expected));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// The tests of `common`, which are not read here, can use its names as well.
 #[test]
 fn names_of_another_project_are_renamed_there() {
@@ -4160,6 +4306,7 @@ fn names_of_another_project_are_renamed_there() {
         prepare("common.Timer;"),
         prepare("Timer, RED"),
         prepare("eMine"),
+        rename("eMine", "std"),
     ];
     let (_, responses) = ask_in_project("rename", &PROJECTS, "app/src/Main.p", USES, &requests);
     let error = |i: i64| find_response(&responses, 10 + i)["error"]["message"].clone();
@@ -4169,6 +4316,7 @@ fn names_of_another_project_are_renamed_there() {
     }
     assert_eq!(error(3), "'common' is the name of a project");
     assert_eq!(error(4), "a file imports 'common.Timer'");
+    assert_eq!(error(9), "'std' is the name of a project");
     let expected = [
         "event [eMine]: int;",
         "send this, [eMine], common.LIMIT;",
@@ -4194,6 +4342,12 @@ fn messages_and_fixes_know_other_projects() {
     // What is needed for a fix: the full name, or a similar one.
     for (text, wrong, right) in [
         ("machine M { var t: Timer; }", "Timer", "common.Timer"),
+        (
+            "fun F(t: machine) { StartTimer(t); }",
+            "StartTimer",
+            "std.StartTimer",
+        ),
+        ("machine M { var t: std.Tmer; }", "std.Tmer", "std.Timer"),
         (
             "machine M { var t: common.Tmer; }",
             "common.Tmer",

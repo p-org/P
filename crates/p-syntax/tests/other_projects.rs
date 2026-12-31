@@ -3,7 +3,8 @@
 use p_span::FileId;
 use p_syntax::ast::TopDecl;
 use p_syntax::{
-    FormatOptions, ParseOutput, format_p, format_p_with_projects, parse, parse_with_projects,
+    FormatOptions, ParseOutput, format_p, format_p_with_projects, names_used, parse,
+    parse_with_projects,
 };
 
 const OTHERS: &[&str] = &["common", "util"];
@@ -171,6 +172,53 @@ fn nothing_new_can_have_the_name_of_another_project() {
             assert!(parse(FileId(0), src).errors.is_empty(), "{src}");
         }
     }
+}
+
+/// Which files of the library a program needs is decided by this, before anything is parsed. So it
+/// has to work for programs with mistakes too.
+#[test]
+fn finds_the_names_of_a_project_in_the_text() {
+    for (src, expected) in [
+        ("var t: common.Timer;", &["Timer"][..]),
+        (
+            "send t, common . eStart, common.LIMIT;",
+            &["eStart", "LIMIT"],
+        ),
+        ("import common.{Timer, eStart};", &["Timer", "eStart"]),
+        ("import common.{Timer,};", &["Timer"]),
+        ("import common.{Timer", &["Timer"]),
+        ("import common.{Timer; other.Lock", &["Timer"]),
+        ("import other.{Timer}; x = common.A;", &["A"]),
+        (
+            "print f\"{common.A} common.B {f\"{common.C}\"}\";",
+            &["A", "C"],
+        ),
+        ("common.Color.RED", &["Color"]),
+        ("common.A // common.B\n/* common.C */", &["A"]),
+        ("print \"common.A\";", &[]),
+        ("x = r.common.A;", &[]),
+        ("x = commons.A + uncommon.B;", &[]),
+        ("common", &[]),
+        ("common.", &[]),
+        ("common.{", &[]),
+        ("common.{}", &[]),
+        ("common.start", &[]),
+        ("common = (A = 1);", &[]),
+        ("", &[]),
+    ] {
+        assert_eq!(names_used(src, "common"), expected, "{src}");
+    }
+}
+
+/// `std` is the library, which is in no `p.toml`.
+#[test]
+fn nothing_else_can_be_called_std() {
+    let parsed = parse_with_projects(FileId(0), "event std;", &["std"]);
+    let expected = (
+        "'std' is the library of p, so nothing else can have this name".to_string(),
+        Some("`std.Timer` is a timer, for example".to_string()),
+    );
+    assert_eq!(first_error(parsed), expected);
 }
 
 #[test]

@@ -102,6 +102,7 @@ What of the other project counts:
 | warnings | are not shown; `p check` in `common` shows them |
 | `[check]` and other settings | do not count |
 | mutations of `p check --mutation` | are only made in the code of `app` |
+| states, handlers and statements for the coverage | are only counted in the code of `app` |
 | Rust code in `foreign/` | is refused for now, unless `--ignore-foreign-files` leaves it out |
 
 `p fmt` formats only the files of the project itself. The language server finds definitions and uses in both projects, but renames a name only from the project that declares it. If `app` uses that name, `app` then has errors to fix.
@@ -112,6 +113,42 @@ A mistake in `[dependencies]` is `P0002` if there is no project in the folder, a
 - A path is written from the folder of the `p.toml`, not from `/`.
 - Projects cannot use each other in a circle, and two different projects cannot have the same name.
 - A folder of a project cannot contain another project that it uses.
+
+## `std`: the library that comes with `p`
+
+Every file can use `std`, in a project or not. It needs no line in `[dependencies]`:
+
+```text
+import std.{Timer, StartTimer, eTimeOut};
+
+machine Client {
+    var timer: Timer;
+    start state Waiting {
+        entry { timer = new Timer(this); StartTimer(timer); }
+        on eTimeOut do { StartTimer(timer); }
+    }
+}
+test tc { system { std.Timer }; main Client; }
+```
+
+It is ordinary P code, so everything in the last section also holds for it. A test has to list its machines in `system`, like those of any other project.
+
+| File | What it has |
+|---|---|
+| [`Timer.p`](../../crates/p-driver/std/Timer.p) | `machine Timer(client: machine)`, `StartTimer(timer)`, `CancelTimer(timer)`, and `event eTimeOut: Timer`, which the client gets |
+| [`FailureInjector.p`](../../crates/p-driver/std/FailureInjector.p) | `machine FailureInjector(nodes: set[machine], failures: int)`, which halts up to that many of the nodes, and `event eNodeFailed: machine`, which it announces just before |
+
+What to know about the two machines:
+
+- **A timer** runs out at some time after it is started. `p check` tries it at all times, also before messages that were sent long ago. One start gives at most one `eTimeOut`. After `CancelTimer`, an `eTimeOut` that is already on its way still arrives. With several timers, the payload says which one ran out: `on eTimeOut do (which: Timer) { .. }`.
+- **The failure injector** can stop after any number of failures, also after none. A node that fails is halted: it needs no code for that, and messages to it are lost. Between `eNodeFailed` and the `halt`, the node can still do a few steps.
+
+Other points:
+
+- A program only gets the files of `std` whose names it uses. Reports and exports do not show the others.
+- Places in it are shown as `<std>/Timer.p:17:21`. The language server writes these files into `~/.cache/p4/`, so that an editor can open a definition.
+- Nothing in a program can be called `std`, and no project can have this name.
+- Proofs cannot use the two machines and the two functions yet: they need actions, and functions that send (`V0101`). Generated Rust has no `choose`, which `FailureInjector` needs (`R0101`); `p export --rust --machine Client` leaves it out.
 
 ## Several projects in one repository
 

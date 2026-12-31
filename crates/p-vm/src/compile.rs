@@ -900,6 +900,7 @@ impl<'a> CodeBuilder<'a> {
             funs: self.funs,
             plans: self.plans,
             unhashed: self.unhashed,
+            files_of_others: self.core.files_of_others.clone(),
         }
     }
 }

@@ -1,6 +1,8 @@
 //! End-to-end pure P compilation pipeline (`p-project` -> `p-syntax` -> `p-sema` -> `p-ir`).
 
-use p_diag::{Diagnostic, JsonDiagnostic, Severity, codes};
+use std::collections::BTreeSet;
+
+use p_diag::{Diagnostic, JsonDiagnostic, STD, Severity, codes};
 use p_ir::{CoreProgram, LowerOptions};
 use p_project::ResolvedProject;
 use p_sema::{Program, Projects};
@@ -9,7 +11,7 @@ use serde::Serialize;
 
 use crate::JSON_SCHEMA_VERSION;
 use crate::host::Host;
-use crate::project;
+use crate::{library, project};
 
 /// Options controlling `p compile`.
 #[derive(Debug, Clone, Default)]
@@ -109,8 +111,10 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
     // 2. Load and parse all `.p` source files.
     let mut parsed_files = Vec::with_capacity(project.p_files.len());
     let mut projects = Projects::default();
+    let mut used_of_std = BTreeSet::new();
     for (path, package, is_test) in project.files() {
-        let others: Vec<&str> = package.iter().flat_map(|p| p.dependencies()).collect();
+        let others = package.iter().flat_map(|p| p.dependencies());
+        let others: Vec<&str> = others.chain([STD]).collect();
         let src = match host.read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
@@ -133,9 +137,13 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
             }
         };
         let fid = sm.add_file(path, src.clone());
-        if let Some(package) = package {
-            projects.add_file(&package.name, &others, fid, is_test);
-        }
+        let name = package.map_or("", |p| p.name.as_str());
+        projects.add_file(name, &others, fid, is_test);
+        used_of_std.extend(
+            p_syntax::names_used(&src, STD)
+                .into_iter()
+                .map(String::from),
+        );
         let parsed = p_syntax::parse_with_projects(fid, &src, &others);
         let had_parse_err = !parsed.errors.is_empty();
         if opts.strict_errors && had_parse_err {
@@ -166,6 +174,8 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
             lints: Vec::new(),
         };
     }
+
+    library::add_used_files(&used_of_std, &mut sm, &mut projects, &mut parsed_files);
 
     // 3. Semantic analysis (`p-sema`).
     let continue_on_error = !opts.strict_errors;

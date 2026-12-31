@@ -4,7 +4,7 @@
 //! Every program of the repository that compiles is split at random into a project `common` and one
 //! that uses it. What moves to `common` gets the prefix `common.` where the other project uses it.
 //! `p check` has to give the same reports as for the whole program, and the exports to Rust and Lean
-//! have to be the same.
+//! have to be the same. Both projects can use the library.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use p_diag::Diagnostic;
 use p_driver::{CompileOptions, CompileOutput, MemHost, compile, run_cli};
 use p_sema::{Program, SymbolRef};
-use p_span::Span;
+use p_span::{FileId, Span};
 use p_syntax::ast::{MachineKind, TopDecl};
 use serde_json::Value;
 
@@ -32,6 +32,7 @@ fn whole(source: &str) -> MemHost {
 }
 
 struct Declarations<'a> {
+    file: FileId,
     source: &'a str,
     decls: Vec<TopDecl>,
     program: Program,
@@ -64,6 +65,10 @@ impl Declarations<'_> {
                     SymbolRef::Fun(fun) => self.program.funs[fun.0 as usize].owner.is_none(),
                     _ => true,
                 };
+                // Not what the library declares or uses, which is in other files.
+                if [used, declared].iter().any(|place| place.file != self.file) {
+                    return None;
+                }
                 // `L.safe` and `L_safe` name the invariant `safe` of `lemma L`.
                 let is_use = used != declared && self.text(used).ends_with(self.text(declared));
                 (is_name && is_use).then_some((used, self.at(declared)?))
@@ -80,7 +85,9 @@ impl Declarations<'_> {
 
     /// The names that something in `decl` or the declaration itself has.
     fn names_in(&self, decl: &TopDecl) -> Vec<&str> {
-        let is_inside = |s: &Span| decl.span().start <= s.start && s.end <= decl.span().end;
+        let is_inside = |s: &Span| {
+            s.file == self.file && decl.span().start <= s.start && s.end <= decl.span().end
+        };
         let symbols = self.program.index.span_to_symbol.iter();
         (symbols.filter(|(used, _)| is_inside(used)))
             .filter(|&&(used, symbol)| self.program.index.definition_of(symbol) == Some(used))
@@ -94,6 +101,7 @@ impl Declarations<'_> {
             TopDecl::Test(_)
             | TopDecl::Implementation(_)
             | TopDecl::Reachable(_)
+            | TopDecl::Import(_)
             | TopDecl::ProofBlock(_) => true,
             // An old program without a test starts with the machine `Main` and runs all its specs,
             // but not those of another project.
@@ -130,6 +138,10 @@ impl Declarations<'_> {
         let names: BTreeSet<&str> = self.decls.iter().flat_map(|d| self.names_in(d)).collect();
         for (i, decl) in self.decls.iter().enumerate() {
             let span = decl.span();
+            if matches!(decl, TopDecl::Import(_)) {
+                common += self.text(span);
+                common += "\n";
+            }
             if moved.contains(&i) {
                 common += self.text(span);
                 common += "\n";
@@ -261,6 +273,7 @@ fn compare(source: &str, mut random: u64) -> Option<Result<(), String>> {
     output.core_ir.as_ref()?;
     let file = &output.source_map.files()[0];
     let whole = Declarations {
+        file: file.id,
         source: &file.text,
         decls: p_syntax::parse(file.id, &file.text).file.decls,
         program: output.program.take()?,

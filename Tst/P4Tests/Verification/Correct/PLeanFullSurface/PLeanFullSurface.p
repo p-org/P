@@ -38,7 +38,7 @@ machine Node {
   }
 }
 
-init-holds forall (n: Node) :: n.count == 0 && stateOf(n) == 0;
+init-holds forall (n: Node) :: n.count == 0 && n is Idle;
 
 Lemma helpers {
   invariant non_neg: forall (n: Node) :: n.count >= 0;

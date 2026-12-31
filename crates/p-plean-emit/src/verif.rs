@@ -6,17 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use p_diag::{Diagnostic, codes};
-use p_ir::CoreProgram;
 use p_ir::p_sema::hir::{
     HirExpr, HirExprKind, HirInvariant, HirInvariantGroup, HirProofBlock, HirStmt, IsTarget,
     VarRole,
 };
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, EventId, InvariantGroupKind, MachineId, MachineKind, QuantKind, VarId};
+use p_ir::{CoreProgram, IrFun};
 use p_span::Span;
 
 use crate::LeanClaim;
-use crate::expr::{PureMeta, SpecExprCtx, collect_spec_refs_transitive};
+use crate::checks::children;
+use crate::expr::{
+    PureMeta, SpecExprCtx, can_check_at_call, collect_spec_refs_transitive, state_names,
+};
 use crate::types::{TypeRegistry, sanitize_ident};
 use crate::writer::LeanWriter;
 
@@ -167,8 +170,7 @@ pub(crate) fn emit_axioms(
             None => types.claim_unique_name(&format!("axiom_{idx}")),
         };
         w.span_marker(format!("paxiom:{name}"), ax.span);
-        // PLean axioms are stateless (`state_binder = None`).
-        let mut sc = SpecExprCtx::new(core, types, pures, None, false);
+        let mut sc = SpecExprCtx::for_axiom(core, types, pures);
         let body = sc.emit_prop_open(&ax.body);
         w.writeln(&format!("paxiom {name} : {body}"));
         emitted.push(name);
@@ -176,13 +178,66 @@ pub(crate) fn emit_axioms(
     emitted
 }
 
+/// A `paxiom` for each foreign function with `ensures`: they hold for the result of every call
+/// that its `requires` allow. The proof trusts them, and the report names those it used.
+pub(crate) fn emit_contracts(
+    w: &mut LeanWriter<'_>,
+    core: &CoreProgram,
+    types: &mut TypeRegistry,
+    pures: &PureMeta,
+) -> Vec<String> {
+    let mut emitted = Vec::new();
+    for f in (core.global_funs.iter()).filter_map(|id| core.funs.get(id.0 as usize)) {
+        if !has_usable_ensures(core, f) {
+            continue;
+        }
+        let name = types.claim_unique_name(&format!("{}_ensures", sanitize_ident(&f.name)));
+        w.span_marker(format!("paxiom:{name}"), f.span);
+        let state: Vec<String> = state_names(core).collect();
+        let taken: Vec<&str> = (state.iter().map(String::as_str))
+            .chain([FOREIGN_CALL_PARAM])
+            .collect();
+        let (mut binders, mut names) = param_binders(core, types, &f.params, &taken);
+        binders.push(format!("({FOREIGN_CALL_PARAM} : Nat)"));
+        let args: Vec<&str> = (f.params.iter())
+            .filter_map(|p| names.get(p).map(String::as_str))
+            .chain([FOREIGN_CALL_PARAM])
+            .collect();
+        let call = format!("({} {})", sanitize_ident(&f.name), args.join(" "));
+        names.extend(f.ret_var.map(|r| (r, call)));
+        let mut sc = SpecExprCtx::for_axiom(core, types, pures).with_var_renames(names);
+        let mut all = |es: &[HirExpr]| -> String {
+            let props: Vec<String> = es
+                .iter()
+                .map(|e| format!("({})", sc.emit_prop(e)))
+                .collect();
+            props.join(" ∧ ")
+        };
+        let ensures = all(&f.ensures);
+        let body = if f.requires.is_empty() {
+            ensures
+        } else {
+            format!("{} → {ensures}", all(&f.requires))
+        };
+        w.writeln(&format!("paxiom {name} : ∀ {}, {body}", binders.join(" ")));
+        emitted.push(name);
+    }
+    emitted
+}
+
+/// Whether the proof can use the `ensures` of `f`. One about the state of the system would hold
+/// only at the call, and one behind a `requires` that no call checks would hold for no reason.
+pub(crate) fn has_usable_ensures(core: &CoreProgram, f: &IrFun) -> bool {
+    f.is_foreign
+        && f.owner.is_none()
+        && !f.ensures.is_empty()
+        && (f.requires.iter().chain(&f.ensures)).all(|e| can_check_at_call(core, e))
+}
+
 /// Emits `init-holds (...)` declarations from `core.verif.inits` in deterministic order.
 ///
-/// When a verified program declares invariants but omits explicit `init-condition` / `init-holds`
-/// clauses (e.g., `Tutorial/Advanced/7_ShardedKV`), P semantics default-initializes every
-/// machine's value/container fields (`PMap.empty`, `PSet.empty`, `[]`, `none`, `0`, `false`).
-/// PLean leaves unconstrained initial fields arbitrary unless specified via `init-holds`, so we
-/// emit the default-initialization `init-holds` for concrete value/container fields.
+/// A variable of a machine that no `init-condition` mentions starts with the default of its type,
+/// as in P. PLean would leave it arbitrary.
 pub(crate) fn emit_inits(
     w: &mut LeanWriter<'_>,
     core: &CoreProgram,
@@ -198,7 +253,8 @@ pub(crate) fn emit_inits(
         emitted = true;
     }
 
-    if !emitted && !core.verif.invariants.is_empty() {
+    if !core.verif.invariants.is_empty() {
+        let given = fields_with_init_condition(core);
         for m in core
             .machines
             .iter()
@@ -210,7 +266,7 @@ pub(crate) fn emit_inits(
                 let Some(v) = core.vars.get(vid.0 as usize) else {
                     continue;
                 };
-                if is_default_init_field_type(&v.ty) {
+                if is_default_init_field_type(&v.ty) && !given.contains(&vid) {
                     let v_name = sanitize_ident(&v.name);
                     let dflt = types.default_expr(core, &v.ty);
                     clauses.push(format!("(m.{v_name} = {dflt})"));
@@ -232,6 +288,30 @@ pub(crate) fn emit_inits(
     }
 
     emitted
+}
+
+/// The machine variables that an `init-condition` reads, also through `pure` functions.
+fn fields_with_init_condition(core: &CoreProgram) -> BTreeSet<VarId> {
+    let mut fields = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<&HirExpr> = core.verif.inits.iter().map(|i| &i.body).collect();
+    while let Some(e) = todo.pop() {
+        match &e.kind {
+            HirExprKind::MachineFieldAccess { var, .. } => {
+                fields.insert(*var);
+            }
+            HirExprKind::PureCall { pure, .. } if seen.insert(*pure) => {
+                todo.extend(
+                    core.pures
+                        .get(pure.0 as usize)
+                        .and_then(|p| p.body.as_ref()),
+                );
+            }
+            _ => {}
+        }
+        todo.extend(children(e));
+    }
+    fields
 }
 
 /// A `pure` function without a body whose value is a machine or a set of machines.

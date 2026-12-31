@@ -62,6 +62,8 @@ Function contracts specify preconditions, postconditions, and return value names
 
 `requires` specifies a precondition that must be true before the function is executed, `ensures` specifies a postcondition that must be true after the function is executed, and `return` binds the return value to name that you can write pre- and postconditions over.
 
+`p verify` checks `requires` at every call. It does not check `ensures`: a foreign function has no body in P, so the proof trusts that its result satisfies them, and the report lists them under `axioms used`. If no result can satisfy the `ensures`, the proof is worthless, because everything follows from it.
+
 ??? note "Grammar"
     ```
     requires expression;    # Function Precondition
@@ -74,8 +76,8 @@ Function contracts specify preconditions, postconditions, and return value names
     ``` java
     fun RandomParticipant(s: set[machine]) 
         return (x: machine);
+        requires sizeof(s) > 0;
         ensures x in s;
-        requires NotEmpty(s); // where NotEmpty is a helper function
     ```
 
 ## Special Predicates

@@ -194,7 +194,11 @@ impl VerifyReport {
             self.assumptions.integer_semantics, self.assumptions.transport
         );
         if !self.assumptions.axioms.is_empty() {
-            let _ = writeln!(out, "  axioms used: {}", self.assumptions.axioms.join(", "));
+            let _ = writeln!(
+                out,
+                "  axioms used: {} (if they contradict each other, the proof means nothing; 'p verify' finds only some contradictions)",
+                self.assumptions.axioms.join(", ")
+            );
         }
         if !self.assumptions.existing_machines.is_empty() {
             let _ = writeln!(

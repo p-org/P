@@ -68,6 +68,7 @@ pub enum TopDecl {
     Test(TestDecl),
     Implementation(ImplDecl),
     GlobalParam(GlobalParamDecl),
+    Const(ConstDecl),
     Invariant(InvariantDecl),
     InvariantGroup(InvariantGroupDecl),
     Axiom(AxiomDecl),
@@ -297,9 +298,17 @@ pub enum HandlerRef {
     Anon(AnonHandler),
 }
 
+/// `(x: T)` or `(x)` of a handler. Without a type, it has that of the event.
+#[derive(Debug, Clone)]
+pub struct HandlerParam {
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct AnonHandler {
-    pub param: Option<Param>,
+    pub param: Option<HandlerParam>,
     pub body: FunBody,
     pub span: Span,
 }
@@ -444,6 +453,14 @@ pub enum Stmt {
         else_branch: Option<Box<Stmt>>,
         span: Span,
     },
+    /// `switch (e) { case A, B { } default { } }`
+    Switch {
+        value: Expr,
+        cases: Vec<SwitchCase>,
+        /// The block after `default`.
+        default: Option<Box<Stmt>>,
+        span: Span,
+    },
     Ctor {
         interface: Ident,
         /// The names of the arguments, or nothing if they are given in order.
@@ -504,6 +521,14 @@ impl ForOver {
     }
 }
 
+/// `case A, B { }` in a `switch`
+#[derive(Debug, Clone)]
+pub struct SwitchCase {
+    pub values: Vec<Expr>,
+    pub body: Stmt,
+    pub span: Span,
+}
+
 impl Stmt {
     pub fn span(&self) -> Span {
         match self {
@@ -524,6 +549,7 @@ impl Stmt {
             | Stmt::While { span: s, .. }
             | Stmt::Foreach { span: s, .. }
             | Stmt::For { span: s, .. }
+            | Stmt::Switch { span: s, .. }
             | Stmt::If { span: s, .. }
             | Stmt::Ctor { span: s, .. }
             | Stmt::FunCall { span: s, .. }
@@ -567,6 +593,7 @@ impl LValue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
+    /// `x !in s` is `!(x in s)` with the span of `x in s`.
     Not,
 }
 
@@ -844,10 +871,21 @@ pub struct GlobalParamDecl {
     pub span: Span,
 }
 
+/// `const N: int = 3;`
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+    pub value: Expr,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub enum ParamVal {
     Bool(bool, Span),
     Int(i64, Span),
+    /// The name of a constant.
+    Const(Ident),
 }
 
 #[derive(Debug, Clone)]

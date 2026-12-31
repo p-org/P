@@ -22,7 +22,7 @@ pub(crate) fn has_literal(e: &Expr) -> bool {
 
 /// A value that is known before the model runs.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Constant {
+pub(crate) enum Constant {
     Bool(bool),
     Int(i64),
     Float(u64),
@@ -36,7 +36,19 @@ enum Constant {
     Map(BTreeMap<Constant, Constant>),
 }
 
-fn constant(e: &HirExpr) -> Option<Constant> {
+impl Constant {
+    /// The number of elements of a collection.
+    pub(crate) fn size(&self) -> Option<usize> {
+        match self {
+            Constant::Seq(es) => Some(es.len()),
+            Constant::Set(es) => Some(es.len()),
+            Constant::Map(es) => Some(es.len()),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn constant(e: &HirExpr) -> Option<Constant> {
     let all = |es: &[HirExpr]| es.iter().map(constant).collect::<Option<Vec<_>>>();
     // Zero has two encodings.
     let float = |x: f64| Constant::Float(if x == 0.0 { 0 } else { x.to_bits() });

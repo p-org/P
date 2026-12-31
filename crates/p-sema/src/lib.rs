@@ -3,8 +3,10 @@
 
 pub mod check;
 mod conditions;
+pub mod constants;
 mod desugar;
 pub mod effects;
+mod enum_values;
 pub mod env;
 pub mod hir;
 pub mod index;
@@ -12,6 +14,7 @@ pub mod literals;
 mod methods;
 pub mod module_algebra;
 pub mod param;
+mod switch;
 mod test_block;
 mod test_system;
 pub mod ty;
@@ -37,7 +40,7 @@ pub(crate) fn with_did_you_mean<'a>(
 }
 
 pub use crate::hir::{
-    AxiomId, ConstVal, EVENT_HALT, EVENT_NULL, EnumElemId, EnumId, EventId, EventSetId,
+    AxiomId, ConstId, ConstVal, EVENT_HALT, EVENT_NULL, EnumElemId, EnumId, EventId, EventSetId,
     ForeignTypeId, FunId, GroupId, ImplId, InitId, InterfaceId, InvariantId, MachineId, ModuleId,
     ModuleInfo, Program, ProofId, PureId, SpecGroupId, StateId, TestId, TypeDefId, VarId,
 };

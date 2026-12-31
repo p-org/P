@@ -13,7 +13,7 @@ fun Void() {}
 
 machine Main {
     var count: int;
-    var notConstant: int = 1 + 1; //~ ERROR E0214: the value of field 'notConstant' must be a constant
+    var notConstant: int = size + 1; //~ ERROR E0214: the value of field 'notConstant' must be a constant
     var fromField: int = count; //~ ERROR E0214: the value of field 'fromField' must be a constant
     var called: int = One(); //~ ERROR E0214
     var chosen: bool = $; //~ ERROR E0214

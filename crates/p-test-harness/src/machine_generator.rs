@@ -37,8 +37,12 @@ fn different_keys(ty: &Ty, mut keys: Vec<String>) -> Vec<String> {
         ty,
         Ty::Seq(_) | Ty::Set(_) | Ty::Map(..) | Ty::Tuple(_) | Ty::Named(_)
     );
+    if keys.iter().any(|key| key.contains("CONST")) {
+        keys.truncate(1);
+    }
     let mut seen = Vec::new();
     keys.retain(|key| {
+        let key = key.replace("Color.", "");
         let key = key.replace("(-0)", "0");
         let is_new = seen.is_empty() || is_simple && !seen.contains(&key);
         seen.push(key);
@@ -182,6 +186,7 @@ struct Gen {
     fields: Vec<Var>,
     scope: Vec<Var>,
     funs: Vec<Fun>,
+    consts: Vec<(String, Ty)>,
     /// How many of `funs` are the global functions that build collections.
     makers: usize,
     /// Whether the fields `count` and the function `Next` are there.
@@ -238,6 +243,7 @@ impl Gen {
             fields: Vec::new(),
             scope: Vec::new(),
             funs: Vec::new(),
+            consts: Vec::new(),
             makers: 0,
             has_next: false,
             state_payloads: Vec::new(),
@@ -373,7 +379,10 @@ impl Gen {
             Ty::Int => self.rng.gen_range(5).to_string(),
             Ty::Float => self.pick(&["0.5", "1.0", "-2.25", "3.0"]).to_string(),
             Ty::Str => format!("{:?}", self.pick(&STRINGS)),
-            Ty::Color => self.pick(&COLORS).0.to_string(),
+            Ty::Color => {
+                let of = self.pick(&["", "Color."]).to_string();
+                of + self.pick(&COLORS).0
+            }
             Ty::Event => {
                 let i = self.rng.gen_range(self.events.len());
                 self.events[i].name.clone()
@@ -545,6 +554,15 @@ impl Gen {
         }
     }
 
+    /// The name of a `const` with this type.
+    fn declared_constant(&mut self, ty: &Ty) -> Option<String> {
+        let names: Vec<String> = (self.consts.iter())
+            .filter(|(_, have)| have == ty)
+            .map(|(name, _)| name.clone())
+            .collect();
+        (!names.is_empty()).then(|| self.pick(&names).clone())
+    }
+
     /// An argument of `format`. Text that is kept is made from at most one variable with text, as
     /// `s = format("{0}{1}", s, s)` doubles its length each time.
     fn format_arg(&mut self, depth: usize) -> String {
@@ -566,6 +584,11 @@ impl Gen {
 
     fn expr(&mut self, ty: &Ty, depth: usize) -> String {
         if depth == 0 || self.chance(35) {
+            if self.chance(10)
+                && let Some(name) = self.declared_constant(ty)
+            {
+                return name;
+            }
             let places = self.places(ty, false);
             let literals = if ty.is_scalar() { 25 } else { 5 };
             return if places.is_empty() || self.chance(literals) {
@@ -811,7 +834,7 @@ impl Gen {
                 match self.exact_expr(&ty, d) {
                     Some(all) if self.chance(40) => format!("{all}.contains({elem})"),
                     Some(all) if self.chance(10) => format!("{all}.isEmpty()"),
-                    Some(all) => format!("({elem} in {all})"),
+                    Some(all) => format!("({elem} {} {all})", self.pick(&["in", "!in"])),
                     None => format!("({elem} in default({}))", ty.syntax()),
                 }
             }
@@ -869,8 +892,9 @@ impl Gen {
     }
 
     fn stmt(&mut self, out: &mut String, indent: usize, depth: usize) {
-        match self.rng.gen_range(28) {
+        match self.rng.gen_range(30) {
             0..=4 => self.assign(out, indent),
+            28 | 29 if depth > 0 => self.switch(out, indent, depth),
             5..=9 => self.update_container(out, indent),
             10 | 11 if !self.spec => self.send(out, indent),
             12 => {
@@ -959,6 +983,62 @@ impl Gen {
             24 | 25 => self.declare(out, indent),
             _ => self.assign(out, indent),
         }
+    }
+
+    fn switch(&mut self, out: &mut String, indent: usize, depth: usize) {
+        let ty = self.pool_ty();
+        let is_scalar = ty.is_scalar();
+        let n = if is_scalar {
+            1 + self.rng.gen_range(4)
+        } else {
+            1
+        };
+        let mut values: Vec<String> = match &ty {
+            // All of them, so that no `default` is needed.
+            Ty::Bool if self.chance(50) => vec!["true".to_string(), "false".to_string()],
+            Ty::Color if self.chance(50) => {
+                vec![
+                    "BLUE".to_string(),
+                    "Color.RED".to_string(),
+                    "GREEN".to_string(),
+                ]
+            }
+            _ => (0..n).filter_map(|_| self.field_value(&ty)).collect(),
+        };
+        let all = values.len();
+        let mut seen = Vec::new();
+        values.retain(|value| {
+            let value = value.replace("Color.", "");
+            let is_new = !seen.contains(&value);
+            seen.push(value);
+            is_new
+        });
+        if values.is_empty() {
+            return;
+        }
+        let covers_all = match &ty {
+            Ty::Bool => values.len() == 2,
+            Ty::Color => values.len() == COLORS.len(),
+            _ => false,
+        };
+        // Nothing else says what the type is.
+        let Some(value) = self.exact_expr(&ty, 2) else {
+            return;
+        };
+        self.line(out, indent, &format!("switch ({value}) {{"));
+        while !values.is_empty() {
+            let n = 1 + self.rng.gen_range(values.len().min(2));
+            let here: Vec<String> = values.drain(..n).collect();
+            self.line(out, indent + 1, &format!("case {} {{", here.join(", ")));
+            self.block(out, indent + 2, 1, depth - 1);
+            self.line(out, indent + 1, "}");
+        }
+        if !covers_all || all > COLORS.len() {
+            self.line(out, indent + 1, "default {");
+            self.block(out, indent + 2, 1, depth - 1);
+            self.line(out, indent + 1, "}");
+        }
+        self.line(out, indent, "}");
     }
 
     fn assign(&mut self, out: &mut String, indent: usize) {
@@ -1411,7 +1491,11 @@ impl Gen {
         let mut out = format!("{head} {{\n    var fuel: int;\n    var begun: bool;\n");
         for i in 0..declared {
             let ty = self.fields[i].ty.clone();
-            let value = match self.field_value(&ty) {
+            let constant = self
+                .chance(30)
+                .then(|| self.declared_constant(&ty))
+                .flatten();
+            let value = match constant.or_else(|| self.field_value(&ty)) {
                 Some(v) if self.chance(50) => format!(" = {v}"),
                 _ => String::new(),
             };
@@ -1513,9 +1597,13 @@ impl Gen {
             .iter()
             .map(|t| ("p".to_string(), t.clone()))
             .collect();
+        let has_type = self.chance(50);
         let sig = params
             .first()
-            .map_or(String::new(), |(n, t)| format!(" ({n}: {})", t.syntax()));
+            .map_or(String::new(), |(n, t)| match has_type {
+                true => format!(" ({n}: {})", t.syntax()),
+                false => format!(" ({n})"),
+            });
         match self.rng.gen_range(20) {
             0 if self.chance(50) => {}
             0 | 1 => {
@@ -1709,7 +1797,7 @@ impl Gen {
                 .map_or(String::new(), |t| format!(": {}", t.syntax()));
             let _ = writeln!(source, "event {}{payload};", e.name);
         }
-        source.push('\n');
+        source.push_str(&self.constants());
         for (i, helper) in self.helpers.iter().enumerate() {
             let (params, entry) = match helper {
                 Helper::Plain => (String::new(), String::new()),
@@ -1724,6 +1812,24 @@ impl Gen {
         source.push('\n');
         source.push_str(&self.collection_makers());
         source
+    }
+
+    /// Some values of the types in the pool. Later ones can use earlier ones.
+    fn constants(&mut self) -> String {
+        let mut out = String::from("\n");
+        for i in 0..4 {
+            let ty = self.pool_ty();
+            let earlier = (self.consts.iter())
+                .find(|(_, have)| *have == Ty::Int && ty == Ty::Int)
+                .map(|(name, _)| format!("({name} * 3 - 7) % 5"));
+            let Some(value) = earlier.or_else(|| self.field_value(&ty)) else {
+                continue;
+            };
+            let _ = writeln!(out, "const CONST{i}: {} = {value};", ty.syntax());
+            self.consts.push((format!("CONST{i}"), ty));
+        }
+        out.push('\n');
+        out
     }
 
     fn messages(&mut self, n: usize) -> Vec<LockstepEvent> {

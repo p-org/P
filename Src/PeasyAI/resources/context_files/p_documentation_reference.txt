@@ -242,18 +242,18 @@ SECTION 3: Common Compilation Pitfalls
    CORRECT: mySeq = [value];
    CORRECT: mySeq += (sizeof(mySeq), value);
 
-3. Single-field named tuple:
-   WRONG: (field = value)
-   CORRECT: (field = value,)  // trailing comma required in the value
-   CORRECT: type tOneField = (field: int);  // but not in the type
+3. Named tuple with one field:
+   CORRECT: (field = value)
+   CORRECT: type tOneField = (field: int);
 
 4. Negated collection membership:
-   WRONG: x !in mySet
+   WRONG: !x in mySet
    WRONG: x not in mySet
+   CORRECT: x !in mySet
    CORRECT: !(x in mySet)
 
 5. Event payload types:
-   A named type is best, because the handlers of the event need the type too:
+   A named type is best if functions take the payload too:
    CORRECT: type tMsg = (x: int, y: string); event eMsg: tMsg;
 
 6. Entry function parameters in specs:
@@ -285,7 +285,8 @@ SECTION 3: Common Compilation Pitfalls
 
 11. Switch/case:
     WRONG: switch(x) { case 1: { goto One; } }
-    CORRECT: if (x == 1) { goto One; } else if (x == 2) { goto Two; }
+    CORRECT: switch (x) { case 1 { goto One; } case 2, 3 { goto Two; } default { } }
+    A `switch` on numbers, strings or events needs a `default`.
 
 12. Self reference:
     `this` is a reference to the machine itself. It does not give access to fields, and there is no `self`.

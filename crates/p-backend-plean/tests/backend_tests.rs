@@ -1058,3 +1058,53 @@ fn only_axioms_of_the_model_are_accepted() {
     // The proof files verified another module.
     assert_eq!(verdict(&[], false), VerifyVerdict::Incomplete);
 }
+
+/// A field called `on` or `state` must get another name in Lean, so the emitter has to know every
+/// word that Lean reads as a token of its own.
+#[test]
+fn live_every_word_of_lean_is_renamed() {
+    let test_name = "live_every_word_of_lean_is_renamed";
+    let Some(plean_root) = require_live_plean_or_skip(test_name) else {
+        return;
+    };
+    let dir = fresh_scratch_dir("lean_words");
+    let file = dir.join("Words.lean");
+    fs::write(
+        &file,
+        "import PLean
+open PLean Std.WP
+pmodule Words
+run_cmd do
+  for token in (Lean.Parser.getTokenTable (← Lean.getEnv)).values do
+    IO.println s!\"token {token}\"
+end Words
+",
+    )
+    .unwrap();
+    let output = std::process::Command::new(resolve_lake_binary())
+        .current_dir(&plean_root)
+        .args(["env", "lean"])
+        .arg(&file)
+        .env(
+            "PATH",
+            build_plean_path(&plean_root, std::env::var_os("PATH").as_deref()),
+        )
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let words: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("token "))
+        .map(str::trim)
+        .filter(|word| *word != "_" && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    assert!(
+        words.contains(&"theorem") && words.contains(&"pmodule"),
+        "{text}"
+    );
+    let missing: Vec<&&str> = (words.iter())
+        .filter(|word| !p_plean_emit::types::is_lean_keyword(word))
+        .collect();
+    assert!(missing.is_empty(), "add to LEAN_WORDS: {missing:?}");
+    let _ = fs::remove_dir_all(&dir);
+}

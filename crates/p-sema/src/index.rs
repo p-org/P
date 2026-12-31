@@ -5,8 +5,9 @@ use p_span::{FileId, Span};
 use rustc_hash::FxHashMap;
 
 use crate::hir::{
-    EnumElemId, EnumId, EventId, EventSetId, ForeignTypeId, FunId, GroupId, ImplId, InterfaceId,
-    InvariantId, MachineId, ModuleId, PureId, SpecGroupId, StateId, TestId, TypeDefId, VarId,
+    ConstId, EnumElemId, EnumId, EventId, EventSetId, ForeignTypeId, FunId, GroupId, ImplId,
+    InterfaceId, InvariantId, MachineId, ModuleId, PureId, SpecGroupId, StateId, TestId, TypeDefId,
+    VarId,
 };
 use crate::ty::TypeId;
 
@@ -27,6 +28,7 @@ pub enum SymbolRef {
     Var(VarId),
     Module(ModuleId),
     SpecGroup(SpecGroupId),
+    Const(ConstId),
     Test(TestId),
     Impl(ImplId),
     Invariant(InvariantId),

@@ -1534,6 +1534,183 @@ test tcOther { system union Servers, { Driver }; main Driver; check Safety; }
     assert_eq!(details(13, "most ="), [json!("AtMost: int")]);
 }
 
+#[test]
+fn constants_enum_values_and_switch_have_hover_definition_rename_and_symbols() {
+    let uri = "file:///virtual/p_lsp_constants/sample.p";
+    let text = "\
+enum Color { RED, GREEN }
+enum Light { GREEN, YELLOW }
+const N: int = 2 * 2;
+const NAMES = {1: \"a\"};
+const PAIR = (color = Color.GREEN, n = -N, all = [1.5]);
+event eGo: Color;
+machine M {
+    var light: Light;
+    var top: int = N + 1;
+    entry {
+        light = GREEN;
+        switch (light) {
+            case Light.GREEN { var inner = N; top = inner; }
+            case YELLOW { receive { case eGo (c) {} } }
+        }
+    }
+    on eGo do (color) { assert color == RED; }
+}
+test tcA(n: int in [N, 9]) where (n > N) { system { M }; main M; }
+";
+    let ask = |id: i64, method: &str, (line, character): (u32, u32), new_name: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": format!("textDocument/{method}"),
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "newName": new_name
+            }
+        })
+    };
+    let at = |needle: &str| pos_of(text, needle);
+    // The place in the middle of a text.
+    let after = |before: &str, needle: &str| {
+        let (line, character) = pos_of(text, &format!("{before}{needle}"));
+        (line, character + before.len() as u32)
+    };
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_constants", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument":
+                { "uri": uri, "languageId": "p", "version": 1, "text": text } }
+        }),
+        ask(2, "hover", at("N + 1"), ""),
+        ask(3, "hover", at("NAMES"), ""),
+        ask(4, "hover", at("PAIR"), ""),
+        ask(5, "definition", at("N + 1"), ""),
+        ask(6, "definition", after("light = ", "GREEN"), ""),
+        ask(7, "definition", after("Color.", "GREEN"), ""),
+        ask(8, "definition", after("case ", "Light.GREEN"), ""),
+        ask(9, "hover", after("do (", "color)"), ""),
+        ask(10, "rename", at("N: int"), "SIZE"),
+        ask(11, "rename", at("N: int"), "RED"),
+        ask(12, "rename", at("N: int"), "inner"),
+        ask(13, "rename", at("NAMES"), "PAIR"),
+        ask(14, "rename", at("top: int"), "N"),
+        ask(15, "rename", after("enum ", "Light"), "Lamp"),
+        ask(16, "rename", after("Light { ", "GREEN"), "BLUE"),
+        ask(17, "rename", after("event ", "eGo"), "N"),
+        ask(18, "documentSymbol", (0, 0), ""),
+        ask(19, "completion", at("light = GREEN"), ""),
+        ask(20, "rename", at("inner = N"), "NAMES"),
+        json!({ "jsonrpc": "2.0", "id": 21, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+    let result = |id| &find_response(&responses, id)["result"];
+    for (id, shown) in [
+        (2, "const N: int = 4;"),
+        (3, "const NAMES: map[int, string] = {1: \"a\"};"),
+        (
+            4,
+            "const PAIR: (color: Color, n: int, all: seq[float]) = (color = Color.GREEN, n = -4, all = [1.5]);",
+        ),
+    ] {
+        let value = &result(id)["contents"]["value"];
+        assert_eq!(value, &json!(format!("```p\n{shown}\n```")));
+    }
+    assert!(
+        result(9)["contents"]["value"]
+            .to_string()
+            .contains("color: Color")
+    );
+    for (id, (line, character)) in [
+        (5, at("N: int")),
+        (6, after("Light { ", "GREEN")),
+        (7, after("Color { RED, ", "GREEN")),
+        (8, after("enum ", "Light")),
+    ] {
+        assert_eq!(
+            result(id)["range"]["start"],
+            json!({ "line": line, "character": character }),
+            "{id}"
+        );
+    }
+    let renamed = |id| {
+        let mut places: Vec<(u64, u64)> = (result(id)["changes"][uri].as_array().unwrap().iter())
+            .map(|e| {
+                let start = &e["range"]["start"];
+                (
+                    start["line"].as_u64().unwrap(),
+                    start["character"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        places.sort_unstable();
+        places
+    };
+    let places = |expected: &[(u32, u32)]| -> Vec<(u64, u64)> {
+        (expected.iter())
+            .map(|&(line, character)| (u64::from(line), u64::from(character)))
+            .collect()
+    };
+    assert_eq!(
+        renamed(10),
+        places(&[
+            at("N: int"),
+            after("n = -", "N"),
+            at("N + 1"),
+            after("inner = ", "N"),
+            after("int in [", "N"),
+            after("n > ", "N"),
+        ])
+    );
+    assert_eq!(
+        renamed(15),
+        places(&[
+            after("enum ", "Light"),
+            after("light: ", "Light"),
+            after("case ", "Light.GREEN"),
+        ])
+    );
+    assert_eq!(
+        renamed(16),
+        places(&[
+            after("Light { ", "GREEN"),
+            after("light = ", "GREEN"),
+            after("case Light.", "GREEN"),
+        ])
+    );
+    for (id, message) in [
+        (11, "enum element 'RED' is already declared"),
+        (12, "a variable is already called 'inner'"),
+        (13, "constant 'PAIR' is already declared"),
+        (14, "constant 'N' is already declared"),
+        (17, "constant 'N' is already declared"),
+        (20, "constant 'NAMES' is already declared"),
+    ] {
+        let error = find_response(&responses, id)["error"]["message"].to_string();
+        assert!(error.contains(message), "{error}");
+    }
+    let symbols = result(18).as_array().unwrap();
+    let constant = (symbols.iter()).find(|s| s["name"] == "N").unwrap();
+    assert_eq!(constant["detail"], "const");
+    let details = |label: &str| -> Vec<Value> {
+        (result(19).as_array().unwrap().iter())
+            .filter(|item| item["label"] == label)
+            .map(|item| item["detail"].clone())
+            .collect()
+    };
+    assert_eq!(details("NAMES"), [json!("map[int, string]")]);
+    assert_eq!(details("switch").len(), 1);
+    assert_eq!(details("const").len(), 1);
+}
+
 fn escape_ptr(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")
 }

@@ -982,7 +982,8 @@
       "files": [
         "Tst/RegressionTests/Feature1SMLevelDecls/StaticError/StartMachineNullParam/StartMachineNullParam.p"
       ],
-      "expected_ok": false,
+      "expected_ok": true,
+      "p4_reason": "Its only error in P 3 is the `;` after the block of an `entry`, which P 4 allows.",
       "dotnet_exit_code": 1
     },
     {

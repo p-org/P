@@ -453,7 +453,12 @@ mod tests {
     fn sanitizes_lean_keywords_and_module_names() {
         assert_eq!(sanitize_ident("match"), "match_");
         assert_eq!(sanitize_ident("where"), "where_");
+        assert_eq!(sanitize_ident("where_"), "where__");
+        assert_eq!(sanitize_ident("state"), "state_");
+        assert_eq!(sanitize_ident("_"), "__");
+        assert_eq!(sanitize_ident("mk"), "mk_");
         assert_eq!(sanitize_ident("Node"), "Node");
+        assert_eq!(sanitize_ident("Node_"), "Node_");
         assert_eq!(sanitize_ident("123bad"), "_123bad");
         assert_eq!(
             sanitize_module_name("6_DistributedLock"),

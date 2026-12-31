@@ -2297,7 +2297,7 @@ fn emit_p_observe_decoders(w: &mut RustWriter, reg: &RustTypeRegistry) {
 
 /// Sanitizes any P identifier into a safe Rust identifier (avoiding all Rust keywords and
 /// reserved codegen prefixes `__p_*`).
-pub(crate) fn sanitize_ident(raw: &str) -> String {
+pub fn sanitize_ident(raw: &str) -> String {
     let mut s: String = raw
         .chars()
         .map(|c| {
@@ -2308,17 +2308,20 @@ pub(crate) fn sanitize_ident(raw: &str) -> String {
             }
         })
         .collect();
-    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() || s.starts_with("__p_") {
-        s.insert_str(0, "p_");
-    }
-    if is_rust_keyword(&s) {
+    // `p_type` becomes `p_p_type`, so that it differs from the new name of `type`.
+    let word = s.trim_start_matches("p_");
+    if s.is_empty()
+        || s.as_bytes()[0].is_ascii_digit()
+        || word.starts_with("__p_")
+        || is_rust_keyword(word)
+    {
         s.insert_str(0, "p_");
     }
     s
 }
 
 /// Converts a P type/event/state/enum identifier into a Rust UpperCamel/Type identifier.
-pub(crate) fn to_upper_ident(raw: &str) -> String {
+pub fn to_upper_ident(raw: &str) -> String {
     let mut s: String = raw
         .chars()
         .map(|c| {

@@ -263,7 +263,7 @@ machine TuplesAndPrec {
     assert!(formatted.contains("type tSingle = (int);"));
     assert!(formatted.contains("type tSingleNamed = (a: int);"));
     assert!(formatted.contains("t1 = (42,);"));
-    assert!(formatted.contains("nt1 = (a = 42,);"));
+    assert!(formatted.contains("nt1 = (a = 42);"));
     assert!(formatted.contains("n = (1 + 2) * 3;"));
     assert!(formatted.contains("n = 1 + 2 * 3;"));
     assert!(formatted.contains("n = -(-n);"));
@@ -472,6 +472,87 @@ test tcA {
 }
 "#;
     let formatted = assert_format_invariants("spec_groups", src, &FormatOptions::default());
+    assert_eq!(formatted, expected);
+}
+
+#[test]
+fn formats_constants_switch_and_small_syntax() {
+    let src = r#"
+const   N:int=3 ; // three
+const /* no type */ NAMES={1:"one" ,2:"two",};
+enum Color{RED,GREEN,};
+machine M{
+var t:(type:int,on:bool,);
+// a stray one
+;
+entry{
+switch(  N+1  ){ // which
+// the first
+case 1 /* one */,/* or */2{t.type=1;};
+case   3 { }
+// all others
+default{ } // nothing
+// the end
+};
+if(1  !in s&&!(2 in s)&&!(3!in s)){};
+switch(c){case Color.RED{} default{}}
+};
+on eA ,eB do( x ){ }
+};
+machine Other{
+start state S{ on eC goto S with(y){ }; on eD do(z:int){ receive{ case eA(w){ } case eB:(v){} ; } }; ignore eA; };
+};
+test tcA(n:int in[ 1,N ]){system{M};main M;};
+"#;
+    let expected = r#"const N: int = 3; // three
+const /* no type */ NAMES = {1: "one", 2: "two"};
+
+enum Color { RED, GREEN }
+
+machine M {
+    var t: (type: int, on: bool);
+
+    // a stray one
+
+    entry {
+        switch (N + 1) { // which
+            // the first
+            case 1 /* one */, /* or */ 2 {
+                t.type = 1;
+            }
+            case 3 {}
+            // all others
+            default {} // nothing
+            // the end
+        }
+        if (1 !in s && !(2 in s) && !(3 !in s)) {}
+        switch (c) {
+            case Color.RED {}
+            default {}
+        }
+    }
+    on eA, eB do (x) {}
+}
+
+machine Other {
+    start state S {
+        on eC goto S with (y) {}
+        on eD do (z: int) {
+            receive {
+                case eA (w) {}
+                case eB: (v) {}
+            }
+        }
+        ignore eA;
+    }
+}
+
+test tcA(n: int in [1, N]) {
+    system { M };
+    main M;
+}
+"#;
+    let formatted = assert_format_invariants("constants_switch", src, &FormatOptions::default());
     assert_eq!(formatted, expected);
 }
 

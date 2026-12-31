@@ -7,6 +7,7 @@ use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_syntax::ast::{BinOp, Expr, ParamVal, ProgramFile, TWise, TopDecl, UnaryOp};
 use smol_str::SmolStr;
 
+use crate::constants::simple_constants;
 use crate::effects::params_read;
 use crate::env::AstIndex;
 use crate::hir::{ConstVal, Program, TestId, VarId};
@@ -123,11 +124,12 @@ pub fn generate_assignments(
     params: &[(SmolStr, Vec<ConstVal>)],
     twise: Option<usize>,
     assume: Option<&Expr>,
+    constants: &BTreeMap<SmolStr, ConstVal>,
 ) -> Result<Vec<BTreeMap<SmolStr, ConstVal>>, String> {
     if params.is_empty() {
         return Ok(Vec::new());
     }
-    let all = cartesian_product(params, assume)?;
+    let all = cartesian_product(params, assume, constants)?;
     let Some(t) = twise else {
         return Ok(all);
     };
@@ -180,9 +182,11 @@ pub fn generate_assignments(
 fn cartesian_product(
     params: &[(SmolStr, Vec<ConstVal>)],
     assume: Option<&Expr>,
+    constants: &BTreeMap<SmolStr, ConstVal>,
 ) -> Result<Vec<BTreeMap<SmolStr, ConstVal>>, String> {
     let mut out = Vec::new();
-    let mut cur = BTreeMap::new();
+    // The condition can also use constants.
+    let mut cur = constants.clone();
     fn rec(
         params: &[(SmolStr, Vec<ConstVal>)],
         idx: usize,
@@ -221,6 +225,7 @@ pub fn check_parametric_tests(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
+    let constants = simple_constants(prog);
     for idx in 0..prog.tests.len() {
         let tid = TestId(idx as u32);
         let Some(&(file_idx, decl_idx)) = ast_index.test_ast.get(&tid) else {
@@ -285,6 +290,31 @@ pub fn check_parametric_tests(
             let mut vals = Vec::with_capacity(binding.values.len());
             let mut seen_vals: BTreeSet<ConstVal> = BTreeSet::new();
             for pv in &binding.values {
+                let named;
+                let pv = match pv {
+                    ParamVal::Const(name) => {
+                        if let Some(&id) = prog.const_by_name.get(&name.name) {
+                            prog.index.record_ref(SymbolRef::Const(id), name.span);
+                        }
+                        named = match constants.get(&name.name) {
+                            Some(ConstVal::Int(n)) => ParamVal::Int(*n, name.span),
+                            Some(ConstVal::Bool(b)) => ParamVal::Bool(*b, name.span),
+                            None => {
+                                let text = format!(
+                                    "'{}' is not a constant of type 'int' or 'bool'",
+                                    name.as_str()
+                                );
+                                diag.report(
+                                    Diagnostic::error(name.span, text)
+                                        .with_code(codes::E_PARAM_ERROR),
+                                )?;
+                                continue;
+                            }
+                        };
+                        &named
+                    }
+                    other => other,
+                };
                 match (pv, &expected_ty) {
                     (ParamVal::Int(i, sp), PType::Int) => {
                         let cv = ConstVal::Int(*i);
@@ -320,7 +350,7 @@ pub fn check_parametric_tests(
                             vals.push(cv);
                         }
                     }
-                    (ParamVal::Int(_, sp), _) | (ParamVal::Bool(_, sp), _) => {
+                    (ParamVal::Int(_, sp) | ParamVal::Bool(_, sp), _) => {
                         diag.report(
                             Diagnostic::error(
                                 *sp,
@@ -332,6 +362,7 @@ pub fn check_parametric_tests(
                             .with_code(codes::E_PARAM_ERROR),
                         )?;
                     }
+                    (ParamVal::Const(_), _) => unreachable!("replaced by its value"),
                 }
             }
             param_domains.push((binding.name.name.clone(), vals));
@@ -392,7 +423,8 @@ pub fn check_parametric_tests(
         // An empty list of assignments must not look like a test without parameters: that one runs.
         let mut assume_excludes_all = false;
         if !param_domains.is_empty() {
-            match generate_assignments(&param_domains, twise_k, test_ast.assume.as_ref()) {
+            let assume = test_ast.assume.as_ref();
+            match generate_assignments(&param_domains, twise_k, assume, &constants) {
                 Ok(assigns) => {
                     assume_excludes_all = assigns.is_empty();
                     let mapped: Vec<BTreeMap<VarId, ConstVal>> = assigns
@@ -414,8 +446,7 @@ pub fn check_parametric_tests(
                 }
             }
         } else if let Some(assume_expr) = &test_ast.assume {
-            let empty_store = BTreeMap::new();
-            match eval_simple_expr(&empty_store, assume_expr) {
+            match eval_simple_expr(&constants, assume_expr) {
                 Ok(ConstVal::Bool(holds)) => assume_excludes_all = !holds,
                 Ok(_) => {
                     diag.report(
@@ -580,11 +611,11 @@ mod tests {
             ),
         ];
         // t=1 covers all singletons in 3 tests; t=2 covers all 16 pairs in 6 tests; t=3 yields all 12.
-        let t1 = generate_assignments(&params, Some(1), None).unwrap();
+        let t1 = generate_assignments(&params, Some(1), None, &BTreeMap::new()).unwrap();
         assert_eq!(t1.len(), 3);
-        let t2 = generate_assignments(&params, Some(2), None).unwrap();
+        let t2 = generate_assignments(&params, Some(2), None, &BTreeMap::new()).unwrap();
         assert_eq!(t2.len(), 6);
-        let t3 = generate_assignments(&params, Some(3), None).unwrap();
+        let t3 = generate_assignments(&params, Some(3), None, &BTreeMap::new()).unwrap();
         assert_eq!(t3.len(), 12);
 
         // Assume filter: a != c
@@ -593,7 +624,8 @@ mod tests {
             Expr::Ident(Ident::new("a", Span::DUMMY)),
             Expr::Ident(Ident::new("c", Span::DUMMY)),
         );
-        let filtered = generate_assignments(&params, None, Some(&assume)).unwrap();
+        let filtered =
+            generate_assignments(&params, None, Some(&assume), &BTreeMap::new()).unwrap();
         assert_eq!(filtered.len(), 6);
         assert!(filtered.iter().all(|m| m["a"] != m["c"]));
     }

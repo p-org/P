@@ -33,6 +33,7 @@ MACHINE_SYNTAX_HINTS = [
     "Collections are empty by default on declaration — do NOT redundantly re-initialize them.",
     "Sequence insert: `seq += (index, value)` — NOT `seq += (value)`.",
     "Set insert: `set += (element)` — parentheses required around element.",
+    "Collections have methods: `s.append(x)`, `s.popFront()`, `set.add(x)`, `m.get(k, d)`, `m.remove(k)`, `c.contains(x)`, `c.size()`. There is no `push`, `length` or `indexOf`.",
     "A `for` loop declares its variable: `for (x in xs)`, `for (k, v in m)`, `for (i in 0 ..< n)`. The older `foreach` needs `var` before the loop.",
     "Switch/case is NOT supported — use if/else chains.",
     "`const` keyword is NOT supported in P.",

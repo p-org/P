@@ -524,6 +524,16 @@ impl Gen {
         {
             return call;
         }
+        if self.chance(6) {
+            let maps = self.places_where(|t| matches!(t, Ty::Map(_, v) if ty.accepts(v)), false);
+            if !maps.is_empty() {
+                let (place, have) = self.pick(&maps).clone();
+                let Ty::Map(k, v) = &have else { unreachable!() };
+                let key = self.expr(k, depth - 1);
+                let other = self.expr(v, depth - 1);
+                return format!("{place}.get({key}, {other})");
+            }
+        }
         // An element of a collection. This can fail, so it is rare.
         if self.chance(1) {
             let maps = self.places_where(
@@ -539,6 +549,10 @@ impl Gen {
                     Ty::Map(k, _) => (**k).clone(),
                     _ => Ty::Int,
                 };
+                if matches!(have, Ty::Seq(_)) && self.chance(50) {
+                    let end = self.pick(&["first", "last"]);
+                    return format!("{place}.{end}()");
+                }
                 return format!("{place}[{}]", self.expr(&key, depth - 1));
             }
         }
@@ -558,7 +572,12 @@ impl Gen {
             Ty::Int => match self.rng.gen_range(7) {
                 0 => {
                     let ty = self.container_ty();
-                    format!("sizeof({})", self.expr(&ty, d))
+                    let all = self.expr(&ty, d);
+                    if self.chance(50) {
+                        format!("{all}.size()")
+                    } else {
+                        format!("sizeof({all})")
+                    }
                 }
                 1 => format!("({} to int)", self.expr(&Ty::Color, d)),
                 2 => format!("({} to int)", self.expr(&Ty::Float, d)),
@@ -635,11 +654,18 @@ impl Gen {
                 }
                 let (place, have) = self.pick(&maps).clone();
                 let Ty::Map(k, _) = &have else { unreachable!() };
-                if t.accepts(k) {
-                    format!("keys({place})")
-                } else {
-                    format!("values({place})")
+                match (t.accepts(k), self.chance(50)) {
+                    (true, _) => format!("keys({place})"),
+                    (false, true) => format!("{place}.values()"),
+                    (false, false) => format!("values({place})"),
                 }
+            }
+            Ty::Set(t) => {
+                let maps = self.places_where(|m| matches!(m, Ty::Map(k, _) if t.accepts(k)), false);
+                if maps.is_empty() {
+                    return self.literal(ty, d);
+                }
+                format!("{}.keys()", self.pick(&maps).0)
             }
             _ => self.literal(ty, d),
         }
@@ -721,6 +747,8 @@ impl Gen {
                 };
                 let elem = self.expr(&elem, d);
                 match self.exact_expr(&ty, d) {
+                    Some(all) if self.chance(40) => format!("{all}.contains({elem})"),
+                    Some(all) if self.chance(10) => format!("{all}.isEmpty()"),
                     Some(all) => format!("({elem} in {all})"),
                     None => format!("({elem} in default({}))", ty.syntax()),
                 }
@@ -981,16 +1009,32 @@ impl Gen {
         }
         let remove = self.chance(25);
         let stmt = match &ty {
-            Ty::Seq(_) if remove => {
+            Ty::Seq(t) if remove => {
                 guard.push(format!("sizeof({place}) > 0"));
-                format!("{place} -= (0);")
+                let targets = self.places_where(|to| to.accepts(t), true);
+                match self.rng.gen_range(4) {
+                    0 => format!("{place} -= (0);"),
+                    1 => format!("{place}.removeAt({place}.size() - 1);"),
+                    _ if targets.is_empty() => format!("{place}.removeAt(0);"),
+                    _ => {
+                        let target = self.pick(&targets).0.clone();
+                        let end = self.pick(&["Front", "Back"]);
+                        format!("{target} = {place}.pop{end}();")
+                    }
+                }
             }
             Ty::Seq(t) => {
-                if self.chance(50) {
+                if self.chance(40) {
+                    format!("{place}.append({});", self.element(&place, t))
+                } else if self.chance(50) {
                     format!("{place} += (sizeof({place}), {});", self.element(&place, t))
                 } else {
                     format!("{place} += ({}, {});", self.zero(), self.element(&place, t))
                 }
+            }
+            Ty::Set(t) if self.chance(50) => {
+                let method = if remove { "remove" } else { "add" };
+                format!("{place}.{method}({});", self.element(&place, t))
             }
             Ty::Set(t) => {
                 let op = if remove { "-=" } else { "+=" };
@@ -1001,7 +1045,11 @@ impl Gen {
                 let key = self.expr(k, 1);
                 let key = self.key_variable(out, indent, k, key);
                 guard.push(format!("!({key} in {place})"));
-                format!("{place} += ({key}, {});", self.expr(v, 3))
+                if self.chance(50) {
+                    format!("{place}.insertNew({key}, {});", self.expr(v, 3))
+                } else {
+                    format!("{place} += ({key}, {});", self.expr(v, 3))
+                }
             }
             _ => unreachable!("not a collection"),
         };

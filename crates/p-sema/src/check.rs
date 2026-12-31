@@ -19,6 +19,7 @@ use crate::hir::{
     VarId, VarRole,
 };
 use crate::index::SymbolRef;
+use crate::methods::Pop;
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
 
 /// Runs Pass 2A: per-machine structural validation (`start` state, handler arity, payload matching,
@@ -1129,6 +1130,9 @@ impl<'a> BodyChecker<'a> {
             Some(ty) => Some(resolve_type_expr(ty, self.prog, self.diag)?),
             None => None,
         };
+        if let Some(pop) = decl.init.as_ref().and_then(Pop::of) {
+            return self.pop_declare(decl, declared, pop);
+        }
         let init = match &decl.init {
             Some(e) => Some(self.check_expr(e)?),
             None => None,
@@ -1316,6 +1320,9 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::Assign { lhs, rhs, span } => {
                 let hl = self.check_lvalue(lhs)?;
+                if let Some(pop) = Pop::of(rhs) {
+                    return self.pop_assign(hl, pop, *span);
+                }
                 let hr = self.check_expr(rhs)?;
                 self.check_assignable(&hl.ty, &hr.ty, *span)?;
                 Ok(HirStmt::Assign {
@@ -1324,6 +1331,12 @@ impl<'a> BodyChecker<'a> {
                     span: *span,
                 })
             }
+            Stmt::MethodCall {
+                base,
+                method,
+                args,
+                span,
+            } => self.method_stmt(base, method, args, *span),
             Stmt::OpAssign { op, lhs, rhs, span } => {
                 let hl = self.check_lvalue(lhs)?;
                 let hr = self.check_expr(rhs)?;
@@ -2099,7 +2112,7 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
-    fn check_lvalue(&mut self, lv: &LValue) -> Result<HirLValue, StrictAbort> {
+    pub(crate) fn check_lvalue(&mut self, lv: &LValue) -> Result<HirLValue, StrictAbort> {
         match lv {
             LValue::Var(ident) => match self.lookup_var(ident) {
                 Some(vid) => {
@@ -2835,6 +2848,12 @@ impl<'a> BodyChecker<'a> {
                     }
                 }
             }
+            Expr::MethodCall {
+                base,
+                method,
+                args,
+                span,
+            } => self.method_expr(base, method, args, *span),
             Expr::Keys(inner, sp) => {
                 let hi = self.check_expr(inner)?;
                 match hi.ty.clone() {
@@ -3911,6 +3930,10 @@ impl<'a> BodyChecker<'a> {
             | Expr::New { args: es, .. }
             | Expr::Call { args: es, .. } => es.iter().any(|e| self.expr_uses_verif_syntax(e)),
             Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| self.expr_uses_verif_syntax(e)),
+            Expr::MethodCall { base, args, .. } => {
+                self.expr_uses_verif_syntax(base)
+                    || args.iter().any(|e| self.expr_uses_verif_syntax(e))
+            }
             Expr::Choose { arg: Some(e), .. } => self.expr_uses_verif_syntax(e),
             Expr::Ident(_)
             | Expr::Bool(_, _)
@@ -4075,7 +4098,7 @@ pub(crate) fn assign_var(vid: VarId, ty: PType, rhs: HirExpr, name: Span, span: 
     }
 }
 
-fn err_expr(span: Span) -> HirExpr {
+pub(crate) fn err_expr(span: Span) -> HirExpr {
     HirExpr {
         kind: HirExprKind::Error,
         ty: PType::Error,
@@ -4184,7 +4207,9 @@ fn only_reads(e: &HirExpr) -> bool {
         | HirExprKind::Cast { expr: e, .. } => only_reads(e),
         HirExprKind::Index { base, index } => only_reads(base) && only_reads(index),
         HirExprKind::Binary { lhs, rhs, .. } => only_reads(lhs) && only_reads(rhs),
-        HirExprKind::Tuple(es) => es.iter().all(only_reads),
+        HirExprKind::Tuple(es) | HirExprKind::Collection { args: es, .. } => {
+            es.iter().all(only_reads)
+        }
         HirExprKind::NamedTuple(es) => es.iter().all(|(_, e)| only_reads(e)),
         _ => false,
     }

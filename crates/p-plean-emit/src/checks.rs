@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{
-    FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirLoopInvariant, HirStateAction,
-    HirStmt, VarRole,
+    CollectionOp, FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirLoopInvariant,
+    HirStateAction, HirStmt, VarRole,
 };
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, EVENT_HALT, EVENT_NULL, EventId, MachineKind, PureId};
@@ -454,6 +454,15 @@ impl Checker<'_> {
             HirExprKind::Sizeof(x) | HirExprKind::Choose(Some(x)) => {
                 return self.expr(any_order(x));
             }
+            HirExprKind::Collection {
+                op: CollectionOp::Last | CollectionOp::Contains,
+                ..
+            } => self.report(
+                e.span,
+                "PLean cannot evaluate this in the right order; store the collection in a \
+                 variable first"
+                    .into(),
+            ),
             HirExprKind::Keys(_) | HirExprKind::Values(_) => self.report(
                 e.span,
                 "'keys' and 'values' as a sequence have another order in Lean; use them only \

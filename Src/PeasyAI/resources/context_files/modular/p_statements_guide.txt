@@ -428,7 +428,7 @@ fun WaitForTime(timer: Timer, time: int)
 3. 'const' keyword is NOT supported in P. Constants in P are defined as described in <about_variables_in_machine></about_variables_in_machine> tags.
 4. 'is' operator is NOT supported in the P language.
 5. 'self' keyword is NOT supported in the P language.
-6. The only functions on collections are sizeof, keys, values and choose. indexOf(), append() and other library functions of other programming languages are NOT supported in P.
+6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack (seq), add, remove (set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). indexOf(), push() and other library functions of other programming languages are NOT supported in P.
 7. to string is NOT supported in P. Use format to make a string.
 
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:

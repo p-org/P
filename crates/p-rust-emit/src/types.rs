@@ -654,6 +654,7 @@ impl RustTypeRegistry {
             }
             HirExprKind::Tuple(es)
             | HirExprKind::Format { args: es, .. }
+            | HirExprKind::Collection { args: es, .. }
             | HirExprKind::New { args: es, .. }
             | HirExprKind::Call { args: es, .. }
             | HirExprKind::PureCall { args: es, .. } => {

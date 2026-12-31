@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{
-    ConstVal, EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind, HirLValue,
-    HirLValueKind, HirStateAction, HirStmt, PureId, VarId, VarRole,
+    CollectionOp, ConstVal, EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind,
+    HirLValue, HirLValueKind, HirStateAction, HirStmt, PureId, VarId, VarRole,
 };
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind, EnumElemId, EnumId, MachineKind, UnaryOp};
@@ -1715,6 +1715,73 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
     /// Evaluates `args` into a contiguous register window `(base, count)`.
     ///
     /// If the evaluated registers are already strictly consecutive, emits zero extra `Move`s.
+    fn compile_collection(
+        &mut self,
+        op: CollectionOp,
+        args: &[HirExpr],
+        expr: &HirExpr,
+    ) -> Result<Reg, ()> {
+        let span = expr.span;
+        let mut regs = Vec::with_capacity(args.len());
+        for arg in args {
+            regs.push(self.compile_expr(arg)?);
+        }
+        let dst = self.alloc_reg(span)?;
+        match (op, regs.as_slice()) {
+            (CollectionOp::Get, &[map, key, other]) => {
+                let found = self.alloc_reg(span)?;
+                self.emit(Instr::Move(dst, other), span);
+                self.emit(Instr::In(found, key, map), span);
+                let missing = self.emit(Instr::JumpIfFalse(found, 0), span);
+                self.emit(Instr::IndexGet(dst, map, key), span);
+                let end = self.current_pc();
+                self.patch_jump(missing, end);
+            }
+            (CollectionOp::Contains, &[all, x]) => {
+                self.emit(Instr::In(dst, x, all), span);
+            }
+            (CollectionOp::Last, &[seq]) => {
+                let (index, one) = (self.alloc_reg(span)?, self.alloc_reg(span)?);
+                let c1 = self.builder.intern_const(CodeConst::Int(1));
+                self.emit(Instr::Sizeof(index, seq), span);
+                self.emit(Instr::LoadConst(one, c1), span);
+                self.emit(Instr::Sub(index, index, one), span);
+                self.emit(Instr::IndexGet(dst, seq, index), span);
+            }
+            (CollectionOp::KeySet, &[map]) => {
+                let ty = self.builder.intern_type(&expr.ty);
+                let c0 = self.builder.intern_const(CodeConst::Int(0));
+                let c1 = self.builder.intern_const(CodeConst::Int(1));
+                let [keys, size, i, one, more, key] = {
+                    let base = self.alloc_contig(6, span)?;
+                    std::array::from_fn(|n| base + n as u16)
+                };
+                self.emit(Instr::LoadDefault(dst, ty), span);
+                self.emit(Instr::Keys(keys, map), span);
+                self.emit(Instr::Sizeof(size, keys), span);
+                self.emit(Instr::LoadConst(i, c0), span);
+                self.emit(Instr::LoadConst(one, c1), span);
+                let start = self.current_pc();
+                self.emit(Instr::Lt(more, i, size), span);
+                let done = self.emit(Instr::JumpIfFalse(more, 0), span);
+                self.emit(Instr::IndexGet(key, keys, i), span);
+                self.emit(Instr::SetAdd(dst, key), span);
+                self.emit(Instr::Add(i, i, one), span);
+                self.emit(Instr::Jump(start), span);
+                let end = self.current_pc();
+                self.patch_jump(done, end);
+            }
+            _ => {
+                self.builder.errors.push(
+                    Diagnostic::error(span, "wrong number of arguments for a collection operation")
+                        .with_code(codes::E_IR_LOWERING),
+                );
+                return Err(());
+            }
+        }
+        Ok(dst)
+    }
+
     fn compile_args_contig(&mut self, args: &[HirExpr], span: Span) -> Result<(Reg, u16), ()> {
         if args.is_empty() {
             return Ok((0, 0));
@@ -1934,6 +2001,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.emit(Instr::Sizeof(dst, c_reg), span);
                 Ok(dst)
             }
+            HirExprKind::Collection { op, args } => self.compile_collection(*op, args, expr),
             HirExprKind::Default(ty) => {
                 let ty_idx = self.builder.intern_type(ty);
                 let dst = self.alloc_reg(span)?;
@@ -2148,6 +2216,7 @@ fn contains_verif_only_expr(expr: &HirExpr, verif_only_pures: &FxHashSet<PureId>
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. } => es
             .iter()

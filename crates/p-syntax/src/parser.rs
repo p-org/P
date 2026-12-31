@@ -1569,7 +1569,16 @@ impl<'a> Parser<'a> {
                 }
                 let lhs = self.parse_lvalue()?;
                 let start = lhs.span();
-                if self.eat(Eq).is_some() {
+                if self.eat(Dot).is_some() {
+                    let (method, args, _) = self.parse_method_call()?;
+                    let end = self.expect(Semi)?.span;
+                    Ok(Stmt::MethodCall {
+                        base: lhs,
+                        method,
+                        args,
+                        span: start.merge(end),
+                    })
+                } else if self.eat(Eq).is_some() {
                     let rhs = self.parse_expr()?;
                     let end = self.expect(Semi)?.span;
                     Ok(Stmt::Assign {
@@ -1789,6 +1798,9 @@ impl<'a> Parser<'a> {
         let id = self.expect_ident()?;
         let mut lv = LValue::Var(id);
         loop {
+            if self.at(TokenKind::Dot) && self.is_method_at(1) {
+                break;
+            }
             if self.eat(TokenKind::Dot).is_some() {
                 if self.at(TokenKind::IntLit) {
                     let tok = self.bump();
@@ -1817,6 +1829,26 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(lv)
+    }
+
+    /// `keys` and `values` are reserved words, and also methods.
+    fn is_method_at(&self, offset: usize) -> bool {
+        let name = self.peek_at(offset).kind;
+        (Self::is_ident_kind(name) || matches!(name, TokenKind::Keys | TokenKind::Values))
+            && self.peek_at(offset + 1).kind == TokenKind::LParen
+    }
+
+    /// The part of a method call after the '.', with the span of its ')'.
+    fn parse_method_call(&mut self) -> Result<(Ident, Vec<Expr>, Span), ()> {
+        let name = self.bump().span;
+        self.expect(TokenKind::LParen)?;
+        let args = if self.at(TokenKind::RParen) {
+            Vec::new()
+        } else {
+            self.parse_rvalue_list()?
+        };
+        let end = self.expect(TokenKind::RParen)?.span;
+        Ok((Ident::new(self.slice(name), name), args, end))
     }
 
     // ---- Types ----
@@ -1993,6 +2025,15 @@ impl<'a> Parser<'a> {
                     Ok(Expr::TupleAccess {
                         base: Box::new(lhs),
                         index: idx,
+                        span,
+                    })
+                } else if self.is_method_at(0) {
+                    let (method, args, end) = self.parse_method_call()?;
+                    let span = lhs.span().merge(end);
+                    Ok(Expr::MethodCall {
+                        base: Box::new(lhs),
+                        method,
+                        args,
                         span,
                     })
                 } else {

@@ -238,6 +238,7 @@ SECTION 3: Common Compilation Pitfalls
 
 2. Sequence append:
    WRONG: var mySeq: seq[int]; mySeq += (5);
+   CORRECT: mySeq.append(value);
    CORRECT: mySeq += (sizeof(mySeq), value);
 
 3. Single-field named tuple:

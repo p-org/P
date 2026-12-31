@@ -556,6 +556,7 @@ impl HirExpr {
             } => vec![lhs, rhs],
             HirExprKind::Tuple(es)
             | HirExprKind::Format { args: es, .. }
+            | HirExprKind::Collection { args: es, .. }
             | HirExprKind::New { args: es, .. }
             | HirExprKind::Call { args: es, .. }
             | HirExprKind::PureCall { args: es, .. } => es.iter().collect(),
@@ -624,6 +625,11 @@ pub enum HirExprKind {
     Keys(Box<HirExpr>),
     Values(Box<HirExpr>),
     Sizeof(Box<HirExpr>),
+    /// Evaluates each of `args` once, from left to right.
+    Collection {
+        op: CollectionOp,
+        args: Vec<HirExpr>,
+    },
     Default(PType),
     New {
         interface: InterfaceId,
@@ -678,6 +684,19 @@ pub enum HirExprKind {
         body: Box<HirExpr>,
     },
     Error,
+}
+
+/// What the simpler nodes cannot do, as they would evaluate a part twice, or in another order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionOp {
+    /// `m.get(k, d)`
+    Get,
+    /// `m.keys()`, which is a set
+    KeySet,
+    /// `s.last()`
+    Last,
+    /// `c.contains(x)`, with `c` evaluated first
+    Contains,
 }
 
 #[derive(Debug, Clone)]

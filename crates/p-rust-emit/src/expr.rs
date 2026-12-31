@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{
-    EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, InterfaceId, MachineId, PureId,
-    VarId, VarRole,
+    CollectionOp, EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, InterfaceId,
+    MachineId, PureId, VarId, VarRole,
 };
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind, UnaryOp};
@@ -224,6 +224,7 @@ fn expr_uses_ghost_or_verif_inner(
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. } => es
             .iter()
@@ -256,6 +257,7 @@ pub(crate) fn expr_has_effects(expr: &HirExpr) -> bool {
         } => expr_has_effects(lhs) || expr_has_effects(rhs),
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_has_effects),
         HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_has_effects(e)),
         _ => false,
@@ -1107,6 +1109,7 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
             let code = emit_expr(ctx, inner, None);
             format!("(({code}).len() as i64)")
         }
+        HirExprKind::Collection { op, args } => emit_collection(ctx, *op, args, &expr.ty),
         HirExprKind::Default(ty) => ctx.reg.default_expr(ty, ctx.qualify_types),
         HirExprKind::New { interface, args } => {
             let new = emit_new_machine(ctx, *interface, args);
@@ -1243,6 +1246,46 @@ pub(crate) fn emit_new_machine(
         emit_payload_expr(ctx, args, Some(&meta.payload_ptype))
     };
     format!("{pfx}NewMachine::{}({payload})", meta.variant_name)
+}
+
+fn emit_collection(
+    ctx: &mut EmitCtx<'_>,
+    op: CollectionOp,
+    args: &[HirExpr],
+    ty: &PType,
+) -> String {
+    let err = ctx.step_err();
+    let key_ty = match args.first().map(|a| &a.ty) {
+        Some(PType::Map(t, _) | PType::Set(t) | PType::Seq(t)) => Some((**t).clone()),
+        _ => None,
+    };
+    let is_map = matches!(args.first().map(|a| &a.ty), Some(PType::Map(..)));
+    let mut lets = String::new();
+    let mut names = Vec::with_capacity(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        let expected = match i {
+            0 => None,
+            1 => key_ty.as_ref(),
+            _ => Some(ty),
+        };
+        let code = emit_expr(ctx, arg, expected);
+        let name = ctx.next_tmp("c");
+        lets.push_str(&format!("let {name} = {code}; "));
+        names.push(name);
+    }
+    let value = match (op, names.as_slice()) {
+        (CollectionOp::Get, [m, k, d]) => format!("{m}.get(&{k}).cloned().unwrap_or({d})"),
+        (CollectionOp::Contains, [m, k]) if is_map => format!("{m}.contains_key(&{k})"),
+        (CollectionOp::Contains, [c, x]) => format!("{c}.contains(&{x})"),
+        (CollectionOp::Last, [s]) => format!(
+            "{s}.last().cloned().ok_or_else(|| {err}::InvalidOperation(\"the sequence is empty\".to_string()))?"
+        ),
+        (CollectionOp::KeySet, [m]) => {
+            format!("{m}.keys().cloned().collect::<std::collections::BTreeSet<_>>()")
+        }
+        _ => unreachable!("semantic analysis checks the number of arguments"),
+    };
+    format!("{{ {lets}{value} }}")
 }
 
 fn emit_binary(ctx: &mut EmitCtx<'_>, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -> String {

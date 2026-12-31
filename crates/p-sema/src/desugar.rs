@@ -37,7 +37,7 @@ impl BodyChecker<'_> {
         self.check_assignable(&target.ty, &value.ty, value.span)?;
 
         let mut out = Vec::new();
-        let target = self.fix_place(target, &[&value], &mut out);
+        let target = self.fix_place(target, &[&value], None, &mut out);
         out.push(HirStmt::Assign {
             rhs: HirExpr {
                 ty: target.ty.clone(),
@@ -326,11 +326,12 @@ impl BodyChecker<'_> {
     }
 
     /// Makes `place` mean the same variable or element each time it is used. `later` is what the
-    /// source evaluates after it and before the last use.
+    /// source evaluates after it and before the last use. In that time, `changed` changes too.
     pub(crate) fn fix_place(
         &mut self,
         mut place: HirLValue,
         later: &[&HirExpr],
+        changed: Option<VarId>,
         out: &mut Vec<HirStmt>,
     ) -> HirLValue {
         let is_ghost = place_is_ghost(&place, self.prog);
@@ -341,7 +342,9 @@ impl BodyChecker<'_> {
         let mut stored = Vec::new();
         for index in indexes.into_iter().rev() {
             let has_call = has_call(index);
-            if !can_repeat(index, calls, self.prog) {
+            let repeats = can_repeat(index, calls, self.prog)
+                && changed.is_none_or(|vid| find_var(index, vid).is_none());
+            if !repeats {
                 let (store, var) = self.store("index", index.clone(), is_ghost);
                 *index = var;
                 stored.push(store);
@@ -413,7 +416,7 @@ pub(crate) fn read(place: &HirLValue) -> HirExpr {
     }
 }
 
-fn int(n: i64, span: Span) -> HirExpr {
+pub(crate) fn int(n: i64, span: Span) -> HirExpr {
     HirExpr {
         kind: HirExprKind::Int(n),
         ty: PType::Int,
@@ -422,7 +425,7 @@ fn int(n: i64, span: Span) -> HirExpr {
 }
 
 /// `lhs op rhs` for two numbers or two truth values.
-fn binary(op: BinOp, lhs: HirExpr, rhs: HirExpr, span: Span) -> HirExpr {
+pub(crate) fn binary(op: BinOp, lhs: HirExpr, rhs: HirExpr, span: Span) -> HirExpr {
     let ty = match op {
         BinOp::Add | BinOp::Sub => lhs.ty.clone(),
         _ => PType::Bool,
@@ -439,7 +442,7 @@ fn binary(op: BinOp, lhs: HirExpr, rhs: HirExpr, span: Span) -> HirExpr {
 }
 
 /// Where `e` reads this variable.
-fn find_var(e: &HirExpr, vid: VarId) -> Option<Span> {
+pub(crate) fn find_var(e: &HirExpr, vid: VarId) -> Option<Span> {
     if matches!(e.kind, HirExprKind::Var(v) if v == vid) {
         return Some(e.span);
     }
@@ -508,7 +511,7 @@ fn leaves(stmt: &HirStmt) -> bool {
     }
 }
 
-fn place_is_ghost(place: &HirLValue, prog: &Program) -> bool {
+pub(crate) fn place_is_ghost(place: &HirLValue, prog: &Program) -> bool {
     match &place.kind {
         HirLValueKind::Var(v) => prog.vars[v.0 as usize].is_ghost,
         HirLValueKind::NamedField(base, ..)
@@ -533,13 +536,13 @@ fn collect_indexes<'a>(place: &'a mut HirLValue, out: &mut Vec<&'a mut HirExpr>)
 }
 
 /// Only a function can change a field while an expression is evaluated.
-fn has_call(e: &HirExpr) -> bool {
+pub(crate) fn has_call(e: &HirExpr) -> bool {
     matches!(e.kind, HirExprKind::Call { .. }) || e.children().into_iter().any(has_call)
 }
 
 /// Whether `e` gives the same value when it is evaluated again, and does nothing else. `calls`
 /// tells whether functions run in between.
-fn can_repeat(e: &HirExpr, calls: bool, prog: &Program) -> bool {
+pub(crate) fn can_repeat(e: &HirExpr, calls: bool, prog: &Program) -> bool {
     let here = match &e.kind {
         HirExprKind::Var(v) => !calls || prog.vars[v.0 as usize].role != VarRole::Field,
         HirExprKind::EnumElem(..)
@@ -556,6 +559,9 @@ fn can_repeat(e: &HirExpr, calls: bool, prog: &Program) -> bool {
         | HirExprKind::TupleAccess { .. }
         | HirExprKind::Index { .. }
         | HirExprKind::Sizeof(_)
+        | HirExprKind::Keys(_)
+        | HirExprKind::Values(_)
+        | HirExprKind::Collection { .. }
         | HirExprKind::Cast { .. }
         | HirExprKind::Unary { .. }
         | HirExprKind::Binary { .. }

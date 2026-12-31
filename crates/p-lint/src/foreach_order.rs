@@ -226,6 +226,7 @@ fn expr_has_side_effect(expr: &HirExpr) -> bool {
         } => expr_has_side_effect(lhs) || expr_has_side_effect(rhs),
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_has_side_effect),
         HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_has_side_effect(e)),
         HirExprKind::Choose(inner) => inner.as_deref().is_some_and(expr_has_side_effect),

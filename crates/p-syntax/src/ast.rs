@@ -422,6 +422,13 @@ pub enum Stmt {
         body: Box<Stmt>,
         span: Span,
     },
+    /// `s.append(x);`
+    MethodCall {
+        base: LValue,
+        method: Ident,
+        args: Vec<Expr>,
+        span: Span,
+    },
     /// `for (x in c)`, `for (k, v in m)` or `for (i in lo ..< hi)`. It declares its variables.
     For {
         vars: Vec<Ident>,
@@ -512,6 +519,7 @@ impl Stmt {
             | Stmt::Insert { span: s, .. }
             | Stmt::Add { span: s, .. }
             | Stmt::Remove { span: s, .. }
+            | Stmt::MethodCall { span: s, .. }
             | Stmt::While { span: s, .. }
             | Stmt::Foreach { span: s, .. }
             | Stmt::For { span: s, .. }
@@ -618,6 +626,13 @@ pub enum Expr {
         field: Ident,
         span: Span,
     },
+    /// `s.last()`, `m.get(k, d)`
+    MethodCall {
+        base: Box<Expr>,
+        method: Ident,
+        args: Vec<Expr>,
+        span: Span,
+    },
     TupleAccess {
         base: Box<Expr>,
         index: u32,
@@ -713,6 +728,7 @@ impl Expr {
             | Expr::Tuple(_, s)
             | Expr::NamedTuple(_, s)
             | Expr::FieldAccess { span: s, .. }
+            | Expr::MethodCall { span: s, .. }
             | Expr::TupleAccess { span: s, .. }
             | Expr::Index { span: s, .. }
             | Expr::Keys(_, s)

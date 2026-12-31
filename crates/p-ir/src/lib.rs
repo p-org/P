@@ -1221,6 +1221,10 @@ fn subst_vars_expr(e: &HirExpr, map: &FxHashMap<VarId, VarId>) -> HirExpr {
         HirExprKind::Tuple(es) => {
             HirExprKind::Tuple(es.iter().map(|x| subst_vars_expr(x, map)).collect())
         }
+        HirExprKind::Collection { op, args } => HirExprKind::Collection {
+            op: *op,
+            args: args.iter().map(|x| subst_vars_expr(x, map)).collect(),
+        },
         HirExprKind::NamedTuple(fs) => HirExprKind::NamedTuple(
             fs.iter()
                 .map(|(n, x)| (n.clone(), subst_vars_expr(x, map)))
@@ -1505,6 +1509,7 @@ fn collect_reads_expr(e: &HirExpr, reads: &mut FxHashSet<VarId>) {
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {

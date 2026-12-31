@@ -588,6 +588,12 @@ impl<'a> StmtEmitter<'a> {
             } => {
                 let mut ec = self.make_ec();
                 let line = match &lhs.ty {
+                    PType::Seq(elem) if is_size_of(index, lhs) => {
+                        let val = ec.emit_val_expected(value, Some(elem));
+                        let seq = bind_seq(&mut ec, lhs);
+                        let updated = format!("(({seq}) ++ [{val}])");
+                        format_lvalue_assign(&mut ec, lhs, &updated)
+                    }
                     PType::Seq(elem) => {
                         let i = emit_index(&mut ec, index);
                         let val = ec.emit_val_expected(value, Some(elem));
@@ -968,6 +974,30 @@ fn emit_index(ec: &mut HandlerExprCtx<'_>, index: &HirExpr) -> String {
     ec.bind_if_complex(index, i, "idx", Some("Int"))
 }
 
+/// Whether `e` is the size of the sequence at `place`, so that inserting there is an append.
+fn is_size_of(e: &HirExpr, place: &HirLValue) -> bool {
+    matches!(&e.kind, HirExprKind::Sizeof(all) if is_read_of(all, place))
+}
+
+fn is_read_of(e: &HirExpr, place: &HirLValue) -> bool {
+    match (&e.kind, &place.kind) {
+        (HirExprKind::Var(a), HirLValueKind::Var(b)) => a == b,
+        (
+            HirExprKind::FieldAccess { base, index, .. },
+            HirLValueKind::NamedField(place, _, other),
+        ) => index == other && is_read_of(base, place),
+        (HirExprKind::Index { base, index }, HirLValueKind::Index(place, other)) => {
+            let same = match (&index.kind, &other.kind) {
+                (HirExprKind::Var(a), HirExprKind::Var(b)) => a == b,
+                (HirExprKind::Int(a), HirExprKind::Int(b)) => a == b,
+                _ => false,
+            };
+            same && is_read_of(base, place)
+        }
+        _ => false,
+    }
+}
+
 /// The sequence in `lv`, read once.
 fn bind_seq(ec: &mut HandlerExprCtx<'_>, lv: &HirLValue) -> String {
     let seq = format_lvalue_target(ec, lv);
@@ -1210,6 +1240,7 @@ fn report_unsupported_expr_calls_expr(
         }
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
+        | HirExprKind::Collection { args: es, .. }
         | HirExprKind::New { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {
             for a in es {

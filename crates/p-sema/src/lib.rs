@@ -8,6 +8,7 @@ pub mod effects;
 pub mod env;
 pub mod hir;
 pub mod index;
+mod methods;
 pub mod module_algebra;
 pub mod param;
 mod test_block;

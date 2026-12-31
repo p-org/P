@@ -129,6 +129,40 @@ Syntax:: expr_c[expr_i]
 3. If expr_c is a value of map type, then expr_i represents the key to look up and expr_c[expr_i] represents the value for the key expr_i.
 </about_indexing_into_collection>
 
+<about_collection_methods>
+Collections have methods. Prefer them to the older operators `+=`, `-=`, `sizeof`, `keys` and `values`.
+1. seq: s.append(x), s.insert(i, x), s.removeAt(i), s.first(), s.last(), x = s.popFront(), x = s.popBack()
+2. set: s.add(x), s.remove(x)
+3. map: m[k] = v, m.get(k, d) which gives d if k is missing, m.insertNew(k, v) which fails if k is there, m.remove(k), m.keys() which is a set, m.values() which is a sequence
+4. all: c.contains(x), c.size(), c.isEmpty()
+
+A method that changes the collection is a statement and gives no value. popFront and popBack remove an element and give it: write them as the whole right side of an assignment.
+first, last, popFront and popBack fail on an empty sequence. There are no other methods.
+
+Here is an example of the methods:
+<collection_methods_example>
+var log: seq[int];
+var ids: set[int];
+var counts: map[string, int];
+
+log.append(3);
+log.append(4);
+ids.add(log.first());
+counts["a"] = counts.get("a", 0) + 1;
+while (!log.isEmpty()) {
+  var next = log.popFront();
+  if (!ids.contains(next)) { ids.add(next); }
+}
+assert ids.size() == 2;
+</collection_methods_example>
+
+Here is an INCORRECT example of the methods:
+<collection_methods_incorrect_example>
+var log: seq[int];
+log.push(3);
+</collection_methods_incorrect_example>
+</about_collection_methods>
+
 <about_for_loop>
 A `for` loop goes through a collection or a range of integers.
 Syntax:: for (iden in collection), for (key, value in map), for (iden in low ..< high)

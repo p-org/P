@@ -447,7 +447,9 @@ impl Walker<'_> {
                 self.out.creates.insert(*interface);
                 self.exprs(args, call);
             }
-            HirExprKind::Tuple(args) | HirExprKind::Format { args, .. } => self.exprs(args, call),
+            HirExprKind::Tuple(args)
+            | HirExprKind::Format { args, .. }
+            | HirExprKind::Collection { args, .. } => self.exprs(args, call),
             HirExprKind::NamedTuple(fields) => {
                 self.exprs(fields.iter().map(|(_, e)| e), call);
             }

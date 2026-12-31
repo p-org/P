@@ -2012,6 +2012,19 @@ impl<'a> Formatter<'a> {
                 self.format_named_args(names, args, interface.span.end, span.end);
                 self.out.push(';');
             }
+            Stmt::MethodCall {
+                base,
+                method,
+                args,
+                span,
+            } => {
+                self.format_lvalue(base);
+                self.flush_inline_comments(method.span.start, Some(base.span().end), false, false);
+                self.out.push('.');
+                self.out.push_str(method.as_str());
+                self.format_call_args(args, method.span.end, span.end);
+                self.out.push(';');
+            }
             Stmt::FunCall { name, args, span } => {
                 self.out.push_str(name.as_str());
                 self.format_call_args(args, name.span.end, span.end);
@@ -2535,6 +2548,18 @@ impl<'a> Formatter<'a> {
                 self.flush_inline_comments(field.span.start, Some(base.span().end), false, false);
                 self.out.push('.');
                 self.out.push_str(field.as_str());
+            }
+            Expr::MethodCall {
+                base,
+                method,
+                args,
+                span,
+            } => {
+                self.format_expr(base, 100, false);
+                self.flush_inline_comments(method.span.start, Some(base.span().end), false, false);
+                self.out.push('.');
+                self.out.push_str(method.as_str());
+                self.format_call_args(args, method.span.end, span.end);
             }
             Expr::TupleAccess { base, index, span } => {
                 // Guard against `IntLit . IntLit` parsing as a decimal float literal.
@@ -3833,6 +3858,7 @@ fn expr_bp(expr: &Expr) -> u8 {
         Expr::Targets { .. } => 85,
         Expr::Inflight(_, _) | Expr::Sent(_, _) | Expr::Unsent(_, _) => 90,
         Expr::FieldAccess { .. }
+        | Expr::MethodCall { .. }
         | Expr::TupleAccess { .. }
         | Expr::Index { .. }
         | Expr::Is { .. } => 100,

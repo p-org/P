@@ -701,6 +701,59 @@ test tcLate [main=Late]: { Late };
         assert describe_missing_violation(payload) is None
         assert describe_missing_violation({}) is None
 
+    def test_live_rust_p_a_spec_that_is_never_hot(self, tmp_path):
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        src = tmp_path / "Hot.p"
+        src.write_text(
+            """event eAsk;
+event eAnswer;
+machine Main(asks: bool) {
+  start state S { entry { if (asks) { send this, eAsk; } } on eAsk do { send this, eAnswer; } ignore eAnswer; }
+}
+spec Answered observes eAsk, eAnswer {
+  start state Quiet { on eAsk goto Waits; ignore eAnswer; }
+  hot state Waits { on eAnswer goto Quiet; ignore eAsk; }
+}
+test tcQuiet { system { Main }; main Main(false); check Answered; }
+test tcAsks { system { Main }; main Main(true); check Answered; }
+""",
+            encoding="utf-8",
+        )
+
+        def check(*args):
+            cmd = [str(rust_p), "check", "--json", "-pf", str(src), "--mode", "pex", *args]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            return res.returncode, json.loads(res.stdout)["reports"]
+
+        # The other test makes it hot, so both are a pass.
+        code, reports = check()
+        assert code == 0 and [r["verdict"] for r in reports] == ["pass", "pass"]
+        assert [r["liveness"]["specs"] for r in reports] == [
+            [{"name": "Answered", "became_hot": 0, "hot_in": "tcAsks"}],
+            [{"name": "Answered", "became_hot": 1}],
+        ]
+
+        code, (report,) = check("-tc", "tcQuiet")
+        assert (code, report["verdict"]) == (1, "not_reached")
+        text = (
+            "No bug was found, but some spec never got into a `hot` state, so nothing was checked about liveness "
+            "[Answered: every state was explored, so this test never gets there; 1 other test(s) were not run]."
+        )
+        assert describe_inconclusive(report) == text
+        parsed = parse_check_report(report)
+        assert parsed.inconclusive and not parsed.ok and parsed.bug is None
+
+        # With a `reachable` that is missing too.
+        report["properties"] = [{"name": "two", "kind": "reachable", "status": "not_reached", "reason": "never"}]
+        assert describe_inconclusive(report) == (
+            "No bug was found, but the check got to no state that satisfies some `reachable` declaration "
+            "[reachable two: never], and some spec never got into a `hot` state, so nothing was checked about "
+            "liveness [Answered: every state was explored, so this test never gets there; 1 other test(s) were not run]."
+        )
+
     def test_live_rust_p_what_a_test_expects(self, tmp_path):
         from ui.mcp.contracts import with_metadata
         from ui.mcp.tools.compilation import PCheckParams, register_compilation_tools

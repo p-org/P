@@ -55,6 +55,11 @@ def _name_property(prop: Dict[str, Any]) -> str:
     return name if " " in name else f"{str(prop.get('kind')).replace('_', '-')} {name}"
 
 
+def _hot_specs(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The specs with ``hot`` states, each with how often it got into one."""
+    return [s for s in (data.get("liveness") or {}).get("specs") or [] if isinstance(s, dict)]
+
+
 def describe_inconclusive(data: Any) -> Optional[str]:
     """Say why a report is neither a pass nor a bug, or return ``None`` if it is one of these."""
     if not is_check_report(data) or data.get("verdict") not in INCONCLUSIVE_VERDICTS:
@@ -75,8 +80,17 @@ def describe_inconclusive(data: Any) -> Optional[str]:
         return f"The check is inconclusive: no bug was found, but some declarations were not checked [{names}]."
     if data["verdict"] == "not_reached":
         missing = [p for p in _properties(data, "not_reached") if not p.get("reached_by")]
-        names = "; ".join(f"{_name_property(p)}: {p.get('reason')}" for p in missing)
-        return f"No bug was found, but the check got to no state that satisfies some `reachable` declaration [{names}]."
+        parts = []
+        if missing:
+            names = "; ".join(f"{_name_property(p)}: {p.get('reason')}" for p in missing)
+            parts.append(f"the check got to no state that satisfies some `reachable` declaration [{names}]")
+        specs = [s for s in _hot_specs(data) if not s.get("became_hot") and not s.get("hot_in")]
+        if specs:
+            names = "; ".join(f"{s.get('name')}: {s.get('reason')}" for s in specs)
+            parts.append(
+                f"some spec never got into a `hot` state, so nothing was checked about liveness [{names}]"
+            )
+        return f"No bug was found, but {', and '.join(parts)}."
     reached = []
     for hit in data.get("limits") or []:
         text = str(hit.get("limit"))

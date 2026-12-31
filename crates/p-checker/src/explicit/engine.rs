@@ -22,12 +22,12 @@ use p_vm::hash::hash_full_with_unhashed;
 use p_vm::property::PropertyWatch;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
 use p_vm::runtime::{
-    DEFAULT_MAX_INSTRUCTIONS_PER_STEP, FailedStart, Runtime, RuntimeConfig, SpecEventLog,
+    DEFAULT_MAX_INSTRUCTIONS_PER_STEP, FailedStart, Runtime, RuntimeConfig, SpecLog,
 };
 use p_vm::{BufferKind, ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::bugfinding::{CheckOutcome, plan_has_hot_spec, specs_without_events};
+use crate::bugfinding::{CheckOutcome, plan_has_hot_spec, specs_without_events, with_hot_specs};
 use crate::expectation::expected;
 use crate::explicit::dpor::{ActorDporReduction, run_source_set_dpor_with_context};
 use crate::explicit::liveness::{
@@ -638,7 +638,7 @@ pub(crate) fn runtime_config_for(
     RuntimeConfig {
         properties: properties_for(Some(core), code, plan_idx, config.invariants)
             .map(PropertyWatch::new),
-        spec_events: Some(SpecEventLog::new(code)),
+        spec_log: Some(SpecLog::new(code)),
         max_queue_size: config.max_queue_size,
         default_buffer: config.default_buffer,
         ..RuntimeConfig::default()
@@ -1620,7 +1620,7 @@ fn run_parallel_bfs(
                             continue;
                         };
                         let rt = rt
-                            .with_spec_events(runtime_config.spec_events.clone())
+                            .with_spec_log(runtime_config.spec_log.clone())
                             .with_properties(runtime_config.properties.clone());
                         let enabled = rt.enabled_actions();
                         for (act_idx, action) in enabled.into_iter().enumerate() {
@@ -1949,7 +1949,7 @@ fn run_parallel_split_dfs(
                         continue;
                     };
                     let start_rt = start_rt
-                        .with_spec_events(runtime_config.spec_events.clone())
+                        .with_spec_log(runtime_config.spec_log.clone())
                         .with_properties(runtime_config.properties.clone());
                     let start_enabled = start_rt.enabled_actions();
                     if start_enabled.is_empty() {
@@ -2368,11 +2368,12 @@ pub(crate) fn finalize_outcome(
         stats.exhaustive_completed = stats.limits.is_empty();
     }
     let liveness = plan_has_hot_spec(&code, plan_idx).then(|| {
-        if stats.cycles_checked {
+        let summary = if stats.cycles_checked {
             LivenessSummary::cycles()
         } else {
             LivenessSummary::not_checked(why_cycles_were_skipped(config))
-        }
+        };
+        with_hot_specs(summary, &code, plan_idx, &runtime_config)
     });
 
     let specs_without_events = specs_without_events(&code, plan_idx, &runtime_config);

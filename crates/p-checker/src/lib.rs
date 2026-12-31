@@ -27,7 +27,7 @@ pub use crate::properties::{NamedValue, PropertyReport, PropertyStatus, Violated
 pub use crate::quality::{CoverageAggregator, LintOutcome, ShrinkResult};
 pub use crate::report::{
     BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CheckRunReport, CoverageSummary,
-    EXIT_INCONCLUSIVE, ExecutionTrace, ExpectedViolation, Exploration, InfiniteRunCheck,
+    EXIT_INCONCLUSIVE, ExecutionTrace, ExpectedViolation, Exploration, HotSpec, InfiniteRunCheck,
     LivenessSummary, NotEvaluated, ReductionWithoutEffect, TraceStep, Verdict, exit_code_for,
 };
 pub use p_vm::BufferKind;

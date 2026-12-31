@@ -1102,7 +1102,7 @@ pub fn decode_canonical_with(
         max_instructions_per_step,
         default_buffer,
         send_all_in_order: dec.read_u8()? != 0,
-        spec_events: None,
+        spec_log: None,
         properties: None,
     };
 

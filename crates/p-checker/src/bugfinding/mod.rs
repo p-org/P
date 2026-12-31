@@ -15,7 +15,7 @@ use p_vm::code::Code;
 use p_vm::property::PropertyWatch;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
 use p_vm::runtime::{
-    DEFAULT_MAX_INSTRUCTIONS_PER_STEP, FailedStart, Runtime, RuntimeConfig, SpecEventLog,
+    DEFAULT_MAX_INSTRUCTIONS_PER_STEP, FailedStart, Runtime, RuntimeConfig, SpecLog,
 };
 use p_vm::{BufferKind, ForeignRegistry, StepAction, VmStepper};
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,8 @@ use crate::quality::trace_convert::{
     instance_state_and_span, limit_detail, replay_for_bug_report, stuck_hot_message,
 };
 use crate::report::{
-    BugCategory, CheckReport, ExecutionTrace, ExpectedViolation, Exploration, LivenessSummary,
+    BugCategory, CheckReport, ExecutionTrace, ExpectedViolation, Exploration, HotSpec,
+    LivenessSummary,
 };
 
 /// Maximum number of exploration schedules on which structural coverage is sampled so large
@@ -171,7 +172,7 @@ pub(crate) fn specs_without_events(
     plan_idx: usize,
     config: &RuntimeConfig,
 ) -> Vec<String> {
-    let (Some(plan), Some(log)) = (code.plans.get(plan_idx), &config.spec_events) else {
+    let (Some(plan), Some(log)) = (code.plans.get(plan_idx), &config.spec_log) else {
         return Vec::new();
     };
     let mut names: Vec<String> = (plan.monitors.iter())
@@ -184,16 +185,47 @@ pub(crate) fn specs_without_events(
     names
 }
 
+/// The machine IDs of the plan's specs that have a `hot` state. A spec that is checked several times
+/// is there once.
+fn hot_specs(code: &Code, plan_idx: usize) -> Vec<u32> {
+    let has_hot_state = |machine_id: &u32| {
+        let machine = &code.machines[*machine_id as usize];
+        machine.kind == MachineKind::Spec
+            && (machine.states.iter()).any(|s| s.temperature == Temperature::Hot)
+    };
+    let monitors = (code.plans.get(plan_idx).into_iter()).flat_map(|plan| &plan.monitors);
+    let mut specs: Vec<u32> = Vec::new();
+    for id in monitors.map(|m| m.machine_id).filter(has_hot_state) {
+        if !specs.contains(&id) {
+            specs.push(id);
+        }
+    }
+    specs
+}
+
 /// Returns `true` if the plan attaches a `spec` that has a `hot` state.
 pub fn plan_has_hot_spec(code: &Code, plan_idx: usize) -> bool {
-    code.plans.get(plan_idx).is_some_and(|plan| {
-        plan.monitors.iter().any(|m| {
-            code.machines.get(m.machine_id as usize).is_some_and(|m| {
-                m.kind == MachineKind::Spec
-                    && m.states.iter().any(|s| s.temperature == Temperature::Hot)
+    !hot_specs(code, plan_idx).is_empty()
+}
+
+/// Adds how often the plan's specs became hot in the runs made with `config`.
+pub(crate) fn with_hot_specs(
+    mut summary: LivenessSummary,
+    code: &Code,
+    plan_idx: usize,
+    config: &RuntimeConfig,
+) -> LivenessSummary {
+    if let Some(log) = &config.spec_log {
+        summary.specs = (hot_specs(code, plan_idx).into_iter())
+            .map(|id| HotSpec {
+                name: code.machines[id as usize].name.to_string(),
+                became_hot: log.became_hot(id),
+                hot_in: None,
+                reason: None,
             })
-        })
-    })
+            .collect();
+    }
+    summary
 }
 
 /// Live progress update emitted during BugFinding (used by `--ndjson`).
@@ -357,7 +389,7 @@ impl BugFindingEngine {
             .timeout_ms
             .map(|ms| start_time + Duration::from_millis(ms));
         let runtime_config = RuntimeConfig {
-            spec_events: Some(SpecEventLog::new(&code)),
+            spec_log: Some(SpecLog::new(&code)),
             properties: properties_for(core, &code, plan_idx, config.invariants)
                 .map(PropertyWatch::sampling),
             ..config.runtime_config()
@@ -469,7 +501,8 @@ impl BugFindingEngine {
                 unfair_step_bound: (config.strategy == Strategy::Mixed).then_some(config.max_steps),
                 ..Exploration::default()
             },
-            liveness: config.liveness_summary(&code, plan_idx),
+            liveness: (config.liveness_summary(&code, plan_idx))
+                .map(|it| with_hot_specs(it, &code, plan_idx, &runtime_config)),
             expected_violation: ExpectedViolation::of(
                 expected(&code, plan_idx),
                 std::mem::take(&mut totals.other_bugs),

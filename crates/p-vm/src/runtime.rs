@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{MachineKind, Temperature};
@@ -35,31 +35,47 @@ pub const MAX_CHOICES: usize = 10_000;
 /// Maximum nested function call depth within a single machine or monitor activation.
 const MAX_CALL_DEPTH: usize = 1024;
 
-/// Notes which specs and scenarios received an event. Clones write to the same log, so that one log
+/// Notes what happens to the specs and scenarios. Clones write to the same log, so that one log
 /// covers all runs of a check.
 #[derive(Clone, Debug)]
-pub struct SpecEventLog(Arc<[AtomicBool]>);
+pub struct SpecLog(Arc<[SpecLogEntry]>);
 
-impl SpecEventLog {
+#[derive(Debug, Default)]
+struct SpecLogEntry {
+    received_event: AtomicBool,
+    became_hot: AtomicU64,
+}
+
+impl SpecLog {
     pub fn new(code: &Code) -> Self {
         Self(
             code.machines
                 .iter()
-                .map(|_| AtomicBool::new(false))
+                .map(|_| SpecLogEntry::default())
                 .collect(),
         )
     }
 
     /// Whether the spec or scenario with this machine ID received an event in any run.
     pub fn received_event(&self, machine_id: u32) -> bool {
-        self.0[machine_id as usize].load(AtomicOrdering::Relaxed)
+        (self.0[machine_id as usize].received_event).load(AtomicOrdering::Relaxed)
     }
 
-    fn record(&self, machine_id: u32) {
+    /// How often the spec with this machine ID went from a state that is not `hot` to one that is,
+    /// or started in one.
+    pub fn became_hot(&self, machine_id: u32) -> u64 {
+        (self.0[machine_id as usize].became_hot).load(AtomicOrdering::Relaxed)
+    }
+
+    fn record_event(&self, machine_id: u32) {
         // Checking first keeps threads from writing to the same memory over and over.
         if !self.received_event(machine_id) {
-            self.0[machine_id as usize].store(true, AtomicOrdering::Relaxed);
+            (self.0[machine_id as usize].received_event).store(true, AtomicOrdering::Relaxed);
         }
+    }
+
+    fn record_hot(&self, machine_id: u32) {
+        (self.0[machine_id as usize].became_hot).fetch_add(1, AtomicOrdering::Relaxed);
     }
 }
 
@@ -73,8 +89,8 @@ pub struct RuntimeConfig {
     pub max_instructions_per_step: Option<usize>,
     /// The buffer of machines that do not declare one.
     pub default_buffer: BufferKind,
-    /// If set, notes which specs received an event.
-    pub spec_events: Option<SpecEventLog>,
+    /// If set, notes which specs received an event or became `hot`.
+    pub spec_log: Option<SpecLog>,
     /// A `send all` over a set always goes in the order of the set, as in generated Rust.
     pub send_all_in_order: bool,
     /// The invariants to evaluate after each step, if any. The history that they need is then
@@ -88,7 +104,7 @@ impl Default for RuntimeConfig {
             max_queue_size: None,
             max_instructions_per_step: Some(DEFAULT_MAX_INSTRUCTIONS_PER_STEP),
             default_buffer: BufferKind::Queue,
-            spec_events: None,
+            spec_log: None,
             send_all_in_order: false,
             properties: None,
         }
@@ -780,10 +796,10 @@ impl Runtime {
         self.trace.as_ref()
     }
 
-    /// Sets [`RuntimeConfig::spec_events`], which a decoded runtime does not have.
+    /// Sets [`RuntimeConfig::spec_log`], which a decoded runtime does not have.
     #[must_use]
-    pub fn with_spec_events(mut self, log: Option<SpecEventLog>) -> Self {
-        self.config.spec_events = log;
+    pub fn with_spec_log(mut self, log: Option<SpecLog>) -> Self {
+        self.config.spec_log = log;
         self
     }
 
@@ -1167,6 +1183,7 @@ impl Runtime {
     fn run_monitor_start_entry(&mut self, mon_idx: usize) -> Result<(), VmError> {
         let machine_id = self.monitors[mon_idx].machine_id;
         let start_state = self.monitors[mon_idx].state;
+        self.note_if_hot(machine_id, start_state);
         let mut ctx = StepCtx::new(self.config.max_instructions_per_step);
         let mut frames = Vec::new();
         let mut cont = TransitionCont::None;
@@ -1512,6 +1529,20 @@ impl Runtime {
         }
     }
 
+    fn is_hot(&self, spec: u32, state: u32) -> bool {
+        let states = &self.code.machines[spec as usize].states;
+        states[state as usize].temperature == Temperature::Hot
+    }
+
+    /// Notes that `spec` becomes hot, if `state` is.
+    fn note_if_hot(&self, spec: u32, state: u32) {
+        if let Some(log) = &self.config.spec_log
+            && self.is_hot(spec, state)
+        {
+            log.record_hot(spec);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn enter_state(
         &mut self,
@@ -1523,6 +1554,12 @@ impl Runtime {
         cont: &mut TransitionCont,
         ctx: &mut StepCtx,
     ) {
+        if let ExecOwner::Monitor(mon_idx) = owner {
+            let from = self.monitors[mon_idx].state;
+            if !self.is_hot(machine_id, from) {
+                self.note_if_hot(machine_id, target_state);
+            }
+        }
         self.set_owner_state(owner, target_state);
         *cont = TransitionCont::None;
 
@@ -1781,8 +1818,8 @@ impl Runtime {
                 continue;
             }
 
-            if let Some(log) = &self.config.spec_events {
-                log.record(mon_mid);
+            if let Some(log) = &self.config.spec_log {
+                log.record_event(mon_mid);
             }
             ctx.reads_shared_spec = true;
             let prev_state = self.monitors[mon_idx].state;

@@ -557,6 +557,45 @@ test tcA(n: int in [1, N]) {
 }
 
 #[test]
+fn formats_queries() {
+    let src = r#"
+pure all(s:set[int]):bool=forall(x in s)::x>1;
+machine M{entry{
+s={x for x in s};
+s = { /* a */ x /* b */ + 1 /* c */ for /* d */ x /* e */ in /* f */ s /* g */ if /* h */ x>1 /* i */ }; // j
+q=[ x for x in q
+   // only the large ones
+   if x>1 ];
+q=[i for i in(0)..<n+1];
+ok = exists ( /* a */ x /* b */ in s, k,v in /* c */ ages /* d */ , i in 0..<3 ) /* e */ :: /* f */ x==v+i;
+ok = (forall(x in s)::x>1)&&ok;
+ok = !(exists(x in s)::x>1);
+}}
+invariant I:forall(m:M,x in m.s)::x>0;
+"#;
+    let expected = r#"pure all(s: set[int]): bool = forall (x in s) :: x > 1;
+
+machine M {
+    entry {
+        s = {x for x in s};
+        s = {/* a */ x /* b */ + 1 /* c */ for /* d */ x /* e */ in /* f */ s /* g */ if /* h */ x > 1 /* i */}; // j
+        q = [x for x in q
+            // only the large ones
+            if x > 1];
+        q = [i for i in 0 ..< n + 1];
+        ok = exists (/* a */ x /* b */ in s, k, v in /* c */ ages /* d */, i in 0 ..< 3) /* e */ :: /* f */ x == v + i;
+        ok = (forall (x in s) :: x > 1) && ok;
+        ok = !exists (x in s) :: x > 1;
+    }
+}
+
+invariant I: forall (m: M, x in m.s) :: x > 0;
+"#;
+    let formatted = assert_format_invariants("queries", src, &FormatOptions::default());
+    assert_eq!(formatted, expected);
+}
+
+#[test]
 fn formats_if_values_with_and_fstrings() {
     let src = r#"
 machine M{entry{

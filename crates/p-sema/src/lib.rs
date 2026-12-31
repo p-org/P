@@ -15,6 +15,7 @@ mod methods;
 pub mod module_algebra;
 mod options;
 pub mod param;
+mod queries;
 mod send;
 mod switch;
 mod test_block;

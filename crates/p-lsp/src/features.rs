@@ -1087,132 +1087,14 @@ fn find_enclosing_fun_of_receive(prog: &Program, target_rfid: FunId) -> Option<F
 }
 
 fn collect_stmt_quant_binders(stmt: &HirStmt, out: &mut Vec<VarId>) {
-    match stmt {
-        HirStmt::Block(stmts, _) => {
-            for s in stmts {
-                collect_stmt_quant_binders(s, out);
-            }
-        }
-        HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
-            collect_expr_quant_binders(cond, out);
-            if let Some(m) = msg {
-                collect_expr_quant_binders(m, out);
-            }
-        }
-        HirStmt::Print { msg, .. } => collect_expr_quant_binders(msg, out),
-        HirStmt::Return { value: Some(v), .. } => collect_expr_quant_binders(v, out),
-        HirStmt::Assign { lhs, rhs, .. } => {
-            collect_lvalue_quant_binders(lhs, out);
-            collect_expr_quant_binders(rhs, out);
-        }
-        HirStmt::Insert {
-            lhs, index, value, ..
-        } => {
-            collect_lvalue_quant_binders(lhs, out);
-            collect_expr_quant_binders(index, out);
-            collect_expr_quant_binders(value, out);
-        }
-        HirStmt::Add { lhs, value, .. } => {
-            collect_lvalue_quant_binders(lhs, out);
-            collect_expr_quant_binders(value, out);
-        }
-        HirStmt::Remove { lhs, key, .. } => {
-            collect_lvalue_quant_binders(lhs, out);
-            collect_expr_quant_binders(key, out);
-        }
-        HirStmt::While {
-            cond,
-            invariants,
-            done_with,
-            decreasing,
-            body,
-            ..
-        } => {
-            collect_expr_quant_binders(cond, out);
-            for inv in invariants {
-                collect_expr_quant_binders(&inv.body, out);
-            }
-            if let Some(e) = done_with {
-                collect_expr_quant_binders(e, out);
-            }
-            if let Some(e) = decreasing {
-                collect_expr_quant_binders(e, out);
-            }
-            collect_stmt_quant_binders(body, out);
-        }
-        HirStmt::Foreach {
-            collection,
-            invariants,
-            body,
-            ..
-        } => {
-            collect_expr_quant_binders(collection, out);
-            for inv in invariants {
-                collect_expr_quant_binders(&inv.body, out);
-            }
-            collect_stmt_quant_binders(body, out);
-        }
-        HirStmt::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_expr_quant_binders(cond, out);
-            collect_stmt_quant_binders(then_branch, out);
-            if let Some(eb) = else_branch {
-                collect_stmt_quant_binders(eb, out);
-            }
-        }
-        HirStmt::Ctor { args, .. } | HirStmt::FunCall { args, .. } | HirStmt::Goto { args, .. } => {
-            for a in args {
-                collect_expr_quant_binders(a, out);
-            }
-        }
-        HirStmt::Raise { event, args, .. } | HirStmt::Announce { event, args, .. } => {
-            collect_expr_quant_binders(event, out);
-            for a in args {
-                collect_expr_quant_binders(a, out);
-            }
-        }
-        HirStmt::Send {
-            target,
-            event,
-            args,
-            ..
-        } => {
-            collect_expr_quant_binders(target, out);
-            collect_expr_quant_binders(event, out);
-            for a in args {
-                collect_expr_quant_binders(a, out);
-            }
-        }
-        HirStmt::Return { value: None, .. }
-        | HirStmt::Break(_)
-        | HirStmt::Continue(_)
-        | HirStmt::Receive { .. }
-        | HirStmt::Empty(_)
-        | HirStmt::Error(_) => {}
-    }
-}
-
-fn collect_lvalue_quant_binders(lv: &HirLValue, out: &mut Vec<VarId>) {
-    match &lv.kind {
-        HirLValueKind::Index(base, idx) => {
-            collect_lvalue_quant_binders(base, out);
-            collect_expr_quant_binders(idx, out);
-        }
-        HirLValueKind::NamedField(base, _, _) | HirLValueKind::TupleIndex(base, _) => {
-            collect_lvalue_quant_binders(base, out);
-        }
-        HirLValueKind::Var(_) | HirLValueKind::Error => {}
-    }
+    stmt.each_expr(&mut |e| collect_expr_quant_binders(e, out));
 }
 
 fn collect_expr_quant_binders(expr: &HirExpr, out: &mut Vec<VarId>) {
     match &expr.kind {
         HirExprKind::Quant { binders, .. } => out.extend_from_slice(binders),
         HirExprKind::NewSends { binder, .. } => out.push(*binder),
+        HirExprKind::Query(q) => out.extend(q.vars()),
         _ => {}
     }
     for e in expr.children() {

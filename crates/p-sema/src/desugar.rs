@@ -11,7 +11,7 @@ use crate::check::{BodyChecker, assign_var};
 use crate::env::alloc_var;
 use crate::hir::{
     HirExpr, HirExprKind, HirFun, HirLValue, HirLValueKind, HirLoopInvariant, HirStmt, Program,
-    ReadOnly, VarId, VarRole,
+    QueryOver, ReadOnly, VarId, VarRole,
 };
 use crate::ty::{PType, format_type};
 
@@ -107,28 +107,18 @@ impl BodyChecker<'_> {
         span: Span,
     ) -> Result<HirStmt, StrictAbort> {
         let outer = self.locals.clone();
+        let (over, types) = self.check_over(vars, over, "a 'for' loop")?;
         let out = match over {
-            ForOver::Range(lo, hi) => {
-                let bounds = [self.check_expr(lo)?, self.check_expr(hi)?];
-                for bound in &bounds {
-                    self.check_assignable(&PType::Int, &bound.ty, bound.span)?;
-                }
-                if let Some(extra) = vars.get(1) {
-                    let text = format!("a range has one variable; remove '{}'", extra.as_str());
-                    self.report_loop(extra.span, text)?;
-                }
-                self.range_loop(&vars[0], bounds, invariants, body, span)
-            }
-            ForOver::Collection(e) => {
-                let collection = self.check_expr(e)?;
-                self.collection_loop(vars, collection, invariants, body, span)
+            QueryOver::Range(lo, hi) => self.range_loop(&vars[0], [lo, hi], invariants, body, span),
+            QueryOver::Collection(all) => {
+                self.collection_loop(vars, all, types, invariants, body, span)
             }
         };
         self.locals = outer;
         out
     }
 
-    fn report_loop(&mut self, span: Span, text: String) -> Result<(), StrictAbort> {
+    pub(crate) fn report_loop(&mut self, span: Span, text: String) -> Result<(), StrictAbort> {
         self.diag
             .report(Diagnostic::error(span, text).with_code(codes::E_FOREACH_ITERATOR))
     }
@@ -233,31 +223,11 @@ impl BodyChecker<'_> {
         &mut self,
         names: &[Ident],
         collection: HirExpr,
+        [key_ty, value_ty]: [PType; 2],
         invariants: &[LoopInvariant],
         body: &Stmt,
         span: Span,
     ) -> Result<HirStmt, StrictAbort> {
-        let (key_ty, value_ty) = match (&collection.ty, names.len()) {
-            (PType::Map(k, v), 2) => ((**k).clone(), (**v).clone()),
-            (PType::Seq(t) | PType::Set(t) | PType::Map(t, _), 1) => ((**t).clone(), PType::Error),
-            (PType::Error, _) => (PType::Error, PType::Error),
-            (ty, count) => {
-                let found = format_type(ty, self.prog);
-                let text = match (ty, count) {
-                    (PType::Int, _) => {
-                        "a number is not a collection; to count, write '0 ..< n'".to_string()
-                    }
-                    (PType::Seq(_) | PType::Set(_), _) => {
-                        format!("two variables go through a map, found '{found}'")
-                    }
-                    _ => format!(
-                        "a 'for' loop goes through a seq, a set, a map or a range, found '{found}'"
-                    ),
-                };
-                self.report_loop(collection.span, text)?;
-                (PType::Error, PType::Error)
-            }
-        };
         let failed = key_ty.is_error();
         let mut out = Vec::new();
         // The loop goes through the map as it is now, and the values come from the same copy.
@@ -570,6 +540,7 @@ pub(crate) fn can_repeat(e: &HirExpr, calls: bool, prog: &Program) -> bool {
         | HirExprKind::Values(_)
         | HirExprKind::If(_)
         | HirExprKind::Collection { .. }
+        | HirExprKind::Query(_)
         | HirExprKind::Cast { .. }
         | HirExprKind::Unary { .. }
         | HirExprKind::Binary { .. }

@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
-use p_syntax::ast::{self, BinOp, CastKind, Expr, Ident, LValue, ProgramFile, Stmt, UnaryOp};
+use p_syntax::ast::{
+    self, BinOp, CastKind, Expr, ForOver, Ident, LValue, ProgramFile, QuantBinder, Stmt, UnaryOp,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
@@ -27,7 +29,7 @@ use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_
 use crate::values::plain_text;
 
 /// What errors call a variable of `forall` or `exists`.
-const QUANTIFIED: &str = "quantifier variable";
+pub(crate) const QUANTIFIED: &str = "quantifier variable";
 
 /// Runs Pass 2A: per-machine structural validation (`start` state, handler arity, payload matching,
 /// static/foreign handler prohibition).
@@ -1079,20 +1081,21 @@ impl<'a> BodyChecker<'a> {
         self.diag.report(d)
     }
 
-    /// Declares a variable that is visible from here on. It must not hide another name.
-    pub(crate) fn declare_local(
-        &mut self,
-        name: &Ident,
-        ty: PType,
-        is_ghost: bool,
-    ) -> Result<VarId, StrictAbort> {
+    /// Reports a new variable that would hide another name.
+    pub(crate) fn report_if_taken(&mut self, name: &Ident) -> Result<(), StrictAbort> {
         let field = |mid: MachineId| {
             let vid = self.prog.machines[mid.0 as usize]
                 .var_by_name
                 .get(&name.name);
             vid.copied()
         };
-        let var = (self.locals.get(&name.name).copied()).or_else(|| self.owner.and_then(field));
+        let bound = self
+            .quant_binders
+            .iter()
+            .rev()
+            .find_map(|b| b.get(&name.name));
+        let var = (bound.or_else(|| self.locals.get(&name.name)).copied())
+            .or_else(|| self.owner.and_then(field));
         let is_param = |vid: VarId| {
             let machine = self.owner.map(|mid| &self.prog.machines[mid.0 as usize]);
             machine.is_some_and(|m| m.params.contains(&vid))
@@ -1108,9 +1111,20 @@ impl<'a> BodyChecker<'a> {
             }
             None => self.taken_by_constant(&name.name),
         };
-        if let Some((what, span)) = taken {
-            self.report_taken(name, what, span)?;
+        match taken {
+            Some((what, span)) => self.report_taken(name, what, span),
+            None => Ok(()),
         }
+    }
+
+    /// Declares a variable that is visible from here on. It must not hide another name.
+    pub(crate) fn declare_local(
+        &mut self,
+        name: &Ident,
+        ty: PType,
+        is_ghost: bool,
+    ) -> Result<VarId, StrictAbort> {
+        self.report_if_taken(name)?;
         let vid = alloc_var(
             self.prog,
             name.name.clone(),
@@ -3875,63 +3889,14 @@ impl<'a> BodyChecker<'a> {
                 binders,
                 body,
                 span,
-            } => {
-                if !self.verif_mode {
-                    self.diag.report(
-                        Diagnostic::error(
-                            *span,
-                            "quantifier expression is only allowed in verification specifications",
-                        )
-                        .with_code(codes::E_VERIF_TYPE),
-                    )?;
-                    return Ok(err_expr(*span));
-                }
-                let mut frame = FxHashMap::default();
-                let mut b_ids = Vec::with_capacity(binders.len());
-                for b in binders {
-                    check_constant_collision(&b.name, QUANTIFIED, self.prog, self.diag)?;
-                    let bty = resolve_type_expr(&b.ty, self.prog, self.diag)?;
-                    let vid = alloc_var(
-                        self.prog,
-                        b.name.name.clone(),
-                        bty,
-                        false,
-                        VarRole::QuantBinder,
-                        None,
-                        b.name.span,
-                    );
-                    frame.insert(b.name.name.clone(), vid);
-                    b_ids.push(vid);
-                }
-                self.quant_binders.push(frame);
-                let prev_vm = self.verif_mode;
-                self.verif_mode = true;
-                let hb = self.check_expr(body)?;
-                self.verif_mode = prev_vm;
-                self.quant_binders.pop();
-                if !hb.ty.is_error() && !is_same_type(&hb.ty, &PType::Bool, self.prog) {
-                    self.diag.report(
-                        Diagnostic::error(
-                            hb.span,
-                            format!(
-                                "quantifier body must have type 'bool', found '{}'",
-                                format_type(&hb.ty, self.prog)
-                            ),
-                        )
-                        .with_code(codes::E_VERIF_TYPE),
-                    )?;
-                }
-                Ok(HirExpr {
-                    kind: HirExprKind::Quant {
-                        kind: *kind,
-                        diff: *diff,
-                        binders: b_ids,
-                        body: Box::new(hb),
-                    },
-                    ty: PType::Bool,
-                    span: *span,
-                })
-            }
+            } => self.check_quant(*kind, *diff, binders, body, *span),
+            Expr::Build {
+                is_seq,
+                element,
+                binder,
+                cond,
+                span,
+            } => self.check_build(*is_seq, element, binder, cond.as_deref(), expected, *span),
             Expr::Error(sp) => Ok(err_expr(*sp)),
         }
     }
@@ -3946,14 +3911,38 @@ impl<'a> BodyChecker<'a> {
             || self.prog.global_fun_by_name.contains_key(name)
     }
 
+    fn over_uses_verif_syntax(&self, over: &ForOver) -> bool {
+        match over {
+            ForOver::Collection(e) => self.expr_uses_verif_syntax(e),
+            ForOver::Range(lo, hi) => {
+                self.expr_uses_verif_syntax(lo) || self.expr_uses_verif_syntax(hi)
+            }
+        }
+    }
+
     fn expr_uses_verif_syntax(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Is { .. }
             | Expr::Targets { .. }
             | Expr::Inflight(_, _)
             | Expr::Sent(_, _)
-            | Expr::NewSends { .. }
-            | Expr::Quant { .. } => true,
+            | Expr::NewSends { .. } => true,
+            Expr::Quant { binders, body, .. } => {
+                let typed = |b: &QuantBinder| match b {
+                    QuantBinder::Typed(_) => true,
+                    QuantBinder::In(b) => self.over_uses_verif_syntax(&b.over),
+                };
+                binders.iter().any(typed) || self.expr_uses_verif_syntax(body)
+            }
+            Expr::Build {
+                element,
+                binder,
+                cond,
+                ..
+            } => {
+                self.over_uses_verif_syntax(&binder.over)
+                    || (cond.iter().chain([element])).any(|e| self.expr_uses_verif_syntax(e))
+            }
             Expr::Received(inner, _) => {
                 !self.has_callable("received") || self.expr_uses_verif_syntax(inner)
             }

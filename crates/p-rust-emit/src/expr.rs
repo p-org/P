@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{
-    CollectionOp, EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, InterfaceId,
-    MachineId, PureId, VarId, VarRole,
+    CollectionOp, EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, HirQuery,
+    InterfaceId, MachineId, PureId, QueryOp, QueryOver, VarId, VarRole,
 };
 use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
@@ -1062,6 +1062,7 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
             format!("(({code}).len() as i64)")
         }
         HirExprKind::Collection { op, args } => emit_collection(ctx, *op, args, &expr.ty),
+        HirExprKind::Query(q) => emit_query(ctx, q, &expr.ty),
         HirExprKind::If(parts) => {
             let cond = emit_expr(ctx, &parts[0], None);
             let then = emit_expr(ctx, &parts[1], Some(&expr.ty));
@@ -1378,6 +1379,71 @@ fn emit_with(ctx: &mut EmitCtx<'_>, args: &[HirExpr], place: usize, ty: &PType) 
     format!(
         "{{ let mut {record} = {base}; let {value} = {new}; {record}.{name} = {value}; {record} }}"
     )
+}
+
+/// A loop over all elements, which goes on when the result is known: an error for one of them must
+/// not depend on the order.
+fn emit_query(ctx: &mut EmitCtx<'_>, q: &HirQuery, ty: &PType) -> String {
+    let (item, result) = (ctx.next_tmp("x"), ctx.next_tmp("q"));
+    let (lets, round) = match &q.over {
+        QueryOver::Range(low, high) => {
+            let (from, to) = (ctx.next_tmp("from"), ctx.next_tmp("to"));
+            let low = emit_expr(ctx, low, Some(&PType::Int));
+            let high = emit_expr(ctx, high, Some(&PType::Int));
+            (
+                format!("let {from}: i64 = {low}; let {to}: i64 = {high};"),
+                format!("{item} in {from}..{to}"),
+            )
+        }
+        QueryOver::Collection(all) => {
+            let source = ctx.next_tmp("all");
+            let code = emit_expr(ctx, all, None);
+            let round = match (&all.ty, q.value) {
+                (PType::Map(..), None) => format!("{item} in {source}.into_keys()"),
+                (_, None) => format!("{item} in {source}"),
+                (_, Some(value)) => {
+                    let name = ctx.next_tmp("v");
+                    ctx.local_names.insert(value, name.clone());
+                    format!("({item}, {name}) in {source}")
+                }
+            };
+            (format!("let {source} = {code};"), round)
+        }
+    };
+    ctx.local_names.insert(q.item, item);
+    let body = match (q.op, ty) {
+        (QueryOp::Build, PType::Seq(t) | PType::Set(t)) => emit_expr(ctx, &q.body, Some(t)),
+        _ => emit_expr(ctx, &q.body, Some(&PType::Bool)),
+    };
+    let (start, step) = match (q.op, ty) {
+        (QueryOp::All, _) => {
+            let step = format!("if !({body}) {{ {result} = false; }}");
+            ("true".to_string(), step)
+        }
+        (QueryOp::Any, _) => {
+            let step = format!("if {body} {{ {result} = true; }}");
+            ("false".to_string(), step)
+        }
+        (QueryOp::Build, _) => {
+            let add = match ty {
+                PType::Seq(_) => "push",
+                _ => "insert",
+            };
+            (
+                ctx.reg.default_expr(ty, ctx.qualify_types),
+                format!("{result}.{add}({body});"),
+            )
+        }
+    };
+    let step = match &q.cond {
+        Some(cond) => {
+            let cond = emit_expr(ctx, cond, Some(&PType::Bool));
+            format!("if {cond} {{ {step} }}")
+        }
+        None => step,
+    };
+    let ty = ctx.reg.format_ptype(ty, ctx.qualify_types);
+    format!("{{ {lets} let mut {result}: {ty} = {start}; for {round} {{ {step} }} {result} }}")
 }
 
 fn emit_literal(ctx: &mut EmitCtx<'_>, args: &[HirExpr], ty: &PType) -> String {

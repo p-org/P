@@ -239,54 +239,9 @@ impl<'a> Flow<'a> {
                     goes_on.contains(&true)
                 }
             }
-            HirExprKind::Binary { lhs, rhs, .. }
-            | HirExprKind::Index {
-                base: lhs,
-                index: rhs,
-            }
-            | HirExprKind::Targets {
-                expr: lhs,
-                target: rhs,
-            } => self.expr(lhs) && self.expr(rhs),
-            HirExprKind::Tuple(es)
-            | HirExprKind::Format { args: es, .. }
-            | HirExprKind::Collection { args: es, .. }
-            | HirExprKind::New { args: es, .. }
-            | HirExprKind::PureCall { args: es, .. } => self.exprs(es),
-            HirExprKind::NamedTuple(fields) => fields.iter().all(|(_, e)| self.expr(e)),
-            HirExprKind::Unary { expr: inner, .. }
-            | HirExprKind::FieldAccess { base: inner, .. }
-            | HirExprKind::MachineFieldAccess { base: inner, .. }
-            | HirExprKind::EventPayloadAccess { base: inner, .. }
-            | HirExprKind::TupleAccess { base: inner, .. }
-            | HirExprKind::Keys(inner)
-            | HirExprKind::Values(inner)
-            | HirExprKind::Sizeof(inner)
-            | HirExprKind::Cast { expr: inner, .. }
-            | HirExprKind::Choose(Some(inner))
-            | HirExprKind::Is { expr: inner, .. }
-            | HirExprKind::Inflight(inner)
-            | HirExprKind::Sent(inner)
-            | HirExprKind::Received(inner)
-            | HirExprKind::Unsent(inner)
-            | HirExprKind::StateOf(inner)
-            | HirExprKind::NewSends { body: inner, .. }
-            | HirExprKind::Quant { body: inner, .. } => self.expr(inner),
-            HirExprKind::Var(_)
-            | HirExprKind::EnumElem(_, _)
-            | HirExprKind::EventRef(_)
-            | HirExprKind::Bool(_)
-            | HirExprKind::Int(_)
-            | HirExprKind::Float(_)
-            | HirExprKind::Null
-            | HirExprKind::String(_)
-            | HirExprKind::This(_)
-            | HirExprKind::SpecRef(_)
-            | HirExprKind::Nondet
-            | HirExprKind::FairNondet
-            | HirExprKind::Default(_)
-            | HirExprKind::Choose(None)
-            | HirExprKind::Error => true,
+            // There may be no elements, and what is evaluated for them only reads.
+            HirExprKind::Query(q) => q.over.parts().into_iter().all(|e| self.expr(e)),
+            _ => expr.children().into_iter().all(|e| self.expr(e)),
         }
     }
 }

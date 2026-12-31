@@ -279,6 +279,12 @@ SECTION 3: Common Compilation Pitfalls
    WRONG: foreach(var x: int in collection) { total = total + x; }
    CORRECT: var x: int; foreach(x in collection) { total = total + x; }
 
+   Queries ask about all elements or filter them.
+   CORRECT: ok = forall (x in collection) :: x > 0;
+   CORRECT: big = {x for x in collection if x > 3};
+   WRONG: ok = forall x in collection :: x > 0;
+   WRONG: big = collection.filter(x > 3);
+
 10. Integer increment:
     CORRECT: i += 1;  // also -=, *=, /= and %= on numbers, and += on strings
     WRONG: i++;

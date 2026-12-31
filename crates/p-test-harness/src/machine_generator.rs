@@ -181,6 +181,8 @@ struct Fun {
     ret: Option<Ty>,
     /// It may `raise` or `goto`.
     leaves: bool,
+    /// Whether it can be called for the elements of a collection.
+    only_reads: bool,
 }
 
 struct EventDecl {
@@ -220,6 +222,8 @@ struct Gen {
     in_loop: bool,
     /// Whether the current expression is only printed, and not kept in a variable.
     printed: bool,
+    /// Whether a query evaluates the current expression for its elements, so that it only reads.
+    in_query: bool,
     /// Whether `value` makes a constructor argument.
     constructing: bool,
     /// Whether the current declaration is a `spec`, which cannot send or create.
@@ -272,6 +276,7 @@ impl Gen {
             ret: None,
             in_loop: false,
             printed: false,
+            in_query: false,
             constructing: false,
             spec: false,
         }
@@ -575,7 +580,9 @@ impl Gen {
         let candidates: Vec<usize> = (0..self.funs.len())
             .filter(|&i| {
                 let f = &self.funs[i];
-                f.ret.as_ref().is_some_and(|r| ty.accepts(r)) && (self.may_leave || !f.leaves)
+                f.ret.as_ref().is_some_and(|r| ty.accepts(r))
+                    && (self.may_leave || !f.leaves)
+                    && (f.only_reads || !self.in_query)
             })
             .collect();
         if candidates.is_empty() {
@@ -600,7 +607,7 @@ impl Gen {
     fn constant(&mut self, ty: &Ty) -> String {
         let maker = self.funs[..self.makers]
             .iter()
-            .find(|f| f.ret.as_ref() == Some(ty));
+            .find(|f| f.ret.as_ref() == Some(ty) && (f.only_reads || !self.in_query));
         match maker {
             Some(f) => format!("{}()", f.name),
             None => format!("default({})", ty.syntax()),
@@ -646,9 +653,10 @@ impl Gen {
             let literals = if ty.is_scalar() { 25 } else { 5 };
             return if places.is_empty() || self.chance(literals) {
                 if !ty.is_scalar()
-                    && let Some(f) = self.funs[..self.makers]
-                        .iter()
-                        .find(|f| f.ret.as_ref().is_some_and(|r| ty.accepts(r)))
+                    && let Some(f) = self.funs[..self.makers].iter().find(|f| {
+                        f.ret.as_ref().is_some_and(|r| ty.accepts(r))
+                            && (f.only_reads || !self.in_query)
+                    })
                 {
                     return format!("{}()", f.name);
                 }
@@ -686,6 +694,11 @@ impl Gen {
         }
         if self.chance(12)
             && let Some(e) = self.library(ty, depth - 1)
+        {
+            return e;
+        }
+        if self.chance(10)
+            && let Some(e) = self.query(ty, depth - 1)
         {
             return e;
         }
@@ -735,7 +748,7 @@ impl Gen {
             }
             Ty::Bool => self.bool_expr(d),
             // The call changes the field on its left.
-            Ty::Int if self.has_next && self.chance(12) => {
+            Ty::Int if self.has_next && !self.in_query && self.chance(12) => {
                 format!("(count {} Next())", self.pick(&["+", "-", "*"]))
             }
             Ty::Int => match self.rng.gen_range(7) {
@@ -802,7 +815,7 @@ impl Gen {
                     self.literal(ty, d)
                 }
             }
-            Ty::Machine if !self.spec && self.chance(40) => self.new_expr(d),
+            Ty::Machine if !self.spec && !self.in_query && self.chance(40) => self.new_expr(d),
             Ty::Any => {
                 // Machine variables are often null.
                 let inner = if self.chance(15) {
@@ -925,6 +938,90 @@ impl Gen {
         }
     }
 
+    /// A query that gives a `ty`.
+    fn query(&mut self, ty: &Ty, d: usize) -> Option<String> {
+        let scope = self.scope.len();
+        let e = self.query_in_scope(ty, d);
+        self.scope.truncate(scope);
+        e
+    }
+
+    fn query_in_scope(&mut self, ty: &Ty, d: usize) -> Option<String> {
+        match ty {
+            Ty::Bool => {
+                let mut binders = Vec::new();
+                while binders.is_empty() || self.chance(20) {
+                    // A variable can be in what the next one goes through.
+                    let outer = self.in_query;
+                    self.in_query |= !binders.is_empty();
+                    let all = (!self.chance(30)).then(|| self.container_ty());
+                    let binder = self.binder(all, d);
+                    self.in_query = outer;
+                    binders.push(binder?);
+                }
+                let outer = std::mem::replace(&mut self.in_query, true);
+                let body = self.expr(&Ty::Bool, d);
+                self.in_query = outer;
+                let word = self.pick(&["forall", "exists"]);
+                Some(format!("({word} ({}) :: {body})", binders.join(", ")))
+            }
+            Ty::Seq(t) | Ty::Set(t) => {
+                let is_seq = matches!(ty, Ty::Seq(_));
+                let all = Some(self.container_ty())
+                    .filter(|all| !is_seq || matches!(all, Ty::Seq(_)))
+                    .filter(|_| self.rng.gen_bool(7, 10));
+                let binder = self.binder(all, d)?;
+                let outer = std::mem::replace(&mut self.in_query, true);
+                let cond = match self.chance(50) {
+                    true => format!(" if {}", self.expr(&Ty::Bool, d)),
+                    false => String::new(),
+                };
+                // `null` does not say what type the elements have.
+                let element = self.exact_expr(t, d).filter(|e| !e.contains("null"));
+                self.in_query = outer;
+                element.map(|element| match is_seq {
+                    true => format!("[{element} for {binder}{cond}]"),
+                    false => format!("{{{element} for {binder}{cond}}}"),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// `x in s`, `x, y in m` or `x in lo ..< hi`, with variables that are now in scope. `all` is
+    /// the type of the collection.
+    fn binder(&mut self, all: Option<Ty>, depth: usize) -> Option<String> {
+        let x = self.fresh("x");
+        let (vars, over) = match all {
+            None => {
+                let lo = self.pick(&["0", "-1", "2"]).to_string();
+                // A range can be long, so this one has an end near its start.
+                let over = format!("{lo} ..< ({}) % 4", self.expr(&Ty::Int, depth));
+                (vec![(x, Ty::Int)], over)
+            }
+            Some(ty) => {
+                let over = self.exact_expr(&ty, depth)?;
+                let vars = match &ty {
+                    Ty::Map(k, v) if self.chance(70) => {
+                        vec![(x, (**k).clone()), (self.fresh("y"), (**v).clone())]
+                    }
+                    Ty::Seq(t) | Ty::Set(t) | Ty::Map(t, _) => vec![(x, (**t).clone())],
+                    _ => unreachable!(),
+                };
+                (vars, over)
+            }
+        };
+        let names: Vec<&str> = vars.iter().map(|(n, _)| n.as_str()).collect();
+        let text = format!("{} in {over}", names.join(", "));
+        self.scope.extend(vars.into_iter().map(|(name, ty)| Var {
+            name,
+            ty,
+            read_only: true,
+            in_block: true,
+        }));
+        Some(text)
+    }
+
     /// A short sequence that is written out.
     fn typed_part(&mut self, ty: &Ty, d: usize) -> String {
         let Ty::Seq(t) = ty else { unreachable!() };
@@ -1037,6 +1134,13 @@ impl Gen {
                     return self.literal(&Ty::Bool, 0);
                 };
                 let mut rhs = self.typed(&ty, d);
+                // `indexOf` compared with a constant below 0 is an error.
+                let is_constant = |e: &str| e.starts_with("CONST") || e.starts_with("(-");
+                if lhs.contains(".indexOf(") && is_constant(&rhs) {
+                    rhs = "none".to_string();
+                } else if rhs.contains(".indexOf(") && is_constant(&lhs) {
+                    return self.literal(&Ty::Bool, 0);
+                }
                 // On the left, nothing says yet that both sides of an `if` can be an `any`.
                 let needs_type = ty.has_subtypes() && rhs.contains("(if (")
                     // If both sides are written out, the left one says what the type is.
@@ -1591,43 +1695,18 @@ impl Gen {
     }
 
     fn for_loop(&mut self, out: &mut String, indent: usize, depth: usize) {
-        let x = self.fresh("x");
-        let (vars, over, limit) = if self.chance(40) {
-            let lo = self.pick(&["0", "-1", "2"]).to_string();
-            let hi = self.expr(&Ty::Int, 2);
-            // A range can be long, so this one has an end near its start.
-            let over = format!("{lo} ..< ({hi}) % 4");
-            (vec![(x, Ty::Int)], over, None)
-        } else {
-            let ty = self.container_ty();
-            let Some(over) = self.exact_expr(&ty, 2) else {
-                return;
-            };
-            let vars = match &ty {
-                Ty::Map(k, v) if self.chance(70) => {
-                    vec![(x, (**k).clone()), (self.fresh("y"), (**v).clone())]
-                }
-                Ty::Seq(t) | Ty::Set(t) | Ty::Map(t, _) => vec![(x, (**t).clone())],
-                _ => unreachable!(),
-            };
-            // The body may add to the collection, which could double it each time.
-            let limit = format!("if (sizeof({over}) < 8) ");
-            (vars, over, Some(limit))
-        };
-        let names: Vec<&str> = vars.iter().map(|(n, _)| n.as_str()).collect();
-        let head = format!(
-            "{}for ({} in {over}) {{",
-            limit.unwrap_or_default(),
-            names.join(", ")
-        );
-        self.line(out, indent, &head);
+        let all = (!self.chance(40)).then(|| self.container_ty());
+        let is_range = all.is_none();
         let scope = self.scope.len();
-        self.scope.extend(vars.into_iter().map(|(name, ty)| Var {
-            name,
-            ty,
-            read_only: true,
-            in_block: true,
-        }));
+        let Some(binder) = self.binder(all, 2) else {
+            return;
+        };
+        // The body may add to the collection, which could double it each time.
+        let limit = match binder.split_once(" in ") {
+            Some((_, over)) if !is_range => format!("if (sizeof({over}) < 8) "),
+            _ => String::new(),
+        };
+        self.line(out, indent, &format!("{limit}for ({binder}) {{"));
         let outer = std::mem::replace(&mut self.in_loop, true);
         self.block(out, indent + 1, 2, depth - 1);
         if self.chance(30) {
@@ -1781,6 +1860,7 @@ impl Gen {
             params: Vec::new(),
             ret: Some(Ty::Int),
             leaves: false,
+            only_reads: false,
         });
         out.push_str("    fun Next(): int { count = count + 1; return count; }\n");
         out.push_str("    fun Even(n: int): bool { return n == 2 * (n / 2); }\n\n");
@@ -1813,6 +1893,7 @@ impl Gen {
                 params: params.into_iter().map(|(_, t)| t).collect(),
                 ret,
                 leaves,
+                only_reads: false,
             });
         }
         self.ret = None;
@@ -2005,6 +2086,9 @@ impl Gen {
             if adds.is_empty() {
                 continue;
             }
+            let calls_one_that_does_more =
+                (self.funs.iter()).any(|f| !f.only_reads && adds.contains(&format!("{}(", f.name)));
+            let only_reads = !adds.contains("new ") && !calls_one_that_does_more;
             let syntax = ty.syntax();
             let _ = writeln!(
                 out,
@@ -2015,6 +2099,7 @@ impl Gen {
                 params: Vec::new(),
                 ret: Some(ty),
                 leaves: false,
+                only_reads,
             });
         }
         self.makers = self.funs.len();

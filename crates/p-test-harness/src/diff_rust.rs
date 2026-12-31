@@ -1959,7 +1959,7 @@ fn format_rust_val_expr(binding: &str, ty: &PType, core: &CoreProgram, crate_nam
         PType::Option(inner) => {
             let inner_expr = format_rust_val_expr("__ov", inner, core, crate_name);
             format!(
-                "{{ let __opt = &{binding}; match __opt {{ None => \"null\".to_string(), Some(__ov) => {inner_expr} }} }}"
+                "{{ let __opt = &{binding}; match Option::as_ref(__opt) {{ None => \"null\".to_string(), Some(__ov) => {inner_expr} }} }}"
             )
         }
         PType::Seq(inner) => {

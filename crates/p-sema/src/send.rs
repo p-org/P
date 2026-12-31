@@ -111,6 +111,8 @@ impl BodyChecker<'_> {
             match targets {
                 Expr::Seq(..) => Some(PType::Seq(machines)),
                 Expr::Set(..) => Some(PType::Set(machines)),
+                Expr::Build { is_seq: false, .. } => Some(PType::Set(machines)),
+                Expr::Build { .. } => Some(PType::Seq(machines)),
                 Expr::If { then, other, .. } => written_out(then).filter(|_| {
                     // One that is not written out says it for both.
                     written_out(other).is_some()
@@ -118,7 +120,12 @@ impl BodyChecker<'_> {
                 _ => None,
             }
         }
-        let targets = self.check_expr_with(targets, written_out(targets).as_ref())?;
+        let expected = match targets {
+            // On its own, it says what machines it holds: `{n for n in nodes}`.
+            Expr::Build { .. } => None,
+            _ => written_out(targets),
+        };
+        let targets = self.check_expr_with(targets, expected.as_ref())?;
         let machine = match &targets.ty {
             PType::Error => PType::Error,
             PType::Seq(t) | PType::Set(t) if t.is_error() => PType::Error,

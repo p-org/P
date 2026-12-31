@@ -2144,6 +2144,14 @@ impl Runtime {
                         let ks = frame.regs[map as usize].map_keys()?;
                         frame.regs[dst as usize] = ks;
                     }
+                    Instr::Elements(dst, coll, _) => {
+                        let all = frame.regs[coll as usize].elements()?;
+                        frame.regs[dst as usize] = all;
+                    }
+                    Instr::ElementAt(dst, seq, idx) => {
+                        let i = frame.regs[idx as usize].as_i64()?;
+                        frame.regs[dst as usize] = frame.regs[seq as usize].seq_get(i)?.clone();
+                    }
                     Instr::Values(dst, map) => {
                         let vs = frame.regs[map as usize].map_values()?;
                         frame.regs[dst as usize] = vs;

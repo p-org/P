@@ -10,7 +10,7 @@
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
 1. A variable can get its value where it is declared: `var x: int = 5;`, or `var x = 5;`, which takes the type of the value.
 2. A variable can be declared anywhere in a block, before its first use. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.
-3. A `for` loop declares its variable: `for (x in xs)`, `for (k, v in m)`, `for (i in 0 ..< n)`. The older `foreach (x in xs)` needs `var x` before the loop. To send one message to many machines, write `send all nodes, eEvent, payload;` instead of a loop.
+3. A `for` loop declares its variable: `for (x in xs)`, `for (k, v in m)`, `for (i in 0 ..< n)`. The older `foreach (x in xs)` needs `var x` before the loop. To send one message to many machines, write `send all nodes, eEvent, payload;` instead of a loop. To ask about all elements or to filter them, write a query instead of a loop: `forall (x in xs) :: x > 0`, `exists (k, v in m) :: v == 0`, `{x for x in xs if x > 0}`.
 4. Do not use 'self' or 'this' for accessing variables inside a machine. 
 5. Named function at entry CANNOT take more than 1 parameter, as described in <about_functions_in_machine></about_functions_in_machine> tags.
 6. Exit functions cannot have parameters.

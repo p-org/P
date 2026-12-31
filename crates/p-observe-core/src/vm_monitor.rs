@@ -443,6 +443,13 @@ impl MonValue {
         Ok(MonValue::seq(arc.iter().map(|(k, _)| k.clone()).collect()))
     }
 
+    fn elements(&self) -> Result<MonValue, String> {
+        match self {
+            MonValue::Seq(arc) | MonValue::Set(arc) => Ok(MonValue::Seq(arc.clone())),
+            _ => self.map_keys(),
+        }
+    }
+
     fn map_values(&self) -> Result<MonValue, String> {
         let MonValue::Map(arc) = self else {
             return Err("expected map".into());
@@ -1632,6 +1639,14 @@ impl VmMonitor {
                     Instr::Keys(dst, map) => {
                         let ks = frame.regs[map as usize].map_keys()?;
                         frame.regs[dst as usize] = ks;
+                    }
+                    Instr::Elements(dst, coll, _) => {
+                        let all = frame.regs[coll as usize].elements()?;
+                        frame.regs[dst as usize] = all;
+                    }
+                    Instr::ElementAt(dst, seq, idx) => {
+                        let i = frame.regs[idx as usize].as_i64()?;
+                        frame.regs[dst as usize] = frame.regs[seq as usize].seq_get(i)?.clone();
                     }
                     Instr::Values(dst, map) => {
                         let vs = frame.regs[map as usize].map_values()?;

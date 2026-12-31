@@ -13,7 +13,7 @@ use crate::ty::{PType, format_type, is_assignable_from};
 /// Whether the type of `e` can depend on the place where it stands.
 pub(crate) fn has_literal(e: &Expr) -> bool {
     match e {
-        Expr::Seq(..) | Expr::Set(..) | Expr::Map(..) => true,
+        Expr::Seq(..) | Expr::Set(..) | Expr::Map(..) | Expr::Build { .. } => true,
         Expr::Tuple(es, _) => es.iter().any(has_literal),
         Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| has_literal(e)),
         Expr::If { then, other, .. } => has_literal(then) && has_literal(other),
@@ -219,7 +219,11 @@ impl BodyChecker<'_> {
         Ok(err_expr(span))
     }
 
-    fn check_element(&mut self, e: &Expr, all: &mut Elements) -> Result<HirExpr, StrictAbort> {
+    pub(crate) fn check_element(
+        &mut self,
+        e: &Expr,
+        all: &mut Elements,
+    ) -> Result<HirExpr, StrictAbort> {
         let checked = self.check_expr_with(e, all.ty.as_ref())?;
         let Some(ty) = &all.ty else {
             if checked.ty == PType::Null {
@@ -270,20 +274,20 @@ impl BodyChecker<'_> {
 }
 
 /// The type of the elements of a collection: the declared one, or else that of the first element.
-struct Elements {
+pub(crate) struct Elements {
     ty: Option<PType>,
     is_inferred: bool,
 }
 
 impl Elements {
-    fn new(declared: Option<PType>) -> Self {
+    pub(crate) fn new(declared: Option<PType>) -> Self {
         Elements {
             is_inferred: declared.is_none(),
             ty: declared,
         }
     }
 
-    fn ty(self) -> PType {
+    pub(crate) fn ty(self) -> PType {
         self.ty.unwrap_or(PType::Error)
     }
 }

@@ -226,9 +226,115 @@ fn machine_symmetry_needs_an_invariant_that_does_not_order_machines() {
     let full = symmetric.search(with_invariants());
     assert!(merged.stats.states_visited < full.stats.states_visited);
 
-    let out = model(&format!("{WORKERS} {ordered}")).search(scalarset());
-    assert_eq!(out.check.report.verdict, Verdict::Pass);
-    assert_eq!(switched_off(&out), ["scalarset"]);
+    // A sequence that is built from the keys has their order. A set does not.
+    let sequence = "invariant built: forall (m: Main, w: W) ::
+                        w in m.all && [v for v in keys(m.all)][0] == w ==> w.x < 5;";
+    let set = "invariant built: forall (m: Main) :: {w for w in keys(m.all)}.size() < 5;";
+    let equal_workers = WORKERS.replace("all[w] = i;", "all[w] = 0;");
+    for (invariant, expected) in [
+        (ordered, &["scalarset"][..]),
+        (sequence, &["scalarset"]),
+        (set, &[]),
+    ] {
+        let out = model(&format!("{equal_workers} {invariant}")).search(scalarset());
+        assert_eq!(out.check.report.verdict, Verdict::Pass);
+        let why = &out.check.report.reductions_without_effect;
+        assert_eq!(switched_off(&out), expected, "{invariant}: {why:?}");
+    }
+}
+
+/// `exists (x in s) :: x == n` leaves some values for `n`. None that matters is left out.
+#[test]
+fn a_query_limits_a_variable() {
+    let report = |variables: &str, body: &str| {
+        let model = model(&format!(
+            "event eGo: seq[int];
+            machine Main {{
+                var log: seq[int];
+                var ages: map[int, int];
+                var table: map[int, set[int]];
+                entry {{
+                    log = [4, 6];
+                    ages = {{1: 70, 2: 80}};
+                    table[1] = {{4, 5}};
+                    send this, eGo, [];
+                }}
+                on eGo do (none_) {{ }}
+            }}
+            invariant i: forall (m: Main, {variables}) :: {body};
+            test tc {{ system {{ Main }}; main Main; }}"
+        ));
+        model.search(with_invariants()).check.report
+    };
+    // The values of `n` for which the condition holds, which has to be all of them.
+    for (condition, values) in [
+        ("exists (i in 2 ..< 5) :: i == n", "2, 3, 4"),
+        ("exists (x in m.log) :: n == x + 1", "5, 7"),
+        ("!(forall (x in m.log) :: x != n)", "4, 6"),
+        ("exists (k, v in m.ages) :: v == n", "70, 80"),
+        (
+            "exists (k, v in m.ages) :: n == k || n == v - k",
+            "1, 2, 69, 78",
+        ),
+        ("exists (k, s in m.table) :: n in s", "4, 5"),
+        (
+            "exists (k in m.table) :: exists (x in m.table[k]) :: x == n",
+            "4, 5",
+        ),
+        ("n in m.log && forall (x in m.log) :: x <= n", "6"),
+        ("n in {x * 2 for x in m.log if x > 4}", "12"),
+    ] {
+        let of_n = |claim: String| report("n: int", &format!("({condition}) ==> {claim}"));
+        let all = of_n(format!("n in {{{values}}}"));
+        assert_eq!(all.verdict, Verdict::Pass, "{condition}: {:?}", all.bug);
+        for value in values.split(", ") {
+            let report = of_n(format!("n != {value}"));
+            assert_eq!(report.verdict, Verdict::Bug, "{condition}: {value}");
+        }
+    }
+    // What the query goes through depends on `k`, so `k` has to have its value first.
+    for (claim, verdict) in [
+        ("n in {4, 5, 6, 7}", Verdict::Pass),
+        ("n != 5", Verdict::Bug),
+        ("n != 7", Verdict::Bug),
+    ] {
+        let condition = "(exists (x in [k, k + 1]) :: x == n) && k in m.log";
+        let report = report("n: int, k: int", &format!("{condition} ==> {claim}"));
+        assert_eq!(report.verdict, verdict, "{claim}: {:?}", report.bug);
+    }
+    // `m.table[9]` is an error, but the part before it is false for every number.
+    let report = report(
+        "n: int",
+        "n * n < 0 && (exists (x in m.table[9]) :: x == n) ==> false",
+    );
+    let reason = property(&report, "i").reason.as_deref();
+    assert!(
+        reason.is_some_and(|r| r.contains("too many values")),
+        "{report:?}"
+    );
+}
+
+/// Whether a message can break the invariant is known without its payload only for some queries:
+/// there may be nothing to go through.
+#[test]
+fn a_query_without_elements_is_false_or_true() {
+    let verdict = |body: &str| {
+        let model = model(&format!(
+            "event eGo: (items: seq[int]);
+            machine Main {{
+                entry {{ send this, eGo, (items = [],); }}
+                on eGo do (none_) {{ }}
+            }}
+            invariant i: forall (e: eGo) :: {body};
+            test tc {{ system {{ Main }}; main Main; }}"
+        ));
+        model.search(with_invariants()).check.report.verdict
+    };
+    assert_eq!(verdict("exists (x in e.items) :: true"), Verdict::Bug);
+    assert_eq!(verdict("exists (i in 0 ..< 0) :: true"), Verdict::Bug);
+    assert_eq!(verdict("!(forall (x in e.items) :: false)"), Verdict::Bug);
+    assert_eq!(verdict("forall (x in e.items) :: false"), Verdict::Pass);
+    assert_eq!(verdict("!(exists (x in e.items) :: true)"), Verdict::Pass);
 }
 
 #[test]
@@ -724,6 +830,12 @@ fn a_message_quotes_what_cannot_be_evaluated() {
         "(if (m.ok) 1 else m.x)",
         "m.name + \"a\"",
         "GREEN",
+        "(forall (i in m.log) :: i > 0)",
+        "(exists (i, a in m.ages) :: (i + a) == m.x)",
+        "(forall (i in 0 ..< (m.x + 1)) :: i in m.ids)",
+        "{i + 1 for i in m.log if i > 0}",
+        "[i for i in m.log].sum()",
+        "sizeof({a for i, a in m.ages})",
     ] {
         assert_eq!(quoted(text), text);
     }

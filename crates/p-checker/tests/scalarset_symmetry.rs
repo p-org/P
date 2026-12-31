@@ -1321,6 +1321,52 @@ fn c8_permission_subtyped_interface_and_payload_taint_rejected_soundly() {
     );
 }
 
+/// A query looks at the elements of a set in some order, but the result does not depend on it.
+#[test]
+fn a_query_does_not_tell_workers_apart() {
+    let main = |steps: &str| {
+        format!(
+            "machine Worker {{ start state S {{ }} }}
+            machine Main {{
+                var ws: set[Worker];
+                var votes: map[Worker, int];
+                var groups: set[set[Worker]];
+                entry {{
+                    ws = {{new Worker(), new Worker()}};
+                    {steps}
+                }}
+            }}"
+        )
+    };
+    let in_order = Some(IneligibilityReason::OrderedSetIndexing);
+    for (steps, expected) in [
+        ("assert forall (w in ws) :: w !in votes;", None),
+        (
+            "assert !(exists (w, n in votes) :: n > 1 && w in ws);",
+            None,
+        ),
+        ("ws = {w for w in ws if w !in votes};", None),
+        ("var n = {votes[w] for w in ws}.size();", None),
+        ("ws = {w for w, n in votes if n > 1};", None),
+        ("ws = {w for w in votes};", None),
+        ("groups = {{v for v in ws if v != w} for w in ws};", None),
+        (
+            "assert forall (g in groups) :: forall (w in g) :: w in ws;",
+            None,
+        ),
+        // The result is a set like any other.
+        ("for (w in {w for w in ws}) { }", in_order),
+        ("for (g in groups) { var w = g[0]; }", in_order),
+        ("var first = {g[0] for g in groups};", in_order),
+        (
+            "var names = {f\"{w}\" for w in ws};",
+            Some(IneligibilityReason::FormatEscape),
+        ),
+    ] {
+        assert_eq!(why_workers_differ(&main(steps)), expected, "{steps}");
+    }
+}
+
 /// Why the machine `Worker` of `src` cannot be exchanged for another worker.
 fn why_workers_differ(src: &str) -> Option<IneligibilityReason> {
     let (_, code) = compile_src(src);

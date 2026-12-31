@@ -1471,7 +1471,7 @@ fn the_library_in_lean() {
         ("a = a.difference(b);", "a = (PSet.sdiff (a) (b))"),
         (
             "ok = a.isSubsetOf(b);",
-            "ok = (decide (∀ elem__of_subset ∈ (a).support, elem__of_subset ∈ (b)))",
+            "ok = (decide (∀ elem__of_subset ∈ a.support, elem__of_subset ∈ (b)))",
         ),
         ("n = s.sum();", "n = ((s).sum)"),
         ("n = a.sum();", "n = ((a).support.sum)"),
@@ -1549,7 +1549,7 @@ fn the_library_in_a_spec_and_an_invariant_in_lean() {
     for text in [
         "(Int.ofNat (p').length > 0)",
         "((0 : Int) ≤ (1) ∧ (1) ≤ (ghost.Top.top) ∧ (ghost.Top.top) ≤ Int.ofNat (p').length)",
-        "(∀ elem__of_subset, elem__of_subset ∈ (m.a) → elem__of_subset ∈ ((PSet.union (m.a)",
+        "(∀ elem__of_subset, elem__of_subset ∈ m.a → elem__of_subset ∈ ((PSet.union (m.a)",
     ] {
         assert!(lean.contains(text), "{text}\n{lean}");
     }
@@ -1575,6 +1575,138 @@ fn model_with(functions: &str, steps: &str, properties: &str) -> String {
     )
 }
 
+#[test]
+fn queries_in_a_handler_in_lean() {
+    for (step, expected) in [
+        (
+            "ok = forall (x in s) :: x < p.n;",
+            "ok = decide (∀ (x : Int), x ∈ s → (x < p.n))",
+        ),
+        // Lean can compute `∃` only for a list.
+        (
+            "ok = exists (x in s) :: x < p.n;",
+            "ok = decide (¬ (∀ (x : Int), x ∈ s → ¬ ((x < p.n))))",
+        ),
+        (
+            "ok = forall (x in q) :: x < p.n;",
+            "ok = decide (∀ (x : Int), x ∈ q → (x < p.n))",
+        ),
+        (
+            "ok = forall (k in p.votes) :: k > 0;",
+            "ok = decide (∀ (k : Int), k ∈ p.votes.keySet → (k > 0))",
+        ),
+        // A pair is a key and a lookup, which cannot fail.
+        (
+            "ok = exists (k, v in p.votes) :: k == v;",
+            "ok = decide (¬ (∀ (k : Int), k ∈ p.votes.keySet → \
+             ¬ ((k = ((p.votes.get k).getD (0 : Int))))))",
+        ),
+        (
+            "ok = forall (i in 0 ..< p.n) :: i in s;",
+            "ok = decide (∀ (i : Int), 0 ≤ i → i < p.n → (i ∈ s))",
+        ),
+        (
+            "s = {x for x in s if x > 1};",
+            "s = (PLean.PSet.filter s (fun (x : Int) => (x > 1)))",
+        ),
+        ("s = {x for x in s};", "s = s"),
+        (
+            "s = {x + 1 for x in s if x > 1};",
+            "s = (PLean.PSet.ofList ((s.support.filter (fun (x : Int) => decide ((x > 1))))\
+             .map (fun (x : Int) => ((x + 1) : Int))))",
+        ),
+        // Bare numbers would be natural numbers.
+        (
+            "s = {2 for x in s};",
+            "s = (PLean.PSet.ofList (s.support.map (fun (x : Int) => (2 : Int))))",
+        ),
+        (
+            "q = [x for x in q if x != p.n];",
+            "q = (q.filter (fun (x : Int) => decide ((x ≠ p.n))))",
+        ),
+        (
+            "q = [i for i in 1 ..< p.n];",
+            "q = ((List.range (p.n - 1 : Int).toNat).map (fun n__ => 1 + Int.ofNat n__))",
+        ),
+        // What an element needs is checked for all of them before the statement.
+        (
+            "s = {p.votes[x] for x in s};",
+            "assert (∀ (x : Int), x ∈ s → (x ∈ p.votes))\n\
+             s = (PLean.PSet.ofList (s.support.map \
+             (fun (x : Int) => (((p.votes.get x).getD (0 : Int)) : Int))))",
+        ),
+        // The value needs its key only for elements that meet the condition.
+        (
+            "s = {p.votes[x] for x in s if x > 1};",
+            "assert (∀ (x : Int), x ∈ s → ((x > 1) → (x ∈ p.votes)))\n",
+        ),
+        (
+            "ok = exists (x in s) :: 4 / x > 0;",
+            "assert (∀ (x : Int), x ∈ s → (x ≠ 0))\n",
+        ),
+        // The condition itself is evaluated for all of them.
+        (
+            "s = {x for x in s if p.votes[x] > 0};",
+            "assert (∀ (x : Int), x ∈ s → (x ∈ p.votes))\n",
+        ),
+        (
+            "s = {x for x in s if x == 0 || 4 / x > 1};",
+            "assert (∀ (x : Int), x ∈ s → (¬ ((x = 0)) → (x ≠ 0)))\n",
+        ),
+        // The same for what a query inside a query goes through.
+        (
+            "ok = forall (x in s) :: forall (i in 0 ..< p.votes[x]) :: i < 9;",
+            "assert (∀ (x : Int), x ∈ s → (x ∈ p.votes))\n",
+        ),
+        // The order does not matter here, so it may be another one in Lean.
+        ("s = {k for k in p.votes.keys()};", "s = p.votes.keySet"),
+        ("s = {k for k in keys(p.votes)};", "s = p.votes.keySet"),
+        (
+            "ok = forall (v in p.votes.values()) :: v > 0;",
+            "List Int := ((p.votes).values)",
+        ),
+    ] {
+        let emitted = emit_with_diagnostics(&model_with("", step, ""));
+        assert!(error_messages(&emitted).is_empty(), "{step}");
+        let lean = lines(&emitted);
+        assert!(lean.contains(expected), "{step}\n{expected}\n{lean}");
+        let range = step.contains("..<");
+        assert_eq!(lean.contains("instance decidableRange"), range, "{step}");
+        assert!(lean.contains("set_option synthInstance.maxSize"), "{step}");
+    }
+    let without = lines(&emit_with_diagnostics(&model_with("", "n = p.n;", "")));
+    assert!(!without.contains("decidableRange") && !without.contains("set_option"));
+}
+
+#[test]
+fn queries_in_functions_specs_and_properties_in_lean() {
+    let emitted = emit_with_diagnostics(&model_with(
+        "pure below(s: set[int], n: int): bool = forall (x in s) :: x < n;
+        spec Sp observes ePut {
+            var seen: set[int];
+            on ePut do (p) {
+                seen = {x for x in seen if x != p.n};
+                assert exists (x in seen) :: p.votes[x] > 0;
+            }
+        }",
+        "assert below(s, p.n);",
+        "invariant some: forall (m: Main) :: exists (x in m.s) :: x > 0;
+        invariant pairs: forall (m: Main, e: ePut) :: forall (k, v in e.votes) :: v > k;
+        invariant few: forall (m: Main) :: {x for x in m.s if x > 0}.size() == 0;",
+    ));
+    assert!(error_messages(&emitted).is_empty());
+    let lean = lines(&emitted);
+    for text in [
+        "function below (s : PSet Int) (n : Int) : Bool = decide ((∀ (x : Int), x ∈ s → (x < n)))",
+        "(fun (x : Int) => (x ≠ p'.n))) :) → (x ∈ p'.votes))",
+        // Nothing computes a property, so it can say `∃`.
+        "(∃ (x : Int), x ∈ m.s ∧ (x > 0))",
+        "((Int.ofNat ((PLean.PSet.filter m.s (fun (x : Int) => (x > 0)))).card) = 0)",
+    ] {
+        assert!(lean.contains(text), "{text}\n{lean}");
+    }
+}
+
 /// A `pure` function is a term in Lean, and a term has no way to fail. Whoever calls one that can
 /// fail in P has to show that it does not.
 #[test]
@@ -1582,23 +1714,27 @@ fn a_call_of_a_function_that_can_fail_is_checked_in_lean() {
     let functions = "pure half(n: int, d: int): int = n / d;
         pure deep(n: int): int = if (n > 0) half(4, n) else 0;
         pure first(q: seq[int]): int = q[0];
-        pure fine(n: int): int = n / 2;";
+        pure fine(n: int): int = n / 2;
+        pure ratio(a: float, b: float): bool = a / b > 1.0;";
     for (step, expected) in [
         ("n = half(4, p.n);", "assert (p.n ≠ 0)\n"),
         ("n = deep(p.n);", "assert ((p.n > 0) → (p.n ≠ 0))\n"),
         ("n = first(q);", "Int.ofNat (q).length"),
+        (
+            "s = {fine(p.votes[x]) for x in s};",
+            "assert (∀ (x : Int), x ∈ s → (x ∈ p.votes))\n",
+        ),
     ] {
         let emitted = emit_with_diagnostics(&model_with(functions, step, ""));
         assert!(error_messages(&emitted).is_empty(), "{step}");
         let lean = lines(&emitted);
         assert!(lean.contains(expected), "{step}\n{expected}\n{lean}");
     }
-    let safe = lines(&emit_with_diagnostics(&model_with(
-        functions,
-        "n = fine(p.n);",
-        "",
-    )));
-    assert!(!safe.contains("assert"), "{safe}");
+    // Numbers with a fraction can be divided by zero.
+    for step in ["n = fine(p.n);", "ok = ratio(1.5, 0.5);"] {
+        let safe = lines(&emit_with_diagnostics(&model_with(functions, step, "")));
+        assert!(!safe.contains("assert"), "{safe}");
+    }
 
     let endless = "pure down(n: int): int = if (n == 0) 0 else 4 / n + down(n - 1);";
     let emitted = emit_with_diagnostics(&model_with(endless, "n = down(p.n);", ""));
@@ -1617,6 +1753,7 @@ fn a_call_of_a_function_that_can_fail_is_checked_in_lean() {
 fn a_collection_of_sets_is_refused_in_lean() {
     for step in [
         "n = { {1, 2}, {2, 1} }.size();",
+        "n = { {x, n} for x in s }.size();",
         "n = { {1, 2}: 1 }.size();",
     ] {
         let emitted = emit_with_diagnostics(&model_with("", step, ""));
@@ -1626,6 +1763,18 @@ fn a_collection_of_sets_is_refused_in_lean() {
             "{step}: {errors:?}"
         );
     }
+}
+
+/// `keys(m)` is a sequence, which has another order in Lean.
+#[test]
+fn a_sequence_built_from_the_keys_is_refused_in_lean() {
+    let step = "q = [k for k in keys(p.votes)];";
+    let emitted = emit_with_diagnostics(&model_with("", step, ""));
+    let errors = error_messages(&emitted);
+    assert!(
+        errors.len() == 1 && errors[0].contains("have another order in Lean"),
+        "{errors:?}"
+    );
 }
 
 /// Lean takes numbers for natural ones unless something says otherwise, and there `3 - 5` is 0.

@@ -517,7 +517,34 @@ pub enum Stmt {
     Error(Span),
 }
 
-/// What a `for` loop goes through.
+/// `x in s`, `k, v in m` or `i in 0 ..< n`.
+#[derive(Debug, Clone)]
+pub struct InBinder {
+    /// One variable, or two.
+    pub vars: Vec<Ident>,
+    pub over: ForOver,
+    pub span: Span,
+}
+
+/// What `forall` and `exists` go through.
+#[derive(Debug, Clone)]
+pub enum QuantBinder {
+    /// All values of a type.
+    Typed(Param),
+    /// The elements of a collection.
+    In(InBinder),
+}
+
+impl QuantBinder {
+    pub fn span(&self) -> Span {
+        match self {
+            QuantBinder::Typed(p) => p.span,
+            QuantBinder::In(b) => b.span,
+        }
+    }
+}
+
+/// What a `for` loop or a query goes through.
 #[derive(Debug, Clone)]
 pub enum ForOver {
     Collection(Expr),
@@ -767,8 +794,16 @@ pub enum Expr {
     Quant {
         kind: QuantKind,
         diff: bool,
-        binders: Vec<Param>,
+        binders: Vec<QuantBinder>,
         body: Box<Expr>,
+        span: Span,
+    },
+    /// `[element for x in s if cond]`, or the same in `{ }` for a set.
+    Build {
+        is_seq: bool,
+        element: Box<Expr>,
+        binder: Box<InBinder>,
+        cond: Option<Box<Expr>>,
         span: Span,
     },
     Error(Span),
@@ -818,6 +853,7 @@ impl Expr {
             | Expr::StateOf(_, s)
             | Expr::NewSends { span: s, .. }
             | Expr::Quant { span: s, .. }
+            | Expr::Build { span: s, .. }
             | Expr::Error(s) => *s,
         }
     }

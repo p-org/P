@@ -28,6 +28,15 @@ use crate::runner::{run_explicit_engine, verify_fmt_invariants, verify_vm_invari
 pub const DEFAULT_MULTI_ACTOR_CASES: usize = 40;
 pub const DEFAULT_RUST_LOCKSTEP_CASES: usize = 6;
 
+/// The number of the first random machine and spec, from `P4_FUZZ_FROM`: to go on after a program
+/// that failed, or to run only that one.
+pub fn first_random_program() -> u64 {
+    std::env::var("P4_FUZZ_FROM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Reads optional `P4_FUZZ_CASES` environment variable (defaulting to 40 multi-actor + 6 Rust
 /// lockstep cases for fast PR runs; e.g. `P4_FUZZ_CASES=200` runs 200 multi-actor + 30 Rust cases).
 pub fn fuzz_case_counts() -> (usize, usize) {

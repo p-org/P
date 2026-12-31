@@ -1313,7 +1313,7 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                                 local_changed |= r.merge(&val_t);
                             }
                         }
-                        Instr::IndexGet(dst, coll, _) => {
+                        Instr::IndexGet(dst, coll, _) | Instr::ElementAt(dst, coll, _) => {
                             let coll_t = regs.get(coll as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(dst as usize) {
                                 local_changed |= r.merge(&coll_t);
@@ -1348,6 +1348,17 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                                 local_changed |= r.set_machine_refs.merge(&map_t.set_machine_refs);
                                 local_changed |=
                                     r.map_key_machine_refs.merge(&map_t.map_key_machine_refs);
+                            }
+                        }
+                        Instr::Elements(dst, coll, nested) => {
+                            let coll_t = regs.get(coll as usize).cloned().unwrap_or_default();
+                            if let Some(r) = regs.get_mut(dst as usize) {
+                                // The result is a sequence, so only sets inside its elements
+                                // have an order that could be observed.
+                                local_changed |= match nested {
+                                    true => r.merge(&coll_t),
+                                    false => r.machine_refs.merge(&coll_t.machine_refs),
+                                };
                             }
                         }
                         Instr::Values(dst, map) => {
@@ -1669,6 +1680,8 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::TupleGet(d, _, _)
         | Instr::IndexGet(d, _, _)
         | Instr::Keys(d, _)
+        | Instr::Elements(d, _, _)
+        | Instr::ElementAt(d, _, _)
         | Instr::Values(d, _)
         | Instr::Sizeof(d, _)
         | Instr::Format(d, _, _, _)
@@ -1720,6 +1733,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
         | Instr::CoerceTo(_, s, _)
         | Instr::TupleGet(_, s, _)
         | Instr::Keys(_, s)
+        | Instr::Elements(_, s, _)
         | Instr::Values(_, s)
         | Instr::Sizeof(_, s)
         | Instr::JumpIfFalse(s, _)
@@ -1738,6 +1752,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
         | Instr::Ne(_, l, r)
         | Instr::In(_, l, r)
         | Instr::IndexGet(_, l, r)
+        | Instr::ElementAt(_, l, r)
         | Instr::TupleSet(l, _, r)
         | Instr::SetAdd(l, r)
         | Instr::Remove(l, r) => {

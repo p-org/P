@@ -48,6 +48,8 @@ struct Parser<'a> {
     errors: Vec<Diagnostic>,
 }
 
+const ONE_FOR: &str = "a collection has one 'for' and nothing else; use a loop for more";
+
 impl<'a> Parser<'a> {
     // ---- Token cursor helpers ----
 
@@ -241,6 +243,13 @@ impl<'a> Parser<'a> {
             Ok(self.bump())
         } else {
             let tok = self.peek();
+            if tok.kind == TokenKind::DotDotLt {
+                let text = "a range such as '0 ..< n' only works in 'for', 'forall' and 'exists'";
+                let help = "to test a number, write 'lo <= x && x < hi'";
+                let error = Diagnostic::error(tok.span, text).with_help(help);
+                self.errors.push(error.with_code(p_diag::codes::E_SYNTAX));
+                return Err(());
+            }
             let code = match kind {
                 TokenKind::Semi => p_diag::codes::E_MISSING_SEMICOLON,
                 TokenKind::RBrace => p_diag::codes::E_UNBALANCED_BRACES,
@@ -1785,34 +1794,7 @@ impl<'a> Parser<'a> {
     fn parse_for_loop(&mut self) -> Result<Stmt, ()> {
         let start = self.bump().span;
         self.expect(TokenKind::LParen)?;
-        while matches!(self.peek_kind(), TokenKind::Var | TokenKind::Ghost) {
-            let word = self.bump();
-            let word_text = word.kind.describe();
-            self.error(
-                word.span,
-                format!("a 'for' loop declares its variable; remove {word_text}"),
-            );
-        }
-        let mut vars = vec![self.expect_ident()?];
-        if self.eat(TokenKind::Comma).is_some() {
-            vars.push(self.expect_ident()?);
-        }
-        if let Some(colon) = self.eat(TokenKind::Colon) {
-            let text = "a 'for' loop knows the type of its variable; remove ':' and the type";
-            self.error(colon.span, text);
-            self.parse_type()?;
-        }
-        self.expect(TokenKind::In)?;
-        let first = self.parse_expr()?;
-        let over = if let Some(dots) = self.eat(TokenKind::DotDot) {
-            let text = "a range is written with '..<', as its end is not a part of it";
-            self.error(dots.span, text);
-            ForOver::Range(first, self.parse_expr()?)
-        } else if self.eat(TokenKind::DotDotLt).is_some() {
-            ForOver::Range(first, self.parse_expr()?)
-        } else {
-            ForOver::Collection(first)
-        };
+        let InBinder { vars, over, .. } = self.parse_in_binder()?;
         self.expect(TokenKind::RParen)?;
         let mut invariants = Vec::new();
         while self.at(TokenKind::Invariant) {
@@ -1825,6 +1807,102 @@ impl<'a> Parser<'a> {
             invariants,
             span: start.merge(body.span()),
             body,
+        })
+    }
+
+    /// `x in s`, `k, v in m` or `i in 0 ..< n`.
+    fn parse_in_binder(&mut self) -> Result<InBinder, ()> {
+        while matches!(self.peek_kind(), TokenKind::Var | TokenKind::Ghost) {
+            let word = self.bump();
+            let word_text = word.kind.describe();
+            self.error(
+                word.span,
+                format!("'for' declares its variable; remove {word_text}"),
+            );
+        }
+        let mut vars = vec![self.expect_ident()?];
+        if self.eat(TokenKind::Comma).is_some() {
+            vars.push(self.expect_ident()?);
+        }
+        if let Some(colon) = self.eat(TokenKind::Colon) {
+            let text = "the elements have a type already; remove ':' and the type";
+            self.error(colon.span, text);
+            self.parse_type()?;
+        }
+        self.parse_in_binder_rest(vars)
+    }
+
+    fn parse_in_binder_rest(&mut self, vars: Vec<Ident>) -> Result<InBinder, ()> {
+        self.expect(TokenKind::In)?;
+        let first = self.parse_expr()?;
+        let over = if let Some(dots) = self.eat(TokenKind::DotDot) {
+            let text = "a range is written with '..<', as its end is not a part of it";
+            self.error(dots.span, text);
+            ForOver::Range(first, self.parse_expr()?)
+        } else if self.eat(TokenKind::DotDotLt).is_some() {
+            ForOver::Range(first, self.parse_expr()?)
+        } else {
+            ForOver::Collection(first)
+        };
+        Ok(InBinder {
+            span: vars[0].span.merge(over.span()),
+            vars,
+            over,
+        })
+    }
+
+    /// Whether `x in` or `k, v in` starts `at` tokens from here.
+    fn at_in_binder(&self, at: usize) -> bool {
+        let kind = |i: usize| self.peek_at(at + i).kind;
+        Self::is_ident_kind(kind(0))
+            && match kind(1) {
+                TokenKind::In => true,
+                TokenKind::Comma => Self::is_ident_kind(kind(2)) && kind(3) == TokenKind::In,
+                _ => false,
+            }
+    }
+
+    fn parse_quant_binder(&mut self) -> Result<QuantBinder, ()> {
+        if self.at_in_binder(0) {
+            return self.parse_in_binder().map(QuantBinder::In);
+        }
+        let param = self.parse_param()?;
+        if !self.at(TokenKind::In) {
+            return Ok(QuantBinder::Typed(param));
+        }
+        let text = "the elements have a type already; remove ':' and the type";
+        self.error(param.ty.span(), text);
+        (self.parse_in_binder_rest(vec![param.name])).map(QuantBinder::In)
+    }
+
+    /// The rest of `[element for x in s if cond]`, from `for` to the bracket at the end.
+    #[inline(never)]
+    fn parse_build(&mut self, start: Span, element: Expr, is_seq: bool) -> Result<Expr, ()> {
+        let word = self.bump().span;
+        if let Some(paren) = self.eat(TokenKind::LParen) {
+            let text = "a 'for' inside a collection has no parentheses: write 'for x in s'";
+            self.error(paren.span, text);
+            return Err(());
+        }
+        let binder = Box::new(self.parse_in_binder()?);
+        let cond = match self.eat(TokenKind::If) {
+            Some(_) => Some(Box::new(self.parse_expr()?)),
+            None => None,
+        };
+        if self.at_ident_text("for") || self.at(TokenKind::Comma) {
+            self.error(word, ONE_FOR);
+            return Err(());
+        }
+        let end = match is_seq {
+            true => TokenKind::RBrack,
+            false => TokenKind::RBrace,
+        };
+        Ok(Expr::Build {
+            is_seq,
+            element: Box::new(element),
+            binder,
+            cond,
+            span: start.merge(self.expect(end)?.span),
         })
     }
 
@@ -2414,10 +2492,23 @@ impl<'a> Parser<'a> {
             Forall | Exists
                 if (self.peek_at(1).kind == New && self.peek_at(2).kind == LParen)
                     || (self.peek_at(1).kind == LParen
-                        && Self::is_ident_kind(self.peek_at(2).kind)
-                        && self.peek_at(3).kind == Colon) =>
+                        && (self.at_in_binder(2)
+                            || (Self::is_ident_kind(self.peek_at(2).kind)
+                                && self.peek_at(3).kind == Colon))) =>
             {
                 self.parse_quant_expr()
+            }
+            Forall | Exists
+                if self.at_in_binder(1)
+                    || (Self::is_ident_kind(self.peek_at(1).kind)
+                        && self.peek_at(2).kind == Colon) =>
+            {
+                let word = self.peek().kind.describe();
+                let text = format!("the variables of {word} are in parentheses");
+                let help = "write 'forall (x in s) :: ..' or 'forall (x: T) :: ..'";
+                let error = Diagnostic::error(self.peek_at(1).span, text).with_help(help);
+                self.errors.push(error.with_code(p_diag::codes::E_SYNTAX));
+                Err(())
             }
             Ident | Forall | Exists => self.parse_ident_primary_expr(),
             _ => self.parse_primary_expr(),
@@ -2474,7 +2565,10 @@ impl<'a> Parser<'a> {
         };
         let diff = self.eat(New).is_some();
         self.expect(LParen)?;
-        let binders = self.parse_param_list()?;
+        let mut binders = vec![self.parse_quant_binder()?];
+        while self.eat(Comma).is_some() {
+            binders.push(self.parse_quant_binder()?);
+        }
         self.expect(RParen)?;
         self.expect(Colon)?;
         self.expect(Colon)?;
@@ -2765,6 +2859,9 @@ impl<'a> Parser<'a> {
         let mut elems = Vec::new();
         while !self.at(TokenKind::RBrack) {
             elems.push(self.parse_expr()?);
+            if elems.len() == 1 && self.at_ident_text("for") {
+                return self.parse_build(start, elems.remove(0), true);
+            }
             self.expect_comma_or(TokenKind::RBrack)?;
         }
         let end = self.expect(TokenKind::RBrack)?.span;
@@ -2773,6 +2870,10 @@ impl<'a> Parser<'a> {
 
     /// After an element: a `,`, or the bracket that ends the collection, which stays.
     fn expect_comma_or(&mut self, end: TokenKind) -> Result<(), ()> {
+        if self.at_ident_text("for") {
+            self.error(self.peek().span, ONE_FOR);
+            return Err(());
+        }
         if self.at(end) || self.eat(TokenKind::Comma).is_some() {
             return Ok(());
         }
@@ -2819,6 +2920,13 @@ impl<'a> Parser<'a> {
             }
             if self.eat(TokenKind::Colon).is_some() {
                 pairs.push((first, self.parse_expr()?));
+                if self.at_ident_text("for") {
+                    let text = "a map cannot be built with 'for'; fill it in a loop";
+                    self.error(self.peek().span, text);
+                    return Err(());
+                }
+            } else if elems.is_empty() && self.at_ident_text("for") {
+                return self.parse_build(start, first, false);
             } else {
                 elems.push(first);
             }

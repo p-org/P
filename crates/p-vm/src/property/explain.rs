@@ -1,13 +1,13 @@
 //! Shows why a property has the value it has: which values of its variables decide it, and what
 //! the fields that it reads contain.
 
-use p_ir::p_sema::hir::CollectionOp;
+use p_ir::p_sema::hir::{CollectionOp, QueryOp};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind};
 use smol_str::SmolStr;
 
 use super::eval::{Env, Eval, Stop, Val};
-use super::{Body, Ex};
+use super::{Body, Ex, Over};
 use crate::code::{Code, CodeConst};
 use crate::value::StringInterner;
 
@@ -86,6 +86,23 @@ fn walk<'a>(eval: &mut Eval<'a>, ex: &'a Ex, env: &mut Env, outer: bool, out: &m
             }
             walk(eval, &q.body, env, outer, out);
         }
+        Ex::Query(q) if q.op != QueryOp::Build => {
+            reads(eval, ex, env, outer, out);
+            let found =
+                eval.each_element(q, env, &mut |eval, env| match eval.truth(&q.body, env) {
+                    Ok(value) => Ok(q.op.is_decided_by(value)),
+                    Err(Stop::Failed(_)) => Ok(true),
+                    Err(stop) => Err(stop),
+                });
+            if !matches!(found, Ok(true)) {
+                return;
+            }
+            for slot in [Some(q.item), q.value].into_iter().flatten() {
+                let value = eval.show(&env[slot].clone());
+                out.variables.push((eval.names[slot].to_string(), value));
+            }
+            walk(eval, &q.body, env, outer, out);
+        }
         Ex::Not(a) => walk(eval, a, env, outer, out),
         Ex::Bin(op @ (BinOp::And | BinOp::Or | BinOp::Implies), a, b) => {
             walk(eval, a, env, outer, out);
@@ -137,6 +154,11 @@ fn reads<'a>(eval: &mut Eval<'a>, ex: &'a Ex, env: &mut Env, outer: bool, out: &
             let m = eval.machine(&v)?;
             Some((eval.text(a), m.machine_id, m.state))
         }),
+        // Its variables have no value here.
+        Ex::Query(q) => {
+            q.over.each(&mut |part| reads(eval, part, env, outer, out));
+            return;
+        }
         Ex::SpecInState(spec, _) => {
             (eval.monitor(*spec)).map(|m| (eval.spec_name(*spec), *spec, m.state))
         }
@@ -288,6 +310,30 @@ pub(super) fn text(eval: &Eval, ex: &Ex) -> String {
         Ex::Inflight(a) => format!("inflight {}", text(a)),
         Ex::Received(a) => format!("received {}", text(a)),
         Ex::Quant(q) => format!("({} .. )", if q.forall { "forall" } else { "exists" }),
+        Ex::Query(q) => {
+            let mut vars = text(&Ex::Local(q.item));
+            if let Some(value) = q.value {
+                vars = format!("{vars}, {}", text(&Ex::Local(value)));
+            }
+            let over = match &q.over {
+                Over::Elements(all) => format!("{vars} in {}", part(all)),
+                Over::Range(low, high) => format!("{vars} in {} ..< {}", part(low), part(high)),
+            };
+            let body = text(&q.body);
+            match (q.op, &q.ty) {
+                (QueryOp::All, _) => format!("(forall ({over}) :: {body})"),
+                (QueryOp::Any, _) => format!("(exists ({over}) :: {body})"),
+                (QueryOp::Build, ty) => {
+                    let cond =
+                        (q.cond.as_ref()).map_or(String::new(), |c| format!(" if {}", text(c)));
+                    let all = format!("{body} for {over}{cond}");
+                    match ty {
+                        PType::Seq(_) => format!("[{all}]"),
+                        _ => format!("{{{all}}}"),
+                    }
+                }
+            }
+        }
     }
 }
 

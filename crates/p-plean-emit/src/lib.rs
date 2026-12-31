@@ -28,7 +28,7 @@ use p_ir::p_sema::ty::PType;
 use p_ir::{BufferKind, CoreProgram, IrMachine};
 use p_span::{SourceMap, Span};
 
-use crate::expr::PureMeta;
+use crate::expr::{PureMeta, queries_header};
 use crate::stmt::emit_machine;
 use crate::types::{TypeRegistry, enum_elements, sanitize_ident};
 use crate::verif::{
@@ -130,6 +130,15 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
     w.blank();
     if core.funs.iter().any(|f| f.is_foreign) {
         ANY_NUMBER.lines().for_each(|l| w.writeln(l));
+        w.blank();
+    }
+    let v = &core.verif;
+    let formulas = (v.invariants.iter().map(|x| &x.body))
+        .chain(v.axioms.iter().map(|x| &x.body))
+        .chain(v.inits.iter().map(|x| &x.body))
+        .chain(core.pures.iter().filter_map(|p| p.body.as_ref()));
+    for part in queries_header(core.funs.iter().flat_map(|f| &f.body), formulas) {
+        part.lines().for_each(|l| w.writeln(l));
         w.blank();
     }
     w.writeln(&format!("pmodule {module_name}"));

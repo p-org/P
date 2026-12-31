@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_ir::p_sema::hir::{CollectionOp, HirExpr, HirExprKind, IsTarget};
+use p_ir::p_sema::hir::{CollectionOp, HirExpr, HirExprKind, IsTarget, QueryOp};
 use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{
@@ -18,8 +18,10 @@ use crate::stmt::HANDLER_NAMES;
 use crate::types::{TypeRegistry, is_extensional_container, sanitize_ident};
 
 mod failures;
+mod queries;
 
 pub(crate) use failures::{and, in_range};
+pub(crate) use queries::queries_header;
 
 /// Shared analysis metadata about pure functions & spec singleton references.
 pub(crate) struct PureMeta {
@@ -447,7 +449,7 @@ pub(crate) struct SpecExprCtx<'a> {
     active_names: BTreeSet<String>,
     /// Active stack of inlined `PureId`s (guards against cycles).
     inline_stack: Vec<PureId>,
-    /// In code that a spec or a handler runs.
+    /// In code that a spec or a query runs.
     spec_code: bool,
     /// Lean has to be able to compute whether the formula holds. It compares sets and maps by
     /// content then too, but only with `==`.
@@ -654,6 +656,7 @@ impl<'a> SpecExprCtx<'a> {
                 expr,
             } => self.is_inherently_prop(expr),
             HirExprKind::If(es) => es[1..].iter().any(|e| self.is_inherently_prop(e)),
+            HirExprKind::Query(q) => q.op != QueryOp::Build,
             _ => false,
         }
     }
@@ -841,6 +844,7 @@ impl<'a> SpecExprCtx<'a> {
                     format!("({} is {})", self.emit_val(expr), sanitize_ident(name))
                 }
             },
+            HirExprKind::Query(q) if q.op != QueryOp::Build => self.query(q, &e.ty),
             HirExprKind::NewSends { binder, body } => {
                 let saved_active = self.active_names.clone();
                 let saved_renames = self.var_renames.clone();
@@ -1364,6 +1368,7 @@ impl<'a> SpecExprCtx<'a> {
             }
             HirExprKind::Keys(inner) => format!("({}).keySet.support", self.emit_val(inner)),
             HirExprKind::Values(inner) => format!("({}).values", self.emit_val(inner)),
+            HirExprKind::Query(q) if q.op == QueryOp::Build => self.query(q, &e.ty),
             HirExprKind::If(es) => {
                 let cond = self.computed(|cx| cx.emit_prop(&es[0]));
                 let ty = self.types.format_ptype(self.core, &e.ty, false);
@@ -1552,12 +1557,26 @@ pub(crate) fn built_in_works(op: CollectionOp, args: &[String], first: &PType) -
     }
 }
 
+/// A collection as something else goes through its elements. `(e :)` has Lean settle all types in
+/// `e` first. Without that it cannot always tell that a formula about the elements can be computed.
+fn settled(collection: &str) -> String {
+    match is_plain(collection) {
+        true => collection.to_string(),
+        false => format!("({collection} :)"),
+    }
+}
+
+/// Whether a term is only a name or a field, and needs no parentheses.
+fn is_plain(term: &str) -> bool {
+    (term.chars()).all(|c| c.is_alphanumeric() || "_.'".contains(c))
+}
+
 /// `decidable` is for code, where Lean has to be able to compute the answer.
 fn is_subset(a: &str, b: &str, decidable: bool) -> String {
     let x = "elem__of_subset";
     match decidable {
-        true => format!("(∀ {x} ∈ ({a}).support, {x} ∈ ({b}))"),
-        false => format!("(∀ {x}, {x} ∈ ({a}) → {x} ∈ ({b}))"),
+        true => format!("(∀ {x} ∈ {}.support, {x} ∈ ({b}))", settled(a)),
+        false => format!("(∀ {x}, {x} ∈ {} → {x} ∈ ({b}))", settled(a)),
     }
 }
 
@@ -1701,6 +1720,7 @@ impl<'a> HandlerExprCtx<'a> {
             HirExprKind::PureCall { pure, .. } if self.pures.prop_pures.contains(pure) => {
                 format!("decide ({})", self.emit_val(e))
             }
+            HirExprKind::Query(q) => format!("decide {}", self.query(q, &e.ty)),
             HirExprKind::Quant { .. }
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
@@ -1813,6 +1833,7 @@ impl<'a> HandlerExprCtx<'a> {
             HirExprKind::PureCall { pure, .. } if self.pures.prop_pures.contains(pure) => {
                 self.emit_val(e)
             }
+            HirExprKind::Query(q) => self.query(q, &e.ty),
             HirExprKind::Quant { .. }
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
@@ -2180,7 +2201,9 @@ impl<'a> HandlerExprCtx<'a> {
                 emit_cast(self.core, &cast, value)
             }
             HirExprKind::StateOf(inner) => format!("(stateOf {} s)", self.emit_val(inner)),
-            HirExprKind::Quant { .. }
+            HirExprKind::Query(q) if q.op == QueryOp::Build => self.query(q, &e.ty),
+            HirExprKind::Query(_)
+            | HirExprKind::Quant { .. }
             | HirExprKind::Is { .. }
             | HirExprKind::Targets { .. }
             | HirExprKind::Inflight(_)

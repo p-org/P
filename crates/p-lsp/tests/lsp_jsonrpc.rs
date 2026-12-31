@@ -3000,6 +3000,66 @@ machine Worker {
     }
 }
 
+/// Three queries have an `x`, and each is a variable of its own.
+#[test]
+fn variables_of_a_query_have_hover_definition_and_rename() {
+    let uri = "file:///virtual/p_lsp_ask/queries.p";
+    let src = "\
+machine Worker {
+    var ages: map[string, int];
+    var far: set[float];
+    var ok: bool;
+    start state Idle {
+        entry {
+            ok = forall (name, x in ages) :: x > 3 && name != \"\";
+            far = {x + 0.5 for x in far if x < 2.0};
+            ok = exists (x in 0 ..< ages[\"a\"], y in far) :: x == 1;
+        }
+    }
+}
+invariant old: forall (w: Worker, age in w.ages) :: age != \"\";
+";
+    let at = |needle| json!({ "position": position(src, needle) });
+    let rename = |needle| json!({ "position": position(src, needle), "newName": "one" });
+    let results = ask(
+        uri,
+        src,
+        &[
+            ("textDocument/hover", at("x > 3")),
+            ("textDocument/hover", at("name != ")),
+            ("textDocument/hover", at("x + 0.5")),
+            ("textDocument/hover", at("x == 1")),
+            ("textDocument/hover", at("y in far")),
+            ("textDocument/hover", at("age != ")),
+            ("textDocument/definition", at("x + 0.5")),
+            ("textDocument/rename", rename("x > 3")),
+            ("textDocument/rename", rename("x < 2.0")),
+            ("textDocument/rename", rename("x in 0")),
+            ("textDocument/rename", rename("ages: map")),
+            ("textDocument/rename", rename("age in")),
+        ],
+    );
+    let types = [
+        "x: int",
+        "name: string",
+        "x: float",
+        "x: int",
+        "y: float",
+        "age: string",
+    ];
+    for (result, text) in results.iter().zip(types) {
+        assert!(result.to_string().contains(text), "{text}: {result}");
+    }
+    // The element comes before the place that declares its variable.
+    let start = &results[6]["range"]["start"];
+    assert_eq!(*start, position(src, "x in far if"));
+    for (edits, count) in results[7..].iter().zip([2, 3, 2, 4, 2]) {
+        let edits = edits.to_string();
+        let found = edits.matches("\"newText\":\"one\"").count();
+        assert_eq!(found, count, "{edits}");
+    }
+}
+
 /// The fix for a typo offers a variable only where the variable is visible.
 #[test]
 fn typo_fixes_know_the_blocks() {

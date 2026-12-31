@@ -524,6 +524,93 @@ pub enum HirStmt {
     Error(Span),
 }
 
+impl HirStmt {
+    /// Calls `f` for each expression in this statement and in the statements inside it, but not for
+    /// the parts of an expression. The code of a `receive` is in functions of its own.
+    pub fn each_expr<'a>(&'a self, f: &mut dyn FnMut(&'a HirExpr)) {
+        match self {
+            HirStmt::Block(stmts, _) => stmts.iter().for_each(|s| s.each_expr(f)),
+            HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
+                f(cond);
+                msg.iter().for_each(f);
+            }
+            HirStmt::Print { msg, .. } => f(msg),
+            HirStmt::Return { value, .. } => value.iter().for_each(f),
+            HirStmt::Assign { lhs, rhs, .. } => {
+                lhs.each_expr(f);
+                f(rhs);
+            }
+            HirStmt::Insert {
+                lhs, index, value, ..
+            } => {
+                lhs.each_expr(f);
+                f(index);
+                f(value);
+            }
+            HirStmt::Add { lhs, value: e, .. } | HirStmt::Remove { lhs, key: e, .. } => {
+                lhs.each_expr(f);
+                f(e);
+            }
+            HirStmt::While {
+                cond,
+                invariants,
+                done_with,
+                decreasing,
+                body,
+                ..
+            } => {
+                f(cond);
+                invariants.iter().for_each(|i| f(&i.body));
+                done_with.iter().for_each(&mut *f);
+                decreasing.iter().for_each(&mut *f);
+                body.each_expr(f);
+            }
+            HirStmt::Foreach {
+                collection,
+                invariants,
+                body,
+                ..
+            } => {
+                f(collection);
+                invariants.iter().for_each(|i| f(&i.body));
+                body.each_expr(f);
+            }
+            HirStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                f(cond);
+                then_branch.each_expr(f);
+                else_branch.iter().for_each(|s| s.each_expr(f));
+            }
+            HirStmt::Ctor { args, .. }
+            | HirStmt::FunCall { args, .. }
+            | HirStmt::Goto { args, .. } => args.iter().for_each(f),
+            HirStmt::Raise { event, args, .. } | HirStmt::Announce { event, args, .. } => {
+                f(event);
+                args.iter().for_each(f);
+            }
+            HirStmt::Send {
+                target,
+                event,
+                args,
+                ..
+            } => {
+                f(target);
+                f(event);
+                args.iter().for_each(f);
+            }
+            HirStmt::Break(_)
+            | HirStmt::Continue(_)
+            | HirStmt::Receive { .. }
+            | HirStmt::Empty(_)
+            | HirStmt::Error(_) => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HirRecvCase {
     pub events: Vec<EventId>,
@@ -536,6 +623,22 @@ pub struct HirLValue {
     pub kind: HirLValueKind,
     pub ty: PType,
     pub span: Span,
+}
+
+impl HirLValue {
+    /// Calls `f` for each index.
+    pub fn each_expr<'a>(&'a self, f: &mut dyn FnMut(&'a HirExpr)) {
+        match &self.kind {
+            HirLValueKind::Index(base, index) => {
+                base.each_expr(f);
+                f(index);
+            }
+            HirLValueKind::NamedField(base, _, _) | HirLValueKind::TupleIndex(base, _) => {
+                base.each_expr(f);
+            }
+            HirLValueKind::Var(_) | HirLValueKind::Error => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -552,6 +655,83 @@ pub struct HirExpr {
     pub kind: HirExprKind,
     pub ty: PType,
     pub span: Span,
+}
+
+/// What a query computes from the elements that it goes through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryOp {
+    /// `forall (x in s) :: body`
+    All,
+    /// `exists (x in s) :: body`
+    Any,
+    /// `{body for x in s if cond}` or `[body for x in s if cond]`, by the type of the expression.
+    Build,
+}
+
+impl QueryOp {
+    /// Whether one element for which the body is `value` decides the result.
+    pub fn is_decided_by(self, value: bool) -> bool {
+        match self {
+            QueryOp::All => !value,
+            QueryOp::Any => value,
+            QueryOp::Build => false,
+        }
+    }
+}
+
+/// An expression about all elements of a collection. `cond` and `body` have no effects and make no
+/// choice. They are evaluated for every element, even if the result is known earlier, so an error
+/// does not depend on the order of the elements.
+#[derive(Debug, Clone)]
+pub struct HirQuery {
+    pub op: QueryOp,
+    /// An element, the key of an entry, or a number.
+    pub item: VarId,
+    /// The value that a map has for the key `item`.
+    pub value: Option<VarId>,
+    pub over: QueryOver,
+    pub cond: Option<HirExpr>,
+    pub body: HirExpr,
+}
+
+#[derive(Debug, Clone)]
+pub enum QueryOver {
+    Collection(HirExpr),
+    /// From the first number up to, and not including, the second.
+    Range(HirExpr, HirExpr),
+}
+
+impl QueryOver {
+    pub fn parts(&self) -> Vec<&HirExpr> {
+        match self {
+            QueryOver::Collection(all) => vec![all],
+            QueryOver::Range(lo, hi) => vec![lo, hi],
+        }
+    }
+}
+
+impl HirQuery {
+    /// The variables that the query binds.
+    pub fn vars(&self) -> impl Iterator<Item = VarId> + use<> {
+        std::iter::once(self.item).chain(self.value)
+    }
+
+    fn parts(&self) -> Vec<&HirExpr> {
+        let mut parts = self.over.parts();
+        parts.extend(&self.cond);
+        parts.push(&self.body);
+        parts
+    }
+
+    fn parts_mut(&mut self) -> Vec<&mut HirExpr> {
+        let mut parts = match &mut self.over {
+            QueryOver::Collection(all) => vec![all],
+            QueryOver::Range(lo, hi) => vec![lo, hi],
+        };
+        parts.extend(&mut self.cond);
+        parts.push(&mut self.body);
+        parts
+    }
 }
 
 impl HirExpr {
@@ -576,6 +756,7 @@ impl HirExpr {
             | HirExprKind::Is { expr, .. }
             | HirExprKind::NewSends { body: expr, .. }
             | HirExprKind::Quant { body: expr, .. } => vec![expr],
+            HirExprKind::Query(q) => q.parts(),
             HirExprKind::Binary { lhs, rhs, .. }
             | HirExprKind::Index {
                 base: lhs,
@@ -632,6 +813,7 @@ impl HirExpr {
             | HirExprKind::Is { expr, .. }
             | HirExprKind::NewSends { body: expr, .. }
             | HirExprKind::Quant { body: expr, .. } => vec![expr],
+            HirExprKind::Query(q) => q.parts_mut(),
             HirExprKind::Binary { lhs, rhs, .. }
             | HirExprKind::Index {
                 base: lhs,
@@ -774,6 +956,7 @@ pub enum HirExprKind {
         binders: Vec<VarId>,
         body: Box<HirExpr>,
     },
+    Query(Box<HirQuery>),
     Error,
 }
 

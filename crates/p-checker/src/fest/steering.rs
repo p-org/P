@@ -25,7 +25,7 @@ use crate::quality::shrink::{
     DEFAULT_MAX_SHRINK_REPLAYS, LivenessTracker, RunEnd, classify_vm_error, shrink_bug_trace,
 };
 use crate::quality::trace_convert::{
-    deadlock_message, find_hot_monitor_info, format_instance, format_vm_error,
+    deadlock_message, format_instance, format_vm_error, hot_at_end_message,
     instance_state_and_span, limit_detail, replay_for_bug_report, stuck_hot_message,
 };
 use crate::report::{
@@ -412,14 +412,14 @@ impl<'a> SteeredPctScheduler<'a> {
             return first.unwrap_or(enabled[0]);
         }
 
-        // Rewards are kept per `choose` value; which message a bag delivers stays random, so that
-        // every message is taken sooner or later.
+        // Rewards are kept per `choose` value. Which message a bag delivers, and whether a machine
+        // takes a message or starts an action, stays random, so that each happens sooner or later.
         // Pure exploration schedules, large choose(N) domains, or 35% epsilon-random picks keep
         // choice diversity high without locking onto a single withdrawal/payload value.
         if self.pure_explore
             || self.steering.steering_weight() == 0.0
             || count > 16
-            || matches!(first, Some(StepAction::Deliver { .. }))
+            || !matches!(first, Some(StepAction::Choose { .. }))
             || self.rng.next_f64() < 0.35
         {
             let mut target = self.rng.gen_range(count);
@@ -584,37 +584,31 @@ impl FeedbackPctEngine {
 
             for step in 0..step_bound {
                 let enabled = rt.enabled_actions();
-                if enabled.is_empty() {
-                    stopped = true;
-                    if rt.has_hot_monitor() {
-                        bugs_found += 1;
-                        if first_bug_message.is_none() {
-                            let (m_label, st_name, _) = find_hot_monitor_info(&code, &rt);
-                            let msg = match (m_label, st_name) {
-                                (Some(m), Some(s)) => format!(
-                                    "Liveness violation: monitor {m} ended in hot state '{s}' at termination"
-                                ),
-                                _ => {
-                                    "Liveness violation: monitor ended in hot state at termination"
-                                        .to_string()
-                                }
-                            };
-                            first_bug_message = Some(msg);
-                            first_bug_category = Some(BugCategory::LivenessViolation);
-                            first_bug_actions = Some(schedule_actions.clone());
-                            first_bug_seed = Some(sched_seed);
-                        }
+                // The run may end here. If plain actions are possible, it may also go on.
+                if rt.may_end(&enabled) {
+                    let end = if rt.has_hot_monitor() {
+                        Some((
+                            BugCategory::LivenessViolation,
+                            hot_at_end_message(&code, &rt),
+                        ))
                     } else if rt.is_deadlocked() {
+                        Some((BugCategory::Deadlock, deadlock_message(&code, &rt)))
+                    } else {
+                        None
+                    };
+                    stopped = enabled.is_empty() || end.is_some();
+                    if let Some((category, message)) = end {
                         bugs_found += 1;
                         if first_bug_message.is_none() {
-                            let msg = deadlock_message(&code, &rt);
-                            first_bug_message = Some(msg);
-                            first_bug_category = Some(BugCategory::Deadlock);
+                            first_bug_message = Some(message);
+                            first_bug_category = Some(category);
                             first_bug_actions = Some(schedule_actions.clone());
                             first_bug_seed = Some(sched_seed);
                         }
                     }
-                    break;
+                    if stopped {
+                        break;
+                    }
                 }
 
                 let action = scheduler.pick_action(step, &enabled);
@@ -627,7 +621,9 @@ impl FeedbackPctEngine {
                         schedule_choices.push((actor, choice));
                         Some(choice)
                     }
-                    StepAction::RunActor(_) | StepAction::Deliver { .. } => None,
+                    StepAction::RunActor(_)
+                    | StepAction::Deliver { .. }
+                    | StepAction::Act { .. } => None,
                 };
                 if first_bug_actions.is_none() {
                     schedule_actions.push(action);

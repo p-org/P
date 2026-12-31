@@ -171,31 +171,12 @@ fn compute_reachable(
         };
         let state = &machine.states[idx];
 
-        if let Some(entry) = state.entry {
-            fun_queue.push_back(entry);
-        }
-        if let Some(exit) = state.exit {
-            fun_queue.push_back(exit);
-        }
-
+        fun_queue.extend(state.code());
         for (_, action) in &state.handlers {
-            match action {
-                HirStateAction::Do { handler, .. } => {
-                    fun_queue.push_back(*handler);
-                }
-                HirStateAction::Goto {
-                    target,
-                    transition_fn,
-                    ..
-                } => {
-                    if reachable_states.insert(*target) {
-                        state_queue.push_back(*target);
-                    }
-                    if let Some(tf) = transition_fn {
-                        fun_queue.push_back(*tf);
-                    }
-                }
-                HirStateAction::Defer(_) | HirStateAction::Ignore(_) => {}
+            if let HirStateAction::Goto { target, .. } = action
+                && reachable_states.insert(*target)
+            {
+                state_queue.push_back(*target);
             }
         }
 

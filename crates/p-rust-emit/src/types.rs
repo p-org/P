@@ -246,12 +246,18 @@ impl RustTypeRegistry {
             let mut idx = 1usize;
             let derived_names = |n: &str| -> Vec<String> {
                 match m.kind {
-                    p_ir::p_sema::MachineKind::Machine => vec![
-                        n.to_string(),
-                        format!("{n}State"),
-                        format!("{n}Goto"),
-                        format!("{n}Flow"),
-                    ],
+                    p_ir::p_sema::MachineKind::Machine => {
+                        let mut names = vec![
+                            n.to_string(),
+                            format!("{n}State"),
+                            format!("{n}Goto"),
+                            format!("{n}Flow"),
+                        ];
+                        if m.states.iter().any(|st| !st.actions.is_empty()) {
+                            names.push(format!("{n}Action"));
+                        }
+                        names
+                    }
                     _ => vec![
                         format!("{n}Monitor"),
                         format!("{n}State"),
@@ -384,12 +390,10 @@ impl RustTypeRegistry {
                 reg.collect_fun(core, fid);
             }
             for st in &m.states {
-                if let Some(entry_id) = st.entry {
-                    reg.collect_fun(core, entry_id);
-                }
-                if let Some(exit_id) = st.exit {
-                    reg.collect_fun(core, exit_id);
-                }
+                (st.entry.into_iter())
+                    .chain(st.exit)
+                    .chain(st.actions.iter().flat_map(|a| a.code()))
+                    .for_each(|f| reg.collect_fun(core, f));
                 for (eid, act) in &st.handlers {
                     if core.events.get(eid.0 as usize).is_some_and(|e| e.is_ghost) {
                         continue;

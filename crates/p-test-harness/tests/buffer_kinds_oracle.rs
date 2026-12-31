@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Random programs with a `queue`, `perSender` buffer or bag on every machine, compared with a
-//! second implementation of the rules (SEMANTICS 2 and 3).
+//! Random programs with a `queue`, `perSender` buffer or bag on every machine, and with actions,
+//! compared with a second implementation of the rules (SEMANTICS 2, 3, 4 and 9.1).
 //!
 //! The explorer in this file shares nothing with `p-vm`: it keeps messages in order of arrival,
 //! stops before every send, and applies no reduction. For each program it lists every sequence of
@@ -45,7 +45,7 @@ enum Stmt {
     Choose(Vec<Stmt>, Vec<Stmt>),
     Receive(usize),
     HaltSelf,
-    /// Only made by the explorer: the `goto` at the end of a handler, and `x = <payload>`.
+    /// At the end of a handler or action.
     Goto(usize),
 }
 
@@ -57,11 +57,21 @@ enum Handler {
     Goto(Vec<Stmt>),
 }
 
+/// Can happen while the worker has started fewer than [`Model::budget`] actions.
+#[derive(Clone, Debug)]
+struct Action {
+    fair: bool,
+    /// The value that `x` must have.
+    x: Option<i64>,
+    body: Vec<Stmt>,
+}
+
 #[derive(Clone, Debug)]
 struct State {
     entry: Vec<Stmt>,
     on: Vec<Handler>,
     idle: Option<Vec<Stmt>>,
+    actions: Vec<Action>,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +82,7 @@ struct Model {
     kinds: Vec<(Option<BufferKind>, Vec<State>)>,
     /// The kind of each worker. Worker `i` is machine `i + 1`.
     workers: Vec<usize>,
+    budget: usize,
 }
 
 // ---- Generator ----
@@ -82,6 +93,7 @@ struct Gen {
     receive: bool,
     halt: bool,
     idle: bool,
+    actions: bool,
     /// Every machine has idle handlers, and most messages come in pairs to machine 1. Then it
     /// shows whether a machine can be idle between two messages.
     focus: bool,
@@ -97,17 +109,42 @@ impl Gen {
         }
     }
 
+    /// Up to two actions of a state, if the program has any.
+    fn some_actions(&mut self, state: usize) -> Vec<Action> {
+        let mut actions = Vec::new();
+        for _ in 0..2 {
+            if self.actions && self.rng.gen_bool(3, 5) {
+                let fair = self.rng.gen_bool(1, 2);
+                let x = (self.rng.gen_bool(1, 2)).then(|| self.rng.gen_range(2) as i64);
+                let mut body = self.body(1, 0);
+                if state == 0 && self.rng.gen_bool(1, 3) {
+                    body.push(Stmt::Goto(1));
+                }
+                actions.push(Action { fair, x, body });
+            }
+        }
+        actions
+    }
+
     /// Statements that send only events after `event`, so that every run ends.
     fn body(&mut self, event: usize, depth: usize) -> Vec<Stmt> {
         let len = if self.focus {
             self.rng.gen_range(3)
+        } else if self.actions {
+            [0, 0, 1, 1, 2][self.rng.gen_range(5)]
         } else {
             [1, 2, 2, 3, 3][self.rng.gen_range(5)] - usize::from(depth > 0)
         };
         let mut out = Vec::new();
         for i in 0..len {
             let num = [Num::Lit(0), Num::Lit(1), Num::X][self.rng.gen_range(3)];
-            match self.rng.gen_range(100) {
+            // Where there are few statements, waiting for a message is more often one of them.
+            let pick = if self.actions && self.rng.gen_bool(1, 6) {
+                84
+            } else {
+                self.rng.gen_range(100)
+            };
+            match pick {
                 0..70 if event < EVENTS => {
                     let to = if self.focus {
                         usize::from(self.rng.gen_bool(2, 3))
@@ -141,28 +178,36 @@ impl Gen {
     }
 }
 
-fn generate(seed: u64) -> Model {
+/// A random program. With `actions`, it has few messages and many actions.
+fn generate(seed: u64, actions: bool) -> Model {
     let mut rng = SplitMix64::new(seed);
     let default_buffer = BufferKind::ALL[rng.gen_range(3)];
-    let kinds = 1 + rng.gen_range(2);
+    // Worker 1 waits for a message that only an action of worker 2 sends.
+    let awaits_action = actions && rng.gen_bool(1, 2);
+    let kinds = if awaits_action {
+        2
+    } else {
+        1 + rng.gen_range(2)
+    };
     let mut workers: Vec<usize> = (0..kinds).collect();
-    let focus = rng.gen_bool(1, 4);
-    if kinds == 1 || !focus && rng.gen_bool(1, 2) {
+    let focus = !actions && rng.gen_bool(1, 4);
+    if kinds == 1 || !focus && !awaits_action && rng.gen_bool(1, 2) {
         workers.push(rng.gen_range(kinds));
     }
     let mut g = Gen {
         focus,
         machines: 1 + workers.len(),
-        receive: !focus && rng.gen_bool(2, 5),
+        receive: !focus && !awaits_action && (actions || rng.gen_bool(2, 5)),
         halt: !focus && rng.gen_bool(2, 5),
         idle: focus || rng.gen_bool(1, 2),
+        actions,
         rng,
     };
     let collector = g.buffer();
-    let kinds = (0..kinds)
+    let mut kinds: Vec<_> = (0..kinds)
         .map(|_| {
             let buffer = g.buffer();
-            let states = (0..2)
+            let states: Vec<_> = (0..2)
                 .map(|state| State {
                     idle: (g.focus || g.idle && g.rng.gen_bool(1, 2)).then(|| g.body(2, 0)),
                     entry: {
@@ -177,16 +222,29 @@ fn generate(seed: u64) -> Model {
                             _ => Handler::Do(g.body(e + 1, 0)),
                         })
                         .collect(),
+                    actions: g.some_actions(state),
                 })
                 .collect();
             (buffer, states)
         })
         .collect();
+    if awaits_action {
+        let event = g.rng.gen_range(EVENTS);
+        kinds[0].1[0].entry.insert(0, Stmt::Receive(event));
+        let sender: &mut State = &mut kinds[1].1[0];
+        sender.actions.truncate(1);
+        sender.actions.push(Action {
+            fair: g.rng.gen_bool(1, 2),
+            x: None,
+            body: vec![Stmt::Send(1, event, Num::Lit(1))],
+        });
+    }
     Model {
         default_buffer,
         collector,
         kinds,
         workers,
+        budget: 1 + g.rng.gen_range(2),
     }
 }
 
@@ -214,7 +272,7 @@ fn text(body: &[Stmt]) -> String {
                 write!(out, "receive {{ case e{event}: (n: int) {{ x = n; }} }} ")
             }
             Stmt::HaltSelf => write!(out, "raise halt; "),
-            Stmt::Goto(_) => unreachable!("the generator does not make these"),
+            Stmt::Goto(state) => write!(out, "goto S{state}; "),
         };
     }
     out
@@ -251,7 +309,7 @@ fn program(model: &Model, forbidden: Option<&[i64]>) -> String {
     for (k, (buffer, states)) in model.kinds.iter().enumerate() {
         let _ = write!(
             out,
-            "machine W{k}{} {{\n  var x: int;\n  var peers: seq[machine];\n  start state Init {{\n    \
+            "machine W{k}{} {{\n  var x: int;\n  var acted: int;\n  var peers: seq[machine];\n  start state Init {{\n    \
              defer {all};\n    on eInit do (p: seq[machine]) {{ peers = p; goto S0; }}\n  }}\n",
             annotation(*buffer)
         );
@@ -277,6 +335,16 @@ fn program(model: &Model, forbidden: Option<&[i64]>) -> String {
             }
             if let Some(body) = &state.idle {
                 let _ = writeln!(out, "    on null do {{ {}goto S2; }}", text(body));
+            }
+            for (i, action) in state.actions.iter().enumerate() {
+                let fair = if action.fair { "fair " } else { "" };
+                let x = action.x.map_or(String::new(), |n| format!("x == {n} && "));
+                let _ = writeln!(
+                    out,
+                    "    {fair}action a{i} when {x}acted < {} {{ acted = acted + 1; {}}}",
+                    model.budget,
+                    text(&action.body)
+                );
             }
             out.push_str("  }\n");
         }
@@ -318,6 +386,7 @@ struct Worker {
     /// `None` is the start state, in which it waits for its peers.
     state: Option<usize>,
     x: i64,
+    acted: usize,
     /// Event, payload and sender, in order of arrival.
     buffer: Vec<(usize, i64, usize)>,
     doing: Doing,
@@ -337,6 +406,8 @@ struct Behavior {
     logs: BTreeSet<Vec<i64>>,
     /// Some run ends with a machine stuck in `receive`.
     stuck: bool,
+    /// Some action happens.
+    acts: bool,
 }
 
 /// The messages that can be taken. Message `i` has to wait for an earlier message that can be
@@ -425,7 +496,26 @@ impl Explorer<'_> {
         out.push(world);
     }
 
-    /// The states after one step of worker `w`.
+    /// The states after worker `w` starts an action, plain or fair.
+    fn actions_of(&self, world: &World, w: usize, fair: bool, out: &mut Vec<World>) {
+        let me = &world.workers[w];
+        let state = match (&me.doing, me.state) {
+            (Doing::Idle, Some(state)) => self.state(w, state),
+            _ => None,
+        };
+        for action in state.iter().flat_map(|s| &s.actions) {
+            if action.fair == fair
+                && me.acted < self.model.budget
+                && action.x.is_none_or(|n| n == me.x)
+            {
+                let mut next = world.clone();
+                next.workers[w].acted += 1;
+                self.run(next, w, action.body.clone().into(), out);
+            }
+        }
+    }
+
+    /// The states after one step of worker `w` other than an action.
     fn steps_of(&self, world: &World, w: usize, out: &mut Vec<World>) {
         let me = &world.workers[w];
         let take = |i: usize| {
@@ -507,6 +597,7 @@ impl Explorer<'_> {
         let worker = Worker {
             state: None,
             x: 0,
+            acted: 0,
             buffer: Vec::new(),
             doing: Doing::New,
         };
@@ -539,10 +630,19 @@ impl Explorer<'_> {
             }
             for w in 0..world.workers.len() {
                 self.steps_of(&world, w, &mut next);
+                let before = next.len();
+                self.actions_of(&world, w, true, &mut next);
+                found.acts |= next.len() > before;
             }
+            // Nothing has to happen any more, so the run may end here.
             if next.is_empty() {
                 let waits = |w: &Worker| matches!(w.doing, Doing::Receiving(..));
                 found.stuck |= world.workers.iter().any(waits);
+            }
+            for w in 0..world.workers.len() {
+                let before = next.len();
+                self.actions_of(&world, w, false, &mut next);
+                found.acts |= next.len() > before;
             }
             for world in next {
                 if seen.insert(world.clone()) {
@@ -711,7 +811,8 @@ fn total<const N: usize>(cases: u64, compare: fn(u64) -> [usize; N]) -> [usize; 
 #[test]
 fn random_programs_do_what_the_rules_say_with_every_buffer_kind() {
     let cases = 4 * fuzz_case_counts().0 as u64;
-    let [compared, stuck, possible, impossible, order_matters] = total(cases, compare);
+    let [compared, stuck, possible, impossible, order_matters, ..] =
+        total(cases, |seed| compare(seed, false));
     println!(
         "{compared} of {cases} programs compared: {stuck} can get stuck in `receive`, {possible} \
          possible and {impossible} impossible logs; the kinds make a difference in {order_matters}"
@@ -720,11 +821,79 @@ fn random_programs_do_what_the_rules_say_with_every_buffer_kind() {
     assert!(stuck > 0 && possible > 0 && impossible > 0 && order_matters > 0);
 }
 
-/// Counts: compared, can get stuck, possible logs, impossible logs, kinds make a difference.
-fn compare(seed: u64) -> [usize; 5] {
-    let model = generate(seed);
+#[test]
+fn random_programs_with_actions_do_what_the_rules_say() {
+    let cases = 4 * fuzz_case_counts().0 as u64;
+    let [compared, stuck, possible, impossible, _, acts, fair_matters] =
+        total(cases, |seed| compare(seed, true));
+    println!(
+        "{compared} of {cases} programs compared: {acts} start actions, {stuck} can get stuck in \
+         `receive`, {possible} possible and {impossible} impossible logs; `fair` makes a \
+         difference in {fair_matters}"
+    );
+    assert!(compared as u64 > cases / 2 && acts * 2 > compared);
+    assert!(stuck > 0 && possible > 0 && impossible > 0 && fair_matters > 0);
+}
+
+/// In a random program, some other machine nearly always has something left to do, so a search that
+/// gave up where the run may end would still find everything. Here there is only one machine.
+#[test]
+fn every_search_judges_a_possible_end_and_goes_on_from_there() {
+    let source = |action: &str, limit: i64| {
+        format!(
+            "event eDone;
+spec Ends observes eDone {{
+  start hot state Open {{ on eDone goto Closed; }}
+  cold state Closed {{ ignore eDone; }}
+}}
+machine Main {{
+  var n: int;
+  start state S {{
+    entry {{ if ($) {{ announce eDone; }} else {{ n = 10; }} }}
+    {action} up when n < 3 {{ n = n + 1; assert n < {limit}; }}
+    {action} down when n > 9 {{ n = n - 10; announce eDone; }}
+  }}
+}}
+test tc [main=Main]: assert Ends in {{ Main }};
+"
+        )
+    };
+    for (action, limit, expected) in [
+        ("fair action", 3, Some(BugCategory::AssertionFailure)),
+        ("fair action", 4, None),
+        // `down` may never happen.
+        ("action", 4, Some(BugCategory::LivenessViolation)),
+    ] {
+        let name = format!("{action}, n < {limit}");
+        for buffer in BufferKind::ALL {
+            check(
+                EVERY_SEARCH,
+                &name,
+                &source(action, limit),
+                buffer,
+                expected,
+            );
+        }
+    }
+    // The third action in a row fails, and the run may end before each of them.
+    let plain = source("action", 3).replace("else { n = 10; }", "else { announce eDone; }");
+    for buffer in BufferKind::ALL {
+        check(
+            EVERY_SEARCH,
+            "plain",
+            &plain,
+            buffer,
+            Some(BugCategory::AssertionFailure),
+        );
+    }
+}
+
+/// Counts: compared, can get stuck, possible logs, impossible logs, kinds make a difference,
+/// starts actions, `fair` makes a difference.
+fn compare(seed: u64, actions: bool) -> [usize; 7] {
+    let model = generate(seed, actions);
     let Some(expected) = (Explorer { model: &model }).explore() else {
-        return [0; 5];
+        return [0; 7];
     };
     let name = format!("seed {seed}");
     let source = program(&model, None);
@@ -735,7 +904,7 @@ fn compare(seed: u64) -> [usize; 5] {
         "{name}, default {}\n{source}",
         model.default_buffer.name()
     );
-    let mut counts = [1, usize::from(expected.stuck), 0, 0, 0];
+    let mut counts = [1, usize::from(expected.stuck), 0, 0, 0, 0, 0];
     if expected.stuck {
         let bug = Some(BugCategory::Deadlock);
         check(EVERY_SEARCH, &name, &source, model.default_buffer, bug);
@@ -760,6 +929,16 @@ fn compare(seed: u64) -> [usize; 5] {
         behavior.map(|b| (b.logs, b.stuck))
     };
     counts[4] = usize::from(with(BufferKind::Queue) != with(BufferKind::Bag));
+    counts[5] = usize::from(expected.acts);
+    let stuck_if_all = |fair| {
+        let mut model = model.clone();
+        let states = model.kinds.iter_mut().flat_map(|k| &mut k.1);
+        states
+            .flat_map(|s| &mut s.actions)
+            .for_each(|a| a.fair = fair);
+        (Explorer { model: &model }).explore().map(|b| b.stuck)
+    };
+    counts[6] = usize::from(stuck_if_all(true) != stuck_if_all(false));
     counts
 }
 

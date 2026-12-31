@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use p_vm::code::{Code, CodeConst, FuncId, Instr, Reg, StateActionCode};
+use p_vm::code::{Code, CodeConst, CodeState, FuncId, Instr, Reg};
 use p_vm::{MachineInstanceId, StepAction, TransitionMeta};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -469,30 +469,9 @@ fn collect_machine_reachable_funs(code: &Code, machine_id: u32) -> FxHashSet<Fun
     let mut visited = FxHashSet::default();
     let mut worklist = Vec::new();
     if let Some(mdef) = code.machines.get(machine_id as usize) {
-        for st in &mdef.states {
-            if let Some(f) = st.entry
-                && visited.insert(f)
-            {
+        for f in mdef.states.iter().flat_map(CodeState::code) {
+            if visited.insert(f) {
                 worklist.push(f);
-            }
-            if let Some(f) = st.exit
-                && visited.insert(f)
-            {
-                worklist.push(f);
-            }
-            for act in st.handlers.values() {
-                match *act {
-                    StateActionCode::Do { handler } if visited.insert(handler) => {
-                        worklist.push(handler);
-                    }
-                    StateActionCode::Goto {
-                        transition_fn: Some(tf),
-                        ..
-                    } if visited.insert(tf) => {
-                        worklist.push(tf);
-                    }
-                    _ => {}
-                }
             }
         }
     }

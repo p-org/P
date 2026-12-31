@@ -138,7 +138,21 @@ pub struct IrState {
     pub exit: Option<FunId>,
     /// Handlers in deterministic source-span order (never hash-map iteration order!).
     pub handlers: Vec<(EventId, hir::HirStateAction)>,
+    /// In the order of the source.
+    pub actions: Vec<hir::HirAction>,
     pub span: Span,
+}
+
+impl IrState {
+    /// All functions that run because of this state: its entry and exit code, its handlers, and
+    /// its actions with their conditions.
+    pub fn code(&self) -> impl Iterator<Item = FunId> + '_ {
+        let handlers = self.handlers.iter().filter_map(|(_, action)| action.code());
+        (self.entry.into_iter())
+            .chain(self.exit)
+            .chain(handlers)
+            .chain(self.actions.iter().flat_map(hir::HirAction::code))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +333,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
                             .iter()
                             .filter_map(|eid| s.handlers.get(eid).map(|act| (*eid, act.clone())))
                             .collect(),
+                        actions: s.actions.clone(),
                         span: s.span,
                     })
                     .collect(),
@@ -580,6 +595,7 @@ fn inline_machine_local_helpers(
                 | FunRole::EventHandler
                 | FunRole::TransitionFunction
                 | FunRole::ReceiveHandler
+                | FunRole::ActionBody
         ) {
             let mut stack = vec![FunId(f_idx as u32)];
             let orig_body = core.funs[f_idx].body.clone();

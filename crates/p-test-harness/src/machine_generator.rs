@@ -1114,7 +1114,8 @@ impl Gen {
             ret: Some(Ty::Int),
             leaves: false,
         });
-        out.push_str("    fun Next(): int { count = count + 1; return count; }\n\n");
+        out.push_str("    fun Next(): int { count = count + 1; return count; }\n");
+        out.push_str("    fun Even(n: int): bool { return n == 2 * (n / 2); }\n\n");
         self.has_next = true;
         out.push_str(&self.growers());
         for i in 0..5 {
@@ -1180,6 +1181,11 @@ impl Gen {
             for e in 0..self.events.len() {
                 self.handler(&mut out, e);
             }
+            if !self.spec {
+                for i in 0..self.rng.gen_range(3) {
+                    self.action(&mut out, i);
+                }
+            }
             out.push_str("    }\n\n");
         }
         out.push_str("}\n\n");
@@ -1231,6 +1237,40 @@ impl Gen {
                 let body = self.body(&params, 5, 3);
                 let _ = writeln!(out, "        on {event} do{sig} {{\n{body}        }}");
             }
+        }
+    }
+
+    fn action(&mut self, out: &mut String, i: usize) {
+        let fair = if self.chance(50) { "fair " } else { "" };
+        let when = if self.chance(75) {
+            format!(" when {}", self.condition(1))
+        } else {
+            String::new()
+        };
+        self.may_leave = true;
+        let body = self.body(&[], 4, 3);
+        let _ = writeln!(out, "        {fair}action a{i}{when} {{\n{body}        }}");
+    }
+
+    /// A condition of an action. It cannot fail: the VM evaluates it each time the machine is
+    /// ready, and the host of generated Rust when it wants to know.
+    fn condition(&mut self, depth: usize) -> String {
+        let i = self.rng.gen_range(self.fields.len());
+        let (name, ty) = (self.fields[i].name.clone(), self.fields[i].ty.clone());
+        match self.rng.gen_range(6) {
+            0 if depth > 0 => format!("!({})", self.condition(depth - 1)),
+            1 if depth > 0 => {
+                let op = *self.pick(&["&&", "||"]);
+                let (a, b) = (self.condition(depth - 1), self.condition(depth - 1));
+                format!("({a} {op} {b})")
+            }
+            2 => format!("fuel > {}", self.rng.gen_range(5)),
+            3 => "Even(count)".to_string(),
+            _ => match ty {
+                Ty::Bool => name,
+                Ty::Seq(_) | Ty::Set(_) | Ty::Map(..) => format!("sizeof({name}) > 0"),
+                _ => format!("{name} != default({})", ty.syntax()),
+            },
         }
     }
 
@@ -1392,10 +1432,12 @@ impl Gen {
                 let arg = arg.as_ref().map_or(LockstepVal::Unit, |t| self.value(t, 3));
                 self.constructing = false;
                 let events = self.messages(8);
+                let picks = (0..9).map(|_| self.rng.gen_range(6)).collect();
                 cases.push(LockstepCase {
                     machine: name.clone(),
                     arg,
                     events,
+                    picks,
                 });
             }
         }

@@ -27,7 +27,7 @@ use crate::quality::shrink::{
     DEFAULT_MAX_SHRINK_REPLAYS, RunEnd, classify_vm_error, shrink_bug_trace,
 };
 use crate::quality::trace_convert::{
-    deadlock_message, find_hot_monitor_info, format_instance, format_vm_error,
+    deadlock_message, format_instance, format_vm_error, hot_at_end_message,
     instance_state_and_span, limit_detail, replay_for_bug_report, stuck_hot_message,
 };
 use crate::report::{BugCategory, CheckReport, ExecutionTrace, Exploration, LivenessSummary};
@@ -857,52 +857,38 @@ fn execute_one_schedule(
         }
 
         let enabled = rt.enabled_actions();
-        if enabled.is_empty() {
-            let cov = rt.take_coverage().map(|c| c.snapshot());
-            if rt.has_hot_monitor() {
-                let (m_label, st_name, _) = find_hot_monitor_info(&code, &rt);
-                let msg = match (m_label, st_name) {
-                    (Some(m), Some(s)) => {
-                        format!(
-                            "Liveness violation: monitor {m} ended in hot state '{s}' at termination"
-                        )
-                    }
-                    _ => {
-                        "Liveness violation: monitor ended in hot state at termination".to_string()
-                    }
-                };
-                return SingleScheduleResult::Bug {
-                    bug: FoundBug {
-                        schedule_index,
-                        schedule_seed,
-                        category: BugCategory::LivenessViolation,
-                        message: msg,
-                        actions,
-                        strategy: strategy.clone(),
-                        estimated_depth,
-                    },
-                    coverage: cov,
-                };
-            }
-            if rt.is_deadlocked() {
-                let msg = deadlock_message(&code, &rt);
-                return SingleScheduleResult::Bug {
-                    bug: FoundBug {
-                        schedule_index,
-                        schedule_seed,
-                        category: BugCategory::Deadlock,
-                        message: msg,
-                        actions,
-                        strategy: strategy.clone(),
-                        estimated_depth,
-                    },
-                    coverage: cov,
-                };
-            }
-            return SingleScheduleResult::Passed {
-                ended: true,
-                coverage: cov,
+        // The run may end here. If plain actions are possible, it may also go on.
+        if rt.may_end(&enabled) {
+            let end = if rt.has_hot_monitor() {
+                Some((
+                    BugCategory::LivenessViolation,
+                    hot_at_end_message(&code, &rt),
+                ))
+            } else if rt.is_deadlocked() {
+                Some((BugCategory::Deadlock, deadlock_message(&code, &rt)))
+            } else {
+                None
             };
+            if let Some((category, message)) = end {
+                return SingleScheduleResult::Bug {
+                    bug: FoundBug {
+                        schedule_index,
+                        schedule_seed,
+                        category,
+                        message,
+                        actions,
+                        strategy: strategy.clone(),
+                        estimated_depth,
+                    },
+                    coverage: rt.take_coverage().map(|c| c.snapshot()),
+                };
+            }
+            if enabled.is_empty() {
+                return SingleScheduleResult::Passed {
+                    ended: true,
+                    coverage: rt.take_coverage().map(|c| c.snapshot()),
+                };
+            }
         }
 
         let mut action = scheduler.pick_action(step, &enabled);

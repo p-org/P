@@ -249,6 +249,18 @@ pub enum StateItem {
         handler: Option<HandlerRef>,
         span: Span,
     },
+    Action(ActionDecl),
+}
+
+/// `fair action retry when n < 3 { ... }`: something the machine may do at any time in this state.
+#[derive(Debug, Clone)]
+pub struct ActionDecl {
+    pub is_fair: bool,
+    pub name: Ident,
+    pub when: Option<Expr>,
+    /// Never has a parameter.
+    pub handler: AnonHandler,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]

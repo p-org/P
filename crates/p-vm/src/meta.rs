@@ -73,6 +73,31 @@ pub enum StepAction {
         actor: MachineInstanceId,
         queue_index: usize,
     },
+    /// Starts action `index` of the state that the ready actor is in.
+    Act {
+        actor: MachineInstanceId,
+        index: usize,
+    },
+}
+
+/// A step that fairness looks at on its own, and not only as one of the steps of its machine
+/// (SEMANTICS 8.3). Steps that are equal here count as the same step.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FairStep {
+    /// Takes a message with this sender, event and payload.
+    Message(Box<[u8]>),
+    /// Starts `fair action` number `index` of `state`.
+    Action { state: u32, index: u32 },
+    /// Runs the `on null` handler of `state`.
+    Null { state: u32 },
+}
+
+impl FairStep {
+    /// Whether the step must be taken if it is available again and again, and not only if it stays
+    /// available.
+    pub fn is_strong(&self) -> bool {
+        matches!(self, Self::Message(_))
+    }
 }
 
 impl StepAction {
@@ -80,9 +105,10 @@ impl StepAction {
     #[inline]
     pub fn actor(self) -> MachineInstanceId {
         match self {
-            Self::RunActor(actor) | Self::Choose { actor, .. } | Self::Deliver { actor, .. } => {
-                actor
-            }
+            Self::RunActor(actor)
+            | Self::Choose { actor, .. }
+            | Self::Deliver { actor, .. }
+            | Self::Act { actor, .. } => actor,
         }
     }
 }

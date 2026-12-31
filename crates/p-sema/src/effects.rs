@@ -14,8 +14,8 @@ use rustc_hash::FxHashSet;
 
 use crate::check::{action_span, undeclared_send};
 use crate::hir::{
-    EVENT_HALT, EventId, FunId, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction,
-    HirStmt, InterfaceId, MachineId, ModuleInfo, Program, PureId, VarId, VarRole,
+    EVENT_HALT, EventId, FunId, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStmt,
+    InterfaceId, MachineId, ModuleInfo, Program, PureId, VarId, VarRole,
 };
 
 /// Effects of one machine or monitor, over all its states.
@@ -175,12 +175,7 @@ fn machine_effects(prog: &Program, mid: MachineId, assigned: &BTreeSet<VarId>) -
         out: Effects::default(),
     };
     for st in &prog.machines[mid.0 as usize].states {
-        let handlers = st.handlers.values().filter_map(|a| match a {
-            HirStateAction::Do { handler, .. } => Some(*handler),
-            HirStateAction::Goto { transition_fn, .. } => *transition_fn,
-            HirStateAction::Defer(_) | HirStateAction::Ignore(_) => None,
-        });
-        for fun in st.entry.into_iter().chain(st.exit).chain(handlers) {
+        for fun in st.code() {
             walker.call(Call {
                 fun,
                 args: BTreeMap::new(),

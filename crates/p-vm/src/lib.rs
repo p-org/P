@@ -16,8 +16,8 @@ pub mod value;
 pub use crate::buffer::BufferKind;
 pub use crate::foreign::{ForeignRegistry, ForeignType, PForeignValue};
 pub use crate::meta::{
-    ActionKind, MachineInstanceId, SendTarget, StepAction, TemperatureSummary, TransitionMeta,
-    VmError,
+    ActionKind, FairStep, MachineInstanceId, SendTarget, StepAction, TemperatureSummary,
+    TransitionMeta, VmError,
 };
 pub use crate::value::{ForeignBox, StrId, Value};
 

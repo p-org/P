@@ -1059,6 +1059,7 @@ machine M {
         }
         on null do {}
         on halt do {}
+        fair action retry when sizeof(nested) > 0 {}
     }
 }
 "#;
@@ -1073,6 +1074,9 @@ machine M {
         errs.iter().any(|d| d.message.contains("null")),
         "expected V0101 for `on null` (H10): {errs:?}"
     );
+    let action = (errs.iter()).find(|d| d.message.contains("retry"));
+    let help = action.and_then(|d| d.help.as_deref()).unwrap_or_default();
+    assert!(help.contains("write the step as the handler"), "{errs:?}");
     assert!(
         errs.iter().any(|d| d.message.contains("halt")),
         "expected V0101 for `on halt` (H10): {errs:?}"

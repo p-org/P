@@ -65,6 +65,13 @@ pub enum TraceEventKind {
         event_name: String,
         payload: String,
     },
+    /// The machine starts one of the actions of its state.
+    Act {
+        machine_name: String,
+        machine_id: MachineInstanceId,
+        state_name: String,
+        action_name: String,
+    },
     GotoState {
         machine_name: String,
         machine_id: MachineInstanceId,
@@ -177,12 +184,14 @@ impl TraceRecorder {
 /// Tracks:
 /// - Covered `(machine_id, state_id)` pairs
 /// - Covered `(machine_id, state_id, event_id)` event-handler pairs
+/// - Covered `(machine_id, state_id, index)` actions
 /// - Executed `(func_id, pc)` bytecode instructions
 /// - Branch outcomes `(func_id, pc, taken)` for conditional jumps
 #[derive(Clone, Debug, Default)]
 pub struct CoverageTracker {
     pub states: FxHashSet<(u32, u32)>,
     pub handlers: FxHashSet<(u32, u32, u32)>,
+    pub actions: FxHashSet<(u32, u32, u32)>,
     pub instructions: FxHashSet<(FuncId, Pc)>,
     pub branches: FxHashSet<(FuncId, Pc, bool)>,
 }
@@ -203,6 +212,11 @@ impl CoverageTracker {
     }
 
     #[inline]
+    pub fn record_action(&mut self, machine_id: u32, state_id: u32, index: u32) {
+        self.actions.insert((machine_id, state_id, index));
+    }
+
+    #[inline]
     pub fn record_instruction(&mut self, func_id: FuncId, pc: Pc) {
         self.instructions.insert((func_id, pc));
     }
@@ -215,6 +229,7 @@ impl CoverageTracker {
     pub fn merge(&mut self, other: &Self) {
         self.states.extend(other.states.iter().copied());
         self.handlers.extend(other.handlers.iter().copied());
+        self.actions.extend(other.actions.iter().copied());
         self.instructions.extend(other.instructions.iter().copied());
         self.branches.extend(other.branches.iter().copied());
     }
@@ -223,6 +238,7 @@ impl CoverageTracker {
         CoverageSnapshot {
             states: self.states.iter().copied().collect(),
             handlers: self.handlers.iter().copied().collect(),
+            actions: self.actions.iter().copied().collect(),
             instructions: self.instructions.iter().copied().collect(),
             branches: self.branches.iter().copied().collect(),
         }
@@ -234,6 +250,7 @@ impl CoverageTracker {
 pub struct CoverageSnapshot {
     pub states: BTreeSet<(u32, u32)>,
     pub handlers: BTreeSet<(u32, u32, u32)>,
+    pub actions: BTreeSet<(u32, u32, u32)>,
     pub instructions: BTreeSet<(FuncId, Pc)>,
     pub branches: BTreeSet<(FuncId, Pc, bool)>,
 }
@@ -242,6 +259,7 @@ impl CoverageSnapshot {
     pub fn merge(&mut self, other: &Self) {
         self.states.extend(other.states.iter().copied());
         self.handlers.extend(other.handlers.iter().copied());
+        self.actions.extend(other.actions.iter().copied());
         self.instructions.extend(other.instructions.iter().copied());
         self.branches.extend(other.branches.iter().copied());
     }
@@ -259,7 +277,8 @@ impl CoverageSnapshot {
         out
     }
 
-    /// Lists uncovered event handlers formatted as `"Machine.State.Event"`.
+    /// Lists uncovered event handlers formatted as `"Machine.State.Event"`, and actions that never
+    /// ran as `"Machine.State.action name"`.
     pub fn uncovered_handlers(&self, code: &Code) -> Vec<String> {
         let mut out = Vec::new();
         for m in &code.machines {
@@ -267,6 +286,11 @@ impl CoverageSnapshot {
                 for &ev_id in s.handlers.keys() {
                     if !self.handlers.contains(&(m.id, s.id, ev_id)) {
                         out.push(format!("{}.{}.{}", m.name, s.name, code.event_name(ev_id)));
+                    }
+                }
+                for (index, action) in s.actions.iter().enumerate() {
+                    if !self.actions.contains(&(m.id, s.id, index as u32)) {
+                        out.push(format!("{}.{}.action {}", m.name, s.name, action.name));
                     }
                 }
             }

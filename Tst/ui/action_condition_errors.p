@@ -1,0 +1,57 @@
+//@ mode: compile-fail
+//@ verify-lsp: true
+
+// `when` only reads the machine's own fields. So nothing but a step of the machine can make its
+// actions possible or impossible, and looking at a condition changes nothing.
+
+event eGo;
+
+fun Coin(): bool {
+    return $;
+}
+
+fun HiddenCoin(): bool {
+    return Coin() || Coin();
+}
+
+fun Small(n: int): bool {
+    var limit: int;
+    limit = 10;
+    return n < limit;
+}
+
+machine Main {
+    var n: int;
+    var other: machine;
+
+    fun Count(): bool {
+        n = n + 1;
+        return n < 3;
+    }
+
+    fun Tell(): bool {
+        send this, eGo;
+        return true;
+    }
+
+    fun Wait(): bool {
+        receive {
+            case eGo: {}
+        }
+        return true;
+    }
+
+    start state S {
+        ignore eGo;
+
+        action coin when $ {} //~ ERROR E0314: makes a choice
+        action pick when choose(3) == n {} //~ ERROR E0314: makes a choice
+        action hiddenCoin when HiddenCoin() {} //~ ERROR E0314: makes a choice
+        action changes when Count() {} //~ ERROR E0314: changes the field 'n'
+        action tells when Tell() {} //~ ERROR E0314: sends an event
+        action makes when new Main() == other {} //~ ERROR E0314: creates a machine
+        action waits when Wait() {} //~ ERROR E0314: waits for an event
+
+        action good when Small(n) && other == this {}
+    }
+}

@@ -350,6 +350,25 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Skips the rest of a malformed member of a machine or a state: up to and including its `;` or
+    /// its body, but not the `}` that ends the machine or the state.
+    fn sync_member(&mut self) {
+        let mut depth = 0usize;
+        while !self.at_eof() && (depth > 0 || !self.at(TokenKind::RBrace)) {
+            match self.bump().kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                TokenKind::Semi if depth == 0 => return,
+                _ => {}
+            }
+        }
+    }
+
     /// Skips the rest of a malformed `var`, but not a `var` that follows a missing `;`.
     fn sync_var_decl(&mut self) {
         while !self.at_eof() && !self.at(TokenKind::RBrace) && !self.at(TokenKind::Var) {
@@ -686,7 +705,7 @@ impl<'a> Parser<'a> {
                     if let Ok(v) = self.parse_var_decl(false, None) {
                         vars.push(v);
                     } else {
-                        self.sync_stmt();
+                        self.sync_member();
                     }
                 }
                 TokenKind::Ghost => {
@@ -694,7 +713,7 @@ impl<'a> Parser<'a> {
                     if let Ok(v) = self.parse_var_decl(true, Some(g.span)) {
                         vars.push(v);
                     } else {
-                        self.sync_stmt();
+                        self.sync_member();
                     }
                 }
                 TokenKind::Ident if self.at_ident_text("ghost") => {
@@ -702,21 +721,32 @@ impl<'a> Parser<'a> {
                     if let Ok(v) = self.parse_var_decl(true, Some(g.span)) {
                         vars.push(v);
                     } else {
-                        self.sync_stmt();
+                        self.sync_member();
                     }
                 }
                 TokenKind::Fun => {
                     if let Ok(f) = self.parse_fun_decl() {
                         funs.push(f);
                     } else {
-                        self.sync_stmt();
+                        self.sync_member();
                     }
                 }
                 TokenKind::Start | TokenKind::Hot | TokenKind::Cold | TokenKind::State => {
                     if let Ok(s) = self.parse_state_decl() {
                         states.push(s);
                     } else {
-                        self.sync_stmt();
+                        self.sync_member();
+                    }
+                }
+                TokenKind::Ident if self.at_action() => {
+                    if let Ok(action) = self.parse_action() {
+                        self.error(
+                            action.span,
+                            "an action belongs to a state: move it into each state in which it may \
+                             happen",
+                        );
+                    } else {
+                        self.sync_member();
                     }
                 }
                 _ => {
@@ -908,15 +938,9 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LBrace)?;
         let mut items = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            let item_start = self.pos;
             match self.parse_state_item() {
                 Ok(it) => items.push(it),
-                Err(()) => {
-                    if self.pos == item_start && !self.at_eof() {
-                        self.bump();
-                    }
-                    self.sync_stmt();
-                }
+                Err(()) => self.sync_member(),
             }
         }
         let end = self.expect(TokenKind::RBrace)?.span;
@@ -1032,18 +1056,80 @@ impl<'a> Parser<'a> {
                     Err(())
                 }
             }
+            _ if self.at_action() => self.parse_action().map(StateItem::Action),
             _ => {
                 let tok = self.peek();
                 self.error(
                     tok.span,
                     format!(
-                        "expected state item ('entry', 'exit', 'defer', 'ignore', 'on'), found {}",
+                        "expected state item ('entry', 'exit', 'defer', 'ignore', 'on', 'action'), \
+                         found {}",
                         tok.kind.describe()
                     ),
                 );
                 Err(())
             }
         }
+    }
+
+    /// `action` and `fair` are ordinary names everywhere else.
+    fn at_action(&self) -> bool {
+        self.at_ident_text("action") || self.at_ident_text("fair")
+    }
+
+    fn parse_action(&mut self) -> Result<ActionDecl, ()> {
+        let start = self.peek().span;
+        let is_fair = self.at_ident_text("fair");
+        if is_fair {
+            self.bump();
+            if !self.at_ident_text("action") {
+                self.error(
+                    start,
+                    "`fair` belongs before `action`, as in `fair action retry { ... }`",
+                );
+                return Err(());
+            }
+        }
+        self.bump();
+        if self.at(TokenKind::LBrace) || self.at_ident_text("when") {
+            let span = self.peek().span;
+            self.error(
+                span,
+                "an action needs a name, as in `action timeout { ... }`",
+            );
+            return Err(());
+        }
+        let name = self.expect_ident()?;
+        if self.at(TokenKind::LParen) {
+            let open = self.bump().span;
+            while !matches!(
+                self.peek_kind(),
+                TokenKind::RParen | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof
+            ) {
+                self.bump();
+            }
+            let close = self.eat(TokenKind::RParen);
+            self.error(
+                close.map_or(open, |t| open.merge(t.span)),
+                "an action has no parameters, because no message starts it; use `choose` in its \
+                 body to pick a value",
+            );
+        }
+        let when = if self.at_ident_text("when") {
+            self.bump();
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let handler = self.parse_anon_handler(false)?;
+        let span = start.merge(handler.span);
+        Ok(ActionDecl {
+            is_fair,
+            name,
+            when,
+            handler,
+            span,
+        })
     }
 
     fn parse_anon_handler(&mut self, allow_param: bool) -> Result<AnonHandler, ()> {

@@ -230,8 +230,12 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
                 Temperature::Cold => "cold",
             };
             let header = format!("{start_kw}{temp_kw} state {}", st.name);
-            let detail = format!("in {} `{}`", machine_kind_str(m.kind), m.name);
-            format_md_block(&header, &[detail])
+            let mut extra = vec![format!("in {} `{}`", machine_kind_str(m.kind), m.name)];
+            if !st.actions.is_empty() {
+                let actions: Vec<&str> = st.actions.iter().map(|a| a.name.as_str()).collect();
+                extra.push(format!("actions: `{}`", actions.join(", ")));
+            }
+            format_md_block(&header, &extra)
         }
         SymbolRef::Event(eid) => {
             let ev = &prog.events[eid.0 as usize];
@@ -1814,6 +1818,16 @@ fn find_enclosing_scope_at(sf: &SourceFile, offset: u32, prog: &Program) -> Encl
                                     collect_anon_handler_locals(a, offset, &mut scope.locals);
                                     return scope;
                                 }
+                                StateItem::Action(action)
+                                    if span_contains(action.handler.span, offset) =>
+                                {
+                                    collect_anon_handler_locals(
+                                        &action.handler,
+                                        offset,
+                                        &mut scope.locals,
+                                    );
+                                    return scope;
+                                }
                                 _ => {}
                             }
                         }
@@ -2343,6 +2357,7 @@ fn find_recv_case_at(file: &ProgramFile, sp: Span) -> Option<(usize, &RecvCase)>
                                 handler: Some(HandlerRef::Anon(a)),
                                 ..
                             } => Some(a),
+                            StateItem::Action(action) => Some(&action.handler),
                             _ => None,
                         };
                         if let Some(a) = anon
@@ -2759,6 +2774,27 @@ fn build_machine_symbol(
             Temperature::Hot => "hot state",
             Temperature::Cold => "cold state",
         };
+        let actions: Vec<DocumentSymbol> = (st.items.iter())
+            .filter_map(|item| match item {
+                StateItem::Action(action) => make_doc_symbol(
+                    sf,
+                    action.name.as_str(),
+                    Some(
+                        if action.is_fair {
+                            "fair action"
+                        } else {
+                            "action"
+                        }
+                        .to_string(),
+                    ),
+                    symbol_kind::METHOD,
+                    action.span,
+                    action.name.span,
+                    None,
+                ),
+                _ => None,
+            })
+            .collect();
         if let Some(sym) = make_doc_symbol(
             sf,
             st.name.as_str(),
@@ -2766,7 +2802,7 @@ fn build_machine_symbol(
             symbol_kind::OBJECT,
             st.span,
             st.name.span,
-            None,
+            (!actions.is_empty()).then_some(actions),
         ) {
             children.push(sym);
         }
@@ -2849,6 +2885,7 @@ fn make_doc_symbol(
 // ---- 9. Basic Completion (`textDocument/completion`) ----
 
 const P_KEYWORDS: &[&str] = &[
+    "action",
     "announce",
     "any",
     "as",
@@ -2872,6 +2909,7 @@ const P_KEYWORDS: &[&str] = &[
     "eventset",
     "exists",
     "exit",
+    "fair",
     "false",
     "float",
     "forall",
@@ -2921,6 +2959,7 @@ const P_KEYWORDS: &[&str] = &[
     "type",
     "values",
     "var",
+    "when",
     "while",
 ];
 

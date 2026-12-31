@@ -101,6 +101,7 @@ fn random_machines_and_specs_do_the_same_in_the_vm_and_in_generated_rust() {
     let (_, rust_cases) = fuzz_case_counts();
     let start = Instant::now();
     let mut steps = 0usize;
+    let mut actions = 0usize;
     let mut failed_runs = 0usize;
     let mut runs = 0usize;
     for i in 0..rust_cases as u64 {
@@ -120,17 +121,19 @@ fn random_machines_and_specs_do_the_same_in_the_vm_and_in_generated_rust() {
         );
         runs += reports.len();
         steps += reports.iter().map(|r| r.steps_compared).sum::<usize>();
+        actions += reports.iter().map(|r| r.actions).sum::<usize>();
         failed_runs += reports
             .iter()
             .filter(|r| r.ended_with_error.is_some())
             .count();
     }
     println!(
-        "Random machines and specs: {rust_cases} programs of each, {runs} runs, {steps} steps, {failed_runs} runs ended with an error, {:.2}s",
+        "Random machines and specs: {rust_cases} programs of each, {runs} runs, {steps} steps, {actions} of them actions, {failed_runs} runs ended with an error, {:.2}s",
         start.elapsed().as_secs_f64()
     );
     assert!(
         steps > runs * 2,
         "most runs should last for some steps: {steps} steps in {runs} runs"
     );
+    assert!(actions * 10 > steps, "{actions} actions in {steps} steps");
 }

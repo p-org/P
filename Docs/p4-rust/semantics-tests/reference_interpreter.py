@@ -133,22 +133,26 @@ class Interp:
 
     # ---- successors: list of (label, obligatory?, config)
     def succ(s, c):
+        s.discarded = False   # a required step is possible, but a false `assume` ends every run that takes it
         if c.err: return []
         out = []; ms = dict(c.ms); fl = dict(c.faults)
+        def must(label, ds):
+            s.discarded |= not ds
+            return [(label, True, d) for d in ds]
         for mid, m in c.ms:
             K = s.kinds[m.kind]
             if m.status == 'run':
-                out += [(mid + ' continues', True, d) for d in s.run(c, mid, m, True)]
+                out += must(mid + ' continues', s.run(c, mid, m, True))
             elif m.status == 'start':
                 m2 = m._replace(status='run', cont=tuple(s.S(m)['entry']) + ((('_fin',),) if m.boot else ()), did=False, src='entry')
-                out += [(mid + ' runs entry of ' + m.st, True, d) for d in s.run(c, mid, m2)]
+                out += must(mid + ' runs entry of ' + m.st, s.run(c, mid, m2))
             if m.status in ('ready', 'wait'):
                 el = s.eligible(m); seen = set()
                 for i in el:
                     x = m.buf[i]
                     if s.bufkind(m.kind) == 'bag' and x in seen: continue
                     seen.add(x)
-                    out += [(f'{mid} takes {x[1]} from {x[0]}', True, d) for d in s.deliver(c, mid, m, i)]
+                    out += must(f'{mid} takes {x[1]} from {x[0]}', s.deliver(c, mid, m, i))
                 if not el:
                     body = None
                     if m.status == 'ready' and 'idle' in s.S(m): body, rest = s.S(m)['idle'], ()
@@ -157,12 +161,13 @@ class Interp:
                             if e == 'idle': body, rest = b, m.cont[1:]
                     if body is not None:
                         m2 = m._replace(status='run', cont=tuple(body) + rest, did=s.sem.idle1, src='idle')
-                        out += [(mid + ' runs on idle', True, d) for d in s.run(c, mid, m2)]
+                        out += must(mid + ' runs on idle', s.run(c, mid, m2))
             if m.status == 'ready':
                 for (n, g, fair, b) in s.S(m).get('actions', ()):
                     if s.cond(g, dict(m.fields)):
                         m2 = m._replace(status='run', cont=tuple(b), did=False, src='action')
-                        out += [(f'{mid} fires {n}', fair == 'fair', d) for d in s.run(c, mid, m2)]
+                        ds = s.run(c, mid, m2)
+                        out += must(f'{mid} fires {n}', ds) if fair == 'fair' else [(f'{mid} fires {n}', False, d) for d in ds]
             if fl.get('crash ' + m.kind, 0) > 0 and m.status not in ('crashed', 'halted'):
                 out.append((mid + ' crashes', False, s.crash(c, mid, m)))
             if m.status == 'crashed' and 'restart' in K:
@@ -363,7 +368,7 @@ class Result:
         if any(m.status == 'run' for _, m in c.ms): return
         v = (view(c), c.sent)
         r.quiet.setdefault(v, c); r.both.setdefault((v, c.obs, c.hist), c)
-        if not any(ob for _, ob, _ in ss):
+        if not any(ob for _, ob, _ in ss) and not s.discarded:
             r.final.setdefault((view(c), c.obs), c)
             if any(m.status == 'wait' for _, m in c.ms): r.dead.setdefault((view(c), c.obs), c)
 
@@ -458,6 +463,10 @@ def gen(r, feats):
             if 'action' in feats and r.random() < .4:
                 b = tuple(x for x in body(n, 1, i, ns) if x[0] in ('send', 'announce'))
                 st['actions'] = [('t', ('<', 'k', 1), r.choice(['plain', 'fair']), (('set', 'k', 1),) + b)]
+            if 'actions' in feats and r.random() < .7:   # any body, and two that turn each other on or off
+                first, second = r.choice([(1, 2), (1, 1), (2, 2)])
+                st['actions'] = [('a', ('<', 'k', first), r.choice(['plain', 'fair']), (('set', 'k', ('+', 'k', 1)),) + body(n, 1, i, ns)),
+                                 ('b', ('==', 'k', second), r.choice(['plain', 'fair']), (('set', 'k', ('+', 'k', 1)),) + body(n, 2, i, ns))][:r.choice([1, 2])]
             states[f's{i}'] = st
         kinds[n] = dict(buffer=r.choice(feats['buffers']), start='s0', states=states, fields={'v': 0, 'k': 0})
     if 'new' in feats:

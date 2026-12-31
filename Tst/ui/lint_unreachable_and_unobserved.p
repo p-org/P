@@ -21,6 +21,18 @@ machine Main {
     state DeadState {} //~ WARN L0101
 }
 
+machine Other {
+    start state Waiting {
+        // An action can take the machine to another state.
+        action leave {
+            goto Left;
+            goto Waiting; //~ WARN L0103
+        }
+    }
+
+    state Left {}
+}
+
 scenario BadScenario observes ePing {
     start cold state TriviallyDone { //~ WARN L0102
         on ePing goto Done;

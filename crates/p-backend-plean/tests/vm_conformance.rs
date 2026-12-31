@@ -797,7 +797,9 @@ fn record_round_robin_trace(
             .iter()
             .filter_map(|a| match a {
                 StepAction::RunActor(id) => Some(*id),
-                StepAction::Choose { .. } | StepAction::Deliver { .. } => None,
+                StepAction::Choose { .. } | StepAction::Deliver { .. } | StepAction::Act { .. } => {
+                    None
+                }
             })
             .collect();
         if actor_ids.is_empty() {

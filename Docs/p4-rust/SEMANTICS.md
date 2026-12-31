@@ -55,7 +55,7 @@ If a segment fails, a checker that skips switches may report that failure instea
 ## 4. Actions
 
 - **4.1** An action belongs to a state. It may fire when the machine is ready in that state and its `when` condition holds. Ready means not running, not waiting in `receive`, and no entry code pending. **[D]**
-- **4.2** `when` reads only the machine's own fields, with no choice and no effects.
+- **4.2** `when` reads only the machine's own fields, with no choice and no effects. A condition that fails, for example because an index is out of range, is an error of the step that made the machine ready.
 - **4.3** A plain action may never fire. A `fair action` follows section 8.
 
 ## 5. Specs
@@ -143,7 +143,7 @@ PLean must reach the same states, errors and spec event orders as sections 2 to 
 
 ## 13. Emitted Rust
 
-A handler returns all its effects at once, in order. The host delivers the messages. `BUFFER` of each generated machine says which order the model declares, and the host must keep at least that order. A service that must survive a crash stores the machine's state, its still-deferred messages and the effects not yet released together, before it releases any effect. After a restart it releases the rest. If a handler fails, it returns the effects so far along with the error.
+A handler returns all its effects at once, in order. The host delivers the messages. `BUFFER` of each generated machine says which order the model declares, and the host must keep at least that order. For a machine with actions, `enabled_actions` lists those that are possible now, and `act` starts one. The host decides when. It must start each `fair action` that stays possible, sooner or later. A service that must survive a crash stores the machine's state, its still-deferred messages and the effects not yet released together, before it releases any effect. After a restart it releases the rest. If a handler fails, it returns the effects so far along with the error.
 
 The host gives out the ids of new machines. Code that generated Rust cannot run is refused when it is exported: `$`, `choose` and `receive`, among others. Entry code that can lead back to its own state (2.5b) runs all its rounds in one call, so a loop that never ends never returns. `p export --rust` warns about such code.
 

@@ -41,19 +41,23 @@ pub(crate) fn insert(
 
 /// The positions of the messages that can be taken next. `skipped` tells which ones the machine
 /// cannot take now. Of several equal messages in a bag only the first is offered, because taking
-/// any of them leads to the same state.
+/// any of them leads to the same state, unless it is remembered in which order the messages of the
+/// event were sent (`in_order`).
 pub(crate) fn takeable(
     kind: BufferKind,
     buffer: &VecDeque<QueuedEvent>,
     strings: &StringInterner,
     mut skipped: impl FnMut(&QueuedEvent) -> bool,
+    in_order: impl Fn(u32) -> bool,
 ) -> Vec<usize> {
     let mut found: Vec<usize> = Vec::new();
     for (i, message) in buffer.iter().enumerate() {
         let hidden = found.last().is_some_and(|&last| match kind {
             BufferKind::Queue => true,
             BufferKind::PerSender => buffer[last].sender == message.sender,
-            BufferKind::Bag => cmp_content(&buffer[last], message, strings).is_eq(),
+            BufferKind::Bag => {
+                cmp_content(&buffer[last], message, strings).is_eq() && !in_order(message.event_id)
+            }
         });
         if !hidden && !skipped(message) {
             found.push(i);

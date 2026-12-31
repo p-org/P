@@ -25,6 +25,7 @@ use crate::explicit::engine::{
 };
 use crate::explicit::{ExplicitConfig, ExplicitMode, ExplicitOutcome, NoReduction, Reduction};
 use crate::limits::LimitKind;
+use crate::properties::{PropertyStatus, add_reports};
 use crate::quality::coverage::CoverageAggregator;
 use crate::report::{CheckReport, Exploration, Verdict};
 
@@ -193,6 +194,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
     cov_agg.merge_snapshot(&explicit_out.check.coverage_snapshot);
 
     let mut specs_without_events = explicit_out.check.report.specs_without_events.clone();
+    let mut properties = explicit_out.check.report.properties.clone();
     let mut cut_at_step_bound = 0usize;
     let mut winning_arm: Option<CheckOutcome> = None;
     let mut timed_out = explicit_out.check.timed_out;
@@ -252,6 +254,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
             shrink_bug_trace: config.shrink_bug_trace,
             collect_coverage: true,
             stop_on_first_bug: true,
+            invariants: config.invariants,
         };
 
         let arm_out = BugFindingEngine::check_with_context(
@@ -266,6 +269,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
 
         total_schedules += arm_out.report.schedules_explored;
         total_pruned += arm_out.pruned_schedules;
+        add_reports(&mut properties, &arm_out.report.properties);
         specs_without_events.retain(|s| arm_out.report.specs_without_events.contains(s));
         cut_at_step_bound += arm_out.report.exploration.schedules_cut_at_step_bound;
         cov_agg.merge_snapshot(&arm_out.coverage_snapshot);
@@ -313,6 +317,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
         },
         liveness: phase1.liveness,
         specs_without_events,
+        properties,
         bugs_found,
         lints,
         bug,
@@ -567,6 +572,19 @@ pub fn run_mutation_check(
     mutant_cfg.expect_bug = false;
     mutant_cfg.shrink_bug_trace = false;
 
+    // What this test reaches without a mutation. Another test may have to reach the rest.
+    let reached: Vec<String> = if config.invariants && !core.verif.reachables.is_empty() {
+        let registry = Arc::clone(&registry);
+        let original =
+            ExplicitEngine::run(core, Arc::clone(&code), plan_idx, registry, &mutant_cfg);
+        (original.check.report.properties.into_iter())
+            .filter(|p| p.status == PropertyStatus::Reached)
+            .map(|p| p.name)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut killed = 0usize;
     let mut surviving_mutants = Vec::new();
 
@@ -584,7 +602,15 @@ pub fn run_mutation_check(
         );
 
         // A mutant that only makes the search stop at a limit was not caught by a spec.
-        if outcome.check.report.verdict == Verdict::Bug {
+        let report = &outcome.check.report;
+        let caught = match report.verdict {
+            Verdict::Bug => true,
+            Verdict::NotReached => {
+                (report.properties.iter()).any(|p| p.is_unreached() && reached.contains(&p.name))
+            }
+            _ => false,
+        };
+        if caught {
             killed += 1;
         } else {
             let fun = &code.funs[cand.func_idx];

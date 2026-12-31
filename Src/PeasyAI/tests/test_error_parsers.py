@@ -365,6 +365,9 @@ class TestPCheckerErrorParser:
             ("deadlock", CheckerErrorCategory.DEADLOCK),
             ("liveness_violation", CheckerErrorCategory.LIVENESS_VIOLATION),
             ("queue_overflow", CheckerErrorCategory.QUEUE_OVERFLOW),
+            ("invariant_violation", CheckerErrorCategory.INVARIANT_VIOLATION),
+            ("init_condition_violation", CheckerErrorCategory.INIT_CONDITION_VIOLATION),
+            ("axiom_violation", CheckerErrorCategory.AXIOM_VIOLATION),
         ],
     )
     def test_parse_bug_categories(self, cat_str, expected):
@@ -377,6 +380,7 @@ class TestPCheckerErrorParser:
         )
         error = PCheckerErrorParser().parse(report)
         assert error.category == expected
+        assert error.root_cause and error.suggested_fixes
 
     def test_parse_unknown_or_empty(self):
         parser = PCheckerErrorParser()

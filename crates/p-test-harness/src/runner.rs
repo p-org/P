@@ -33,6 +33,7 @@ use p_vm::code::Code;
 use p_vm::codec::{decode_canonical, encode_canonical};
 use p_vm::compile::compile_program;
 use p_vm::hash::{hash_full, incremental_state_hash};
+use p_vm::property::{Properties, PropertyWatch};
 use p_vm::replay::{ReplayDriver, TraceEventKind, TraceRecorder};
 use p_vm::runtime::{Runtime, RuntimeConfig};
 use p_vm::{ForeignRegistry, StepAction, VmError, VmStepper};
@@ -114,7 +115,7 @@ pub fn run_p_source(name: &str, src: &str) -> Result<TestRunReport, String> {
 // 1. Static modes (`compile-pass`, `compile-fail`, `lint`) + LSP parity
 // ============================================================================
 
-fn compile_in_mem(
+pub fn compile_in_mem(
     name: &str,
     src: &str,
     strict_errors: bool,
@@ -783,6 +784,10 @@ fn run_check_or_conformance_mode(
     for plan_idx in 0..code.plans.len() {
         // Verify `hash_incremental == hash_full` and `decode(encode(s)) == s` codec round-trip.
         verify_vm_invariants(&code, plan_idx)?;
+        if dirs.invariants {
+            let properties = Properties::compile(core, &code, plan_idx);
+            verify_vm_invariants_with(&code, plan_idx, Some(&properties))?;
+        }
         report.vm_invariants_verified = true;
 
         let mut ran_rust_emit = false;
@@ -823,6 +828,7 @@ fn run_check_or_conformance_mode(
                             default_buffer: buffer,
                             run_lints: false,
                             shrink_bug_trace: dirs.verify_shrink,
+                            invariants: dirs.invariants,
                             ..CheckConfig::default()
                         };
                         let outcome = BugFindingEngine::check_with_context(
@@ -858,6 +864,7 @@ fn run_check_or_conformance_mode(
                             default_buffer: buffer,
                             check_liveness: dirs.liveness,
                             shrink_bug_trace: dirs.verify_shrink,
+                            invariants: dirs.invariants,
                             ..ExplicitConfig::default()
                         };
                         let exp_out = run_explicit_engine_with(
@@ -907,6 +914,7 @@ fn run_check_or_conformance_mode(
             {
                 verify_bug_replay_and_shrink(
                     name,
+                    core,
                     &code,
                     plan_idx,
                     expected_bug,
@@ -1012,7 +1020,11 @@ pub fn run_explicit_engine_with(
         }
         EngineKind::PexDpor | EngineKind::PexAmple => {
             cfg.enable_dpor = true;
-            if !dpor_works {
+            if cfg.invariants {
+                // The engine has to notice by itself that it cannot use the reduction.
+                cfg.check_liveness &= engine == EngineKind::PexAmple;
+                ExplicitEngine::run_with_context(core, code, plan_idx, reg, sm, &cfg)
+            } else if !dpor_works {
                 ExplicitEngine::run_with_context(core, code, plan_idx, reg, sm, &cfg)
             } else if !cfg.check_liveness && engine == EngineKind::PexDpor {
                 run_source_set_dpor_with_context(core, code, plan_idx, reg, sm, &cfg)
@@ -1052,13 +1064,28 @@ fn verify_outcome_matches(
             ));
         }
     }
+    for wanted in &dirs.expect_properties {
+        let lines: Vec<String> = report.properties.iter().map(|p| p.describe()).collect();
+        if !lines.iter().any(|line| line.contains(wanted)) {
+            return Err(format!(
+                "'{name}' [{engine_label}, {buffer:?}] expected a property line containing '{wanted}', got {lines:#?}"
+            ));
+        }
+    }
     match expected {
-        ExpectVerdict::Incomplete(_) | ExpectVerdict::Discarded => {
+        ExpectVerdict::Incomplete(_)
+        | ExpectVerdict::Discarded
+        | ExpectVerdict::InvariantsNotChecked
+        | ExpectVerdict::NotReached => {
             let as_expected = match expected {
                 ExpectVerdict::Incomplete(limit) => {
                     report.verdict == Verdict::Incomplete
                         && report.limits.iter().any(|hit| hit.limit == limit)
                 }
+                ExpectVerdict::InvariantsNotChecked => {
+                    report.verdict == Verdict::InvariantsNotChecked
+                }
+                ExpectVerdict::NotReached => report.verdict == Verdict::NotReached,
                 _ => report.verdict == Verdict::AllRunsDiscarded,
             };
             if !as_expected || report.ok {
@@ -1158,13 +1185,27 @@ fn verify_outcome_matches(
 /// - `decode_canonical(encode_canonical(&rt))` round-trips byte-identically, preserves both
 ///   incremental and full hashes, and preserves `enabled_actions()`.
 pub fn verify_vm_invariants(code: &Arc<Code>, plan_idx: usize) -> Result<(), String> {
+    verify_vm_invariants_with(code, plan_idx, None)
+}
+
+/// The same with what `properties` remember about the past as part of the state. The properties
+/// themselves are not evaluated.
+pub fn verify_vm_invariants_with(
+    code: &Arc<Code>,
+    plan_idx: usize,
+    properties: Option<&Properties>,
+) -> Result<(), String> {
+    let config = RuntimeConfig {
+        properties: properties.map(|p| PropertyWatch::new(Arc::new(p.only(|_| false)))),
+        ..RuntimeConfig::default()
+    };
     let reg = Arc::new(ForeignRegistry::new());
     for walk in 0u64..3 {
         let mut rt = match Runtime::new_with_config(
             Arc::clone(code),
             plan_idx,
             Arc::clone(&reg),
-            RuntimeConfig::default(),
+            config.clone(),
         ) {
             Ok(rt) => rt,
             Err(_) => return Ok(()),
@@ -1203,7 +1244,8 @@ fn check_single_state_invariants(
 
     let encoded = encode_canonical(rt);
     let mut decoded = decode_canonical(Arc::clone(code), Arc::clone(reg), &encoded)
-        .map_err(|e| format!("VM CODEC DECODE FAILED (walk={walk}, step={step_idx}): {e}"))?;
+        .map_err(|e| format!("VM CODEC DECODE FAILED (walk={walk}, step={step_idx}): {e}"))?
+        .with_properties(rt.config().properties.clone());
     let re_encoded = encode_canonical(&decoded);
     if encoded != re_encoded {
         return Err(format!(
@@ -1249,6 +1291,7 @@ struct CapturedBugTrace {
 #[allow(clippy::too_many_arguments)]
 fn verify_bug_replay_and_shrink(
     name: &str,
+    core: &CoreProgram,
     code: &Arc<Code>,
     plan_idx: usize,
     expected_bug: ExpectedBug,
@@ -1259,6 +1302,9 @@ fn verify_bug_replay_and_shrink(
 ) -> Result<(), String> {
     let runtime_config = RuntimeConfig {
         default_buffer: buffer,
+        properties: dirs
+            .invariants
+            .then(|| PropertyWatch::new(Arc::new(Properties::compile(core, code, plan_idx)))),
         ..RuntimeConfig::default()
     };
     let reg = Arc::new(ForeignRegistry::new());
@@ -1412,7 +1458,7 @@ fn verify_bug_replay_and_shrink(
                             "verify-shrink wrong bug category for '{name}': got {err:?}, expected {target_cat:?}"
                         ));
                     }
-                    if captured.vm_error.as_ref() != Some(&err) {
+                    if !(captured.vm_error.as_ref()).is_some_and(|e| is_same_bug(e, &err)) {
                         return Err(format!(
                             "verify-shrink replaced the bug for '{name}': got {err:?}, expected {:?}",
                             captured.vm_error
@@ -1444,6 +1490,16 @@ fn is_bug_at_end(rt: &Runtime, category: BugCategory) -> bool {
         BugCategory::Deadlock => rt.is_deadlocked(),
         BugCategory::LivenessViolation => rt.has_hot_monitor(),
         _ => false,
+    }
+}
+
+/// A shorter run may break the same invariant with other values.
+fn is_same_bug(a: &VmError, b: &VmError) -> bool {
+    match (a, b) {
+        (VmError::PropertyViolated(a), VmError::PropertyViolated(b)) => {
+            (a.kind, &a.name) == (b.kind, &b.name)
+        }
+        _ => a == b,
     }
 }
 
@@ -1590,7 +1646,11 @@ fn bfs_capture_actions(
     q.push_back((encode_canonical(&root), Vec::new()));
 
     while let Some((bytes, path)) = q.pop_front() {
-        let rt = decode_canonical(Arc::clone(code), Arc::clone(reg), &bytes).ok()?;
+        let decode = || {
+            let rt = decode_canonical(Arc::clone(code), Arc::clone(reg), &bytes).ok()?;
+            Some(rt.with_properties(runtime_config.properties.clone()))
+        };
+        let rt = decode()?;
         let enabled = rt.enabled_actions();
         if rt.may_end(&enabled) && is_bug_at_end(&rt, target_cat) {
             return Some(CapturedBugTrace {
@@ -1599,7 +1659,7 @@ fn bfs_capture_actions(
             });
         }
         for act in enabled {
-            let mut next = decode_canonical(Arc::clone(code), Arc::clone(reg), &bytes).ok()?;
+            let mut next = decode()?;
             let mut next_path = path.clone();
             next_path.push(act);
             match next.step(act) {

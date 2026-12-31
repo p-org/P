@@ -10,8 +10,8 @@ use crate::check::BodyChecker;
 use crate::env::AstIndex;
 use crate::hir::{
     AxiomId, FunId, GroupId, HirAxiom, HirExpr, HirExprKind, HirInitCondition, HirInvariant,
-    HirInvariantGroup, HirLValue, HirLValueKind, HirProofBlock, HirProofItem, HirStateAction,
-    HirStmt, InitId, InvariantId, MachineId, Program, ProofId, PureId,
+    HirInvariantGroup, HirLValue, HirLValueKind, HirProofBlock, HirProofItem, HirReachable,
+    HirStateAction, HirStmt, InitId, InvariantId, MachineId, Program, ProofId, PureId, ReachableId,
 };
 use crate::index::SymbolRef;
 use crate::ty::{PType, format_type, is_assignable_from, is_same_type};
@@ -161,6 +161,21 @@ pub fn check_verification_and_ghosts(
             id: iid,
             body: hb,
             span: ic.span,
+        });
+    }
+
+    for &(file_idx, decl_idx) in &ast_index.reachable_asts {
+        let TopDecl::Reachable(r) = &files[file_idx].decls[decl_idx] else {
+            continue;
+        };
+        let body = check_bool_verif_expr(&r.body, "reachable", prog, diag)?;
+        let id = ReachableId(prog.verif.reachables.len() as u32);
+        prog.index.record_def(SymbolRef::Reachable(id), r.name.span);
+        prog.verif.reachables.push(HirReachable {
+            id,
+            name: r.name.name.clone(),
+            body,
+            span: r.span,
         });
     }
 

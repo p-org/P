@@ -43,6 +43,13 @@ pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -
         let _ = writeln!(out, "  {note}");
     }
 
+    if !report.properties.is_empty() {
+        let _ = writeln!(out, "Properties ({}):", report.properties.len());
+        for property in &report.properties {
+            let _ = writeln!(out, "  - {}", property.describe());
+        }
+    }
+
     if !report.lints.is_empty() {
         let _ = writeln!(out, "Lints ({}):", report.lints.len());
         for lint in &report.lints {
@@ -96,7 +103,12 @@ pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -
                 "queue" => String::new(),
                 kind => format!("--default-buffer {kind} "),
             };
-            let _ = writeln!(out, "  Replay:   {buffer}--strategy {spec}");
+            let invariants = if report.properties.is_empty() {
+                ""
+            } else {
+                "--invariants "
+            };
+            let _ = writeln!(out, "  Replay:   {buffer}{invariants}--strategy {spec}");
         }
         if let Some(path) = &bug.full_trace_path {
             let _ = writeln!(out, "  Saved to: {path}");
@@ -142,6 +154,8 @@ pub(crate) fn status_label(report: &CheckReport) -> &'static str {
     match report.verdict {
         _ if report.ok => "PASS",
         Verdict::Incomplete => "INCOMPLETE",
+        Verdict::InvariantsNotChecked => "INVARIANTS NOT CHECKED",
+        Verdict::NotReached => "NOT REACHED",
         Verdict::AllRunsDiscarded | Verdict::NoTests => "NOTHING CHECKED",
         _ => "FAIL",
     }
@@ -154,6 +168,9 @@ fn category_label(cat: BugCategory) -> &'static str {
         BugCategory::AssertionFailure => "assertion_failure",
         BugCategory::Deadlock => "deadlock",
         BugCategory::LivenessViolation => "liveness_violation",
+        BugCategory::InvariantViolation => "invariant_violation",
+        BugCategory::InitConditionViolation => "init_condition_violation",
+        BugCategory::AxiomViolation => "axiom_violation",
     }
 }
 

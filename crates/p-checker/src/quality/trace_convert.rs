@@ -37,7 +37,7 @@ pub fn replay_for_bug_report(
         Arc::clone(&code),
         plan_idx,
         Arc::clone(&registry),
-        runtime_config,
+        runtime_config.for_replay(actions.len()),
         Some(TraceRecorder::new(test_case)),
         Some(CoverageTracker::new()),
     ) {
@@ -72,6 +72,7 @@ pub fn replay_for_bug_report(
                 original_steps,
                 shrunk_trace_summary: vec![step],
                 full_trace_path: None,
+                property: None,
             };
             return (trace, summary, CoverageSnapshot::default());
         }
@@ -199,6 +200,10 @@ pub fn replay_for_bug_report(
         original_steps,
         shrunk_trace_summary: summary_steps,
         full_trace_path: None,
+        property: match &triggered_err {
+            Some(VmError::PropertyViolated(violation)) => Some((&**violation).into()),
+            _ => None,
+        },
     };
 
     (trace, summary, cov)
@@ -246,7 +251,7 @@ pub(crate) fn failing_machine(err: &VmError) -> Option<MachineInstanceId> {
         | VmError::UnhandledEvent { machine, .. }
         | VmError::NullTarget { machine }
         | VmError::QueueOverflow { machine } => Some(*machine),
-        VmError::Deadlock | VmError::InvalidOperation(_) => None,
+        VmError::Deadlock | VmError::InvalidOperation(_) | VmError::PropertyViolated(_) => None,
     }
 }
 
@@ -262,7 +267,7 @@ fn compact_summary_steps(steps: &[TraceStep]) -> Vec<TraceStep> {
     out
 }
 
-fn span_to_json(span: Span, sm: Option<&SourceMap>) -> Option<JsonSpan> {
+pub(crate) fn span_to_json(span: Span, sm: Option<&SourceMap>) -> Option<JsonSpan> {
     if span.is_dummy() {
         return None;
     }
@@ -450,6 +455,18 @@ fn extract_vm_error_details(
         } => (Some(*machine), Some(state.clone()), Some(event.clone())),
         VmError::NullTarget { machine } => (Some(*machine), None, None),
         VmError::QueueOverflow { machine } => (Some(*machine), None, None),
+        VmError::PropertyViolated(violation) => {
+            let none = || None;
+            return (
+                category,
+                message,
+                none(),
+                none(),
+                none(),
+                none(),
+                Some(violation.span),
+            );
+        }
         VmError::Deadlock | VmError::InvalidOperation(_) => (None, None, None),
     };
     // The place of the statement that failed. Without one, no code failed, for example because a
@@ -587,6 +604,7 @@ pub fn format_vm_error(code: &Code, rt: Option<&Runtime>, err: &VmError) -> Stri
             format!("Event queue overflow in machine {}", fmt_m(*machine))
         }
         VmError::InvalidOperation(msg) => msg.clone(),
+        VmError::PropertyViolated(violation) => violation.message(),
     }
 }
 
@@ -858,6 +876,7 @@ fn convert_recorded_events(code: &Code, rt: &Runtime, events: &[TraceEvent]) -> 
                         }
                         None => ("System".to_string(), None, None),
                     },
+                    VmError::PropertyViolated(_) => ("System".to_string(), None, None),
                 };
                 TraceStep {
                     step,

@@ -13,6 +13,7 @@ use crate::buffer::BufferKind;
 use crate::code::{Code, RecvCaseCode};
 use crate::foreign::{ForeignRegistry, ForeignType};
 use crate::meta::MachineInstanceId;
+use crate::property::{Kept, Place, Record};
 use crate::runtime::{
     CallFrame, ChooseDomain, MachineInstance, MachineStage, MonitorInstance, QueuedEvent, Runtime,
     RuntimeConfig, TransitionCont,
@@ -601,6 +602,23 @@ pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
         enc.write_bytes(s.as_bytes());
     }
 
+    for kept in [&rt.record.left, &rt.record.in_order] {
+        enc.write_var_u64(kept.len() as u64);
+        for k in kept {
+            enc.write_u32(k.event);
+            enc.write_value(&k.payload);
+            enc.write_u32(k.target.0);
+            enc.write_u8(k.place as u8);
+            enc.write_opt_u32(k.sender.map(|s| s.0));
+            enc.write_u32(k.count);
+        }
+    }
+    enc.write_var_u64(rt.record.assigned.len() as u64);
+    for &(machine, field) in &rt.record.assigned {
+        enc.write_u32(machine.0);
+        enc.write_u16(field);
+    }
+
     // Encode monitors.
     enc.write_var_u64(rt.monitors.len() as u64);
     for mon in &rt.monitors {
@@ -831,7 +849,14 @@ pub fn encode_state_key(rt: &Runtime, respect_unhashed: bool) -> Box<[u8]> {
         }
     }
 
+    sk_write_history(&mut buf, rt);
     buf.into_boxed_slice()
+}
+
+/// Appends what the properties of `rt` need to know about the past.
+pub(crate) fn sk_write_history(buf: &mut Vec<u8>, rt: &Runtime) {
+    let history = rt.history_bytes(&|m| m.0, &|out, v| sk_encode_value(out, v, &rt.strings));
+    sk_write_bytes_lp(buf, &history);
 }
 
 fn sk_write_var_u64(buf: &mut Vec<u8>, mut v: u64) {
@@ -1068,6 +1093,7 @@ pub fn decode_canonical_with(
         default_buffer,
         send_all_in_order: dec.read_u8()? != 0,
         spec_events: None,
+        properties: None,
     };
 
     let mut strings = code.make_interner();
@@ -1075,6 +1101,29 @@ pub fn decode_canonical_with(
     for _ in 0..extra_str_count {
         let s = dec.read_str()?;
         strings.intern(s);
+    }
+
+    let mut record = Record::default();
+    for kept in [&mut record.left, &mut record.in_order] {
+        for _ in 0..dec.read_usize()? {
+            kept.push(Kept {
+                event: dec.read_u32()?,
+                payload: dec.read_value(&strings, &registry, foreign_decoder)?,
+                target: MachineInstanceId(dec.read_u32()?),
+                place: match dec.read_u8()? {
+                    0 => Place::Waits,
+                    1 => Place::Taken,
+                    2 => Place::Gone,
+                    t => return Err(format!("invalid message place {t}")),
+                },
+                sender: dec.read_opt_u32()?.map(MachineInstanceId),
+                count: dec.read_u32()?,
+            });
+        }
+    }
+    for _ in 0..dec.read_usize()? {
+        let machine = MachineInstanceId(dec.read_u32()?);
+        record.assigned.insert((machine, dec.read_u16()?));
     }
 
     let mon_count = dec.read_usize()?;
@@ -1246,5 +1295,6 @@ pub fn decode_canonical_with(
         next_instance_id,
         step_count,
         in_setup,
+        record,
     ))
 }

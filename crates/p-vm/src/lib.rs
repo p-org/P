@@ -10,6 +10,7 @@ pub mod compile;
 pub mod foreign;
 pub mod hash;
 pub mod meta;
+pub mod property;
 pub mod replay;
 pub mod runtime;
 pub mod value;

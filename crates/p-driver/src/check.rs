@@ -5,6 +5,7 @@ use std::sync::Arc;
 use p_checker::explicit::auto::{MutationReport, run_mutation_check};
 use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
+use p_checker::properties::combine_tests;
 use p_checker::{
     BufferKind, BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport,
     ExecutionTrace, ExplicitConfig, ExplicitMode, NotEvaluated, ProgressEvent,
@@ -309,6 +310,11 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 opts.feedback_pct.timeline_repr = parse_timeline_repr(val)?;
                 i += 2;
             }
+            "--invariants" => {
+                opts.config.invariants = true;
+                opts.explicit.invariants = true;
+                i += 1;
+            }
             "--mutation" => {
                 opts.mutation = true;
                 i += 1;
@@ -408,6 +414,13 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
     if opts.json && opts.ndjson {
         return Err("--json and --ndjson are mutually exclusive".to_string());
     }
+    if opts.config.invariants && opts.mode == "feedbackpct" {
+        return Err(
+            "--invariants does not work with --mode feedbackpct; use bugfinding, pex, bfs, iddfs \
+             or auto"
+                .to_string(),
+        );
+    }
 
     Ok(Some(opts))
 }
@@ -490,6 +503,10 @@ Options:
   --expect-bug                   Succeed only if a bug is found
   --sch-feedbackpct [d]          Run Fest feedback-guided PCT scenario coverage
   --timeline <repr>              pairwise | kgram[:k] | causal | hybrid (default: hybrid)
+  --invariants                   Also evaluate each `invariant` in every state in which no handler is running, look for
+                                 such a state that satisfies each `reachable`, and evaluate each `init-condition` and
+                                 `axiom` when the main machine has created the system; the report says how often, and
+                                 names those that cannot be checked (switches --dpor off)
   --mutation                     Run bytecode mutation testing on the selected plan
   --timeout <secs>               Maximum checking duration in seconds
   --max-queue-size <N>           Bound per-machine inbox queue length; runs that need more are cut (incomplete)
@@ -508,13 +525,15 @@ Options:
 
 Exit codes:
   0  pass (with --expect-bug: a bug was found)
-  1  bug found, expected bug not found, or compile error
+  1  bug found, expected bug not found, compile error, or no test that ran got to a state that
+     satisfies some `reachable` (NOT REACHED, only with --invariants)
   2  command-line usage error
   3  no bug, but no pass either: the check stopped at a limit (INCOMPLETE), every run was
-     discarded by a false `assume`, or the model declares no test (NOTHING CHECKED)
+     discarded by a false `assume`, the model declares no test (NOTHING CHECKED), or some
+     invariant was not checked (INVARIANTS NOT CHECKED, only with --invariants)
 
-`p check` does not evaluate `invariant`, `init-condition` and `axiom`, and says so if the model has
-any. `p verify` uses them.
+Without --invariants, `p check` does not evaluate `invariant`, `init-condition`, `axiom` and
+`reachable`, and says so if the model has any. `p verify` uses the first three in proofs.
 
 A model without a `test` is checked only if it has a machine `Main` without a parameter. That
 check starts with this machine, includes every machine and spec, and is called `Default`.
@@ -615,6 +634,10 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     // 5. Run selected verification engine on each selected plan.
     let registry = Arc::new(ForeignRegistry::new());
     let several = selected_indices.len() > 1;
+    let not_run = runnable_plans(&code).count() - selected_indices.len();
+    // The traces of the last reports, which wait for the other tests: a later test may reach or
+    // check what one of them did not.
+    let mut waiting: Vec<Option<ExecutionTrace>> = Vec::new();
     let mut mutation_reports: Vec<MutationReportJson> = Vec::new();
     let mut reports: Vec<CheckReport> = Vec::new();
 
@@ -746,7 +769,9 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             }
         };
 
-        outcome.report.not_evaluated = NotEvaluated::of(core);
+        if !opts.config.invariants {
+            outcome.report.not_evaluated = NotEvaluated::of(core);
+        }
 
         // 6. Optional `--legacy-output` artifact emission via `host.write_file`.
         if opts.legacy_output {
@@ -785,15 +810,23 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         }
 
         // 7. Render selected primary view to stdout.
-        emit_report(
-            host,
-            &opts,
-            &outcome.report,
-            outcome.trace.as_ref(),
-            several,
-        );
-
+        if !waiting.is_empty() || outcome.report.waits_for_other_tests() {
+            waiting.push(outcome.trace);
+        } else {
+            let trace = outcome.trace.as_ref();
+            emit_report(host, &opts, &outcome.report, trace, several);
+        }
         reports.push(outcome.report);
+    }
+    if !waiting.is_empty() {
+        combine_tests(&mut reports, not_run);
+        for report in &mut reports {
+            report.apply_expect_bug(opts.explicit.expect_bug);
+        }
+        let printed = reports.len() - waiting.len();
+        for (report, trace) in reports[printed..].iter().zip(&waiting) {
+            emit_report(host, &opts, report, trace.as_ref(), several);
+        }
     }
 
     if opts.mutation {
@@ -939,6 +972,8 @@ fn mermaid_note(report: &CheckReport) -> String {
     let result = match report.verdict {
         Verdict::Pass => "passed",
         Verdict::Incomplete => "did not finish",
+        Verdict::InvariantsNotChecked => "did not check every invariant",
+        Verdict::NotReached => "did not reach every `reachable`",
         Verdict::AllRunsDiscarded | Verdict::NoTests => "checked nothing",
         Verdict::Bug | Verdict::ExpectedBugNotFound | Verdict::NotRun => "failed",
     };

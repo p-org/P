@@ -11,8 +11,9 @@ use smol_str::SmolStr;
 
 use crate::constants::{check_constants, check_field_values};
 use crate::env::{
-    AstIndex, alloc_var, check_global_param_collision, handler_param_type, lookup_action_condition,
-    lookup_fun_body, resolve_event_ref, resolve_type_expr,
+    AstIndex, alloc_var, check_constant_collision, check_global_param_collision,
+    handler_param_type, lookup_action_condition, lookup_fun_body, resolve_event_ref,
+    resolve_type_expr,
 };
 use crate::hir::{
     EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,
@@ -24,6 +25,9 @@ use crate::literals::has_literal;
 use crate::methods::{FOUND_HELP, Pop, is_index_of, no_place};
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
 use crate::values::plain_text;
+
+/// What errors call a variable of `forall` or `exists`.
+const QUANTIFIED: &str = "quantifier variable";
 
 /// Runs Pass 2A: per-machine structural validation (`start` state, handler arity, payload matching,
 /// static/foreign handler prohibition).
@@ -3827,6 +3831,7 @@ impl<'a> BodyChecker<'a> {
                     )?;
                     return Ok(err_expr(*span));
                 }
+                check_constant_collision(binder, QUANTIFIED, self.prog, self.diag)?;
                 let vid = alloc_var(
                     self.prog,
                     binder.name.clone(),
@@ -3882,6 +3887,7 @@ impl<'a> BodyChecker<'a> {
                 let mut frame = FxHashMap::default();
                 let mut b_ids = Vec::with_capacity(binders.len());
                 for b in binders {
+                    check_constant_collision(&b.name, QUANTIFIED, self.prog, self.diag)?;
                     let bty = resolve_type_expr(&b.ty, self.prog, self.diag)?;
                     let vid = alloc_var(
                         self.prog,

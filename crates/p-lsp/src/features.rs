@@ -414,6 +414,10 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
                 .unwrap_or_default();
             format_md_block(&format!("implementation {}{main_str}", imp.name), &[])
         }
+        SymbolRef::Reachable(id) => {
+            let name = &prog.verif.reachables[id.0 as usize].name;
+            format_md_block(&format!("reachable {name}"), &[])
+        }
         SymbolRef::Invariant(inv_id) => {
             let inv = &prog.verif.invariants[inv_id.0 as usize];
             let mut extra = Vec::new();
@@ -866,29 +870,19 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
                 return Err(format!("implementation '{new_name}' already exists"));
             }
         }
-        SymbolRef::Invariant(id) => {
-            if prog
-                .verif
+        SymbolRef::Invariant(_) | SymbolRef::Reachable(_) | SymbolRef::Group(_) => {
+            let v = &prog.verif;
+            let taken = (v
                 .invariants
                 .iter()
-                .any(|inv| inv.id != id && inv.name == new_name)
-                || prog.verif.groups.iter().any(|g| g.name == new_name)
-            {
+                .map(|i| (SymbolRef::Invariant(i.id), &i.name)))
+            .chain((v.reachables.iter()).map(|r| (SymbolRef::Reachable(r.id), &r.name)))
+            .chain((v.groups.iter()).map(|g| (SymbolRef::Group(g.id), &g.name)))
+            .any(|(other, name)| other != sym && name == new_name)
+                || (v.axioms.iter()).any(|a| a.name.as_deref() == Some(new_name));
+            if taken {
                 return Err(format!(
-                    "verification invariant or group '{new_name}' already exists"
-                ));
-            }
-        }
-        SymbolRef::Group(id) => {
-            if prog
-                .verif
-                .groups
-                .iter()
-                .any(|g| g.id != id && g.name == new_name)
-                || prog.verif.invariants.iter().any(|inv| inv.name == new_name)
-            {
-                return Err(format!(
-                    "verification invariant or group '{new_name}' already exists"
+                    "an invariant, axiom, lemma, theorem or reachable '{new_name}' already exists"
                 ));
             }
         }
@@ -1006,16 +1000,15 @@ fn fun_declares_var_named(
     name: &str,
     exclude_vid: Option<VarId>,
 ) -> bool {
+    // A `send all` has variables that the program does not see, and they have no place in it.
+    let has_name = |vid: VarId| {
+        let var = &prog.vars[vid.0 as usize];
+        Some(vid) != exclude_vid && var.name == name && !var.span.is_dummy()
+    };
     let f = &prog.funs[fid.0 as usize];
-    for &vid in f
-        .params
-        .iter()
-        .chain(f.locals.iter())
-        .chain(f.ret_var.iter())
-    {
-        if Some(vid) != exclude_vid && prog.vars[vid.0 as usize].name == name {
-            return true;
-        }
+    let mut declared = f.params.iter().chain(&f.locals).chain(&f.ret_var);
+    if declared.any(|&vid| has_name(vid)) {
+        return true;
     }
     let mut qvars = Vec::new();
     for e in f.requires.iter().chain(f.ensures.iter()) {
@@ -1024,9 +1017,7 @@ fn fun_declares_var_named(
     for s in &f.body {
         collect_stmt_quant_binders(s, &mut qvars);
     }
-    qvars
-        .iter()
-        .any(|&vid| Some(vid) != exclude_vid && prog.vars[vid.0 as usize].name == name)
+    qvars.into_iter().any(has_name)
 }
 
 fn collect_nested_receive_funs(prog: &Program, fid: FunId, out: &mut Vec<FunId>) {
@@ -1327,6 +1318,7 @@ fn check_global_value_capture_in_inner_scopes(
         .map(|i| &i.body)
         .chain(prog.verif.axioms.iter().map(|a| &a.body))
         .chain(prog.verif.inits.iter().map(|i| &i.body))
+        .chain(prog.verif.reachables.iter().map(|r| &r.body))
     {
         if expr_references_sym(e, sym) {
             let mut qvars = Vec::new();
@@ -1400,6 +1392,7 @@ fn check_quant_binder_rename_conflict(
         .map(|i| &i.body)
         .chain(prog.verif.axioms.iter().map(|a| &a.body))
         .chain(prog.verif.inits.iter().map(|i| &i.body))
+        .chain(prog.verif.reachables.iter().map(|r| &r.body))
     {
         let mut qvars = Vec::new();
         collect_expr_quant_binders(e, &mut qvars);
@@ -1423,6 +1416,7 @@ fn verif_exprs_reference_sym(prog: &Program, sym: SymbolRef) -> bool {
         .map(|i| &i.body)
         .chain(prog.verif.axioms.iter().map(|a| &a.body))
         .chain(prog.verif.inits.iter().map(|i| &i.body))
+        .chain(prog.verif.reachables.iter().map(|r| &r.body))
         .any(|e| expr_references_sym(e, sym))
 }
 
@@ -1690,6 +1684,7 @@ fn symbol_name(prog: &Program, sym: SymbolRef) -> Option<&str> {
         SymbolRef::Test(id) => prog.tests[id.0 as usize].name.as_str(),
         SymbolRef::Impl(id) => prog.impls[id.0 as usize].name.as_str(),
         SymbolRef::Invariant(id) => prog.verif.invariants[id.0 as usize].name.as_str(),
+        SymbolRef::Reachable(id) => prog.verif.reachables[id.0 as usize].name.as_str(),
         SymbolRef::Group(id) => prog.verif.groups[id.0 as usize].name.as_str(),
     })
 }
@@ -1934,7 +1929,9 @@ fn find_enclosing_scope_at(sf: &SourceFile, offset: u32, prog: &Program) -> Encl
                 }
                 return scope;
             }
-            TopDecl::Invariant(inv) if span_contains(inv.span, offset) => {
+            TopDecl::Invariant(inv) | TopDecl::Reachable(inv)
+                if span_contains(inv.span, offset) =>
+            {
                 scope.in_verif_top_decl = true;
                 return scope;
             }
@@ -2828,11 +2825,15 @@ pub fn document_symbols(snap: &AnalysisSnapshot, uri: &str) -> Vec<DocumentSymbo
                     }
                 }
             }
-            TopDecl::Invariant(inv) => {
+            TopDecl::Invariant(inv) | TopDecl::Reachable(inv) => {
+                let kind = match decl {
+                    TopDecl::Reachable(_) => "reachable",
+                    _ => "invariant",
+                };
                 if let Some(sym) = make_doc_symbol(
                     sf,
                     inv.name.as_str(),
-                    Some("invariant".to_string()),
+                    Some(kind.to_string()),
                     symbol_kind::PROPERTY,
                     inv.span,
                     inv.name.span,
@@ -3106,6 +3107,7 @@ const P_KEYWORDS: &[&str] = &[
     "print",
     "pure",
     "raise",
+    "reachable",
     "receive",
     "receives",
     "replace",

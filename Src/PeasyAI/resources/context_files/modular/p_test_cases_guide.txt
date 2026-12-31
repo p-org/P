@@ -110,6 +110,68 @@ For each test case, the P checker automatically verifies several properties acro
    - Liveness properties are eventually satisfied (the system does not remain indefinitely in a "hot" state)
 </properties_checked>
 
+<invariants_in_tests>
+## Invariants, Init Conditions and Reachable States
+
+A spec watches events. An `invariant` looks at the machines and the messages themselves. The option `invariants` of the check tool (`p check --invariants`) evaluates these declarations in every test; without it they are ignored.
+
+```p
+event eAcquire: Client;
+event eGranted;
+event eWorkDone;
+event eRelease;
+
+machine Lock {
+  start state Free {
+    on eAcquire do (client: Client) { send client, eGranted; goto Taken; }
+  }
+  state Taken {
+    on eRelease goto Free;
+    defer eAcquire;
+  }
+}
+
+machine Client(lock: Lock) {
+  var holds: bool = false;
+  var served: bool = false;
+  start state S {
+    entry { send lock, eAcquire, this; }
+    on eGranted do { holds = true; send this, eWorkDone; }
+    on eWorkDone do { holds = false; served = true; send lock, eRelease; }
+  }
+}
+
+machine Main {
+  start state S {
+    entry {
+      var lock = new Lock();
+      new Client(lock);
+      new Client(lock);
+    }
+  }
+}
+
+// True in every state in which no handler is running.
+invariant only_one: forall (a: Client, b: Client) :: a.holds && b.holds ==> a == b;
+invariant granted_when_free: forall (e: eGranted, c: Client) :: !(inflight e && c.holds);
+
+// True when `Main` has created the system, before anything else happens.
+init-condition forall (a: Client, b: Client) :: a.lock == b.lock;
+
+// Some test must get to such a state. This finds a model in which too little happens.
+reachable all_served: forall (c: Client) :: c.served;
+
+test tcLock { system { Main, Lock, Client }; main Main; }
+```
+
+1. `forall (m: M)` covers every machine of type M that was created, and `forall (e: eGo)` every message `eGo` that was sent. `received e` says that its target took it, `inflight e` that it still waits, and `e targets m` that it goes to m.
+2. A false invariant is a bug with a trace. The report names the values that break it.
+3. An invariant can read the variables and parameters of a spec, such as `Progress.pending`. It must then be true for each instance that the test checks. Tests that do not check the spec leave it to those that do; at least one must.
+4. A `reachable` that no test reaches makes the check fail. Then add a test, or run more schedules.
+5. An invariant that could not be evaluated is no pass. The report says why.
+6. Each invariant, axiom and `reachable` needs a name of its own.
+</invariants_in_tests>
+
 <test_case_examples>
 ## Test Case Examples
 

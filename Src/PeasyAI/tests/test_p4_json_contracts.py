@@ -143,6 +143,40 @@ class TestFrozenFixtures:
         reason = describe_inconclusive(json.loads(raw)["reports"][0])
         assert "depth (500)" in reason and "inconclusive" in reason
 
+    def test_check_invariants_fixture_tells_what_was_evaluated(self):
+        document = json.loads((FIXTURES_DIR / "check_invariants.json").read_text(encoding="utf-8"))
+        raw = {r["test_case"]: r for r in check_reports(document)}
+        bug, not_checked, not_reached = (parse_check_report(r) for r in raw.values())
+
+        assert bug.verdict == "bug" and not bug.inconclusive
+        assert bug.bug.category == CheckerErrorCategory.INVARIANT_VIOLATION
+        assert "e = eGo(1) to Main(0)" in bug.bug.message
+        assert [(p["name"], p["status"], p["evaluations"]) for p in bug.to_dict()["properties"]] == [
+            ("quiet", "violated", 1),
+            ("two", "not_reached", 1),
+            ("total", "held", 1),
+        ]
+
+        assert not_checked.inconclusive and not not_checked.ok
+        assert not_checked.unchecked == [
+            "invariant waiting was not checked: it only speaks of `unsent` messages, and there are none "
+            "when no handler is running; `p verify` checks it.",
+            "axiom 1 was not checked: `p check` cannot call the function `quorum`, which has no body.",
+            "invariant small was left out in 3 state(s), because evaluating it there takes too long.",
+        ]
+        reason = describe_inconclusive(raw["tcNotChecked"])
+        # An axiom that cannot be evaluated does not make the check inconclusive, and neither does an
+        # invariant that another test checked.
+        assert "[invariant waiting: it only" in reason and "axiom" not in reason and "total" not in reason
+
+        assert not_reached.inconclusive and not not_reached.ok
+        reason = describe_inconclusive(raw["tcNotReached"])
+        assert "[reachable two: random testing does not see every state" in reason
+        assert "reachable one" not in reason
+        total = next(p for p in not_reached.to_dict()["properties"] if p["name"] == "total")
+        assert (total["status"], total["checked_by"]) == ("not_checked", "tcBug")
+        assert not_reached.unchecked == []
+
     @pytest.mark.parametrize("version", [1, 2])
     def test_old_check_reports_on_disk_are_still_read(self, version):
         payload = {
@@ -582,14 +616,169 @@ test tc [main=Main]: assert Reads in { Main };
         with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
             res = CompilationService().run_checker(str(tmp_path), schedules=5)
         assert res.success is True and res.passed_tests == ["tc"]
-        assert res.reports["tc"]["not_evaluated"] == {"invariants": 1, "init_conditions": 0, "axioms": 0}
+        assert res.reports["tc"]["not_evaluated"] == {
+            "invariants": 1, "init_conditions": 0, "axioms": 0, "reachables": 0,
+        }
         assert res.reports["tc"]["specs_without_events"] == ["Reads"]
         assert res.unchecked == {
             "tc": [
                 "No event reached spec Reads in any run, so the check says nothing about it.",
-                "`p check` did not evaluate 1 `invariant` declaration(s); only `p verify` uses them.",
+                "1 `invariant` declaration(s) were not evaluated; the option `invariants` (`p check --invariants`) does that.",
             ]
         }
+
+    def test_live_rust_p_check_evaluates_invariants(self, tmp_path):
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        (tmp_path / "Inv.p").write_text(
+            """event eGo;
+machine Main { var n: int; start state S { entry { send this, eGo; } on eGo do { n = 1; } } }
+invariant small: forall (m: Main) :: m.n < 2;
+invariant waiting: forall (e: eGo) :: !unsent e;
+test tcMain [main=Main]: { Main };
+machine Late { var n: int; start state S { entry { send this, eGo; } on eGo do { n = 2; } } }
+invariant late: forall (m: Late) :: m.n < 2;
+reachable one: exists (m: Main) :: m.n == 1;
+test tcLate [main=Late]: { Late };
+""",
+            encoding="utf-8",
+        )
+
+        def check(*args):
+            cmd = [str(rust_p), "check", "--json", "--invariants", "-pf", "Inv.p", *args]
+            run = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True)
+            return run.returncode, check_reports(json.loads(run.stdout))
+
+        code, (report,) = check("-tc", "tcMain")
+        assert (code, report["verdict"]) == (3, "invariants_not_checked")
+        parsed = parse_check_report(report)
+        results = {p["name"]: p for p in parsed.properties}
+        assert set(results) == {"small", "waiting", "late", "one"}
+        assert results["one"]["status"] == "reached"
+        assert results["small"]["status"] == "held" and results["small"]["evaluations"] > 0
+        assert results["waiting"]["status"] == "not_checked"
+        assert "invariant waiting: it only speaks of `unsent`" in describe_inconclusive(report)
+
+        code, (_, report) = check()
+        assert (code, report["test_case"]) == (1, "tcLate")
+        one = next(p for p in report["properties"] if p["name"] == "one")
+        assert (one["status"], one["reached_by"]) == ("not_reached", "tcMain")
+        parsed = parse_check_report(report)
+        assert parsed.bug.category == CheckerErrorCategory.INVARIANT_VIOLATION
+        assert report["bug"]["property"]["name"] == "late"
+        assert parsed.bug.root_cause and parsed.analysis.last_actions
+
+    def test_live_rust_p_the_check_tool_has_an_option_for_invariants(self, tmp_path):
+        from ui.mcp.contracts import with_metadata
+        from ui.mcp.tools.compilation import PCheckParams, register_compilation_tools
+
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        proj = tmp_path / "Inv"
+        proj.mkdir()
+        (proj / "Inv.pproj").write_text(
+            "<Project><ProjectName>Inv</ProjectName><InputFiles><PFile>./</PFile></InputFiles></Project>",
+            encoding="utf-8",
+        )
+        (proj / "Inv.p").write_text(
+            """event eGo;
+machine Main(until: int) {
+  var n: int = 0;
+  start state S { entry { send this, eGo; } on eGo do { n += 1; if (n < until) { send this, eGo; } } }
+}
+spec Sum observes eGo { var total: int = 0; start state S { on eGo do { total += 1; } } }
+invariant small: forall (m: Main) :: m.n < 3;
+invariant counted: forall (m: Main) :: m.n <= Sum.total;
+reachable two: exists (m: Main) :: m.n == 2;
+test tcOne { system { Main }; main Main(1); }
+test tcTwo { system { Main }; main Main(2); check Sum; }
+test tcThree { system { Main }; main Main(3); }
+""",
+            encoding="utf-8",
+        )
+
+        class _DummyMCP:
+            def tool(self, *args, **kwargs):
+                return lambda fn: fn
+
+        services = {"compilation": CompilationService()}
+        meta = lambda name, payload, **kw: with_metadata(tool_name=name, payload=payload)
+        tools = register_compilation_tools(_DummyMCP(), lambda: services, meta)
+
+        def check(**params):
+            return tools["p_check"](PCheckParams(path=str(proj), schedules=5, **params))
+
+        with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True), \
+             patch("ui.mcp.tools.compilation.validate_project_path", return_value=proj):
+            without = check()
+            everything = check(invariants=True)
+            only_one = check(invariants=True, test_name="tcOne")
+
+        # Without the option nothing is evaluated, and the response says so.
+        assert without["success"] is True and "properties" not in without
+        assert "2 `invariant`, 1 `reachable` declaration(s) were not evaluated" in without["unchecked"]["tcOne"][0]
+
+        # One test is enough for a `reachable`, so `tcOne` passes.
+        assert everything["test_results"] == {"tcOne": True, "tcTwo": True, "tcThree": False}
+        results = {
+            test: {p["name"]: p["status"] for p in properties}
+            for test, properties in everything["properties"].items()
+        }
+        assert results["tcOne"] == {"small": "held", "counted": "not_checked", "two": "not_reached"}
+        assert results["tcTwo"] == {"small": "held", "counted": "held", "two": "reached"}
+        assert results["tcThree"]["small"] == "violated"
+        two = next(p for p in everything["properties"]["tcOne"] if p["name"] == "two")
+        assert two["reached_by"] == "tcTwo"
+        # `tcOne` does not check the spec that `counted` reads. `tcTwo` does.
+        counted = next(p for p in everything["properties"]["tcOne"] if p["name"] == "counted")
+        assert counted["checked_by"] == "tcTwo" and "tcOne" not in everything["unchecked"]
+        bug = everything["bugs"]["tcThree"]
+        assert bug["category"] == "invariant_violation"
+        assert bug["property"]["name"] == "small"
+        assert {"name": "m.n", "value": "3"} in bug["property"]["values"]
+        last_check = proj / ".peasyai" / "last_check"
+        assert {f.name for f in last_check.iterdir()} == {f"{t}.report.json" for t in ("tcOne", "tcTwo", "tcThree")}
+
+        # Alone, this test gets to no such state. That is no bug, and no pass either.
+        assert only_one["success"] is False and only_one["failed_tests"] == []
+        assert "`reachable` declaration [reachable two:" in only_one["inconclusive_tests"]["tcOne"]
+
+    def test_the_option_for_invariants_reaches_the_command(self, tmp_path, monkeypatch):
+        from utils import checker_utils
+
+        commands = []
+
+        def fake_run(cmd, **kwargs):
+            if "--list-tests" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, b"tcA\ntcB\n", b"")
+            commands.append((cmd, kwargs["timeout"]))
+            raise subprocess.TimeoutExpired(cmd, 1)
+
+        monkeypatch.setattr(checker_utils.subprocess, "run", fake_run)
+
+        def check(**options):
+            commands.clear()
+            result = CompilationService().run_checker(str(tmp_path), timeout=7, **options)
+            # Without a report, each test is without a result.
+            tests = [options["test_name"]] if "test_name" in options else ["tcA", "tcB"]
+            assert list(result.inconclusive_tests) == tests
+            return list(commands)
+
+        plain = check()
+        assert [cmd[cmd.index("-tc") + 1] for cmd, _ in plain] == ["tcA", "tcB"]
+        assert all("--invariants" not in cmd and timeout == 7 for cmd, timeout in plain)
+
+        # One command for all tests, in which each test has the same time as alone.
+        ((cmd, timeout),) = check(invariants=True)
+        assert "--invariants" in cmd and "-tc" not in cmd
+        assert cmd[cmd.index("--timeout") + 1] == "7" and timeout >= 14
+
+        ((cmd, timeout),) = check(invariants=True, test_name="tcB")
+        assert "--invariants" in cmd and cmd[cmd.index("-tc") + 1] == "tcB" and timeout == 7
 
     def test_live_rust_p_check_of_a_broken_model_names_the_compile_error(self, tmp_path):
         rust_p = _find_rust_p_binary()

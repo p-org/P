@@ -113,6 +113,7 @@ pub fn emit_protocol_lean(sm: &SourceMap, core: &CoreProgram, opts: &EmitOptions
     let mut diagnostics = Vec::new();
     let mut axioms = Vec::new();
     checks::check_model(core, &mut diagnostics);
+    checks::warn_about_narrower_specs(core, &mut diagnostics);
     let mut not_covered = not_covered_declarations(core);
     let specs = specs::lower_specs(core, &types, &mut not_covered);
     let mut pures = PureMeta::analyze(core);
@@ -362,9 +363,19 @@ fn not_covered_declarations(core: &CoreProgram) -> Vec<NotCovered> {
         };
         out.push(NotCovered {
             what: format!(
-                "runs that do not start as {which}; 'p check' does not tell whether a test starts that way"
+                "runs that do not start as {which}; 'p check --invariants' tells whether a test starts that way"
             ),
             span: first.span,
+            blocks_pass: false,
+        });
+    }
+    for r in &core.verif.reachables {
+        out.push(NotCovered {
+            what: format!(
+                "that some run gets to a state as in reachable '{}'; 'p check --invariants' looks for one",
+                r.name
+            ),
+            span: r.span,
             blocks_pass: false,
         });
     }

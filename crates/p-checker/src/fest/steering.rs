@@ -132,6 +132,7 @@ impl FeedbackRunOutcome {
                     original_steps: 0,
                     shrunk_trace_summary: Vec::new(),
                     full_trace_path: None,
+                    property: None,
                 })
             } else {
                 None

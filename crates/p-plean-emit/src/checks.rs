@@ -12,7 +12,7 @@ use p_ir::p_sema::hir::{
 };
 use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, EVENT_HALT, EVENT_NULL, EventId, MachineKind, PureId, VarId};
+use p_ir::p_sema::{BinOp, EVENT_HALT, EVENT_NULL, EventId, MachineId, MachineKind, PureId, VarId};
 use p_ir::{CoreProgram, IrFun};
 use p_span::Span;
 
@@ -167,6 +167,77 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
                 ),
             );
         }
+    }
+}
+
+/// In the proof a spec sees what all machines send. With `check S in M` it sees less, so what is
+/// proved about `S` may be false in that test.
+pub(crate) fn warn_about_narrower_specs(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
+    let mut narrower: BTreeMap<(MachineId, &str), Vec<String>> = BTreeMap::new();
+    for plan in &core.plans {
+        let test = format!("'{}'", plan.base_test.as_ref().unwrap_or(&plan.name));
+        for used in &plan.monitors {
+            let Some(module) = &used.within else { continue };
+            let tests = narrower.entry((used.machine, module)).or_default();
+            if !tests.contains(&test) {
+                tests.push(test.clone());
+            }
+        }
+    }
+    if narrower.is_empty() {
+        return;
+    }
+    for invariant in &core.verif.invariants {
+        let mut read = BTreeSet::new();
+        specs_read(core, &invariant.body, &mut BTreeSet::new(), &mut read);
+        for ((spec, module), tests) in narrower.iter().filter(|((spec, _), _)| read.contains(spec))
+        {
+            let spec = &core.machines[spec.0 as usize].name;
+            let message = format!(
+                "the proof of invariant '{}' says nothing about `check {spec} in {module}` in {} \
+                 {}: there '{spec}' sees only what '{module}' sends, and in the proof what all \
+                 machines send",
+                invariant.name,
+                if tests.len() == 1 { "test" } else { "tests" },
+                tests.join(", "),
+            );
+            diags.push(
+                Diagnostic::warning(invariant.span, message)
+                    .with_code(codes::V_NARROWER_SPEC)
+                    .with_help("`p check --invariants` evaluates it there"),
+            );
+        }
+    }
+}
+
+/// The specs whose state or variables `e` reads. Their parameters do not depend on any message.
+fn specs_read(
+    core: &CoreProgram,
+    e: &HirExpr,
+    seen: &mut BTreeSet<PureId>,
+    found: &mut BTreeSet<MachineId>,
+) {
+    match &e.kind {
+        HirExprKind::SpecRef(spec) => {
+            found.insert(*spec);
+        }
+        HirExprKind::MachineFieldAccess { base, var, .. } => {
+            if let HirExprKind::SpecRef(spec) = base.kind {
+                let spec = &core.machines[spec.0 as usize];
+                if spec.fields[..spec.param_count].contains(var) {
+                    return;
+                }
+            }
+        }
+        HirExprKind::PureCall { pure, .. } if seen.insert(*pure) => {
+            if let Some(body) = &core.pures[pure.0 as usize].body {
+                specs_read(core, body, seen, found);
+            }
+        }
+        _ => {}
+    }
+    for part in children(e) {
+        specs_read(core, part, seen, found);
     }
 }
 

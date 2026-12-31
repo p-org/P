@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
 use p_syntax::ast::{
-    self, EventRef, FunDecl, HandlerParam, HandlerRef, Ident, MachineDecl, MachineKind,
-    ProgramFile, StateItem, Temperature, TopDecl, TypeExpr,
+    self, EventRef, FunDecl, HandlerParam, HandlerRef, Ident, InvariantGroupKind, MachineDecl,
+    MachineKind, ProgramFile, StateItem, Temperature, TopDecl, TypeExpr,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -38,6 +38,7 @@ pub struct AstIndex {
     pub group_asts: Vec<(usize, usize)>,
     pub axiom_asts: Vec<(usize, usize)>,
     pub init_asts: Vec<(usize, usize)>,
+    pub reachable_asts: Vec<(usize, usize)>,
     pub proof_asts: Vec<(usize, usize)>,
     pub machine_asts: FxHashMap<MachineId, (usize, usize)>,
 }
@@ -129,6 +130,8 @@ pub fn collect_declarations(
     let mut type_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     let mut value_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     let mut fun_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
+    // Reports and proofs name these declarations, so one name must not stand for two of them.
+    let mut property_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     value_ns.insert(SmolStr::new_static("null"), Span::DUMMY);
     value_ns.insert(SmolStr::new_static("halt"), Span::DUMMY);
 
@@ -482,10 +485,32 @@ pub fn collect_declarations(
                         prog.index.record_def(SymbolRef::Var(vid), name.span);
                     }
                 }
-                TopDecl::Invariant(_) => ast_index.invariant_asts.push((file_idx, decl_idx)),
-                TopDecl::InvariantGroup(_) => ast_index.group_asts.push((file_idx, decl_idx)),
-                TopDecl::Axiom(_) => ast_index.axiom_asts.push((file_idx, decl_idx)),
+                TopDecl::Invariant(inv) => {
+                    check_dup(&mut property_ns, &inv.name, "invariant", diag)?;
+                    ast_index.invariant_asts.push((file_idx, decl_idx));
+                }
+                TopDecl::InvariantGroup(group) => {
+                    let kind = match group.kind {
+                        InvariantGroupKind::Lemma => "lemma",
+                        InvariantGroupKind::Theorem => "theorem",
+                    };
+                    check_dup(&mut property_ns, &group.name, kind, diag)?;
+                    for inv in &group.invariants {
+                        check_dup(&mut property_ns, &inv.name, "invariant", diag)?;
+                    }
+                    ast_index.group_asts.push((file_idx, decl_idx));
+                }
+                TopDecl::Axiom(axiom) => {
+                    if let Some(name) = &axiom.name {
+                        check_dup(&mut property_ns, name, "axiom", diag)?;
+                    }
+                    ast_index.axiom_asts.push((file_idx, decl_idx));
+                }
                 TopDecl::InitCondition(_) => ast_index.init_asts.push((file_idx, decl_idx)),
+                TopDecl::Reachable(r) => {
+                    check_dup(&mut property_ns, &r.name, "reachable", diag)?;
+                    ast_index.reachable_asts.push((file_idx, decl_idx));
+                }
                 TopDecl::ProofBlock(_) => ast_index.proof_asts.push((file_idx, decl_idx)),
                 TopDecl::Error(_) => {}
             }
@@ -1035,7 +1060,7 @@ pub fn resolve_event_ref_flags(
     }
 }
 
-pub(crate) fn check_global_param_collision(
+pub(crate) fn check_constant_collision(
     ident: &Ident,
     kind: &str,
     prog: &Program,
@@ -1052,6 +1077,18 @@ pub(crate) fn check_global_param_collision(
                 .with_code(codes::E_DUP_DECL)
                 .with_secondary(declared, "constant declared here"),
         )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn check_global_param_collision(
+    ident: &Ident,
+    kind: &str,
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<bool, StrictAbort> {
+    if check_constant_collision(ident, kind, prog, diag)? {
         return Ok(true);
     }
     if let Some(&vid) = prog.global_param_by_name.get(&ident.name) {

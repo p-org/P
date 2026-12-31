@@ -1,0 +1,263 @@
+{
+  "schema_version": 3,
+  "ok": false,
+  "reports": [
+    {
+      "schema_version": 3,
+      "ok": false,
+      "verdict": "bug",
+      "test_case": "tcBug",
+      "mode": "bugfinding",
+      "schedules_explored": 1,
+      "limits": [],
+      "exploration": {
+        "exhaustive": false,
+        "step_bound": 100000,
+        "unfair_step_bound": 10000
+      },
+      "properties": [
+        {
+          "name": "quiet",
+          "kind": "invariant",
+          "status": "violated",
+          "evaluations": 1,
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 11,
+            "col": 1,
+            "end_line": 11,
+            "end_col": 61
+          }
+        },
+        {
+          "name": "two",
+          "kind": "reachable",
+          "status": "not_reached",
+          "evaluations": 1,
+          "reason": "the check stopped at the bug",
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 12,
+            "col": 1,
+            "end_line": 12,
+            "end_col": 45
+          }
+        },
+        {
+          "name": "total",
+          "kind": "invariant",
+          "status": "held",
+          "evaluations": 1,
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 15,
+            "col": 1,
+            "end_line": 15,
+            "end_col": 35
+          }
+        }
+      ],
+      "bugs_found": 1,
+      "lints": [],
+      "bug": {
+        "category": "invariant_violation",
+        "message": "Invariant 'quiet' is false for e = eGo(1) to Main(0) (in flight)",
+        "span": {
+          "file": "PSpec/Spec.p",
+          "line": 11,
+          "col": 1,
+          "end_line": 11,
+          "end_col": 61
+        },
+        "shrunk_steps": 2,
+        "original_steps": 2,
+        "shrunk_trace_summary": [
+          {
+            "step": 0,
+            "kind": "create",
+            "machine": "Main(0)"
+          },
+          {
+            "step": 2,
+            "kind": "error",
+            "machine": "System",
+            "detail": "Invariant 'quiet' is false for e = eGo(1) to Main(0) (in flight)"
+          }
+        ],
+        "property": {
+          "name": "quiet",
+          "kind": "invariant",
+          "values": [
+            {
+              "name": "e",
+              "value": "eGo(1) to Main(0) (in flight)"
+            }
+          ]
+        }
+      },
+      "replay": "replay:42:random",
+      "coverage": {
+        "statements_pct": 80.0,
+        "branches_pct": 100.0,
+        "uncovered_handlers": [
+          "Main.S.eGo"
+        ],
+        "uncovered_states": []
+      },
+      "scenarios": null
+    },
+    {
+      "schema_version": 3,
+      "ok": false,
+      "verdict": "invariants_not_checked",
+      "test_case": "tcNotChecked",
+      "mode": "bugfinding",
+      "schedules_explored": 100,
+      "limits": [],
+      "exploration": {
+        "exhaustive": false,
+        "step_bound": 100000,
+        "unfair_step_bound": 10000
+      },
+      "properties": [
+        {
+          "name": "small",
+          "kind": "invariant",
+          "status": "held",
+          "evaluations": 400,
+          "states_left_out": 3,
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 9,
+            "col": 1,
+            "end_line": 9,
+            "end_col": 46
+          }
+        },
+        {
+          "name": "waiting",
+          "kind": "invariant",
+          "status": "not_checked",
+          "evaluations": 0,
+          "reason": "it only speaks of `unsent` messages, and there are none when no handler is running; `p verify` checks it",
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 10,
+            "col": 1,
+            "end_line": 10,
+            "end_col": 50
+          }
+        },
+        {
+          "name": "axiom 1",
+          "kind": "axiom",
+          "status": "not_checked",
+          "evaluations": 0,
+          "reason": "`p check` cannot call the function `quorum`, which has no body",
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 13,
+            "col": 1,
+            "end_line": 13,
+            "end_col": 40
+          }
+        },
+        {
+          "name": "total",
+          "kind": "invariant",
+          "status": "not_checked",
+          "evaluations": 0,
+          "reason": "it reads spec `Sum`, which test `tcNotChecked` does not check",
+          "checked_by": "tcBug",
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 15,
+            "col": 1,
+            "end_line": 15,
+            "end_col": 35
+          }
+        }
+      ],
+      "bugs_found": 0,
+      "lints": [],
+      "bug": null,
+      "coverage": {
+        "statements_pct": 100.0,
+        "branches_pct": 100.0,
+        "uncovered_handlers": [],
+        "uncovered_states": []
+      },
+      "scenarios": null
+    },
+    {
+      "schema_version": 3,
+      "ok": false,
+      "verdict": "not_reached",
+      "test_case": "tcNotReached",
+      "mode": "bugfinding",
+      "schedules_explored": 100,
+      "limits": [],
+      "exploration": {
+        "exhaustive": false,
+        "step_bound": 100000,
+        "unfair_step_bound": 10000
+      },
+      "properties": [
+        {
+          "name": "one",
+          "kind": "reachable",
+          "status": "not_reached",
+          "evaluations": 400,
+          "reason": "random testing does not see every state, so more schedules may get there",
+          "reached_by": "tcBug",
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 14,
+            "col": 1,
+            "end_line": 14,
+            "end_col": 45
+          }
+        },
+        {
+          "name": "two",
+          "kind": "reachable",
+          "status": "not_reached",
+          "evaluations": 400,
+          "reason": "random testing does not see every state, so more schedules may get there",
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 12,
+            "col": 1,
+            "end_line": 12,
+            "end_col": 45
+          }
+        },
+        {
+          "name": "total",
+          "kind": "invariant",
+          "status": "not_checked",
+          "evaluations": 0,
+          "reason": "it reads spec `Sum`, which test `tcNotReached` does not check",
+          "checked_by": "tcBug",
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 15,
+            "col": 1,
+            "end_line": 15,
+            "end_col": 35
+          }
+        }
+      ],
+      "bugs_found": 0,
+      "lints": [],
+      "bug": null,
+      "coverage": {
+        "statements_pct": 100.0,
+        "branches_pct": 100.0,
+        "uncovered_handlers": [],
+        "uncovered_states": []
+      },
+      "scenarios": null
+    }
+  ]
+}

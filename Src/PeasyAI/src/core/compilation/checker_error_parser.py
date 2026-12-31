@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 CHECK_REPORT_SCHEMA_VERSIONS = (1, 2, 3)
 
 # Verdicts of a check that found no bug and is no pass either.
-INCONCLUSIVE_VERDICTS = ("incomplete", "all_runs_discarded", "no_tests")
+INCONCLUSIVE_VERDICTS = ("incomplete", "all_runs_discarded", "no_tests", "invariants_not_checked", "not_reached")
 
 
 def is_check_report(data: Any) -> bool:
@@ -44,6 +44,17 @@ def check_reports(data: Any) -> List[Dict[str, Any]]:
     return []
 
 
+def _properties(data: Dict[str, Any], *statuses: str) -> List[Dict[str, Any]]:
+    """What ``p check --invariants`` found out about the declarations with one of these results."""
+    return [p for p in data.get("properties") or [] if isinstance(p, dict) and p.get("status") in statuses]
+
+
+def _name_property(prop: Dict[str, Any]) -> str:
+    name = str(prop.get("name"))
+    # `axiom 2` stands for an axiom without a name.
+    return name if " " in name else f"{str(prop.get('kind')).replace('_', '-')} {name}"
+
+
 def describe_inconclusive(data: Any) -> Optional[str]:
     """Say why a report is neither a pass nor a bug, or return ``None`` if it is one of these."""
     if not is_check_report(data) or data.get("verdict") not in INCONCLUSIVE_VERDICTS:
@@ -55,6 +66,17 @@ def describe_inconclusive(data: Any) -> Optional[str]:
         )
     if data["verdict"] == "no_tests":
         return "Nothing was checked: the model declares no `test`."
+    if data["verdict"] == "invariants_not_checked":
+        missing = [
+            p for p in _properties(data, "not_checked")
+            if p.get("kind") in ("invariant", "reachable") and not p.get("checked_by")
+        ]
+        names = "; ".join(f"{_name_property(p)}: {p.get('reason')}" for p in missing)
+        return f"The check is inconclusive: no bug was found, but some declarations were not checked [{names}]."
+    if data["verdict"] == "not_reached":
+        missing = [p for p in _properties(data, "not_reached") if not p.get("reached_by")]
+        names = "; ".join(f"{_name_property(p)}: {p.get('reason')}" for p in missing)
+        return f"No bug was found, but the check got to no state that satisfies some `reachable` declaration [{names}]."
     reached = []
     for hit in data.get("limits") or []:
         text = str(hit.get("limit"))
@@ -81,14 +103,29 @@ def describe_unchecked(data: Any) -> List[str]:
         f"--{unused.get('reduction')} had no effect: {unused.get('reason')}."
         for unused in data.get("reductions_without_effect") or []
     )
+    notes.extend(
+        f"{_name_property(p)} was not checked: {p.get('reason')}."
+        for p in _properties(data, "not_checked")
+        if not p.get("checked_by")
+    )
+    notes.extend(
+        f"{_name_property(p)} was left out in {p['states_left_out']} state(s), because evaluating it there takes too long."
+        for p in _properties(data, "held", "not_reached")
+        if p.get("states_left_out")
+    )
     ignored = data.get("not_evaluated") or {}
     counts = [
         f"{ignored[key]} `{keyword}`"
-        for key, keyword in (("invariants", "invariant"), ("init_conditions", "init-condition"), ("axioms", "axiom"))
+        for key, keyword in (
+            ("invariants", "invariant"),
+            ("init_conditions", "init-condition"),
+            ("axioms", "axiom"),
+            ("reachables", "reachable"),
+        )
         if ignored.get(key)
     ]
     if counts:
-        notes.append(f"`p check` did not evaluate {', '.join(counts)} declaration(s); only `p verify` uses them.")
+        notes.append(f"{', '.join(counts)} declaration(s) were not evaluated; the option `invariants` (`p check --invariants`) does that.")
     return notes
 
 
@@ -101,6 +138,10 @@ class CheckerErrorCategory(Enum):
     DEADLOCK = "deadlock"
     LIVENESS_VIOLATION = "liveness_violation"
     QUEUE_OVERFLOW = "queue_overflow"  # Only in v1 reports; in v2 it is the limit "queue".
+    # The next three only come from `p check --invariants`.
+    INVARIANT_VIOLATION = "invariant_violation"
+    INIT_CONDITION_VIOLATION = "init_condition_violation"
+    AXIOM_VIOLATION = "axiom_violation"
     UNKNOWN = "unknown"
 
 
@@ -310,13 +351,16 @@ class CheckReport:
     analysis: Optional[TraceAnalysis] = None
     coverage: Optional[CoverageSummary] = None
     scenarios: Optional[Any] = None
-    # "pass", "bug", "incomplete", "all_runs_discarded", "expected_bug_not_found", "not_run" or
-    # "no_tests".
+    # "pass", "bug", "incomplete", "all_runs_discarded", "invariants_not_checked", "not_reached",
+    # "expected_bug_not_found", "not_run" or "no_tests".
     verdict: str = ""
     limits: List[Dict[str, Any]] = field(default_factory=list)
     exploration: Dict[str, Any] = field(default_factory=dict)
     liveness: Optional[Dict[str, Any]] = None
     replay: Optional[str] = None
+    # With `--invariants`: the result for each invariant, init-condition, axiom and reachable, and
+    # how often it was evaluated.
+    properties: List[Dict[str, Any]] = field(default_factory=list)
     # What the report says nothing about, in words.
     unchecked: List[str] = field(default_factory=list)
 
@@ -336,6 +380,7 @@ class CheckReport:
             "limits": self.limits,
             "exploration": self.exploration,
             "liveness": self.liveness,
+            "properties": self.properties,
             "unchecked": self.unchecked,
             "schedules_explored": self.schedules_explored,
             "bugs_found": self.bugs_found,
@@ -444,6 +489,21 @@ class PCheckerErrorParser:
                 f"A machine's event queue exceeded its configured bound: {error.message}",
                 ["Bound event production or add backpressure/acknowledgments between sender and receiver"],
             ),
+            CheckerErrorCategory.INVARIANT_VIOLATION: (
+                f"A state between two handlers breaks an invariant of the model: {error.message}",
+                [
+                    "If the model is right, weaken the invariant so that this state satisfies it",
+                    "If the state is wrong, use the shrunk trace summary to find the handler that leads to it",
+                ],
+            ),
+            CheckerErrorCategory.INIT_CONDITION_VIOLATION: (
+                f"This test does not start as the proof assumes, so the proof does not cover it: {error.message}",
+                ["Set the system up as the init-condition says, or change the init-condition and prove the model again"],
+            ),
+            CheckerErrorCategory.AXIOM_VIOLATION: (
+                f"This test breaks an axiom that the proof assumes, so the proof does not cover it: {error.message}",
+                ["Change the test so that the axiom is true in it, or change the axiom and prove the model again"],
+            ),
         }
         if error.category in guidance:
             error.root_cause, error.suggested_fixes = guidance[error.category]
@@ -513,6 +573,7 @@ class PCheckerErrorParser:
             exploration=dict(data.get("exploration") or {}),
             liveness=data.get("liveness"),
             replay=data.get("replay"),
+            properties=[p for p in (data.get("properties") or []) if isinstance(p, dict)],
             unchecked=describe_unchecked(data),
         )
 

@@ -8,13 +8,16 @@ use p_vm::BufferKind;
 use serde::{Deserialize, Serialize};
 
 use crate::limits::LimitHit;
+use crate::properties::{PropertyReport, ViolatedProperty};
 
 /// Version of the `CheckReport` JSON shape.
 ///
 /// Version 3 put the reports of all selected tests into one [`CheckRunReport`]. The report of one
 /// test, which is also what an NDJSON result line holds, got the verdict `no_tests` and the
 /// optional fields `not_evaluated`, `specs_without_events` and `reductions_without_effect`. Later
-/// it got `default_buffer`, and `mode` no longer ends in `-bag`.
+/// it got `default_buffer`, and `mode` no longer ends in `-bag`. Later still it got `properties`,
+/// `bug.property`, the verdict `invariants_not_checked` and the bug categories for `--invariants`,
+/// then the verdict `not_reached`, and in `properties` the fields `reached_by` and `checked_by`.
 ///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
@@ -29,6 +32,10 @@ pub enum BugCategory {
     AssertionFailure,
     Deadlock,
     LivenessViolation,
+    /// Only with `--invariants`, as the two that follow.
+    InvariantViolation,
+    InitConditionViolation,
+    AxiomViolation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +81,8 @@ pub struct BugSummary {
     pub shrunk_trace_summary: Vec<TraceStep>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub full_trace_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub property: Option<ViolatedProperty>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -100,6 +109,13 @@ pub enum Verdict {
     Incomplete,
     /// No bug, but every run was discarded by a false `assume`, so nothing was checked.
     AllRunsDiscarded,
+    /// No bug, but `--invariants` was given and some invariant was not checked, by this test or by
+    /// one that can; [`CheckReport::properties`] says which and why.
+    InvariantsNotChecked,
+    /// No bug, but the check got to no state that satisfies some `reachable`.
+    /// [`CheckReport::properties`] says how much that means: random testing does not see every
+    /// state.
+    NotReached,
     /// `--expect-bug` was given and the check finished without finding one.
     ExpectedBugNotFound,
     /// The check did not run: compile error, unknown test, or blocking lints (see `lints`).
@@ -154,13 +170,15 @@ pub struct LivenessSummary {
     pub reason: Option<String>,
 }
 
-/// Declarations about the reachable states that `p check` does not look at, whatever its verdict
-/// says. `p verify` uses them.
+/// Declarations about the reachable states that `p check` does not look at without `--invariants`,
+/// whatever its verdict says.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotEvaluated {
     pub invariants: usize,
     pub init_conditions: usize,
     pub axioms: usize,
+    #[serde(default)]
+    pub reachables: usize,
 }
 
 impl NotEvaluated {
@@ -169,6 +187,7 @@ impl NotEvaluated {
             invariants: core.verif.invariants.len(),
             init_conditions: core.verif.inits.len(),
             axioms: core.verif.axioms.len(),
+            reachables: core.verif.reachables.len(),
         }
     }
 
@@ -181,6 +200,7 @@ impl NotEvaluated {
             (self.invariants, "`invariant`"),
             (self.init_conditions, "`init-condition`"),
             (self.axioms, "`axiom`"),
+            (self.reachables, "`reachable`"),
         ];
         let counts: Vec<String> = counts
             .iter()
@@ -188,7 +208,7 @@ impl NotEvaluated {
             .map(|(n, what)| format!("{n} {what}"))
             .collect();
         format!(
-            "Not evaluated: {} declaration(s). `p check` ignores them; `p verify` does not.",
+            "Not evaluated: {} declaration(s). `p check --invariants` evaluates them in the tests.",
             counts.join(", ")
         )
     }
@@ -222,6 +242,26 @@ impl CheckReport {
             Verdict::AllRunsDiscarded => notes.push(
                 "Every run was discarded by a false `assume`, so nothing was checked.".to_string(),
             ),
+            Verdict::InvariantsNotChecked => {
+                let missing = |kind: &str| {
+                    let all = self.properties.iter().filter(|p| p.is_missing());
+                    all.filter(|p| p.kind == kind).count()
+                };
+                let what = match (missing("invariant"), missing("reachable")) {
+                    (n, 0) => format!("{n} invariant(s)"),
+                    (0, m) => format!("{m} `reachable` declaration(s)"),
+                    (n, m) => format!("{n} invariant(s) and {m} `reachable` declaration(s)"),
+                };
+                notes.push(format!("{what} were not checked, so this is not a pass."));
+            }
+            Verdict::NotReached => {
+                let missing = self.properties.iter().filter(|p| p.is_unreached());
+                let names: Vec<String> = missing.map(|p| format!("`{}`", p.name)).collect();
+                notes.push(format!(
+                    "The check got to no state that satisfies the `reachable` {}, so this is not a pass.",
+                    names.join(", ")
+                ));
+            }
             Verdict::ExpectedBugNotFound => {
                 notes.push("A bug was expected (--expect-bug), but none was found.".to_string());
             }
@@ -363,9 +403,13 @@ pub struct CheckReport {
     pub specs_without_events: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub reductions_without_effect: Vec<ReductionWithoutEffect>,
-    /// Left out if the model has no such declarations.
+    /// Left out if the model has no such declarations, and with `--invariants`.
     #[serde(skip_serializing_if = "NotEvaluated::is_empty", default)]
     pub not_evaluated: NotEvaluated,
+    /// With `--invariants`: the result for each `invariant`, `init-condition`, `axiom` and
+    /// `reachable`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub properties: Vec<PropertyReport>,
     pub bugs_found: usize,
     pub lints: Vec<JsonDiagnostic>,
     pub bug: Option<BugSummary>,
@@ -401,6 +445,7 @@ impl CheckReport {
             specs_without_events: Vec::new(),
             reductions_without_effect: Vec::new(),
             not_evaluated: NotEvaluated::default(),
+            properties: Vec::new(),
             bugs_found: 0,
             lints: Vec::new(),
             bug: None,
@@ -444,6 +489,18 @@ impl CheckReport {
     /// a bug stands even if the search was cut short; nothing else counts if it was.
     #[must_use]
     pub fn settle(mut self, all_runs_discarded: bool) -> Self {
+        let why_not_reached = if self.bugs_found > 0 {
+            "the check stopped at the bug"
+        } else if !self.limits.is_empty() {
+            "the check did not finish"
+        } else if self.exploration.exhaustive {
+            "every state was explored, so this test never gets there"
+        } else {
+            "random testing does not see every state, so more schedules may get there"
+        };
+        for p in self.properties.iter_mut().filter(|p| p.is_unreached()) {
+            p.reason = Some(why_not_reached.to_string());
+        }
         self.verdict = if self.bugs_found > 0 {
             Verdict::Bug
         } else if !self.limits.is_empty() {
@@ -451,13 +508,34 @@ impl CheckReport {
         } else if all_runs_discarded {
             Verdict::AllRunsDiscarded
         } else {
-            Verdict::Pass
+            self.verdict_on_properties()
         };
         self.ok = self.verdict == Verdict::Pass;
         if self.verdict == Verdict::Bug {
             self.specs_without_events.clear();
         }
         self
+    }
+
+    fn verdict_on_properties(&self) -> Verdict {
+        if self.properties.iter().any(PropertyReport::is_unreached) {
+            Verdict::NotReached
+        } else if self.properties.iter().any(PropertyReport::is_missing) {
+            Verdict::InvariantsNotChecked
+        } else {
+            Verdict::Pass
+        }
+    }
+
+    /// Decides again after other tests were found to reach or check what this one does not.
+    pub(crate) fn judge_properties_again(&mut self) {
+        if matches!(
+            self.verdict,
+            Verdict::NotReached | Verdict::InvariantsNotChecked
+        ) {
+            self.verdict = self.verdict_on_properties();
+            self.ok = self.verdict == Verdict::Pass;
+        }
     }
 
     /// Applies `--expect-bug`: a real bug is success, and a finished check without one is
@@ -468,12 +546,13 @@ impl CheckReport {
         }
         match self.verdict {
             Verdict::Bug => self.ok = true,
-            Verdict::Pass => {
+            Verdict::Pass | Verdict::NotReached => {
                 self.verdict = Verdict::ExpectedBugNotFound;
                 self.ok = false;
             }
             Verdict::Incomplete
             | Verdict::AllRunsDiscarded
+            | Verdict::InvariantsNotChecked
             | Verdict::ExpectedBugNotFound
             | Verdict::NotRun
             | Verdict::NoTests => {}
@@ -502,9 +581,9 @@ impl CheckRunReport {
 
 /// Exit code of `p check` for a finished set of reports.
 ///
-/// `0`: every report is ok. `1`: a bug, an expected bug that is missing, or a check that did not
-/// run. `3`: none of these, but at least one check did not finish or checked nothing, or the model
-/// has no tests.
+/// `0`: every report is ok. `1`: a bug, an expected bug that is missing, a `reachable` that is not
+/// reached, or a check that did not run. `3`: none of these, but at least one check did not finish,
+/// checked nothing or left out an invariant, or the model has no tests.
 pub fn exit_code_for<'a>(reports: impl IntoIterator<Item = &'a CheckReport>) -> i32 {
     let mut code = 0;
     for report in reports {
@@ -512,7 +591,10 @@ pub fn exit_code_for<'a>(reports: impl IntoIterator<Item = &'a CheckReport>) -> 
             continue;
         }
         match report.verdict {
-            Verdict::Incomplete | Verdict::AllRunsDiscarded | Verdict::NoTests => {
+            Verdict::Incomplete
+            | Verdict::AllRunsDiscarded
+            | Verdict::InvariantsNotChecked
+            | Verdict::NoTests => {
                 code = EXIT_INCONCLUSIVE;
             }
             _ => return 1,

@@ -6,8 +6,8 @@ use rustc_hash::FxHashMap;
 
 use crate::hir::{
     ConstId, EnumElemId, EnumId, EventId, EventSetId, ForeignTypeId, FunId, GroupId, ImplId,
-    InterfaceId, InvariantId, MachineId, ModuleId, PureId, SpecGroupId, StateId, TestId, TypeDefId,
-    VarId,
+    InterfaceId, InvariantId, MachineId, ModuleId, PureId, ReachableId, SpecGroupId, StateId,
+    TestId, TypeDefId, VarId,
 };
 use crate::ty::TypeId;
 
@@ -33,6 +33,7 @@ pub enum SymbolRef {
     Impl(ImplId),
     Invariant(InvariantId),
     Group(GroupId),
+    Reachable(ReachableId),
 }
 
 /// Read-only index mapping source spans to resolved symbols and types.

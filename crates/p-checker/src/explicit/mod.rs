@@ -82,6 +82,8 @@ pub struct ExplicitConfig {
     pub auto_handoff_max_fair_steps: Option<usize>,
     /// Base deterministic PRNG seed for `ExplicitMode::Auto` BugFinding handoff.
     pub auto_handoff_seed: u64,
+    /// Evaluate the `invariant`, `init-condition` and `axiom` declarations.
+    pub invariants: bool,
 }
 
 impl Default for ExplicitConfig {
@@ -108,6 +110,7 @@ impl Default for ExplicitConfig {
             auto_handoff_max_steps: None,
             auto_handoff_max_fair_steps: None,
             auto_handoff_seed: 0,
+            invariants: false,
         }
     }
 }

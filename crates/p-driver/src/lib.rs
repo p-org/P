@@ -233,9 +233,15 @@ pub fn run_export_rust_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     if json {
         host.write_stdout(&format!(
             "{}\n",
-            compile_report_json(&compiled.source_map, &compiled.diagnostics)
+            compile_report_json(
+                &compiled.source_map,
+                &[compiled.diagnostics, emitted.warnings].concat()
+            )
         ));
     } else {
+        for d in &emitted.warnings {
+            host.write_stderr(&d.render_pretty(&compiled.source_map));
+        }
         host.write_stdout(&format!(
             "Exported Sans-I/O Rust crate '{}' to {}\n",
             emitted.crate_name, out_dir

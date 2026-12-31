@@ -257,3 +257,36 @@ machine Dice {
     assert_eq!(rc, 1);
     assert!(stderr.contains("R0102"), "{stderr}");
 }
+
+#[test]
+fn cli_export_rust_warns_about_entry_code_that_loops() {
+    let mut host = MemHost::new();
+    host.add_file(
+        "/work/Loop.p",
+        r#"
+machine Looper {
+    var rounds: int;
+    start state Init { entry { goto Round; } }
+    state Round { entry { rounds = rounds + 1; goto Round; } }
+}
+machine Quiet { start state Init { entry { goto Done; } } state Done {} }
+"#,
+    );
+    let mut export = |extra: &[&str]| {
+        host.stdout.clear();
+        host.stderr.clear();
+        let args = ["export", "--rust", "-o", "/out", "-pf", "/work/Loop.p"];
+        let args = args.iter().chain(extra).map(|a| a.to_string());
+        assert_eq!(run_cli(args, &mut host), 0, "{}", host.stderr);
+        (host.stdout.clone(), host.stderr.clone())
+    };
+    let (_, stderr) = export(&[]);
+    assert_eq!(stderr.matches("W0102").count(), 1, "{stderr}");
+    assert!(stderr.contains("'Round' in machine 'Looper'"), "{stderr}");
+    let (stdout, _) = export(&["--json"]);
+    assert!(stdout.contains("W0102"), "{stdout}");
+    let (_, stderr) = export(&["--machine", "Quiet"]);
+    assert!(!stderr.contains("W0102"), "{stderr}");
+    let (_, stderr) = export(&["--monitors-only"]);
+    assert!(!stderr.contains("W0102"), "{stderr}");
+}

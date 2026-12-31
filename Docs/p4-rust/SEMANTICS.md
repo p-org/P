@@ -143,6 +143,8 @@ PLean must reach the same states, errors and spec event orders as sections 2 to 
 
 A handler returns all its effects at once, in order. A service that must survive a crash stores the machine's state, its still-deferred messages and the effects not yet released together, before it releases any effect. After a restart it releases the rest. If a handler fails, it returns the effects so far along with the error.
 
+The host gives out the ids of new machines. Code that generated Rust cannot run is refused when it is exported: `$`, `choose` and `receive`, among others. Entry code that can lead back to its own state (2.5b) runs all its rounds in one call, so a loop that never ends never returns. `p export --rust` warns about such code.
+
 ## 14. Monitoring a log
 
 The project owner has not confirmed this section yet, and `FORMAL_SEMANTICS.md` does not cover it. It says what `p observe` claims about the log of a running system.

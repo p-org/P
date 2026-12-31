@@ -20,7 +20,7 @@ mod writer;
 
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::MachineKind;
-use p_ir::{CoreProgram, IrMachine};
+use p_ir::{CoreProgram, IrMachine, looping_entry_states};
 
 use crate::expr::EmitLog;
 use crate::machines::emit_machines_rs;
@@ -64,6 +64,8 @@ pub struct EmittedRust {
     pub types_rs: String,
     pub machines_rs: String,
     pub monitors_rs: String,
+    /// What to look at before using the crate, such as a step that may never return.
+    pub warnings: Vec<Diagnostic>,
 }
 
 /// Lowers a frozen [`CoreProgram`] into a self-contained Sans-I/O Rust crate.
@@ -108,7 +110,31 @@ pub fn emit_rust(
         types_rs,
         machines_rs,
         monitors_rs,
+        warnings: loop_warnings(core, machines.as_deref().unwrap_or_default()),
     })
+}
+
+/// In a model, entry code that leads back to its own state lets other machines run in between
+/// (rule 2.5b of `Docs/p4-rust/SEMANTICS.md`). In generated Rust, one call runs all rounds.
+fn loop_warnings(core: &CoreProgram, machines: &[&IrMachine]) -> Vec<Diagnostic> {
+    let mut warnings = Vec::new();
+    for machine in machines {
+        let looping = looping_entry_states(core, machine);
+        for state in machine.states.iter().filter(|s| looping.contains(&s.id)) {
+            warnings.push(
+                Diagnostic::warning(
+                    state.span,
+                    format!(
+                        "the entry code of state '{}' in machine '{}' can lead back to '{}', and one call of `start` or `step` runs all rounds",
+                        state.name, machine.name, state.name
+                    ),
+                )
+                .with_code(codes::W_ENTRY_LOOP)
+                .with_help("if the loop never ends, the call never returns and none of its effects are released; do one round per event instead"),
+            );
+        }
+    }
+    warnings
 }
 
 /// The machines called `names`, or all machines.

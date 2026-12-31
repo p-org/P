@@ -871,6 +871,27 @@ start state S { entry { send m, e; } on a do { } } }";
     assert!(never("event a; machine M { start state S { ignore a; } }").is_empty());
 }
 
+/// A proof holds for every order of messages, so it says nothing about a declared one.
+#[test]
+fn a_declared_message_order_is_reported_as_unused() {
+    let notes = |src: &str| -> Vec<(String, bool)> {
+        (emit_with_diagnostics(src).not_covered.into_iter())
+            .map(|n| (n.what, n.blocks_pass))
+            .collect()
+    };
+    let found = notes(
+        "machine A [buffer = queue] { start state S { } }
+machine B [buffer = perSender] { start state S { } }
+machine C [buffer = bag] { start state S { } }
+machine D { start state S { } }
+",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].0.contains("the buffer of 'A', 'B' keeps"));
+    assert!(!found[0].1, "the proof is still good");
+    assert!(notes("machine C [buffer = bag] { start state S { } }").is_empty());
+}
+
 #[test]
 fn constructs_the_proof_would_skip_are_reported() {
     let spec_state = emit_with_diagnostics(

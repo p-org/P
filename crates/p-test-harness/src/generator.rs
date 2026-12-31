@@ -12,7 +12,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use p_checker::{BugCategory, TransportMode, Verdict};
+use p_checker::{BufferKind, BugCategory, Verdict};
 use p_observe_core::EventRecord;
 use p_vm::compile::compile_program;
 
@@ -804,7 +804,7 @@ pub fn generate_deterministic_monitor(seed: u64) -> GeneratedDeterministicMonito
 /// - `p-vm` `hash_incremental == hash_full` + canonical codec round-trip
 /// - All 8 explicit `PEx` configurations (`pex`, `pex+dpor`, `pex+ample`, `pex+symmetry`, `pex+scalarset`,
 ///   `pex+bfs`, `pex+iddfs`, `pex+exact`) assert 100% identical `(ok, Option<BugCategory>)`!
-/// - Selected bounded protocols additionally verify 5-way `TransportMode::UnorderedBag` agreement.
+/// - Selected bounded protocols additionally verify 5-way `BufferKind::Bag` agreement.
 pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResult, String> {
     let proto = generate_multi_actor_protocol(seed);
     let label = format!("gen_multi_{seed}");
@@ -825,7 +825,7 @@ pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResu
             Arc::clone(&code),
             0,
             eng,
-            TransportMode::ReceiverFifo,
+            BufferKind::Queue,
             200,
             false,
         );
@@ -863,7 +863,7 @@ pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResu
         }
     }
 
-    // Exercise `TransportMode::UnorderedBag` cross-engine differential verification on compact
+    // Exercise `BufferKind::Bag` cross-engine differential verification on compact
     // protocols (`baseline_states <= 600`) so bag semantics & reductions stay fast and tested.
     let mut bag_verified = false;
     if baseline_states <= 600 && seed.is_multiple_of(3) {
@@ -875,7 +875,7 @@ pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResu
                 Arc::clone(&code),
                 0,
                 eng,
-                TransportMode::UnorderedBag,
+                BufferKind::Bag,
                 200,
                 false,
             );
@@ -886,7 +886,7 @@ pub fn run_multi_actor_differential_case(seed: u64) -> Result<MultiActorDiffResu
         for &(eng, ok, cat) in &bag_verdicts[1..] {
             if ok != b0_ok || cat != b0_cat {
                 return Err(format!(
-                    "STRUCTURED DIFFERENTIAL UnorderedBag DIVERGENCE on seed={seed} ({}):\n  {} -> ok={b0_ok}, bug={b0_cat:?}\n  {} -> ok={ok}, bug={cat:?}\n--- SOURCE ---\n{}",
+                    "STRUCTURED DIFFERENTIAL DIVERGENCE with a bag on seed={seed} ({}):\n  {} -> ok={b0_ok}, bug={b0_cat:?}\n  {} -> ok={ok}, bug={cat:?}\n--- SOURCE ---\n{}",
                     proto.family,
                     b0_eng.as_str(),
                     eng.as_str(),

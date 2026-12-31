@@ -2022,3 +2022,41 @@ fn main() {
 "#;
     compile_and_run_generated("boss", &emitted, Some(harness));
 }
+
+#[test]
+fn generated_machines_tell_the_host_which_order_they_need() {
+    // The names in the model must not clash with the generated ones.
+    let src = r#"
+enum BufferKind { SMALL, LARGE }
+event eSize: BufferKind;
+
+machine Disk [buffer = queue] {
+    var size: BufferKind;
+    start state S {
+        on eSize do (k: BufferKind) { size = k; BUFFER(); }
+    }
+    fun BUFFER() { size = LARGE; }
+}
+machine Server [buffer = perSender] { start state S {} }
+machine Gossip [buffer = bag] { start state S {} }
+machine Plain { start state S {} }
+"#;
+    let core = compile_source("Buffers.p", src);
+    let options = RustEmitOptions {
+        crate_name: Some("buffers_gen".to_string()),
+        ..RustEmitOptions::default()
+    };
+    let emitted = emit_rust(&core, &options).expect("emit Buffers");
+    let harness = r#"
+use buffers_gen::machines::{Disk, Gossip, Plain, Server};
+use buffers_gen::types::BufferKind;
+
+fn main() {
+    assert_eq!(Disk::BUFFER, Some(BufferKind::Queue));
+    assert_eq!(Server::BUFFER, Some(BufferKind::PerSender));
+    assert_eq!(Gossip::BUFFER, Some(BufferKind::Bag));
+    assert_eq!(Plain::BUFFER, None);
+}
+"#;
+    compile_and_run_generated("buffers", &emitted, Some(harness));
+}

@@ -20,10 +20,10 @@ mod writer;
 pub use crate::types::sanitize_module_name;
 
 use p_diag::Diagnostic;
-use p_ir::CoreProgram;
 use p_ir::p_sema::MachineKind;
 use p_ir::p_sema::hir::HirStmt;
 use p_ir::p_sema::ty::PType;
+use p_ir::{BufferKind, CoreProgram, IrMachine};
 use p_span::{SourceMap, Span};
 
 use crate::expr::PureMeta;
@@ -298,6 +298,21 @@ fn not_covered_declarations(core: &CoreProgram) -> Vec<NotCovered> {
                 blocks_pass: false,
             });
         }
+    }
+    let ordered: Vec<&IrMachine> = (core.machines.iter())
+        .filter(|m| matches!(m.buffer, Some(BufferKind::Queue | BufferKind::PerSender)))
+        .collect();
+    if let Some(first) = ordered.first() {
+        let names: Vec<String> = ordered.iter().map(|m| format!("'{}'", m.name)).collect();
+        out.push(NotCovered {
+            what: format!(
+                "the message order that the buffer of {} keeps: the proof allows any order, so it \
+                 also holds with this one, but an invariant that needs the order cannot be proved",
+                names.join(", ")
+            ),
+            span: first.span,
+            blocks_pass: false,
+        });
     }
     for f in &core.funs {
         collect_dropped_loop_invariants(&f.body, &mut out);

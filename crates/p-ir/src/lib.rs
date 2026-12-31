@@ -17,6 +17,7 @@ pub use entry_loops::looping_entry_states;
 pub use p_sema;
 
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
+pub use p_sema::BufferKind;
 use p_sema::effects::params_read;
 use p_sema::hir::{
     self, ConstVal, EnumId, EventId, EventSetId, FunId, FunRole, HirExpr, HirExprKind, HirFun,
@@ -111,6 +112,8 @@ pub struct IrMachine {
     pub id: MachineId,
     pub kind: MachineKind,
     pub name: SmolStr,
+    /// The declared buffer kind; without one, the run decides.
+    pub buffer: Option<BufferKind>,
     pub implicit_interface: Option<InterfaceId>,
     pub payload: PType,
     pub receives: BTreeSet<EventId>,
@@ -292,6 +295,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
                 id: m.id,
                 kind: m.kind,
                 name: m.name.clone(),
+                buffer: m.buffer,
                 implicit_interface: m.implicit_interface,
                 payload: m.payload.clone(),
                 receives: m.receives.clone(),

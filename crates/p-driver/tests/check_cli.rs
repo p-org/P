@@ -1056,10 +1056,13 @@ fn a_spec_that_saw_no_event_is_named_but_passes() {
     for mode in [
         &["-s", "300"][..],
         &["-s", "300", "--jobs", "3"],
-        &["-s", "300", "--transport", "bag"],
+        &["-s", "300", "--default-buffer", "bag"],
+        &["-s", "300", "--default-buffer", "perSender"],
         &["-s", "300", "--mode", "feedbackpct"],
         &["--mode", "pex"],
-        &["--mode", "pex", "--transport", "bag"],
+        &["--mode", "pex", "--default-buffer", "bag"],
+        &["--mode", "pex", "--default-buffer", "perSender"],
+        &["--mode", "bfs", "--jobs", "3", "--default-buffer", "bag"],
         &["--mode", "bfs"],
         &["--mode", "bfs", "--jobs", "3"],
         &["--mode", "pex", "--jobs", "3", "--no-liveness"],
@@ -1120,7 +1123,8 @@ fn a_reduction_without_effect_is_named() {
     let (_, all_states) = unused(&pool, &["--mode", "pex"]);
     for bag in [
         &[][..],
-        &["--transport", "bag"],
+        &["--default-buffer", "bag"],
+        &["--default-buffer", "perSender"],
         &["--exact-state"],
         &["--mode", "auto"],
     ] {
@@ -1171,8 +1175,8 @@ fn a_reduction_without_effect_is_named() {
     for (extra, reason) in [
         (&["--dpor"][..], "this form of it helps only if"),
         (
-            &["--dpor", "--transport", "bag"],
-            "it relies on messages that arrive in order",
+            &["--dpor", "--default-buffer", "bag"],
+            "it needs `[buffer = queue]` on every machine, which `Worker` and `Main` do not have",
         ),
         (
             &["--dpor", "--mode", "bugfinding"],
@@ -1203,7 +1207,7 @@ fn a_reduction_without_effect_is_named() {
         &[][..],
         &["--dpor"],
         &["--scalarset"],
-        &["--transport", "bag"],
+        &["--default-buffer", "bag"],
     ] {
         let extra = [mode, &["--symmetry"]].concat();
         let names = |src: &str| {
@@ -1251,4 +1255,26 @@ fn the_client_server_tutorial_accepts_a_bank_that_serves_forever() {
     assert_eq!(code, 0, "{}", host.stdout);
     let (code, host) = check_model(&model("false"), &["--mode", "pex"]);
     assert_eq!(code, 1, "{}", host.stdout);
+}
+
+#[test]
+fn buffer_flags_that_do_not_exist_are_usage_errors() {
+    let src = "machine Main { start state S { } } test tc [main=Main]: { Main };";
+    for old in ["fifo", "bag"] {
+        let (rc, host) = check_model(src, &["--transport", old]);
+        assert_eq!(rc, 2, "{}", host.stderr);
+        assert!(host.stderr.contains("--transport is now --default-buffer"));
+        assert!(host.stderr.contains("`--default-buffer queue` for `fifo`"));
+        assert!(!host.stdout.contains("PASS"), "{}", host.stdout);
+    }
+    // The names are those of the annotation.
+    for wrong in [&["--default-buffer", "fifo"][..], &["--default-buffer"]] {
+        let (rc, host) = check_model(src, wrong);
+        assert_eq!(rc, 2, "{}", host.stderr);
+        assert!((host.stderr).contains("--default-buffer requires queue, perSender or bag"));
+    }
+    for kind in ["queue", "perSender", "bag"] {
+        let (rc, host) = check_model(src, &["--default-buffer", kind]);
+        assert_eq!(rc, 0, "{kind}: {}", host.stderr);
+    }
 }

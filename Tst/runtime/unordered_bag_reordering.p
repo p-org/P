@@ -1,5 +1,5 @@
 //@ mode: check
-//@ transport: fifo=pass, bag=bug(AssertionFailure)
+//@ buffer: queue=pass, bag=bug(AssertionFailure)
 //@ verify-replay: true
 //@ verify-shrink: true
 

@@ -13,5 +13,5 @@ This directory preserves the original 424 compiler and runtime regression fixtur
 
 All new tests use the **directive-driven (`//@` / `//~`) harness** (`crates/p-test-harness`):
 - [`Tst/ui/`](../ui/) — Syntax recovery, type-checking, multi-error collection, `p-lint`, `p fmt`, and `p-lsp` diagnostic parity with line-anchored `//~ ERROR <CODE>` assertions.
-- [`Tst/runtime/`](../runtime/) — VM, BugFinding, `PEx`, Liveness, `UnorderedBag`, and `Scalarset` tests pinning exact `BugCategory`, failing machine/state, replay determinism, and trace shrinking.
+- [`Tst/runtime/`](../runtime/) — VM, BugFinding, `PEx`, Liveness, buffer kinds, and `Scalarset` tests pinning exact `BugCategory`, failing machine/state, replay determinism, and trace shrinking.
 - [`Tst/conformance/`](../conformance/) — Cross-engine differential protocols (`p-vm` ↔ `p-rust-emit`, `PEx(NoReduction)` ↔ reductions, `PObserve` VM ↔ compiled Rust, `p-vm` ↔ `PLean.step`).

@@ -1,6 +1,6 @@
 //! Inline `//@` header directive and `//~` line-anchored diagnostic expectation parser.
 
-use p_checker::{BugCategory, LimitKind};
+use p_checker::{BufferKind, BugCategory, LimitKind};
 
 /// Primary execution mode for a directive-driven `.p` test file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,19 +172,6 @@ impl ExpectVerdict {
     }
 }
 
-/// Per-transport verdicts declared via `//@ transport: fifo=..., bag=...`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TransportExpectation {
-    pub fifo: Option<ExpectVerdict>,
-    pub bag: Option<ExpectVerdict>,
-}
-
-impl TransportExpectation {
-    pub fn is_empty(&self) -> bool {
-        self.fifo.is_none() && self.bag.is_none()
-    }
-}
-
 /// Kind of line-anchored `//~` expectation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagExpectKind {
@@ -213,7 +200,8 @@ pub struct TestDirectives {
     pub collecting: bool,
     pub ignore_foreign_files: bool,
     pub engines: Vec<EngineKind>,
-    pub transport: TransportExpectation,
+    /// Verdicts by default buffer kind, from `//@ buffer: queue=..., bag=...`.
+    pub buffers: Vec<(BufferKind, ExpectVerdict)>,
     pub expect: Option<ExpectVerdict>,
     pub expect_machine: Option<String>,
     pub expect_state: Option<String>,
@@ -245,7 +233,7 @@ impl Default for TestDirectives {
             collecting: false,
             ignore_foreign_files: false,
             engines: Vec::new(),
-            transport: TransportExpectation::default(),
+            buffers: Vec::new(),
             expect: None,
             expect_machine: None,
             expect_state: None,
@@ -363,28 +351,19 @@ fn parse_header_directive(
                 }
             }
         }
-        "transport" => {
-            for item in val.split(',') {
-                let item = item.trim();
-                if item.is_empty() {
-                    continue;
-                }
-                let Some((k, v)) = item.split_once('=') else {
+        "buffer" => {
+            for item in val.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+                let parsed = item
+                    .split_once('=')
+                    .and_then(|(k, v)| Some((BufferKind::from_name(k.trim())?, v)));
+                let Some((kind, verdict)) = parsed else {
                     return Err(format!(
-                        "line {line_no}: malformed //@ transport entry '{item}' (expected fifo=<verdict> or bag=<verdict>)"
+                        "line {line_no}: malformed //@ buffer entry '{item}' (expected queue=<verdict>, perSender=<verdict> or bag=<verdict>)"
                     ));
                 };
                 let verdict =
-                    ExpectVerdict::parse(v).map_err(|e| format!("line {line_no}: {e}"))?;
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "fifo" => dirs.transport.fifo = Some(verdict),
-                    "bag" => dirs.transport.bag = Some(verdict),
-                    other => {
-                        return Err(format!(
-                            "line {line_no}: unknown transport '{other}' (expected fifo | bag)"
-                        ));
-                    }
-                }
+                    ExpectVerdict::parse(verdict).map_err(|e| format!("line {line_no}: {e}"))?;
+                dirs.buffers.push((kind, verdict));
             }
         }
         "expect" => {
@@ -655,11 +634,11 @@ machine M {
     }
 
     #[test]
-    fn parses_runtime_engines_and_transport() {
+    fn parses_runtime_engines_and_buffers() {
         let src = r#"
 //@ mode: check
 //@ engines: bugfinding, pex, pex+dpor, pex+scalarset, pex+exact
-//@ transport: fifo=pass, bag=bug(AssertionFailure)
+//@ buffer: queue=pass, bag=bug(AssertionFailure)
 //@ expect: bug(AssertionFailure)
 //@ expect-machine: Server
 //@ expect-state: Check
@@ -673,12 +652,15 @@ machine Main { start state S {} }
         let d = parse_directives(src).expect("runtime directives");
         assert_eq!(d.mode, TestMode::Check);
         assert_eq!(d.engines.len(), 5);
-        assert_eq!(d.transport.fifo, Some(ExpectVerdict::Pass));
         assert_eq!(
-            d.transport.bag,
-            Some(ExpectVerdict::Bug(ExpectedBug(
-                BugCategory::AssertionFailure
-            )))
+            d.buffers,
+            [
+                (BufferKind::Queue, ExpectVerdict::Pass),
+                (
+                    BufferKind::Bag,
+                    ExpectVerdict::Bug(ExpectedBug(BugCategory::AssertionFailure))
+                ),
+            ]
         );
         assert_eq!(d.expect_machine.as_deref(), Some("Server"));
         assert_eq!(d.expect_state.as_deref(), Some("Check"));
@@ -689,15 +671,21 @@ machine Main { start state S {} }
 
     #[test]
     fn parses_limits_and_inconclusive_verdicts() {
-        let src = "//@ mode: check\n//@ transport: fifo=incomplete(queue), bag=discarded\n\
+        let src = "//@ mode: check\n//@ buffer: queue=incomplete(queue), perSender=pass, bag=discarded\n\
                    //@ max-depth: 7\n//@ max-states: 9\n//@ max-queue-size: 2\n\
                    //@ liveness: false\n//@ expect-note: where runs end\n";
         let d = parse_directives(src).expect("limit directives");
         assert_eq!(
-            d.transport.fifo,
-            Some(ExpectVerdict::Incomplete(LimitKind::Queue))
+            d.buffers,
+            [
+                (
+                    BufferKind::Queue,
+                    ExpectVerdict::Incomplete(LimitKind::Queue)
+                ),
+                (BufferKind::PerSender, ExpectVerdict::Pass),
+                (BufferKind::Bag, ExpectVerdict::Discarded),
+            ]
         );
-        assert_eq!(d.transport.bag, Some(ExpectVerdict::Discarded));
         assert_eq!((d.max_depth, d.max_states), (Some(7), 9));
         assert_eq!(d.max_queue_size, Some(2));
         assert!(!d.liveness);
@@ -705,6 +693,8 @@ machine Main { start state S {} }
 
         assert!(parse_directives("//@ mode: check\n//@ expect: incomplete(patience)\n").is_err());
         assert!(parse_directives("//@ mode: check\n//@ max-depth: 0\n").is_err());
+        assert!(parse_directives("//@ mode: check\n//@ buffer: fifo=pass\n").is_err());
+        assert!(parse_directives("//@ mode: check\n//@ buffer: bag\n").is_err());
     }
 
     #[test]

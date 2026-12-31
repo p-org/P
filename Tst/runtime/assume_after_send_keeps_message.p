@@ -2,7 +2,7 @@
 //@ expect: bug(AssertionFailure)
 //@ expect-machine: Receiver
 //@ expect-message: message was taken
-//@ transport: fifo=bug(AssertionFailure), bag=bug(AssertionFailure)
+//@ buffer: queue=bug(AssertionFailure), perSender=bug(AssertionFailure), bag=bug(AssertionFailure)
 //@ verify-replay: true
 //@ engines: bugfinding, pex, pex+bfs, pex+iddfs, pex+exact, pex+dpor, pex+scalarset
 

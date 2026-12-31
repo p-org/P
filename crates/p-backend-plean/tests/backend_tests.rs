@@ -20,7 +20,10 @@ use p_plean_emit::EmittedLean;
 static LAKE_MUTEX: Mutex<()> = Mutex::new(());
 
 fn fresh_scratch_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("p4_plean_smoke").join(name);
+    // Not the system's temporary directory: two checkouts that test at once would share it.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("p4_plean_smoke")
+        .join(name);
     if dir.exists() {
         let _ = fs::remove_dir_all(&dir);
     }

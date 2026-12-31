@@ -594,9 +594,54 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `[buffer = queue]` after the name of a machine. A wrong annotation gives one error, and the
+    /// machine is parsed as if it had none.
+    fn parse_buffer_annotation(&mut self, owner: MachineKind) -> Option<BufferKind> {
+        use TokenKind::{Eof, Eq, LBrace, LBrack, RBrace, RBrack};
+        if !self.at(LBrack) {
+            return None;
+        }
+        let mut span = self.bump().span;
+        let mut inside = Vec::new();
+        while !matches!(self.peek_kind(), RBrack | LBrace | RBrace | Eof) {
+            inside.push(self.bump());
+        }
+        let last = if self.at(RBrack) {
+            Some(self.bump())
+        } else {
+            inside.last().copied()
+        };
+        span = last.map_or(span, |token| span.merge(token.span));
+
+        let message = match inside.as_slice() {
+            _ if owner != MachineKind::Machine => {
+                "a spec has no buffer, because it sees each message as it is sent; remove the \
+                 annotation"
+                    .to_string()
+            }
+            [key, eq, value]
+                if last.is_some_and(|t| t.kind == RBrack)
+                    && self.slice(key.span) == "buffer"
+                    && eq.kind == Eq =>
+            {
+                let name = self.slice(value.span);
+                if let Some(kind) = BufferKind::from_name(name) {
+                    return Some(kind);
+                }
+                format!("unknown buffer kind '{name}'; it is `queue`, `perSender` or `bag`")
+            }
+            _ => "the annotation of a machine is `[buffer = queue]`, `[buffer = perSender]` or \
+                  `[buffer = bag]`"
+                .to_string(),
+        };
+        self.error(span, message);
+        None
+    }
+
     fn parse_machine(&mut self, kind: MachineKind) -> Result<MachineDecl, ()> {
         let start = self.bump().span;
         let name = self.expect_ident()?;
+        let buffer = self.parse_buffer_annotation(kind);
         let mut receives = Vec::new();
         let mut sends = Vec::new();
         let mut observes = Vec::new();
@@ -694,6 +739,7 @@ impl<'a> Parser<'a> {
         Ok(MachineDecl {
             kind,
             name,
+            buffer,
             receives,
             sends,
             observes,

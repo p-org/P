@@ -63,7 +63,8 @@ fn cases() -> Vec<Case> {
 }
 
 fn verify(case: &Case, plean_root: &Path) -> VerifyReport {
-    let out_dir = std::env::temp_dir()
+    // Not the system's temporary directory: two checkouts that test at once would share it.
+    let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("p4_verify_suite")
         .join(&case.name);
     let _ = fs::remove_dir_all(&out_dir);

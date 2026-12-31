@@ -113,7 +113,7 @@ def verdicts(p, folder, seed):
     if compiled.returncode:
         raise SystemExit(f"{path} does not compile:\n{compiled.stdout}{compiled.stderr}")
     check = subprocess.run(
-        [p, "check", "-pf", path, "-tc", "tc", "--mode", "pex", "--transport", "bag",
+        [p, "check", "-pf", path, "-tc", "tc", "--mode", "pex", "--default-buffer", "bag",
          "-o", os.path.join(folder, f"c{seed}")],
         capture_output=True, text=True, timeout=120)
     verify = subprocess.run(

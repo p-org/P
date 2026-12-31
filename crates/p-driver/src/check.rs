@@ -6,9 +6,9 @@ use p_checker::explicit::auto::{MutationReport, run_mutation_check};
 use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
 use p_checker::{
-    BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport, ExecutionTrace,
-    ExplicitConfig, ExplicitMode, NotEvaluated, ProgressEvent, ReductionWithoutEffect,
-    StateKeyMode, Strategy, TimelineRepr, Verdict, exit_code_for,
+    BufferKind, BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport,
+    ExecutionTrace, ExplicitConfig, ExplicitMode, NotEvaluated, ProgressEvent,
+    ReductionWithoutEffect, StateKeyMode, Strategy, TimelineRepr, Verdict, exit_code_for,
 };
 use p_diag::Severity;
 use p_vm::ForeignRegistry;
@@ -249,23 +249,23 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 }
                 i += 1;
             }
-            "--transport" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--transport requires fifo|bag".to_string())?;
-                let transport = match val.to_ascii_lowercase().as_str() {
-                    "fifo" | "receiver-fifo" => p_checker::TransportMode::ReceiverFifo,
-                    "bag" | "unordered-bag" => p_checker::TransportMode::UnorderedBag,
-                    other => {
-                        return Err(format!(
-                            "unsupported --transport '{other}' (supported: fifo, bag)"
-                        ));
-                    }
-                };
-                opts.config.transport = transport;
-                opts.explicit.transport_mode = transport;
-                opts.feedback_pct.transport = transport;
+            "--default-buffer" => {
+                let val = args.get(i + 1).map_or("", String::as_str);
+                let kind = BufferKind::from_name(val).ok_or_else(|| {
+                    "--default-buffer requires queue, perSender or bag".to_string()
+                })?;
+                opts.config.default_buffer = kind;
+                opts.explicit.default_buffer = kind;
+                opts.feedback_pct.default_buffer = kind;
                 i += 2;
+            }
+            "--transport" => {
+                return Err(
+                    "--transport is now --default-buffer: use `--default-buffer queue` for `fifo`, \
+                     and `--default-buffer bag` for `bag`. A machine can also declare its buffer: \
+                     `machine M [buffer = bag] { ... }`"
+                        .to_string(),
+                );
             }
             "--expect-bug" => {
                 opts.explicit.expect_bug = true;
@@ -482,8 +482,9 @@ Options:
   --dpor / --symmetry            Enable Receiver-FIFO Actor DPOR / choose(n) symmetry in PEx
   --scalarset                    Enable opt-in scalarset machine-ID symmetry reduction in PEx
                                  (the report says if a reduction that you ask for had no effect, and why)
-  --transport <fifo|bag>         How buffers deliver messages, in every mode: oldest first (default), or any message
-                                 (bag: --dpor has no effect and PEx has no cycle check for liveness)
+  --default-buffer <kind>        The buffer of machines that do not declare one with `[buffer = ...]`: queue (oldest message
+                                 first, the default), perSender (oldest of any one sender) or bag (any message).
+                                 --dpor works only if every machine has a queue
   --max-states <N>               State cap for PEx/Auto modes (default: 250000)
   --max-depth <N>                Depth cap for PEx/Auto modes (default: 500)
   --expect-bug                   Succeed only if a bug is found

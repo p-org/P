@@ -2,7 +2,7 @@
 //@ expect: bug(AssertionFailure)
 //@ expect-machine: Collector
 //@ expect-message: timeout sent after the ack
-//@ transport: fifo=bug(AssertionFailure), bag=bug(AssertionFailure)
+//@ buffer: queue=bug(AssertionFailure), perSender=bug(AssertionFailure), bag=bug(AssertionFailure)
 //@ verify-replay: true
 //@ engines: bugfinding, pex, pex+bfs, pex+iddfs, pex+exact, pex+dpor, pex+scalarset
 

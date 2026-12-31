@@ -1,5 +1,5 @@
 //@ mode: check
-//@ transport: fifo=incomplete(depth), bag=incomplete(depth)
+//@ buffer: queue=incomplete(depth), perSender=incomplete(depth), bag=incomplete(depth)
 //@ engines: pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact
 //@ max-depth: 20
 //@ expect-note: not a pass

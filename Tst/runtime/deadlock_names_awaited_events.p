@@ -1,6 +1,6 @@
 //@ mode: check
 //@ engines: bugfinding, pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact
-//@ transport: fifo=bug(Deadlock), bag=bug(Deadlock)
+//@ buffer: queue=bug(Deadlock), perSender=bug(Deadlock), bag=bug(Deadlock)
 //@ expect-machine: Client
 //@ expect-state: Waiting
 //@ expect-message: is stuck in state 'Waiting', waiting in `receive` for eGranted, eDenied or eStopped

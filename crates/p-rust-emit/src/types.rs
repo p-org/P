@@ -95,6 +95,7 @@ const RESERVED_TYPE_NAMES: &[&str] = &[
     "StepFailure",
     "NewMachine",
     "Outbox",
+    "BufferKind",
     "PFloat",
     "PAny",
     "PEnum",
@@ -1475,6 +1476,21 @@ fn emit_effects(w: &mut RustWriter, reg: &RustTypeRegistry) {
                 }
             });
         });
+    });
+    w.blank();
+
+    w.writeln(
+        "/// Which message a machine can take next. The host that delivers the messages has to",
+    );
+    w.writeln("/// keep the order that the model relies on; see `BUFFER` of each machine.");
+    w.writeln("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]");
+    w.block("pub enum BufferKind", |w| {
+        w.writeln("/// The oldest message.");
+        w.writeln("Queue,");
+        w.writeln("/// The oldest message of any one sender.");
+        w.writeln("PerSender,");
+        w.writeln("/// Any message.");
+        w.writeln("Bag,");
     });
     w.blank();
 

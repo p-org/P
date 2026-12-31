@@ -204,7 +204,7 @@ def explore(m,bag,limit=int(os.environ.get('MAX_STATES','20000'))):
         if not en and any(not h and c is not None and c[0]=='recv' for (s,x,q,c,h) in ms): bugs.add('deadlock')
     return clogs,slogs,bugs,len(seen)
 MODES={'fifo':[['--mode','pex'],['--bfs'],['--iddfs'],['--mode','pex','--exact-state'],['--dpor'],['--dpor','--no-liveness'],['--dpor','--no-liveness','--exact-state'],['--symmetry'],['--dpor','--symmetry'],['--scalarset'],['--scalarset','--dpor','--no-liveness'],['--scalarset','--exact-state'],['--mode','pex','--no-liveness','-j','3'],['--bfs','-j','3']],
- 'bag':[['--mode','pex','--transport','bag'],['--mode','pex','--transport','bag','--exact-state'],['--transport','bag','--scalarset'],['--transport','bag','--symmetry'],['--transport','bag','--bfs']]}
+ 'bag':[['--mode','pex','--default-buffer','bag'],['--mode','pex','--default-buffer','bag','--exact-state'],['--default-buffer','bag','--scalarset'],['--default-buffer','bag','--symmetry'],['--default-buffer','bag','--bfs']]}
 def runp(path,flags):
     r=subprocess.run([P,'check','-pf',path,'--max-depth','100000','--max-states','2000000','--timeout','20','--no-shrink']+flags,capture_output=True,text=True)
     # Every run discarded by `assume`: nothing to report, but not a bug either.

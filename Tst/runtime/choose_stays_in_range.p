@@ -1,5 +1,5 @@
 //@ mode: check
-//@ transport: fifo=pass, bag=pass
+//@ buffer: queue=pass, perSender=pass, bag=pass
 //@ engines: pex, pex+dpor, pex+symmetry, pex+bfs, pex+exact
 
 // 'choose(n)' is never above n or below 0, and 'choose(0)' is 0.

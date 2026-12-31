@@ -1,5 +1,5 @@
 //@ mode: check
-//@ transport: fifo=bug(AssertionFailure), bag=bug(AssertionFailure)
+//@ buffer: queue=bug(AssertionFailure), perSender=bug(AssertionFailure), bag=bug(AssertionFailure)
 //@ engines: pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact
 //@ expect-machine: Late
 //@ expect-message: late bug

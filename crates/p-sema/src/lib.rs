@@ -38,7 +38,8 @@ pub use crate::hir::{
 pub use crate::index::{SemanticIndex, SymbolRef};
 pub use crate::ty::{PType, TypeId};
 pub use p_syntax::ast::{
-    BinOp, CastKind, InvariantGroupKind, MachineKind, QuantKind, TWise, Temperature, UnaryOp,
+    BinOp, BufferKind, CastKind, InvariantGroupKind, MachineKind, QuantKind, TWise, Temperature,
+    UnaryOp,
 };
 
 /// Runs full 4-pass semantic analysis over parsed P source files.

@@ -47,13 +47,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use p_ir::p_sema::ty::PType;
-use p_vm::MachineInstanceId;
 use p_vm::code::{Code, CodeConst, Instr, RecvCaseCode, Reg, StateActionCode};
 use p_vm::runtime::{
     CallFrame, ChooseDomain, MachineInstance, MachineStage, MonitorInstance, QueuedEvent, Runtime,
     TransitionCont,
 };
 use p_vm::value::{CANONICAL_NAN_BITS, StringInterner, Value};
+use p_vm::{BufferKind, MachineInstanceId};
 use rustc_hash::FxHashSet;
 
 /// Default cap on candidate permutations evaluated across coupled tied buckets.
@@ -72,9 +72,8 @@ pub struct ScalarsetConfig {
     /// (default `720` = `6!`). Independent identical-actor buckets collapse in O(N) regardless of
     /// pool size and do not consume this budget.
     pub max_permutations: usize,
-    /// When `true`, canonicalizes actor inboxes as unordered multisets (aligning with
-    /// `TransportMode::UnorderedBag`).
-    pub bag_mode: bool,
+    /// The buffer of machines that do not declare one.
+    pub default_buffer: BufferKind,
     /// When `true` (default), excludes write-only unhashed fields (`code.is_field_unhashed`)
     /// from canonical state keys and skeletons (matching `ExplicitConfig::enable_unhashed`).
     pub respect_unhashed: bool,
@@ -85,7 +84,7 @@ impl Default for ScalarsetConfig {
         Self {
             allowlist: None,
             max_permutations: DEFAULT_MAX_PERMUTATIONS,
-            bag_mode: false,
+            default_buffer: BufferKind::Queue,
             respect_unhashed: true,
         }
     }
@@ -238,20 +237,9 @@ impl ScalarsetSymmetry {
         parts.join("; ")
     }
 
-    /// Computes the canonical symmetry-quotiented byte key for `rt` using `self.config.bag_mode`.
+    /// Computes the canonical symmetry-quotiented byte key for `rt`.
     pub fn canonical_state_bytes(&self, rt: &Runtime) -> Box<[u8]> {
-        self.canonical_state_bytes_with_bag(rt, self.config.bag_mode)
-    }
-
-    /// Computes the canonical symmetry-quotiented 128-bit state hash for `rt` using
-    /// `self.config.bag_mode`.
-    pub fn canonical_state_hash(&self, rt: &Runtime) -> u128 {
-        self.canonical_state_hash_with_bag(rt, self.config.bag_mode)
-    }
-
-    /// Computes the canonical symmetry-quotiented byte key for `rt` with explicit `bag_mode`
-    /// (`false` = FIFO inboxes, `true` = unordered multiset inboxes).
-    pub fn canonical_state_bytes_with_bag(&self, rt: &Runtime, bag_mode: bool) -> Box<[u8]> {
+        let default_buffer = self.config.default_buffer;
         let num_monitors = rt.monitors().len();
         let num_machines = rt.machines().len();
         let total_ids = num_monitors + num_machines;
@@ -277,8 +265,14 @@ impl ScalarsetSymmetry {
 
         if pools.is_empty() {
             let identity: Vec<usize> = (0..total_ids).collect();
-            return encode_permuted_state(rt, &identity, &identity, bag_mode, respect_unhashed)
-                .into_boxed_slice();
+            return encode_permuted_state(
+                rt,
+                &identity,
+                &identity,
+                default_buffer,
+                respect_unhashed,
+            )
+            .into_boxed_slice();
         }
 
         let mut pool_of: Vec<Option<usize>> = vec![None; total_ids];
@@ -319,7 +313,7 @@ impl ScalarsetSymmetry {
                 &pool_of,
                 &color,
                 &is_singleton,
-                bag_mode,
+                default_buffer,
                 respect_unhashed,
             );
 
@@ -341,7 +335,7 @@ impl ScalarsetSymmetry {
                         id,
                         &pool_of,
                         &color,
-                        bag_mode,
+                        default_buffer,
                         respect_unhashed,
                     );
                     if let Some(prof) = incoming.get(&id) {
@@ -425,8 +419,14 @@ impl ScalarsetSymmetry {
 
         if permute_groups.is_empty() {
             let inv_perm = invert_perm(&base_perm);
-            return encode_permuted_state(rt, &base_perm, &inv_perm, bag_mode, respect_unhashed)
-                .into_boxed_slice();
+            return encode_permuted_state(
+                rt,
+                &base_perm,
+                &inv_perm,
+                default_buffer,
+                respect_unhashed,
+            )
+            .into_boxed_slice();
         }
 
         // Enumerate permutations across coupled buckets up to `self.config.max_permutations`
@@ -440,7 +440,7 @@ impl ScalarsetSymmetry {
             &permute_groups,
             0,
             &mut cur_perm,
-            bag_mode,
+            default_buffer,
             respect_unhashed,
             &mut budget,
             &mut best,
@@ -450,10 +450,9 @@ impl ScalarsetSymmetry {
             .into_boxed_slice()
     }
 
-    /// Computes the canonical symmetry-quotiented 128-bit state hash for `rt` with explicit
-    /// `bag_mode`.
-    pub fn canonical_state_hash_with_bag(&self, rt: &Runtime, bag_mode: bool) -> u128 {
-        let bytes = self.canonical_state_bytes_with_bag(rt, bag_mode);
+    /// Computes the canonical symmetry-quotiented 128-bit state hash for `rt`.
+    pub fn canonical_state_hash(&self, rt: &Runtime) -> u128 {
+        let bytes = self.canonical_state_bytes(rt);
         hash128_bytes(&bytes)
     }
 }
@@ -472,7 +471,7 @@ fn enumerate_group_permutations(
     groups: &[(Vec<usize>, Vec<usize>)],
     group_idx: usize,
     cur_perm: &mut [usize],
-    bag_mode: bool,
+    default_buffer: BufferKind,
     respect_unhashed: bool,
     budget: &mut usize,
     best: &mut Option<Vec<u8>>,
@@ -483,7 +482,7 @@ fn enumerate_group_permutations(
     if group_idx == groups.len() {
         *budget -= 1;
         let inv = invert_perm(cur_perm);
-        let encoded = encode_permuted_state(rt, cur_perm, &inv, bag_mode, respect_unhashed);
+        let encoded = encode_permuted_state(rt, cur_perm, &inv, default_buffer, respect_unhashed);
         let replace = match best {
             None => true,
             Some(prev) => encoded < *prev,
@@ -508,7 +507,7 @@ fn enumerate_group_permutations(
             groups,
             group_idx + 1,
             cur_perm,
-            bag_mode,
+            default_buffer,
             respect_unhashed,
             budget,
             best,
@@ -2003,7 +2002,7 @@ fn encode_actor_skeleton(
     self_id: usize,
     pool_of: &[Option<usize>],
     color: &[usize],
-    bag_mode: bool,
+    default_buffer: BufferKind,
     respect_unhashed: bool,
 ) {
     write_var_u64(buf, m.state as u64);
@@ -2016,26 +2015,27 @@ fn encode_actor_skeleton(
         }
     }
 
-    if bag_mode {
-        let mut q_entries: Vec<Vec<u8>> = m
-            .queue
-            .iter()
-            .map(|qe| {
-                let mut eb = Vec::new();
-                encode_queued_event_skeleton(&mut eb, qe, strings, Some(self_id), pool_of, color);
-                eb
-            })
-            .collect();
-        q_entries.sort();
-        write_var_u64(buf, q_entries.len() as u64);
-        for entry in q_entries {
-            write_bytes_lp(buf, &entry);
+    // The part of the buffer whose order counts, then the rest sorted by content.
+    let kind = code.buffer_of(m.machine_id, default_buffer);
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut last_sender = None;
+    for (i, qe) in m.queue.iter().enumerate() {
+        let same_part = match kind {
+            BufferKind::Queue => true,
+            BufferKind::PerSender => last_sender == Some(qe.sender),
+            BufferKind::Bag => false,
+        };
+        if i == 0 || !same_part {
+            parts.push(Vec::new());
         }
-    } else {
-        write_var_u64(buf, m.queue.len() as u64);
-        for qe in &m.queue {
-            encode_queued_event_skeleton(buf, qe, strings, Some(self_id), pool_of, color);
-        }
+        last_sender = Some(qe.sender);
+        let part = parts.last_mut().expect("just added");
+        encode_queued_event_skeleton(part, qe, strings, Some(self_id), pool_of, color);
+    }
+    parts.sort();
+    write_var_u64(buf, parts.len() as u64);
+    for part in parts {
+        write_bytes_lp(buf, &part);
     }
 
     match &m.stage {
@@ -2129,7 +2129,7 @@ fn collect_incoming_profiles(
     pool_of: &[Option<usize>],
     color: &[usize],
     is_singleton: &[bool],
-    bag_mode: bool,
+    default_buffer: BufferKind,
     respect_unhashed: bool,
 ) -> BTreeMap<usize, Vec<Vec<u8>>> {
     let code = rt.code();
@@ -2175,17 +2175,24 @@ fn collect_incoming_profiles(
             }
         }
 
+        let kind = code.buffer_of(m.machine_id, default_buffer);
+        let mut place = 0;
         for (q_idx, qe) in m.queue.iter().enumerate() {
             let mut qpath = prefix.clone();
             qpath.push(1); // Queue
-            if !bag_mode {
-                write_var_u64(&mut qpath, q_idx as u64);
-            }
+            place = match kind {
+                BufferKind::Queue => q_idx,
+                BufferKind::PerSender if q_idx > 0 && m.queue[q_idx - 1].sender == qe.sender => {
+                    place + 1
+                }
+                BufferKind::PerSender | BufferKind::Bag => 0,
+            };
+            write_var_u64(&mut qpath, place as u64);
             write_var_u64(&mut qpath, qe.event_id as u64);
             if let Some(sid) = qe.sender {
                 let mut spath = qpath.clone();
                 spath.push(0); // Sender
-                if bag_mode {
+                if kind != BufferKind::Queue {
                     // Include payload skeleton so bag entries with different payloads distinguish senders.
                     encode_value_skeleton(&mut spath, &qe.payload, strings, None, pool_of, color);
                 }
@@ -2735,7 +2742,7 @@ fn encode_permuted_state(
     rt: &Runtime,
     perm: &[usize],
     inv_perm: &[usize],
-    bag_mode: bool,
+    default_buffer: BufferKind,
     respect_unhashed: bool,
 ) -> Vec<u8> {
     let code = rt.code();
@@ -2743,7 +2750,7 @@ fn encode_permuted_state(
     let num_monitors = rt.monitors().len();
 
     let mut buf = Vec::with_capacity(256);
-    buf.extend_from_slice(if bag_mode { b"PSB1" } else { b"PSS1" });
+    buf.extend_from_slice(b"PSS1");
     write_var_u64(&mut buf, rt.plan_idx() as u64);
 
     // Monitors (never permuted; fields remapped by `perm`).
@@ -2779,26 +2786,27 @@ fn encode_permuted_state(
             }
         }
 
-        if bag_mode {
-            let mut q_entries: Vec<Vec<u8>> = m
-                .queue
-                .iter()
-                .map(|qe| {
-                    let mut eb = Vec::new();
-                    encode_permuted_queued_event(&mut eb, qe, strings, perm);
-                    eb
-                })
-                .collect();
-            q_entries.sort();
-            write_var_u64(&mut buf, q_entries.len() as u64);
-            for entry in q_entries {
-                write_bytes_lp(&mut buf, &entry);
-            }
-        } else {
-            write_var_u64(&mut buf, m.queue.len() as u64);
-            for qe in &m.queue {
-                encode_permuted_queued_event(&mut buf, qe, strings, perm);
-            }
+        // Renaming the senders may change the canonical order of a `perSender` buffer or a bag.
+        write_var_u64(&mut buf, m.queue.len() as u64);
+        let mut entries: Vec<(usize, Vec<u8>)> = m
+            .queue
+            .iter()
+            .map(|qe| {
+                let mut bytes = Vec::new();
+                encode_permuted_queued_event(&mut bytes, qe, strings, perm);
+                (
+                    qe.sender.map_or(0, |id| 1 + remap_id(id, perm) as usize),
+                    bytes,
+                )
+            })
+            .collect();
+        match code.buffer_of(m.machine_id, default_buffer) {
+            BufferKind::Queue => {}
+            BufferKind::PerSender => entries.sort_by_key(|(sender, _)| *sender),
+            BufferKind::Bag => entries.sort_by(|a, b| a.1.cmp(&b.1)),
+        }
+        for (_, bytes) in entries {
+            write_bytes_lp(&mut buf, &bytes);
         }
 
         match &m.stage {

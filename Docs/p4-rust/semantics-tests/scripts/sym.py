@@ -31,7 +31,7 @@ machine Main {{ start state S {{ entry {{ var c: machine; var i: int; c = new C(
 test tc [main=Main]: assert Sp in {{ Main, W, C }};
 """
 M=[['--mode','pex','--no-liveness'],['--symmetry'],['--scalarset'],['--scalarset','--symmetry'],['--scalarset','--dpor','--no-liveness'],['--symmetry','--dpor','--no-liveness'],['--dpor'],['--dpor','--no-liveness'],['--bfs','--scalarset']]
-B=[['--mode','pex','--transport','bag'],['--transport','bag','--scalarset'],['--transport','bag','--symmetry']]
+B=[['--mode','pex','--default-buffer','bag'],['--default-buffer','bag','--scalarset'],['--default-buffer','bag','--symmetry']]
 def run(p,f):
     x=subprocess.run([P,'check','-pf',p,'--max-depth','100000','--max-states','300000','--timeout','10','--no-shrink']+f,capture_output=True,text=True); return x.returncode if '[' in x.stdout else 'ERR'+(x.stderr+x.stdout)[:200]
 a,b=int(sys.argv[1]),int(sys.argv[2]); d=sys.argv[3]; os.makedirs(d,exist_ok=True); c={0:0,1:0}; bad=[]

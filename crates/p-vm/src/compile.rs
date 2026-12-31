@@ -440,6 +440,7 @@ impl<'a> CodeBuilder<'a> {
                 id: m.id.0,
                 kind: m.kind,
                 name: m.name.clone(),
+                buffer: m.buffer,
                 implicit_interface: m.implicit_interface.map(|i| i.0),
                 payload_ty,
                 fields,

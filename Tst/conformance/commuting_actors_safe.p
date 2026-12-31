@@ -1,5 +1,5 @@
 //@ mode: conformance
-//@ transport: fifo=pass, bag=pass
+//@ buffer: queue=pass, perSender=pass, bag=pass
 //@ engines: pex, pex+dpor, pex+scalarset
 //@ verify-fmt: true
 //@ verify-lsp: true

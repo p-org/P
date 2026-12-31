@@ -76,7 +76,7 @@ fn a_search_cut_short_is_incomplete_in_every_view() {
         &["--dpor"],
         &["--dpor", "--no-liveness"],
         &["--mode", "pex", "--no-liveness", "-j", "2"],
-        &["--mode", "pex", "--transport", "bag"],
+        &["--mode", "pex", "--default-buffer", "bag"],
     ] {
         for (flags, limit, bound) in [
             (["--max-depth", "12"], LimitKind::Depth, 12),
@@ -167,8 +167,8 @@ fn a_check_whose_runs_are_all_discarded_is_not_a_pass() {
         &["--sch-feedbackpct", "-s", "5"],
         &["--mode", "pex"],
         &["--dpor", "--no-liveness"],
-        &["--transport", "bag", "-s", "5"],
-        &["--mode", "pex", "--transport", "bag"],
+        &["--default-buffer", "bag", "-s", "5"],
+        &["--mode", "pex", "--default-buffer", "bag"],
         &["--mode", "auto"],
     ] {
         let (rc, report) = check_json(DISCARDED, mode);
@@ -356,7 +356,7 @@ const REORDER: &str = r#"
 "#;
 
 #[test]
-fn every_mode_checks_with_the_transport_that_was_asked_for() {
+fn every_mode_uses_the_default_buffer_that_was_asked_for() {
     for mode in [
         &[][..],
         &["--mode", "bugfinding"],
@@ -375,28 +375,40 @@ fn every_mode_checks_with_the_transport_that_was_asked_for() {
         // Too few states for the search, so the bug is left to the random schedules.
         &["--mode", "auto", "--max-states", "2"],
     ] {
-        let bag = &["--transport", "bag"][..];
+        let bag = &["--default-buffer", "bag"][..];
         for args in [[mode, bag].concat(), [bag, mode].concat()] {
             let (rc, report) = check_json(REORDER, &args);
             assert_eq!((rc, report.verdict), (1, Verdict::Bug), "{args:?}");
-            assert!(report.mode.ends_with("-bag"), "{args:?}: {}", report.mode);
+            assert_eq!(report.default_buffer, "bag", "{args:?}");
         }
-        let (rc, report) = check_json(REORDER, mode);
+        for kind in [&[][..], &["--default-buffer", "perSender"]] {
+            let args = [mode, kind].concat();
+            let (rc, report) = check_json(REORDER, &args);
+            assert_ne!((rc, report.verdict), (1, Verdict::Bug), "{args:?}");
+            let expected = kind.last().unwrap_or(&"queue");
+            assert_eq!(report.default_buffer, *expected, "{args:?}");
+        }
+        // What a machine declares goes before the default.
+        let declared = REORDER.replace("machine Receiver {", "machine Receiver [buffer = bag] {");
+        assert_ne!(declared, REORDER);
+        let (rc, report) = check_json(&declared, mode);
+        assert_eq!((rc, report.verdict), (1, Verdict::Bug), "{mode:?}");
+        let declared = REORDER.replace("machine Receiver {", "machine Receiver [buffer = queue] {");
+        let (rc, report) = check_json(&declared, &[mode, &["--default-buffer", "bag"]].concat());
         assert_ne!((rc, report.verdict), (1, Verdict::Bug), "{mode:?}");
-        assert!(!report.mode.ends_with("-bag"), "{mode:?}: {}", report.mode);
     }
 }
 
 #[test]
 fn a_bug_that_needs_a_bag_is_shrunk_and_replayed_with_the_bag() {
-    let (_, host) = check(REORDER, &["--transport", "bag"]);
+    let (_, host) = check(REORDER, &["--default-buffer", "bag"]);
     let line = host
         .stdout
         .lines()
         .find_map(|l| l.trim().strip_prefix("Replay:"))
         .expect("a line that says how to replay the bug");
     let replay: Vec<&str> = line.split_whitespace().collect();
-    assert_eq!(replay[..2], ["--transport", "bag"]);
+    assert_eq!(replay[..2], ["--default-buffer", "bag"]);
     // The shrunk schedule: Main sends both, Receiver starts, Receiver takes the second message.
     assert!(host.stdout.contains("3 shrunk step(s)"), "{}", host.stdout);
     assert!(

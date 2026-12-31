@@ -1,14 +1,13 @@
 //! Comprehensive tests & CI Reduction Soundness Oracle for:
 //! - Opt-in Scalarset Machine-ID Symmetry Reduction (`p-checker::explicit::scalarset`)
-//! - End-to-end `UnorderedBag` safety-only transport via `ExplicitEngine`
+//! - The search with `perSender` buffers and bags
 
 use std::sync::Arc;
 
-use p_checker::explicit::dpor::ActorDporReduction;
 use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::explicit::scalarset::{IneligibilityReason, ScalarsetConfig, ScalarsetSymmetry};
 use p_checker::{
-    BugCategory, ExplicitConfig, ExplicitMode, InfiniteRunCheck, StateKeyMode, TransportMode,
+    BufferKind, BugCategory, ExplicitConfig, ExplicitMode, InfiniteRunCheck, StateKeyMode,
 };
 use p_ir::{CoreProgram, LowerOptions};
 use p_span::SourceMap;
@@ -801,14 +800,14 @@ fn scalarset_soundness_gate_rejects_format_escape_and_ordered_set_map_ops() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. End-to-End `UnorderedBag` via `ExplicitEngine` (Safety-Only + Scalarset)
+// 4. Buffers that are not queues
 // ---------------------------------------------------------------------------
 
 #[test]
-fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_liveness() {
+fn the_search_supports_buffers_that_are_not_queues() {
     let reg = Arc::new(ForeignRegistry::new());
 
-    // 4a. Single-sender reordering bug: passes under FIFO, caught under UnorderedBag
+    // 4a. Single-sender reordering bug: passes with a queue, caught with a bag
     let reordering_src = r#"
         event eFirst;
         event eSecond;
@@ -842,46 +841,33 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
         0,
         Arc::clone(&reg),
         &ExplicitConfig {
-            transport_mode: TransportMode::ReceiverFifo,
+            default_buffer: BufferKind::Queue,
             ..base_cfg()
         },
     );
     assert!(
         fifo_out.check.report.ok,
-        "FIFO should pass single-sender order"
+        "a queue keeps the order of one sender"
     );
 
-    // Even if caller passes `enable_dpor: true` and `ActorDporReduction`, UnorderedBag MUST
-    // disable FIFO DPOR assumptions and still catch the reordering bug!
-    let mut dpor_red = ActorDporReduction::new(Arc::clone(&code_reord));
-    let bag_out = ExplicitEngine::run_with_reduction(
+    // `--dpor` has no effect here, because its rules need queues.
+    let bag_out = ExplicitEngine::run(
         &core_reord,
         Arc::clone(&code_reord),
         0,
         Arc::clone(&reg),
         &ExplicitConfig {
             mode: ExplicitMode::Bfs,
-            transport_mode: TransportMode::UnorderedBag,
+            default_buffer: BufferKind::Bag,
             enable_dpor: true,
             ..base_cfg()
         },
-        &mut dpor_red,
-    );
-    assert!(
-        !bag_out.check.report.ok,
-        "ExplicitEngine(UnorderedBag) must catch reordering bug"
     );
     assert_eq!(bug_cat(&bag_out), Some(BugCategory::AssertionFailure));
-    assert_eq!(
-        bag_out.stats.dpor_pruned_actions, 0,
-        "FIFO DPOR must be disabled under UnorderedBag"
-    );
-    assert!(
-        bag_out.check.trace.is_some(),
-        "UnorderedBag bug must produce a replayed ExecutionTrace"
-    );
+    assert_eq!(bag_out.stats.dpor_pruned_actions, 0);
+    assert!(bag_out.check.trace.is_some());
 
-    // 4b. Order-independent protocol passes under BOTH FIFO and UnorderedBag
+    // 4b. Order-independent protocol passes with every kind
     let comm_src = r#"
         event eA: int;
         event eB: int;
@@ -924,19 +910,19 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
                 &ExplicitConfig {
                     mode,
                     state_key_mode: key_mode,
-                    transport_mode: TransportMode::UnorderedBag,
+                    default_buffer: BufferKind::Bag,
                     ..base_cfg()
                 },
             );
             assert!(
                 out.check.report.ok,
-                "commutative protocol must pass under UnorderedBag ({mode:?}, {key_mode:?})"
+                "a sum does not depend on the order ({mode:?}, {key_mode:?})"
             );
             assert!(out.stats.exhaustive_completed);
         }
     }
 
-    // 4c. A spec that is hot when a run ends is a liveness bug under every transport.
+    // 4c. A spec that is hot when a run ends is a liveness bug with every kind.
     let hot_liveness_src = r#"
         event eDone;
         spec NeverSatisfied observes eDone {
@@ -958,7 +944,7 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
         0,
         Arc::clone(&reg),
         &ExplicitConfig {
-            transport_mode: TransportMode::ReceiverFifo,
+            default_buffer: BufferKind::Queue,
             check_liveness: true,
             ..base_cfg()
         },
@@ -972,7 +958,7 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
         0,
         Arc::clone(&reg),
         &ExplicitConfig {
-            transport_mode: TransportMode::UnorderedBag,
+            default_buffer: BufferKind::Bag,
             check_liveness: true,
             ..base_cfg()
         },
@@ -987,11 +973,11 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
         .expect("the model has a hot state");
     assert_eq!(
         liveness.infinite_runs,
-        InfiniteRunCheck::NotChecked,
-        "the cycle check does not support UnorderedBag, and the report must say so"
+        InfiniteRunCheck::Cycles,
+        "the cycle check covers bags"
     );
 
-    // 4d. Composition: UnorderedBag + enable_scalarset on 3-worker pool collapses states cleanly!
+    // 4d. Exchanging machines also makes the search over bags smaller.
     let (core3, code3) = compile_src(&symmetric_worker_pool_src(3));
     let bag_base = ExplicitEngine::run(
         &core3,
@@ -999,7 +985,7 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
         0,
         Arc::clone(&reg),
         &ExplicitConfig {
-            transport_mode: TransportMode::UnorderedBag,
+            default_buffer: BufferKind::Bag,
             enable_scalarset: false,
             ..base_cfg()
         },
@@ -1010,7 +996,7 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
         0,
         Arc::clone(&reg),
         &ExplicitConfig {
-            transport_mode: TransportMode::UnorderedBag,
+            default_buffer: BufferKind::Bag,
             enable_scalarset: true,
             ..base_cfg()
         },
@@ -1021,12 +1007,12 @@ fn explicit_engine_unordered_bag_catches_reordering_and_disables_fifo_dpor_and_l
     assert!(bag_sym.stats.exhaustive_completed);
     let bag_ratio = bag_base.stats.states_visited as f64 / bag_sym.stats.states_visited as f64;
     eprintln!(
-        "[UnorderedBag + Scalarset N=3] baseline={} states, scalarset={} states ({bag_ratio:.2}x reduction)",
+        "[bag, 3 workers] baseline={} states, scalarset={} states ({bag_ratio:.2}x reduction)",
         bag_base.stats.states_visited, bag_sym.stats.states_visited
     );
     assert!(
         bag_sym.stats.states_visited < bag_base.stats.states_visited,
-        "UnorderedBag + scalarset must reduce state space ({} vs {})",
+        "exchanging workers must save states ({} vs {})",
         bag_sym.stats.states_visited,
         bag_base.stats.states_visited
     );

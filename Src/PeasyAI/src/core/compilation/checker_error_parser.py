@@ -301,6 +301,8 @@ class CheckReport:
     ok: bool
     test_case: str
     mode: str = "bugfinding"
+    # The message buffer of machines that do not declare one: "queue", "perSender" or "bag".
+    default_buffer: str = "queue"
     schedules_explored: int = 0
     bugs_found: int = 0
     lints: List[Dict[str, Any]] = field(default_factory=list)
@@ -330,6 +332,7 @@ class CheckReport:
             "verdict": self.verdict,
             "test_case": self.test_case,
             "mode": self.mode,
+            "default_buffer": self.default_buffer,
             "limits": self.limits,
             "exploration": self.exploration,
             "liveness": self.liveness,
@@ -497,6 +500,7 @@ class PCheckerErrorParser:
             ok=bool(data["ok"]),
             test_case=str(data.get("test_case", "")),
             mode=str(data.get("mode", "bugfinding")),
+            default_buffer=str(data.get("default_buffer", "queue")),
             schedules_explored=int(data.get("schedules_explored", 0) or 0),
             bugs_found=int(data.get("bugs_found", 0) or 0),
             lints=list(data.get("lints") or []),

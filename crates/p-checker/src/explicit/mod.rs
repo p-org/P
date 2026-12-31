@@ -9,10 +9,11 @@ pub mod scalarset;
 pub mod symmetry;
 pub mod unhashed;
 
+use p_vm::BufferKind;
 use p_vm::code::Code;
 use p_vm::replay::CoverageTracker;
 use p_vm::runtime::Runtime;
-use p_vm::{MachineInstanceId, StepAction, TransitionMeta, TransportMode, VmError, VmStepper};
+use p_vm::{MachineInstanceId, StepAction, TransitionMeta, VmError, VmStepper};
 
 use crate::bugfinding::CheckOutcome;
 pub use crate::explicit::scalarset::{
@@ -64,12 +65,8 @@ pub struct ExplicitConfig {
     /// collapse on homogeneous worker/client/replica pools while preserving 100% of safety and
     /// deadlock bugs).
     pub enable_scalarset: bool,
-    /// Message transport ordering semantics (default [`TransportMode::ReceiverFifo`]).
-    ///
-    /// When set to [`TransportMode::UnorderedBag`], exploration runs in **safety-only** unordered
-    /// bag mode (matching `PLean .bag`): receiver-FIFO DPOR assumptions and FIFO weak-fairness
-    /// liveness checks are automatically disabled.
-    pub transport_mode: TransportMode,
+    /// The buffer of machines that do not declare one.
+    pub default_buffer: BufferKind,
     pub check_liveness: bool,
     pub workers: usize,
     pub max_queue_size: Option<usize>,
@@ -100,7 +97,7 @@ impl Default for ExplicitConfig {
             enable_symmetry: false,
             enable_unhashed: true,
             enable_scalarset: false,
-            transport_mode: TransportMode::ReceiverFifo,
+            default_buffer: BufferKind::Queue,
             check_liveness: true,
             workers: 1,
             max_queue_size: None,

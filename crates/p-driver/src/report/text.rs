@@ -16,6 +16,9 @@ pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -
     }
     let ex = &report.exploration;
     let mut facts = vec![format!("mode: {}", report.mode)];
+    if report.default_buffer != "queue" {
+        facts.push(format!("default buffer: {}", report.default_buffer));
+    }
     if let Some(n) = ex.states {
         facts.push(format!("states: {n}"));
     }
@@ -89,12 +92,11 @@ pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -
             bug.shrunk_steps, bug.original_steps
         );
         if let Some(spec) = &report.replay {
-            let transport = if report.mode.ends_with("-bag") {
-                "--transport bag "
-            } else {
-                ""
+            let buffer = match report.default_buffer.as_str() {
+                "queue" => String::new(),
+                kind => format!("--default-buffer {kind} "),
             };
-            let _ = writeln!(out, "  Replay:   {transport}--strategy {spec}");
+            let _ = writeln!(out, "  Replay:   {buffer}--strategy {spec}");
         }
         if let Some(path) = &bug.full_trace_path {
             let _ = writeln!(out, "  Saved to: {path}");

@@ -1,5 +1,5 @@
 //@ mode: check
-//@ transport: fifo=pass, bag=pass
+//@ buffer: queue=pass, perSender=pass, bag=pass
 //@ engines: bugfinding, pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact
 //@ schedules: 20
 //@ max-steps: 200

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use p_ir::p_sema::hir::{EVENT_HALT, EVENT_NULL, EventId, FunId, HirStateAction, VarId};
-use p_ir::{CoreProgram, IrMachine};
+use p_ir::{BufferKind, CoreProgram, IrMachine};
 
 use crate::expr::{EmitCtx, EmitLog, adapt_event_payload, fun_uses_flow};
 use crate::stmt::{HELP_BODY, build_local_names, emit_fun_body, state_entry_param_type};
@@ -34,7 +34,9 @@ pub(crate) fn emit_machines_rs(
     if any_defer {
         w.writeln("use std::collections::VecDeque;");
     }
-    w.writeln("use crate::types::{Effect, Event, MachineId, Outbox, StepError, StepFailure};");
+    w.writeln(
+        "use crate::types::{BufferKind, Effect, Event, MachineId, Outbox, StepError, StepFailure};",
+    );
     w.blank();
 
     for m in machines {
@@ -94,6 +96,7 @@ fn build_method_names(core: &CoreProgram, m: &IrMachine) -> (BTreeMap<FunId, Str
         "new",
         "start",
         "step",
+        "BUFFER",
         "start_into",
         "step_into",
         "run_loop",
@@ -258,6 +261,18 @@ fn emit_machine(
 
     // 4. `impl <M>`
     w.block(&format!("impl {mname}"), |w| {
+        let buffer = match m.buffer {
+            Some(BufferKind::Queue) => "Some(BufferKind::Queue)",
+            Some(BufferKind::PerSender) => "Some(BufferKind::PerSender)",
+            Some(BufferKind::Bag) => "Some(BufferKind::Bag)",
+            None => "None",
+        };
+        w.writeln("/// The `[buffer = ...]` of the model. `None` means that the model does not say.");
+        w.writeln(&format!(
+            "pub const BUFFER: std::option::Option<BufferKind> = std::option::Option::{buffer};"
+        ));
+        w.blank();
+
         // `new`
         w.block("pub fn new(id: MachineId) -> Self", |w| {
             w.block("Self", |w| {

@@ -2,7 +2,7 @@
 //@ expect: bug(AssertionFailure)
 //@ expect-machine: Worker
 //@ expect-message: exit code ran
-//@ transport: fifo=bug(AssertionFailure), bag=bug(AssertionFailure)
+//@ buffer: queue=bug(AssertionFailure), perSender=bug(AssertionFailure), bag=bug(AssertionFailure)
 //@ verify-replay: true
 //@ engines: bugfinding, pex, pex+bfs, pex+dpor
 

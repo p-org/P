@@ -785,6 +785,91 @@ machine Worker {
     );
 }
 
+#[test]
+fn the_buffer_annotation_has_hover_and_completion() {
+    let uri = "file:///virtual/p_lsp_buffer/sample.p";
+    let good = "\
+machine Disk [buffer = perSender] { start state S {} }
+machine Plain { var bag: seq[int]; start state S { entry { bag[0] = 1; } } }
+";
+    // What is being typed does not parse yet. Each `|` is a cursor.
+    let typed = "\
+machine A [|
+machine B [bu|
+machine C [buffer = |
+machine D [buffer = per|
+machine E [buffer = bag] |
+machine F { var xs: seq[int]; start state S { entry { xs[|
+";
+    let open = |uri: &str, text: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument":
+                { "uri": uri, "languageId": "p", "version": 1, "text": text } }
+        })
+    };
+    let ask = |id: i64, method: &str, uri: &str, line: u32, character: u32| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": format!("textDocument/{method}"),
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }
+        })
+    };
+    let mut session = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_buffer", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        open(uri, good),
+        ask(2, "hover", uri, 0, 9),
+        ask(3, "hover", uri, 1, 9),
+    ];
+    for (i, line) in typed.lines().enumerate() {
+        // One file for each line, so that no line is read as a part of the one before.
+        let uri = format!("file:///virtual/p_lsp_buffer/typed{i}.p");
+        let cursor = line.find('|').unwrap() as u32;
+        session.push(open(&uri, &line.replace('|', "")));
+        session.push(ask(10 + i as i64, "completion", &uri, 0, cursor));
+    }
+    session.push(json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null }));
+    session.push(json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
+    let responses = run_session(&session);
+
+    let hover = |id| find_response(&responses, id)["result"].to_string();
+    assert!(
+        hover(2).contains("machine Disk [buffer = perSender]"),
+        "{}",
+        hover(2)
+    );
+    assert!(hover(3).contains("machine Plain"), "{}", hover(3));
+    assert!(!hover(3).contains("[buffer"), "{}", hover(3));
+
+    let labels = |id| -> Vec<&str> {
+        (find_response(&responses, id)["result"]
+            .as_array()
+            .unwrap()
+            .iter())
+        .map(|item| item["label"].as_str().unwrap())
+        .collect()
+    };
+    assert_eq!(labels(10), ["buffer"]);
+    assert_eq!(labels(11), ["buffer"]);
+    assert_eq!(labels(12), ["queue", "perSender", "bag"]);
+    assert_eq!(labels(13), ["queue", "perSender", "bag"]);
+    for elsewhere in [14, 15] {
+        assert!(labels(elsewhere).contains(&"send"));
+        assert!(!labels(elsewhere).contains(&"perSender"));
+    }
+}
+
 /// Escapes `/` and `~` for JSON Pointer lookups (RFC 6901).
 fn escape_ptr(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")

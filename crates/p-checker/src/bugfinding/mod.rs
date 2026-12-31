@@ -14,7 +14,7 @@ use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
 use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
-use p_vm::{ForeignRegistry, StepAction, TransportMode, VmStepper};
+use p_vm::{BufferKind, ForeignRegistry, StepAction, VmStepper};
 use serde::{Deserialize, Serialize};
 
 use crate::bugfinding::prng::mix64;
@@ -30,9 +30,7 @@ use crate::quality::trace_convert::{
     deadlock_message, find_hot_monitor_info, format_instance, format_vm_error,
     instance_state_and_span, limit_detail, replay_for_bug_report, stuck_hot_message,
 };
-use crate::report::{
-    BugCategory, CheckReport, ExecutionTrace, Exploration, LivenessSummary, mode_with_transport,
-};
+use crate::report::{BugCategory, CheckReport, ExecutionTrace, Exploration, LivenessSummary};
 
 /// Maximum number of exploration schedules on which structural coverage is sampled so large
 /// schedule counts (`-s 10000`) run at peak native Rust speed with zero hot-path overhead.
@@ -52,8 +50,8 @@ pub struct CheckConfig {
     pub workers: usize,
     pub timeout_ms: Option<u64>,
     pub max_queue_size: Option<usize>,
-    /// How machine buffers deliver messages. With a bag, the schedule also picks the message.
-    pub transport: TransportMode,
+    /// The buffer of machines that do not declare one.
+    pub default_buffer: BufferKind,
     pub liveness_temperature_threshold: Option<usize>,
     pub run_lints: bool,
     pub fail_on_blocking_lints: bool,
@@ -73,7 +71,7 @@ impl Default for CheckConfig {
             workers: 1,
             timeout_ms: None,
             max_queue_size: None,
-            transport: TransportMode::default(),
+            default_buffer: BufferKind::Queue,
             liveness_temperature_threshold: None,
             run_lints: true,
             fail_on_blocking_lints: false,
@@ -123,10 +121,6 @@ impl CheckConfig {
         }
     }
 
-    fn mode_name(&self) -> String {
-        mode_with_transport("bugfinding", self.transport)
-    }
-
     /// What this configuration checks about hot specs, or `None` if the plan has none.
     fn liveness_summary(&self, code: &Code, plan_idx: usize) -> Option<LivenessSummary> {
         if !plan_has_hot_spec(code, plan_idx) {
@@ -152,7 +146,7 @@ impl CheckConfig {
     pub fn runtime_config(&self) -> RuntimeConfig {
         RuntimeConfig {
             max_queue_size: self.max_queue_size,
-            transport: self.transport,
+            default_buffer: self.default_buffer,
             ..RuntimeConfig::default()
         }
     }
@@ -319,7 +313,8 @@ impl BugFindingEngine {
         }
 
         if blocked_by_lints {
-            let report = CheckReport::not_run(&test_case, config.mode_name(), lint_json);
+            let report = CheckReport::not_run(&test_case, "bugfinding", lint_json)
+                .with_default_buffer(config.default_buffer);
             return CheckOutcome {
                 report,
                 trace: None,
@@ -456,7 +451,7 @@ impl BugFindingEngine {
             bug: bug_summary,
             replay,
             coverage,
-            ..CheckReport::new(test_case, config.mode_name())
+            ..CheckReport::new(test_case, "bugfinding").with_default_buffer(config.default_buffer)
         }
         .settle(totals.explored > 0 && totals.pruned == totals.explored);
 

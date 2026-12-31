@@ -10,6 +10,7 @@ use p_ir::p_sema::hir::{
     CollectionOp, FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirLoopInvariant,
     HirStateAction, HirStmt, VarRole,
 };
+use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, EVENT_HALT, EVENT_NULL, EventId, MachineKind, PureId};
 use p_ir::{CoreProgram, IrFun};
@@ -463,6 +464,17 @@ impl Checker<'_> {
                  variable first"
                     .into(),
             ),
+            HirExprKind::Collection {
+                op: CollectionOp::Literal,
+                args,
+            } if self.in_spec && matches!(e.ty, PType::Map(..)) => {
+                if let Some(&(_, key)) = keys_to_compare(args).first() {
+                    self.report(
+                        args[key].span,
+                        "Lean cannot check here that this key is not in the map yet".into(),
+                    );
+                }
+            }
             HirExprKind::Keys(_) | HirExprKind::Values(_) => self.report(
                 e.span,
                 "'keys' and 'values' as a sequence have another order in Lean; use them only \
@@ -535,17 +547,25 @@ fn any_order(e: &HirExpr) -> &HirExpr {
 pub(crate) fn can_fail(e: &HirExpr) -> bool {
     let checked_cast =
         |from: &HirExpr, to| matches!(cast_of(&from.ty, to), Some(Cast::IntToEnum(_)));
-    matches!(
-        &e.kind,
-        HirExprKind::Index { .. }
-            | HirExprKind::Choose(_)
-            | HirExprKind::New { .. }
-            | HirExprKind::Call { .. }
-            | HirExprKind::Binary {
-                op: BinOp::Div | BinOp::Mod,
-                ..
-            }
-    ) || matches!(&e.kind, HirExprKind::Cast { expr, target, .. } if checked_cast(expr, target))
+    let same_keys = match &e.kind {
+        HirExprKind::Collection { op, args } if matches!(e.ty, PType::Map(..)) => {
+            *op == CollectionOp::Literal && !keys_to_compare(args).is_empty()
+        }
+        _ => false,
+    };
+    same_keys
+        || matches!(
+            &e.kind,
+            HirExprKind::Index { .. }
+                | HirExprKind::Choose(_)
+                | HirExprKind::New { .. }
+                | HirExprKind::Call { .. }
+                | HirExprKind::Binary {
+                    op: BinOp::Div | BinOp::Mod,
+                    ..
+                }
+        )
+        || matches!(&e.kind, HirExprKind::Cast { expr, target, .. } if checked_cast(expr, target))
         || children(e).into_iter().any(can_fail)
 }
 

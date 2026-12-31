@@ -107,13 +107,14 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 ## 10. Values
 
 - **10.1 Evaluation is strictly left to right, and each expression is evaluated once.** For `a[i] = e`: `i`, then `e`, then the write. For `x += e`: read `x`, then `e`, then the write. A method evaluates its receiver once. `&&`, `||`, `==>` and `if (c) a else b` skip what they do not need. `m.get(k, d)` always evaluates `d`. The message of an `assert` is evaluated only if the assertion fails.
-- **10.2 Values are copied** by assignment, calls, sends and `for`. A `for` loop runs over the collection as it was when the loop began. `if (var l = opt)` binds a read-only copy.
+- **10.2 Values are copied** by assignment, calls, sends and `for`. A `for` loop runs over the collection as it was when the loop began, and `for (i in lo ..< hi)` evaluates `lo` and `hi` once. The body cannot assign the loop's variables. `if (var l = opt)` binds a read-only copy.
 - **10.3 Sets and maps iterate in one order, fixed by their values:** numbers by size, strings by content, `false` before `true`, enums by value, `none` before `some`, tuples field by field, sequences and other collections element by element, machines by name. Values of different types inside `any` go by type first. The order never depends on when something was inserted or created.
 - **10.4 Integers** are 64 bits and wrap. Division rounds toward zero; dividing by zero is an error. Lean uses unbounded integers, and its report says so.
 - **10.5 Errors:** an index out of range (read or write), a missing map key, a wrong cast from `any`, and an event whose payload does not have the declared type. The last one is checked when the event is held in a variable. Also errors: `insertNew` on an existing key, two equal keys in a map literal, `value()` of `none`, and `first`, `last`, `popFront`, `popBack` or `choose` on something empty. Inside an invariant, a missing map key gives the default value instead.
 - **10.5a `choose(n)`** on an integer is one of 0, 1, ..., `n`, so it has `n + 1` possible results and `choose(0)` is 0. A negative `n`, or one above 10,000, is an error. P 3 left out `n`. `choose` on a collection is one of its elements, or one of the keys of a map.
 - **10.6 Collection queries** (`forall`, `exists`, `{ e for x in s }`) have bodies without side effects or choices. If the body fails for any element, the query is an error, whatever the order.
 - **10.7 Named tuples** keep their field names inside `any`.
+- **10.8 A declaration** `var x = e;` runs each time it is reached, so in a loop `x` starts anew in each round. `x` ends with its block. The value of a field is a constant, and the field has it before any code of the machine runs.
 
 ## 11. Lean
 

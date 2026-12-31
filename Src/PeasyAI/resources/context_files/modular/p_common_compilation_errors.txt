@@ -44,13 +44,18 @@ This context file provides guidance for fixing common P language compilation err
    Fix: Write the name of every field.
 
 7. Collections:
-   A collection is empty when it is declared. There are no collection literals.
-   WRONG: mySet = {};
-   CORRECT: mySet = default(set[int]);
+   A collection is empty when it is declared.
+   CORRECT: mySet = {};
+   CORRECT: mySet = {5, 6};
+   CORRECT: mySet.add(5);
    CORRECT: mySet += (5);
    WRONG: mySet += 5;
-   CORRECT: mySeq += (sizeof(mySeq), 5);
-   WRONG: mySeq = [5];
+   CORRECT: mySeq = [5];
+   CORRECT: mySeq.append(5);
+   WRONG: mySeq += (5);
+   The error message says: "'[]' does not say what it holds, and nothing else here does"
+   WRONG: var mySeq = [];
+   Fix: Write the type: var mySeq: seq[int] = [];
 
 DEBUGGING INSTRUCTIONS:
 - Maintain original program logic

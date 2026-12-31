@@ -153,10 +153,7 @@ fn arguments(
     let payload = m.payload.clone();
     let fid = add_fun(used.span, payload, prog);
     let value: HirExpr = check_test_code(fid, locals.clone(), prog, diag, |c| {
-        let mut args = Vec::with_capacity(used.args.len());
-        for arg in &used.args {
-            args.push(c.check_expr(arg)?);
-        }
+        let args = c.check_argument_values(mid, &used.names, &used.args)?;
         c.check_arguments(mid, &used.names, args, used.span)
     })?;
     prog.funs[fid.0 as usize].body = vec![HirStmt::Return {

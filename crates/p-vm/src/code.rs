@@ -279,23 +279,28 @@ pub struct CodeField {
 #[derive(Clone, Debug)]
 pub enum FieldInit {
     Scalar(CodeConst),
-    /// A tuple of this type, named or not.
-    Tuple(TypeIdx, Vec<FieldInit>),
+    /// A tuple or collection of this type. The parts of a map are keys and values in turn.
+    Parts(TypeIdx, Vec<FieldInit>),
 }
 
 impl FieldInit {
-    pub fn to_value(&self, code: &Code) -> Value {
+    pub fn to_value(&self, code: &Code, strings: &StringInterner) -> Value {
         match self {
             FieldInit::Scalar(c) => c.to_value(),
-            FieldInit::Tuple(ty, elems) => {
-                let elems = elems.iter().map(|e| e.to_value(code)).collect();
-                let schema = match &code.types[*ty as usize] {
-                    PType::NamedTuple(fields) => code.named_tuple_schema_for_fields(fields),
-                    _ => None,
-                };
-                match schema {
-                    Some(schema) => Value::named_tuple(schema, elems),
-                    None => Value::tuple(elems),
+            FieldInit::Parts(ty, elems) => {
+                let mut elems = elems.iter().map(|e| e.to_value(code, strings));
+                match &code.types[*ty as usize] {
+                    PType::Seq(_) => Value::seq(elems.collect()),
+                    PType::Set(_) => Value::set_from_iter_with(elems, strings),
+                    PType::Map(..) => {
+                        let pairs = std::iter::from_fn(|| Some((elems.next()?, elems.next()?)));
+                        Value::map_from_iter_with(pairs, strings)
+                    }
+                    PType::NamedTuple(fields) => match code.named_tuple_schema_for_fields(fields) {
+                        Some(schema) => Value::named_tuple(schema, elems.collect()),
+                        None => Value::tuple(elems.collect()),
+                    },
+                    _ => Value::tuple(elems.collect()),
                 }
             }
         }

@@ -621,6 +621,12 @@ pub enum Expr {
     FairNondet(Span),
     Tuple(Vec<Expr>, Span),
     NamedTuple(Vec<(Ident, Expr)>, Span),
+    /// `[1, 2]`
+    Seq(Vec<Expr>, Span),
+    /// `{a, b}`, and also `{}`, which can be a set or a map
+    Set(Vec<Expr>, Span),
+    /// `{1: a, 2: b}`
+    Map(Vec<(Expr, Expr)>, Span),
     FieldAccess {
         base: Box<Expr>,
         field: Ident,
@@ -727,6 +733,9 @@ impl Expr {
             | Expr::FairNondet(s)
             | Expr::Tuple(_, s)
             | Expr::NamedTuple(_, s)
+            | Expr::Seq(_, s)
+            | Expr::Set(_, s)
+            | Expr::Map(_, s)
             | Expr::FieldAccess { span: s, .. }
             | Expr::MethodCall { span: s, .. }
             | Expr::TupleAccess { span: s, .. }

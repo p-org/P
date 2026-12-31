@@ -7,6 +7,7 @@ use p_ir::p_sema::hir::{
     CollectionOp, EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, InterfaceId,
     MachineId, PureId, VarId, VarRole,
 };
+use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind, UnaryOp};
 use p_ir::{CoreProgram, IrFun, IrVar};
@@ -1254,6 +1255,9 @@ fn emit_collection(
     args: &[HirExpr],
     ty: &PType,
 ) -> String {
+    if op == CollectionOp::Literal {
+        return emit_literal(ctx, args, ty);
+    }
     let err = ctx.step_err();
     let key_ty = match args.first().map(|a| &a.ty) {
         Some(PType::Map(t, _) | PType::Set(t) | PType::Seq(t)) => Some((**t).clone()),
@@ -1286,6 +1290,38 @@ fn emit_collection(
         _ => unreachable!("semantic analysis checks the number of arguments"),
     };
     format!("{{ {lets}{value} }}")
+}
+
+fn emit_literal(ctx: &mut EmitCtx<'_>, args: &[HirExpr], ty: &PType) -> String {
+    let mut all = |types: &[&PType]| -> Vec<String> {
+        (args.iter().zip(types.iter().cycle()))
+            .map(|(e, ty)| emit_expr(ctx, e, Some(ty)))
+            .collect()
+    };
+    match ty {
+        PType::Map(k, v) => {
+            let parts = all(&[k, v]);
+            let pairs: Vec<String> = (parts.as_chunks::<2>().0.iter())
+                .map(|[k, v]| format!("({k}, {v})"))
+                .collect();
+            let map = format!("std::collections::BTreeMap::from([{}])", pairs.join(", "));
+            if keys_to_compare(args).is_empty() {
+                return map;
+            }
+            let err = ctx.step_err();
+            let m = ctx.next_tmp("m");
+            format!(
+                "{{ let {m} = {map}; if {m}.len() < {} {{ return std::result::Result::Err({err}::InvalidOperation(\"duplicate key in a map\".to_string())); }} {m} }}",
+                pairs.len()
+            )
+        }
+        PType::Set(t) => format!(
+            "std::collections::BTreeSet::from([{}])",
+            all(&[t]).join(", ")
+        ),
+        PType::Seq(t) => format!("std::vec![{}]", all(&[t]).join(", ")),
+        _ => unreachable!("a literal is a seq, a set or a map"),
+    }
 }
 
 fn emit_binary(ctx: &mut EmitCtx<'_>, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -> String {

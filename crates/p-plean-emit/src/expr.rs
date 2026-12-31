@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use p_ir::p_sema::hir::{CollectionOp, HirExpr, HirExprKind, IsTarget};
+use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{
     BinOp, EnumId, EventId, FunId, InterfaceId, MachineId, PureId, QuantKind, UnaryOp, VarId,
@@ -1406,7 +1407,13 @@ impl<'a> SpecExprCtx<'a> {
         self.emit_val_expected(e, None)
     }
 
-    fn emit_collection(&mut self, op: CollectionOp, args: &[HirExpr]) -> String {
+    fn emit_collection(&mut self, op: CollectionOp, args: &[HirExpr], ty: &PType) -> String {
+        if op == CollectionOp::Literal {
+            let parts = (args.iter().zip(part_types(ty).iter().cycle()))
+                .map(|(e, ty)| self.emit_ref_expected(e, Some(ty)))
+                .collect();
+            return literal(self.core, self.types, ty, parts);
+        }
         let all = self.emit_val(&args[0]);
         let key_ty = match &args[0].ty {
             PType::Map(t, _) | PType::Set(t) | PType::Seq(t) => Some(t.as_ref()),
@@ -1618,7 +1625,7 @@ impl<'a> SpecExprCtx<'a> {
             }
             HirExprKind::Keys(inner) => format!("({}).keySet.support", self.emit_val(inner)),
             HirExprKind::Values(inner) => format!("({}).values", self.emit_val(inner)),
-            HirExprKind::Collection { op, args } => self.emit_collection(*op, args),
+            HirExprKind::Collection { op, args } => self.emit_collection(*op, args, &e.ty),
             HirExprKind::Sizeof(inner) => match &inner.ty {
                 PType::Seq(_) => format!("(Int.ofNat ({}).length)", self.emit_val(inner)),
                 _ => format!("(Int.ofNat ({}).card)", self.emit_val(inner)),
@@ -1737,6 +1744,36 @@ fn expr_contains_extensional_eq(e: &HirExpr) -> bool {
         }
         HirExprKind::Unary { expr, .. } => expr_contains_extensional_eq(expr),
         _ => false,
+    }
+}
+
+/// The types of the parts of a collection literal: of its elements, or of its keys and values.
+fn part_types(collection: &PType) -> Vec<&PType> {
+    match collection {
+        PType::Seq(t) | PType::Set(t) => vec![t],
+        PType::Map(k, v) => vec![k, v],
+        _ => Vec::new(),
+    }
+}
+
+/// A collection literal. `checks.rs` or an `assert` makes sure that the keys of a map differ.
+fn literal(core: &CoreProgram, types: &TypeRegistry, ty: &PType, parts: Vec<String>) -> String {
+    let lean = types.format_ptype(core, ty, false);
+    match ty {
+        PType::Map(..) => {
+            let empty = format!("(PMap.empty : {lean})");
+            (parts.as_chunks::<2>().0.iter()).fold(empty, |map, [k, v]| {
+                format!("(PLean.PMap.put {map} ({k}) ({v}))")
+            })
+        }
+        // Not `PSet.ofList`: automatic proofs do not look inside it.
+        PType::Set(_) => {
+            let empty = format!("(PSet.empty : {lean})");
+            parts
+                .iter()
+                .fold(empty, |set, x| format!("(PLean.PSet.add {set} ({x}))"))
+        }
+        _ => format!("([{}] : {lean})", parts.join(", ")),
     }
 }
 
@@ -1975,7 +2012,21 @@ impl<'a> HandlerExprCtx<'a> {
         self.emit_val_expected(e, None)
     }
 
-    fn emit_collection(&mut self, op: CollectionOp, args: &[HirExpr]) -> String {
+    fn emit_collection(&mut self, op: CollectionOp, args: &[HirExpr], ty: &PType) -> String {
+        if op == CollectionOp::Literal {
+            let types = part_types(ty);
+            let mut parts = Vec::with_capacity(args.len());
+            for (e, ty) in args.iter().zip(types.iter().cycle()) {
+                parts.push(self.emit_val_expected(e, Some(ty)));
+            }
+            if matches!(ty, PType::Map(..)) {
+                for (i, j) in keys_to_compare(args) {
+                    let line = format!("assert (({}) ≠ ({}))", parts[i], parts[j]);
+                    self.hoisted.push(line);
+                }
+            }
+            return literal(self.core, self.types, ty, parts);
+        }
         let all = self.emit_val(&args[0]);
         let key_ty = match &args[0].ty {
             PType::Map(t, _) | PType::Set(t) | PType::Seq(t) => Some(t.as_ref()),
@@ -2182,7 +2233,7 @@ impl<'a> HandlerExprCtx<'a> {
             }
             HirExprKind::Keys(inner) => format!("({}).keySet.support", self.emit_val(inner)),
             HirExprKind::Values(inner) => format!("({}).values", self.emit_val(inner)),
-            HirExprKind::Collection { op, args } => self.emit_collection(*op, args),
+            HirExprKind::Collection { op, args } => self.emit_collection(*op, args, &e.ty),
             HirExprKind::Sizeof(inner) => match &inner.ty {
                 PType::Seq(_) => format!("(Int.ofNat ({}).length)", self.emit_val(inner)),
                 _ => format!("(Int.ofNat ({}).card)", self.emit_val(inner)),

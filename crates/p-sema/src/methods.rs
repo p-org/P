@@ -359,7 +359,7 @@ impl BodyChecker<'_> {
 
     /// Checks `e`, which must be a `ty`.
     fn check_expr_as(&mut self, e: &Expr, ty: &PType) -> Result<HirExpr, StrictAbort> {
-        let checked = self.check_expr(e)?;
+        let checked = self.check_expr_with(e, Some(ty))?;
         self.check_assignable(ty, &checked.ty, checked.span)?;
         Ok(checked)
     }

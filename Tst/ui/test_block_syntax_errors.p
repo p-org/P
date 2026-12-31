@@ -81,5 +81,5 @@ test tcNoSemicolon {
 
 // The rest of the file is still read.
 machine After {
-    var n int; //~ ERROR E0010: expected ':', found 'int'
+    var n int; //~ ERROR E0010: expected ':' and a type, or '=' and a value, after 'var n'
 }

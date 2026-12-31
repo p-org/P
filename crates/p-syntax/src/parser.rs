@@ -350,15 +350,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Skips the rest of a malformed statement, with its body if it has one.
     fn sync_stmt(&mut self) {
-        while !self.at_eof() {
-            if self.eat(TokenKind::Semi).is_some() {
-                return;
-            }
-            if self.at(TokenKind::RBrace) {
-                return;
-            }
-            self.bump();
+        self.sync_member();
+        while self.at(TokenKind::Else) {
+            self.sync_member();
         }
     }
 
@@ -1195,7 +1191,7 @@ impl<'a> Parser<'a> {
         }
         let when = if self.at_ident_text("when") {
             self.bump();
-            Some(self.parse_expr()?)
+            Some(self.parse_when_condition()?)
         } else {
             None
         };
@@ -1208,6 +1204,28 @@ impl<'a> Parser<'a> {
             handler,
             span,
         })
+    }
+
+    /// A `{` after `when` can start a set, as in `when {1, 2}.contains(n)`, but it can also be the
+    /// body of an action whose condition is missing.
+    fn parse_when_condition(&mut self) -> Result<Expr, ()> {
+        let (start, errors) = (self.pos, self.errors.len());
+        let cond = self.parse_expr();
+        let is_body = match &cond {
+            Ok(Expr::Set(elements, _)) => elements.is_empty(),
+            Ok(_) => false,
+            Err(()) => self.tokens[start].kind == TokenKind::LBrace,
+        };
+        if !is_body {
+            return cond;
+        }
+        self.pos = start;
+        self.errors.truncate(errors);
+        self.error(
+            self.peek().span,
+            "expected a condition after `when`, found '{'",
+        );
+        Err(())
     }
 
     fn parse_anon_handler(&mut self, allow_param: bool) -> Result<AnonHandler, ()> {
@@ -2415,6 +2433,8 @@ impl<'a> Parser<'a> {
                     span: start.merge(end),
                 })
             }
+            LBrack => self.parse_seq(),
+            LBrace => self.parse_set_or_map(),
             _ => {
                 let tok = self.peek();
                 self.error(
@@ -2441,6 +2461,78 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::RParen)?;
             Ok(first)
         }
+    }
+
+    #[inline(never)]
+    fn parse_seq(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(TokenKind::LBrack)?.span;
+        let mut elems = Vec::new();
+        while !self.at(TokenKind::RBrack) {
+            elems.push(self.parse_expr()?);
+            self.expect_comma_or(TokenKind::RBrack)?;
+        }
+        let end = self.expect(TokenKind::RBrack)?.span;
+        Ok(Expr::Seq(elems, start.merge(end)))
+    }
+
+    /// After an element: a `,`, or the bracket that ends the collection, which stays.
+    fn expect_comma_or(&mut self, end: TokenKind) -> Result<(), ()> {
+        if self.at(end) || self.eat(TokenKind::Comma).is_some() {
+            return Ok(());
+        }
+        let tok = self.peek();
+        let (end, found) = (end.describe(), tok.kind.describe());
+        self.error(tok.span, format!("expected ',' or {end}, found {found}"));
+        Err(())
+    }
+
+    #[inline(never)]
+    fn parse_set_or_map(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(TokenKind::LBrace)?.span;
+        let res = self.parse_set_or_map_rest(start);
+        if res.is_err() {
+            // The '}' of this set or map must not end the block around it.
+            let mut open = 1;
+            while open > 0 && !self.at_eof() && !self.at(TokenKind::Semi) {
+                match self.bump().kind {
+                    TokenKind::LBrace => open += 1,
+                    TokenKind::RBrace => open -= 1,
+                    _ => {}
+                }
+            }
+        }
+        res
+    }
+
+    fn parse_set_or_map_rest(&mut self, start: Span) -> Result<Expr, ()> {
+        let (mut elems, mut pairs) = (Vec::new(), Vec::new());
+        while !self.at(TokenKind::RBrace) {
+            let first = self.parse_expr()?;
+            let is_pair = self.at(TokenKind::Colon);
+            let is_mixed = if is_pair {
+                !elems.is_empty()
+            } else {
+                !pairs.is_empty()
+            };
+            if is_mixed {
+                self.error(
+                    first.span(),
+                    "write 'key: value' for every element of a map, or for none in a set",
+                );
+                return Err(());
+            }
+            if self.eat(TokenKind::Colon).is_some() {
+                pairs.push((first, self.parse_expr()?));
+            } else {
+                elems.push(first);
+            }
+            self.expect_comma_or(TokenKind::RBrace)?;
+        }
+        let span = start.merge(self.expect(TokenKind::RBrace)?.span);
+        Ok(match pairs.is_empty() {
+            true => Expr::Set(elems, span),
+            false => Expr::Map(pairs, span),
+        })
     }
 
     #[inline(never)]

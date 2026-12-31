@@ -47,6 +47,7 @@ pub const E_INVALID_COLLECTION_OP: &str = "E0211";
 pub const E_INVALID_CHOOSE: &str = "E0212";
 pub const E_ARGUMENT_ORDER: &str = "E0213";
 pub const E_FIELD_VALUE: &str = "E0214";
+pub const E_DUP_KEY: &str = "E0215";
 pub const E_NULL_TARGET: &str = "E0220";
 
 // ---- E0300–E0399: p-sema (Machines, specs, scenarios & capabilities) ----

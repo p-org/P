@@ -2291,6 +2291,34 @@ impl<'a> Formatter<'a> {
         self.flush_inline_comments(call_end, rparen.map(|s| s.end), false, true);
     }
 
+    /// The elements of a tuple or collection, which start after `prev_end`. Gives their end.
+    fn format_elements(&mut self, elems: &[Expr], mut prev_end: u32) -> u32 {
+        for (i, e) in elems.iter().enumerate() {
+            if i > 0 {
+                prev_end = self.format_separator(TokenKind::Comma, prev_end, e);
+            }
+            self.flush_inline_comments(e.span().start, Some(prev_end), true, false);
+            self.format_expr(e, 0, true);
+            prev_end = e.span().end;
+        }
+        prev_end
+    }
+
+    /// The `,` or `:` between `prev_end` and `next`. Gives its end.
+    fn format_separator(&mut self, kind: TokenKind, prev_end: u32, next: &Expr) -> u32 {
+        let found = self
+            .find_token_in_range(kind, prev_end, next.span().start)
+            .map(|t| t.span);
+        if let Some(sep) = found {
+            self.flush_inline_comments(sep.start, Some(prev_end), false, false);
+        }
+        self.out.push_str(match kind {
+            TokenKind::Colon => ": ",
+            _ => ", ",
+        });
+        found.map_or(prev_end, |sep| sep.end)
+    }
+
     fn format_lvalue(&mut self, lv: &LValue) {
         match lv {
             LValue::Var(id) => {
@@ -2483,29 +2511,42 @@ impl<'a> Formatter<'a> {
             Expr::FairNondet(_) => self.out.push_str("$$"),
             Expr::Tuple(elems, sp) => {
                 self.out.push('(');
-                let mut prev_end = Some(sp.start + 1);
-                for (i, e) in elems.iter().enumerate() {
-                    if i > 0 {
-                        let comma = prev_end.and_then(|pe| {
-                            self.find_token_in_range(TokenKind::Comma, pe, e.span().start)
-                                .map(|t| t.span)
-                        });
-                        if let Some(c) = comma {
-                            self.flush_inline_comments(c.start, prev_end, false, false);
-                            prev_end = Some(c.end);
-                        }
-                        self.out.push_str(", ");
-                    }
-                    self.flush_inline_comments(e.span().start, prev_end, true, false);
-                    self.format_expr(e, 0, true);
-                    prev_end = Some(e.span().end);
-                }
+                let prev_end = self.format_elements(elems, sp.start + 1);
                 // 1-element tuple REQUIRES trailing comma `(e,)`.
                 if elems.len() == 1 {
                     self.out.push(',');
                 }
-                self.flush_inline_comments(sp.end, prev_end, false, true);
+                self.flush_inline_comments(sp.end, Some(prev_end), false, true);
                 self.out.push(')');
+            }
+            Expr::Seq(elems, sp) => {
+                self.out.push('[');
+                let prev_end = self.format_elements(elems, sp.start + 1);
+                self.flush_inline_comments(sp.end, Some(prev_end), false, true);
+                self.out.push(']');
+            }
+            Expr::Set(elems, sp) => {
+                self.out.push('{');
+                let prev_end = self.format_elements(elems, sp.start + 1);
+                self.flush_inline_comments(sp.end, Some(prev_end), false, true);
+                self.out.push('}');
+            }
+            Expr::Map(pairs, sp) => {
+                self.out.push('{');
+                let mut prev_end = sp.start + 1;
+                for (i, (key, value)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        prev_end = self.format_separator(TokenKind::Comma, prev_end, key);
+                    }
+                    self.flush_inline_comments(key.span().start, Some(prev_end), true, false);
+                    self.format_expr(key, 0, true);
+                    let after = self.format_separator(TokenKind::Colon, key.span().end, value);
+                    self.flush_inline_comments(value.span().start, Some(after), true, false);
+                    self.format_expr(value, 0, true);
+                    prev_end = value.span().end;
+                }
+                self.flush_inline_comments(sp.end, Some(prev_end), false, true);
+                self.out.push('}');
             }
             Expr::NamedTuple(fields, sp) => {
                 self.out.push('(');

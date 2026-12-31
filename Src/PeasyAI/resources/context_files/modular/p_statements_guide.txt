@@ -21,6 +21,7 @@ statement : { statement* }                           # CompoundStmt
 | lvalue += ( expr, rvalue ) ;                       # InsertStmt
 | lvalue += ( rvalue ) ;                             # AddStmt
 | lvalue -= rvalue ;                                 # RemoveStmt
+| lvalue.iden ( rvalueList? ) ;                      # MethodStmt, such as s.append(x)
 | new iden (rvalue?) ;                               # CtorStmt
 | iden ( rvalueList? ) ;                             # FunCallStmt
 | raise expr (, rvalue)? ;                           # RaiseStmt
@@ -45,6 +46,10 @@ expr :
 | keys(expr)                    # KeysExpr
 | values(expr)                  # ValuesExpr
 | sizeof(expr)                  # SizeofExpr
+| expr.iden ( rvalueList? )     # MethodExpr, such as m.get(k, d)
+| [ exprList? ]                 # SeqExpr
+| { exprList? }                 # SetExpr, or an empty map
+| { expr : expr (, expr : expr)* }  # MapExpr
 | expr in expr                  # ContainsExpr
 | default(type)                 # DefaultExpr
 | new iden ( rvalueList? )      # NewExpr
@@ -442,8 +447,8 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 8. The logical not operator `!` must be used with parentheses: `!(expr in expr)`.
 9. '!in' and 'not in' are not supported for collection membership checks.
 10. Default values for types are obtained using 'default(type)' syntax.
-11. Collections are initialized to empty by default and should not be reassigned to default values.
-12. Initializing non-empty collections requires specific syntax (e.g., `seq += (index, value)`, `map[key] = value`).
+11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
+12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
 13. The `ignore` statement must list the event names: `ignore eventList;`.
 14. Formatted strings use a specific syntax: `format("formatString {0} {1}", arg1, arg2)`.
 15. Creating a single field named tuple requires a trailing comma after the value assignment, as described in <create_named_tuple_value><create_named_tuple_value> tags.

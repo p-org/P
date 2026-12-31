@@ -36,7 +36,8 @@ machine FairName {
 
 machine BadCondition {
     start state S {
-        action retry when { goto S; } //~ ERROR E0010: expected expression
+        action retry when { goto S; } //~ ERROR E0010: expected a condition after `when`, found '{'
+        action empty when {} //~ ERROR E0010: expected a condition after `when`, found '{'
         action wait when (1 < ) { goto S; } //~ ERROR E0010: expected expression
         on eGo goto S;
     }

@@ -1065,6 +1065,31 @@ fn a_range_loop_brings_its_own_invariants() {
     assert!(!inner.contains("done_with"), "{inner}");
 }
 
+/// A map literal fails in P if two of its keys are equal.
+#[test]
+fn a_map_literal_compares_its_keys() {
+    let emitted = |stmt: &str| {
+        emit_with_diagnostics(&format!(
+            "machine M {{ var n: int; start state S {{ entry {{ {stmt} }} }} }}"
+        ))
+        .protocol_lean
+    };
+    let text = emitted("var m = {n: 1, 5: 2, 6: 3};");
+    for keys in ["((n) ≠ (5))", "((n) ≠ (6))"] {
+        assert!(text.contains(&format!("assert {keys}")), "{text}");
+    }
+    assert!(!text.contains("(5) ≠ (6)"), "{text}");
+    assert!(emitted("print format(\"{0}\", {n: 1, 5: 2});").contains("assert ((n) ≠ (5))"));
+    let lazy = emitted("if (n > 7 && 5 in {n: 1, 5: 2}) { n = 1; }");
+    let test = lazy
+        .find("then do")
+        .expect("the right side runs only if needed");
+    assert!(
+        test < lazy.find("(n) ≠ (5)").expect("no comparison"),
+        "{lazy}"
+    );
+}
+
 #[test]
 fn fa4_emitter_soundness_regressions() {
     // 1. Division truncates and checks that the divisor is not 0, enum sorted by min value,

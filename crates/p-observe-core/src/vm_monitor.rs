@@ -1128,10 +1128,11 @@ impl VmMonitor {
     ) -> Result<Self, Box<MonitorError>> {
         let machine_id = monitors_meta[meta_idx].machine_id;
         let mdef = &shared.code.machines[machine_id as usize];
+        let strings = shared.strings.clone();
         let mut fields = Vec::with_capacity(mdef.fields.len());
         for f in &mdef.fields {
             fields.push(match &f.init {
-                Some(init) => MonValue::from_vm_value(&init.to_value(&shared.code)),
+                Some(init) => MonValue::from_vm_value(&init.to_value(&shared.code, &strings)),
                 None => {
                     let ty = &shared.code.types[f.ty as usize];
                     MonValue::default_for_type(ty, &shared.code, &shared.registry)
@@ -1141,7 +1142,6 @@ impl VmMonitor {
         let args = &monitors_meta[meta_idx].args;
         fields[..args.len()].clone_from_slice(args);
         let start_state = mdef.start_state;
-        let strings = shared.strings.clone();
 
         let mut mon = Self {
             shared,

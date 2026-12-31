@@ -19,6 +19,7 @@ use crate::hir::{
     VarId, VarRole,
 };
 use crate::index::SymbolRef;
+use crate::literals::has_literal;
 use crate::methods::Pop;
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
 
@@ -340,8 +341,12 @@ fn check_field_values(
             if let Some((what, span)) = ctx.taken_by_constant(&name.name) {
                 ctx.report_taken(name, what, span)?;
             }
+            let declared = vd
+                .ty
+                .is_some()
+                .then(|| ctx.prog.vars[vid.0 as usize].ty.clone());
             let value = match is_constant_syntax(init) {
-                true => constant_value(ctx.check_expr(init)?),
+                true => constant_value(ctx.check_expr_with(init, declared.as_ref())?),
                 false => Err(init.span()),
             };
             let value = match value {
@@ -362,12 +367,11 @@ fn check_field_values(
                     continue;
                 }
             };
-            if vd.ty.is_none() {
+            if let Some(ty) = declared {
+                ctx.check_assignable(&ty, &value.ty, value.span)?;
+            } else {
                 ctx.prog.vars[vid.0 as usize].ty = value.ty.clone();
                 ctx.record_expr_type(name.span, &value.ty);
-            } else {
-                let ty = ctx.prog.vars[vid.0 as usize].ty.clone();
-                ctx.check_assignable(&ty, &value.ty, value.span)?;
             }
             prog.vars[vid.0 as usize].init = Some(value);
         }
@@ -387,7 +391,12 @@ fn is_constant_syntax(e: &Expr) -> bool {
         Expr::Unary { op, expr, .. } => {
             *op == UnaryOp::Neg && matches!(**expr, Expr::Int(..) | Expr::Float(..))
         }
-        Expr::Tuple(es, _) => es.iter().all(is_constant_syntax),
+        Expr::Tuple(es, _) | Expr::Seq(es, _) | Expr::Set(es, _) => {
+            es.iter().all(is_constant_syntax)
+        }
+        Expr::Map(pairs, _) => pairs
+            .iter()
+            .all(|(k, v)| is_constant_syntax(k) && is_constant_syntax(v)),
         Expr::NamedTuple(fs, _) => fs.iter().all(|(_, e)| is_constant_syntax(e)),
         _ => false,
     }
@@ -408,6 +417,13 @@ fn constant_value(mut e: HirExpr) -> Result<HirExpr, Span> {
                 .map(constant_value)
                 .collect::<Result<_, _>>()?,
         ),
+        HirExprKind::Collection { op, args } => HirExprKind::Collection {
+            op,
+            args: args
+                .into_iter()
+                .map(constant_value)
+                .collect::<Result<_, _>>()?,
+        },
         HirExprKind::NamedTuple(fs) => HirExprKind::NamedTuple(
             fs.into_iter()
                 .map(|(n, e)| constant_value(e).map(|e| (n, e)))
@@ -795,6 +811,106 @@ impl<'a> BodyChecker<'a> {
         Ok(false)
     }
 
+    /// The arguments of a `send`, `raise`, `new` or `goto` for a `payload` of this type.
+    fn check_payload(
+        &mut self,
+        args: &[Expr],
+        payload: Option<&PType>,
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        let types = match payload {
+            Some(PType::Tuple(ts)) if args.len() > 1 => ts.as_slice(),
+            Some(ty) => std::slice::from_ref(ty),
+            None => return args.iter().map(|a| self.check_expr(a)).collect(),
+        };
+        self.check_values(args, types)
+    }
+
+    fn check_values(
+        &mut self,
+        args: &[Expr],
+        types: &[PType],
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        // Too many arguments are an error, and one message is enough.
+        (args.iter().enumerate())
+            .map(|(i, a)| self.check_expr_with(a, types.get(i).or(Some(&PType::Error))))
+            .collect()
+    }
+
+    /// `None` if `event` is a variable, which can hold any event.
+    fn payload_of_event(&self, event: &HirExpr) -> Option<PType> {
+        match event.kind {
+            HirExprKind::EventRef(id) => Some(self.prog.events[id.0 as usize].payload.clone()),
+            _ if event.ty == PType::Event => None,
+            _ => Some(PType::Error),
+        }
+    }
+
+    /// The arguments of `new M(...)`, where M may not exist.
+    fn check_new_values(
+        &mut self,
+        interface: &Ident,
+        names: &[Ident],
+        args: &[Expr],
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        let Some(id) = self.prog.interface_by_name.get(&interface.name) else {
+            return self.check_payload(args, Some(&PType::Error));
+        };
+        let interface = &self.prog.interfaces[id.0 as usize];
+        let machine = interface.implicit_machine;
+        if let Some(mid) = machine.filter(|m| !self.prog.machines[m.0 as usize].params.is_empty()) {
+            return self.check_argument_values(mid, names, args);
+        }
+        let payload = interface.payload.clone();
+        self.check_payload(args, Some(&payload))
+    }
+
+    /// The arguments for the parameters of a machine or spec, for `check_arguments`.
+    pub(crate) fn check_argument_values(
+        &mut self,
+        mid: MachineId,
+        names: &[Ident],
+        args: &[Expr],
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        let m = &self.prog.machines[mid.0 as usize];
+        let params: Vec<(SmolStr, PType)> = (m.params.iter())
+            .map(|v| &self.prog.vars[v.0 as usize])
+            .map(|v| (v.name.clone(), v.ty.clone()))
+            .collect();
+        let types: Vec<PType> = (0..args.len())
+            .map(|i| {
+                let param = match names.get(i) {
+                    Some(name) => params.iter().find(|(n, _)| *n == name.name),
+                    None => params.get(i),
+                };
+                param.map_or(PType::Error, |(_, ty)| ty.clone())
+            })
+            .collect();
+        self.check_values(args, &types)
+    }
+
+    /// The arguments of the function `name`, which may not exist.
+    fn check_call_values(
+        &mut self,
+        name: &Ident,
+        args: &[Expr],
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        let own = self.owner.and_then(|mid| {
+            let funs = &self.prog.machines[mid.0 as usize].fun_by_name;
+            funs.get(&name.name)
+        });
+        let params = match self.prog.pure_by_name.get(&name.name) {
+            Some(pure) => &self.prog.pures[pure.0 as usize].params,
+            None => match own.or_else(|| self.prog.global_fun_by_name.get(&name.name)) {
+                Some(fun) => &self.prog.funs[fun.0 as usize].params,
+                None => &Vec::new(),
+            },
+        };
+        let types: Vec<PType> = (params.iter())
+            .map(|v| self.prog.vars[v.0 as usize].ty.clone())
+            .collect();
+        self.check_values(args, &types)
+    }
+
     fn validate_payload_types(
         &mut self,
         payload_ty: &PType,
@@ -1095,11 +1211,15 @@ impl<'a> BodyChecker<'a> {
             vid.copied()
         };
         let var = (self.locals.get(&name.name).copied()).or_else(|| self.owner.and_then(field));
+        let is_param = |vid: VarId| {
+            let machine = self.owner.map(|mid| &self.prog.machines[mid.0 as usize]);
+            machine.is_some_and(|m| m.params.contains(&vid))
+        };
         let taken = match var.map(|v| &self.prog.vars[v.0 as usize]) {
             Some(v) => {
                 let what = match v.role {
-                    VarRole::Field => "a field",
-                    VarRole::Param => "a parameter",
+                    VarRole::Field if !is_param(v.id) => "a field",
+                    VarRole::Field | VarRole::Param | VarRole::TestParam => "a parameter",
                     _ => "a variable",
                 };
                 Some((what, v.span))
@@ -1134,7 +1254,7 @@ impl<'a> BodyChecker<'a> {
             return self.pop_declare(decl, declared, pop);
         }
         let init = match &decl.init {
-            Some(e) => Some(self.check_expr(e)?),
+            Some(e) => Some(self.check_expr_with(e, declared.as_ref())?),
             None => None,
         };
         let ty = match (declared, &init) {
@@ -1268,7 +1388,7 @@ impl<'a> BodyChecker<'a> {
                 let ret_ty = self.prog.funs[self.fid.0 as usize].ret.clone();
                 let hv = match value {
                     Some(e) => {
-                        let he = self.check_expr(e)?;
+                        let he = self.check_expr_with(e, Some(&ret_ty))?;
                         if is_same_type(&ret_ty, &PType::Null, self.prog) && !ret_ty.is_error() {
                             self.diag.report(
                                 Diagnostic::error(*span, "void function cannot return a value")
@@ -1323,7 +1443,7 @@ impl<'a> BodyChecker<'a> {
                 if let Some(pop) = Pop::of(rhs) {
                     return self.pop_assign(hl, pop, *span);
                 }
-                let hr = self.check_expr(rhs)?;
+                let hr = self.check_expr_with(rhs, Some(&hl.ty))?;
                 self.check_assignable(&hl.ty, &hr.ty, *span)?;
                 Ok(HirStmt::Assign {
                     lhs: hl,
@@ -1349,8 +1469,9 @@ impl<'a> BodyChecker<'a> {
                 span,
             } => {
                 let hl = self.check_lvalue(lhs)?;
-                let hi = self.check_expr(index)?;
-                let hv = self.check_expr(value)?;
+                let (key_ty, elem_ty) = key_and_element(&hl.ty);
+                let hi = self.check_expr_with(index, key_ty)?;
+                let hv = self.check_expr_with(value, elem_ty)?;
                 match hl.ty.clone() {
                     PType::Seq(elem) => {
                         self.check_assignable(&PType::Int, &hi.ty, hi.span)?;
@@ -1383,7 +1504,7 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::Add { lhs, value, span } => {
                 let hl = self.check_lvalue(lhs)?;
-                let hv = self.check_expr(value)?;
+                let hv = self.check_expr_with(value, key_and_element(&hl.ty).1)?;
                 match hl.ty.clone() {
                     PType::Int | PType::Float | PType::String => {
                         return self.op_assign(BinOp::Add, hl, hv, *span);
@@ -1413,7 +1534,7 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::Remove { lhs, key, span } => {
                 let hl = self.check_lvalue(lhs)?;
-                let hk = self.check_expr(key)?;
+                let hk = self.check_expr_with(key, key_and_element(&hl.ty).0)?;
                 match hl.ty.clone() {
                     PType::Int | PType::Float => {
                         return self.op_assign(BinOp::Sub, hl, hk, *span);
@@ -1617,10 +1738,7 @@ impl<'a> BodyChecker<'a> {
                 span,
             } => {
                 // Always visit args BEFORE looking up interface!
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let hargs = self.check_new_values(interface, names, args)?;
                 if self.owner_is_monitor() {
                     self.diag.report(
                         Diagnostic::error(
@@ -1656,10 +1774,7 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::FunCall { name, args, span } => {
                 // Always visit args BEFORE looking up function!
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let hargs = self.check_call_values(name, args)?;
                 let Some(callee) = self.lookup_fun(name) else {
                     let fun_cands =
                         self.prog
@@ -1711,10 +1826,8 @@ impl<'a> BodyChecker<'a> {
                         self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
                     }
                 }
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let payload = self.payload_of_event(&hev);
+                let hargs = self.check_payload(args, payload.as_ref())?;
                 if let HirExprKind::EventRef(eid) = hev.kind {
                     let payload = self.prog.events[eid.0 as usize].payload.clone();
                     self.validate_payload_types(&payload, &hargs, *span)?;
@@ -1743,9 +1856,7 @@ impl<'a> BodyChecker<'a> {
                     )?;
                     let _ = self.check_expr(target)?;
                     let _ = self.check_expr(event)?;
-                    for a in args {
-                        let _ = self.check_expr(a)?;
-                    }
+                    self.check_payload(args, Some(&PType::Error))?;
                     return Ok(HirStmt::Error(*span));
                 }
                 let ht = self.check_expr(target)?;
@@ -1770,10 +1881,8 @@ impl<'a> BodyChecker<'a> {
                         self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
                     }
                 }
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let payload = self.payload_of_event(&hev);
+                let hargs = self.check_payload(args, payload.as_ref())?;
                 if let HirExprKind::EventRef(eid) = hev.kind {
                     let payload = self.prog.events[eid.0 as usize].payload.clone();
                     self.validate_payload_types(&payload, &hargs, *span)?;
@@ -1823,9 +1932,7 @@ impl<'a> BodyChecker<'a> {
                         .with_code(codes::E_SPEC_PURITY),
                     )?;
                     let _ = self.check_expr(event)?;
-                    for a in args {
-                        let _ = self.check_expr(a)?;
-                    }
+                    self.check_payload(args, Some(&PType::Error))?;
                     return Ok(HirStmt::Error(*span));
                 }
                 let hev = self.check_expr(event)?;
@@ -1841,10 +1948,8 @@ impl<'a> BodyChecker<'a> {
                         self.check_assignable(&PType::Event, &hev.ty, hev.span)?;
                     }
                 }
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let payload = self.payload_of_event(&hev);
+                let hargs = self.check_payload(args, payload.as_ref())?;
                 if let HirExprKind::EventRef(eid) = hev.kind {
                     let payload = self.prog.events[eid.0 as usize].payload.clone();
                     self.validate_payload_types(&payload, &hargs, *span)?;
@@ -1874,9 +1979,7 @@ impl<'a> BodyChecker<'a> {
                         Diagnostic::error(*span, "'goto' is not allowed inside a global function")
                             .with_code(codes::E_FUN_CAPABILITY),
                     )?;
-                    for a in args {
-                        let _ = self.check_expr(a)?;
-                    }
+                    self.check_payload(args, Some(&PType::Error))?;
                     return Ok(HirStmt::Error(*span));
                 };
                 let state_opt = self.prog.machines[mid.0 as usize]
@@ -1897,19 +2000,12 @@ impl<'a> BodyChecker<'a> {
                             .map(SmolStr::as_str),
                     ))?;
                     // Recovery rule (GotoRecoveryErrors): visit args AFTER reporting missing state!
-                    for a in args {
-                        let _ = self.check_expr(a)?;
-                    }
+                    self.check_payload(args, Some(&PType::Error))?;
                     return Ok(HirStmt::Error(*span));
                 };
                 self.prog
                     .index
                     .record_ref(SymbolRef::State(mid, sid), target.span);
-
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
 
                 let entry_fid = self.prog.machines[mid.0 as usize].states[sid.0 as usize].entry;
                 let entry_params: Vec<PType> = match entry_fid {
@@ -1920,6 +2016,8 @@ impl<'a> BodyChecker<'a> {
                         .collect(),
                     None => Vec::new(),
                 };
+                let payload = entry_params.first().unwrap_or(&PType::Error);
+                let hargs = self.check_payload(args, Some(payload))?;
                 if entry_params.is_empty() {
                     if !hargs.is_empty() {
                         self.diag.report(
@@ -2328,12 +2426,26 @@ impl<'a> BodyChecker<'a> {
     }
 
     pub fn check_expr(&mut self, expr: &Expr) -> Result<HirExpr, StrictAbort> {
-        let res = self.check_expr_inner(expr)?;
+        self.check_expr_with(expr, None)
+    }
+
+    /// `expected` is the type that the place of `expr` asks for, if it is known. It only says what
+    /// the collections written in `expr` hold: the caller still checks the type of the result.
+    pub(crate) fn check_expr_with(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&PType>,
+    ) -> Result<HirExpr, StrictAbort> {
+        let res = self.check_expr_inner(expr, expected)?;
         self.record_expr_type(res.span, &res.ty);
         Ok(res)
     }
 
-    fn check_expr_inner(&mut self, expr: &Expr) -> Result<HirExpr, StrictAbort> {
+    fn check_expr_inner(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&PType>,
+    ) -> Result<HirExpr, StrictAbort> {
         match expr {
             Expr::Ident(ident) => {
                 if let Some(mut vid) = self.lookup_var(ident) {
@@ -2577,8 +2689,12 @@ impl<'a> BodyChecker<'a> {
             Expr::Tuple(elems, sp) => {
                 let mut helems = Vec::with_capacity(elems.len());
                 let mut types = Vec::with_capacity(elems.len());
-                for e in elems {
-                    let he = self.check_expr(e)?;
+                let expected = match expected {
+                    Some(PType::Tuple(ts)) if ts.len() == elems.len() => ts.as_slice(),
+                    _ => &[],
+                };
+                for (i, e) in elems.iter().enumerate() {
+                    let he = self.check_expr_with(e, expected.get(i))?;
                     types.push(he.ty.clone());
                     helems.push(he);
                 }
@@ -2612,7 +2728,11 @@ impl<'a> BodyChecker<'a> {
                         )?;
                         has_err = true;
                     }
-                    let he = self.check_expr(e)?;
+                    let field = match expected {
+                        Some(PType::NamedTuple(fs)) => fs.iter().find(|(n, _)| *n == name.name),
+                        _ => None,
+                    };
+                    let he = self.check_expr_with(e, field.map(|(_, ty)| ty))?;
                     if he.ty.is_error() {
                         has_err = true;
                     }
@@ -2630,6 +2750,7 @@ impl<'a> BodyChecker<'a> {
                     span: *sp,
                 })
             }
+            Expr::Seq(..) | Expr::Set(..) | Expr::Map(..) => self.check_literal(expr, expected),
             Expr::FieldAccess { base, field, span } => {
                 let hb = self.check_expr(base)?;
                 match hb.ty.clone() {
@@ -2938,10 +3059,7 @@ impl<'a> BodyChecker<'a> {
                 span,
             } => {
                 // CtorArgErrors rule: ALWAYS visit args BEFORE interface lookup!
-                let mut hargs = Vec::with_capacity(args.len());
-                for a in args {
-                    hargs.push(self.check_expr(a)?);
-                }
+                let hargs = self.check_new_values(interface, names, args)?;
                 if self.verif_mode {
                     self.diag.report(
                         Diagnostic::error(
@@ -3053,8 +3171,19 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::Binary { op, lhs, rhs, span } => {
-                let hl = self.check_expr(lhs)?;
-                let hr = self.check_expr(rhs)?;
+                let (hl, hr) = match op {
+                    // '[] == log'
+                    BinOp::Eq | BinOp::Ne if has_literal(lhs) && !has_literal(rhs) => {
+                        let hr = self.check_expr(rhs)?;
+                        (self.check_expr_with(lhs, Some(&hr.ty))?, hr)
+                    }
+                    BinOp::Eq | BinOp::Ne => {
+                        let hl = self.check_expr(lhs)?;
+                        let hr = self.check_expr_with(rhs, Some(&hl.ty))?;
+                        (hl, hr)
+                    }
+                    _ => (self.check_expr(lhs)?, self.check_expr(rhs)?),
+                };
                 // NestedExprErrors combiner rule: if either operand is ErrorType, suppress cascade!
                 if hl.ty.is_error() || hr.ty.is_error() {
                     return Ok(err_expr(*span));
@@ -3926,10 +4055,15 @@ impl<'a> BodyChecker<'a> {
                 self.expr_uses_verif_syntax(base) || self.expr_uses_verif_syntax(index)
             }
             Expr::Tuple(es, _)
+            | Expr::Seq(es, _)
+            | Expr::Set(es, _)
             | Expr::Format { args: es, .. }
             | Expr::New { args: es, .. }
             | Expr::Call { args: es, .. } => es.iter().any(|e| self.expr_uses_verif_syntax(e)),
             Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| self.expr_uses_verif_syntax(e)),
+            Expr::Map(pairs, _) => pairs
+                .iter()
+                .any(|(k, v)| self.expr_uses_verif_syntax(k) || self.expr_uses_verif_syntax(v)),
             Expr::MethodCall { base, args, .. } => {
                 self.expr_uses_verif_syntax(base)
                     || args.iter().any(|e| self.expr_uses_verif_syntax(e))
@@ -3958,10 +4092,7 @@ impl<'a> BodyChecker<'a> {
         span: Span,
     ) -> Result<HirExpr, StrictAbort> {
         // FunCallArgErrors rule: ALWAYS visit args BEFORE lookup!
-        let mut hargs = Vec::with_capacity(args.len());
-        for a in args {
-            hargs.push(self.check_expr(a)?);
-        }
+        let hargs = self.check_call_values(name, args)?;
         if let Some(&pid) = self.prog.pure_by_name.get(&name.name) {
             self.prog.index.record_ref(SymbolRef::Pure(pid), name.span);
             let params = self.prog.pures[pid.0 as usize].params.clone();
@@ -4086,6 +4217,16 @@ pub(crate) fn undeclared_send(
     .with_code(codes::E_UNDECLARED_SEND)
 }
 
+/// What stands in the brackets of `c[k]`, and what `c` holds.
+fn key_and_element(collection: &PType) -> (Option<&PType>, Option<&PType>) {
+    match collection {
+        PType::Seq(t) => (Some(&PType::Int), Some(t)),
+        PType::Set(t) => (Some(t), Some(t)),
+        PType::Map(k, v) => (Some(k), Some(v)),
+        _ => (None, None),
+    }
+}
+
 pub(crate) fn assign_var(vid: VarId, ty: PType, rhs: HirExpr, name: Span, span: Span) -> HirStmt {
     HirStmt::Assign {
         lhs: HirLValue {
@@ -4197,7 +4338,9 @@ fn only_reads(e: &HirExpr) -> bool {
         | HirExprKind::Null
         | HirExprKind::String(_)
         | HirExprKind::This(_)
-        | HirExprKind::Default(_) => true,
+        | HirExprKind::Default(_)
+        // It is reported already.
+        | HirExprKind::Error => true,
         HirExprKind::FieldAccess { base: e, .. }
         | HirExprKind::TupleAccess { base: e, .. }
         | HirExprKind::Keys(e)

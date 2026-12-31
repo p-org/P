@@ -751,3 +751,35 @@ fn formats_entire_valid_p_corpus_idempotently_and_losslessly() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn collections_and_methods_keep_their_comments() {
+    let src = r#"fun F(s: set[int]) {
+  var a : seq[int] = [ /* a */ 1 , // b
+    2 /* c */ , ];
+  var m = { 1 /* d */ : /* e */ { } , // f
+    2 : { 3 , 4 }
+    // g
+  };
+  var none : set[int] = { /* h */ };
+  s /* i */ . /* j */ add /* k */ ( a . first ( ) /* l */ ) ;
+  if ( 1 in { 1 , 2 } ) { a = [ -1 , [ 5 ] [ 0 ] ] ; }
+}
+"#;
+    let want = r#"fun F(s: set[int]) {
+    var a: seq[int] = [/* a */ 1, // b
+        2 /* c */];
+    var m = {1 /* d */: /* e */ {}, // f
+        2: {3, 4}
+        // g
+    };
+    var none: set[int] = {/* h */};
+    s /* i */ /* j */.add /* k */(a.first() /* l */);
+    if (1 in {1, 2}) {
+        a = [-1, [5][0]];
+    }
+}
+"#;
+    let formatted = assert_format_invariants("collections", src, &FormatOptions::default());
+    assert_eq!(formatted, want);
+}

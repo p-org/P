@@ -380,17 +380,25 @@ impl<'a> CodeBuilder<'a> {
             HirExprKind::String(s) => CodeConst::Str(self.intern_str(s)),
             HirExprKind::EventRef(eid) => CodeConst::Event(self.map_event_id(*eid)?),
             HirExprKind::EnumElem(eid, elem) => self.enum_const(*eid, *elem, e.span)?,
-            HirExprKind::Tuple(es) => {
+            // An empty collection.
+            HirExprKind::Default(ty) => {
+                return Some(FieldInit::Parts(self.intern_type(ty), Vec::new()));
+            }
+            HirExprKind::Tuple(es)
+            | HirExprKind::Collection {
+                op: CollectionOp::Literal,
+                args: es,
+            } => {
                 let elems = es
                     .iter()
                     .map(|x| self.field_init(x))
                     .collect::<Option<_>>()?;
-                return Some(FieldInit::Tuple(self.intern_type(&e.ty), elems));
+                return Some(FieldInit::Parts(self.intern_type(&e.ty), elems));
             }
             HirExprKind::NamedTuple(fs) => {
                 let elems = fs.iter().map(|(_, x)| self.field_init(x));
                 let elems = elems.collect::<Option<_>>()?;
-                return Some(FieldInit::Tuple(self.intern_type(&e.ty), elems));
+                return Some(FieldInit::Parts(self.intern_type(&e.ty), elems));
             }
             _ => {
                 self.errors.push(
@@ -1770,6 +1778,30 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.emit(Instr::Jump(start), span);
                 let end = self.current_pc();
                 self.patch_jump(done, end);
+            }
+            (CollectionOp::Literal, parts) => {
+                let ty = self.builder.intern_type(&expr.ty);
+                self.emit(Instr::LoadDefault(dst, ty), span);
+                match &expr.ty {
+                    PType::Map(..) => {
+                        for &[key, value] in parts.as_chunks::<2>().0 {
+                            self.emit(Instr::MapInsert(dst, key, value), span);
+                        }
+                    }
+                    PType::Set(_) => {
+                        for &x in parts {
+                            self.emit(Instr::SetAdd(dst, x), span);
+                        }
+                    }
+                    _ => {
+                        let index = self.alloc_reg(span)?;
+                        for (i, &x) in parts.iter().enumerate() {
+                            let i = self.builder.intern_const(CodeConst::Int(i as i64));
+                            self.emit(Instr::LoadConst(index, i), span);
+                            self.emit(Instr::SeqInsert(dst, index, x), span);
+                        }
+                    }
+                }
             }
             _ => {
                 self.builder.errors.push(

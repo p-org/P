@@ -31,6 +31,22 @@ enum Ty {
     Named(Vec<(&'static str, Ty)>),
 }
 
+/// Without the keys that the compiler could see to be equal to an earlier one.
+fn different_keys(ty: &Ty, mut keys: Vec<String>) -> Vec<String> {
+    let is_simple = !matches!(
+        ty,
+        Ty::Seq(_) | Ty::Set(_) | Ty::Map(..) | Ty::Tuple(_) | Ty::Named(_)
+    );
+    let mut seen = Vec::new();
+    keys.retain(|key| {
+        let key = key.replace("(-0)", "0");
+        let is_new = seen.is_empty() || is_simple && !seen.contains(&key);
+        seen.push(key);
+        is_new
+    });
+    keys
+}
+
 impl Ty {
     fn syntax(&self) -> String {
         match self {
@@ -387,6 +403,52 @@ impl Gen {
         }
     }
 
+    /// A value for a place that asks for a `ty`, so that a collection can be written out there.
+    fn typed(&mut self, ty: &Ty, depth: usize) -> String {
+        if !self.chance(35) {
+            return self.expr(ty, depth);
+        }
+        let n = self.rng.gen_range(depth.min(2) + 1);
+        let d = depth.saturating_sub(1);
+        match ty {
+            Ty::Seq(t) => {
+                let parts: Vec<String> = (0..n).map(|_| self.typed(t, d)).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Ty::Set(t) => {
+                let parts: Vec<String> = (0..n).map(|_| self.typed(t, d)).collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+            Ty::Map(k, v) => {
+                let mut keys: Vec<String> = Vec::new();
+                for i in 0..n {
+                    let key = match i {
+                        0 => self.typed(k, d),
+                        _ => self.literal(k, 0),
+                    };
+                    keys.push(key);
+                }
+                let pairs: Vec<String> = different_keys(k, keys)
+                    .into_iter()
+                    .map(|key| format!("{key}: {}", self.typed(v, d)))
+                    .collect();
+                format!("{{{}}}", pairs.join(", "))
+            }
+            Ty::Tuple(ts) => {
+                let parts: Vec<String> = ts.iter().map(|t| self.typed(t, d)).collect();
+                format!("({})", parts.join(", "))
+            }
+            Ty::Named(fs) => {
+                let parts: Vec<String> = fs
+                    .iter()
+                    .map(|(n, t)| format!("{n} = {}", self.typed(t, d)))
+                    .collect();
+                format!("({})", parts.join(", "))
+            }
+            _ => self.expr(ty, depth),
+        }
+    }
+
     /// Paths to values of type `ty` that are always there: a variable, or a tuple field in one.
     fn places(&self, ty: &Ty, exact: bool) -> Vec<String> {
         fn walk(path: String, have: &Ty, want: &Ty, exact: bool, out: &mut Vec<String>) {
@@ -466,7 +528,7 @@ impl Gen {
         let printed = std::mem::replace(&mut self.printed, false);
         let args: Vec<String> = params
             .iter()
-            .map(|p| self.expr(p, depth.saturating_sub(1)))
+            .map(|p| self.typed(p, depth.saturating_sub(1)))
             .collect();
         self.printed = printed;
         format!("{}({})", self.funs[i].name, args.join(", "))
@@ -530,7 +592,7 @@ impl Gen {
                 let (place, have) = self.pick(&maps).clone();
                 let Ty::Map(k, v) = &have else { unreachable!() };
                 let key = self.expr(k, depth - 1);
-                let other = self.expr(v, depth - 1);
+                let other = self.typed(v, depth - 1);
                 return format!("{place}.get({key}, {other})");
             }
         }
@@ -758,7 +820,7 @@ impl Gen {
                 let Some(mut lhs) = self.exact_expr(&ty, d) else {
                     return self.literal(&Ty::Bool, 0);
                 };
-                let mut rhs = self.expr(&ty, d);
+                let mut rhs = self.typed(&ty, d);
                 if self.chance(50) {
                     std::mem::swap(&mut lhs, &mut rhs);
                 }
@@ -789,7 +851,7 @@ impl Gen {
         let text = match exact {
             Some(value) => format!("var {name} = {value};"),
             None if self.chance(70) => {
-                format!("var {name}: {} = {};", ty.syntax(), self.expr(&ty, 3))
+                format!("var {name}: {} = {};", ty.syntax(), self.typed(&ty, 3))
             }
             None => format!("var {name}: {};", ty.syntax()),
         };
@@ -834,7 +896,7 @@ impl Gen {
             16 if depth > 0 => self.foreach_loop(out, indent, depth),
             26 | 27 if depth > 0 => self.for_loop(out, indent, depth),
             17 if !self.spec => {
-                let (ev, payload) = self.event_and_payload(2);
+                let (ev, payload) = self.event_and_payload(true);
                 self.line(out, indent, &format!("announce {ev}{payload};"));
             }
             18 | 19 if self.may_leave => self.leave(out, indent),
@@ -960,7 +1022,7 @@ impl Gen {
             }
             // Adding a variable would soon make a text that is too long to print.
             Ty::Str if reads => format!("{place} += {};", self.literal(&ty, 0)),
-            _ => format!("{place} = {};", self.expr(&ty, 3)),
+            _ => format!("{place} = {};", self.typed(&ty, 3)),
         };
         self.guarded(out, indent, &guard, &stmt);
     }
@@ -1046,9 +1108,9 @@ impl Gen {
                 let key = self.key_variable(out, indent, k, key);
                 guard.push(format!("!({key} in {place})"));
                 if self.chance(50) {
-                    format!("{place}.insertNew({key}, {});", self.expr(v, 3))
+                    format!("{place}.insertNew({key}, {});", self.typed(v, 3))
                 } else {
-                    format!("{place} += ({key}, {});", self.expr(v, 3))
+                    format!("{place} += ({key}, {});", self.typed(v, 3))
                 }
             }
             _ => unreachable!("not a collection"),
@@ -1067,21 +1129,24 @@ impl Gen {
         }
     }
 
-    fn event_and_payload(&mut self, depth: usize) -> (String, String) {
+    /// `named` tells whether the statement will name the event, which gives the payload its type.
+    fn event_and_payload(&mut self, named: bool) -> (String, String) {
         let i = self.rng.gen_range(self.events.len());
         let name = self.events[i].name.clone();
         let payload = match self.events[i].payload.clone() {
-            Some(t) => format!(", {}", self.expr(&t, depth)),
+            Some(t) if named => format!(", {}", self.typed(&t, 2)),
+            Some(t) => format!(", {}", self.expr(&t, 2)),
             None => String::new(),
         };
         (name, payload)
     }
 
     fn send(&mut self, out: &mut String, indent: usize) {
-        let (mut event, payload) = self.event_and_payload(2);
         // Hold the event in a variable first, or send whatever a variable holds.
         let events = self.places(&Ty::Event, true);
-        if !events.is_empty() && self.chance(30) {
+        let held = !events.is_empty() && self.chance(30);
+        let (mut event, payload) = self.event_and_payload(!held);
+        if held {
             let var = self.pick(&events).clone();
             if self.chance(85) {
                 self.line(out, indent, &format!("{var} = {event};"));
@@ -1109,14 +1174,14 @@ impl Gen {
 
     fn leave(&mut self, out: &mut String, indent: usize) {
         let stmt = if self.chance(50) {
-            let (event, payload) = self.event_and_payload(2);
+            let (event, payload) = self.event_and_payload(true);
             format!("raise {event}{payload};")
         } else if !self.spec && self.chance(3) {
             "raise halt;".to_string()
         } else {
             let s = self.rng.gen_range(STATES);
             match self.state_payloads[s].clone() {
-                Some(t) => format!("goto S{s}, {};", self.expr(&t, 2)),
+                Some(t) => format!("goto S{s}, {};", self.typed(&t, 2)),
                 None => format!("goto S{s};"),
             }
         };
@@ -1234,7 +1299,24 @@ impl Gen {
     /// A constant that a field can start with, if there is one for this type.
     fn field_value(&mut self, ty: &Ty) -> Option<String> {
         Some(match ty {
-            Ty::Machine | Ty::Any | Ty::Seq(_) | Ty::Set(_) | Ty::Map(_, _) => return None,
+            Ty::Machine | Ty::Any => return None,
+            Ty::Seq(t) | Ty::Set(t) => {
+                let n = self.rng.gen_range(4);
+                let parts: Vec<String> = (0..n).filter_map(|_| self.field_value(t)).collect();
+                match ty {
+                    Ty::Seq(_) => format!("[{}]", parts.join(", ")),
+                    _ => format!("{{{}}}", parts.join(", ")),
+                }
+            }
+            Ty::Map(k, v) => {
+                let n = self.rng.gen_range(4);
+                let keys = (0..n).filter_map(|_| self.field_value(k)).collect();
+                let pairs: Vec<String> = different_keys(k, keys)
+                    .into_iter()
+                    .filter_map(|key| Some(format!("{key}: {}", self.field_value(v)?)))
+                    .collect();
+                format!("{{{}}}", pairs.join(", "))
+            }
             Ty::Int => self.pick(&["3", "-2", "0"]).to_string(),
             Ty::Tuple(ts) => {
                 let parts: Option<Vec<String>> = ts.iter().map(|t| self.field_value(t)).collect();
@@ -1282,7 +1364,7 @@ impl Gen {
         let mut stmts = String::new();
         self.block(&mut stmts, indent, n, 2);
         if let Some(ret) = self.ret.clone() {
-            let value = self.expr(&ret, 2);
+            let value = self.typed(&ret, 2);
             self.line(&mut stmts, indent, &format!("return {value};"));
         }
         let mut out = String::new();
@@ -1538,7 +1620,7 @@ impl Gen {
         if is_field && self.chance(30) {
             format!("Grow_{place}()")
         } else {
-            self.expr(ty, 3)
+            self.typed(ty, 3)
         }
     }
 

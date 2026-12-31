@@ -40,7 +40,7 @@ pub fn check_verification_and_ghosts(
             locals.insert(prog.vars[vid.0 as usize].name.clone(), vid);
         }
         let ret = prog.pures[idx].ret.clone();
-        let hbody = check_verif_expr(body_expr, FunId(0), None, locals, prog, diag)?;
+        let hbody = check_verif_expr(body_expr, Some(&ret), FunId(0), None, locals, prog, diag)?;
         if !ret.is_error() && !hbody.ty.is_error() && !is_assignable_from(&ret, &hbody.ty, prog) {
             diag.report(
                 Diagnostic::error(
@@ -413,6 +413,7 @@ fn record_proof_expr_refs(
 
 fn check_verif_expr(
     expr: &Expr,
+    expected: Option<&PType>,
     fid: FunId,
     owner: Option<MachineId>,
     locals: FxHashMap<SmolStr, crate::hir::VarId>,
@@ -430,7 +431,7 @@ fn check_verif_expr(
         prog,
         diag,
     };
-    checker.check_expr(expr)
+    checker.check_expr_with(expr, expected)
 }
 
 fn check_bool_verif_expr(
@@ -451,7 +452,7 @@ fn check_bool_verif_expr_with_owner(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<HirExpr, StrictAbort> {
-    let hb = check_verif_expr(expr, fid, owner, locals, prog, diag)?;
+    let hb = check_verif_expr(expr, None, fid, owner, locals, prog, diag)?;
     if !hb.ty.is_error() && !is_same_type(&hb.ty, &PType::Bool, prog) {
         diag.report(
             Diagnostic::error(

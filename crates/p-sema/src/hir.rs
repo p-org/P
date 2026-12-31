@@ -697,6 +697,10 @@ pub enum CollectionOp {
     Last,
     /// `c.contains(x)`, with `c` evaluated first
     Contains,
+    /// `[a, b]`, `{a, b}` or `{k: v, l: w}`, as the type of the node says. The parts of a map are
+    /// `k, v, l, w`. All of them are evaluated before the map is built, which fails if two keys
+    /// are equal.
+    Literal,
 }
 
 #[derive(Debug, Clone)]

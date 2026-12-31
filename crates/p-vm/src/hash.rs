@@ -21,6 +21,7 @@ const SEED_HI: u64 = 0x1319_8a2e_0370_7344;
 
 const DOMAIN_PLAN: u64 = 0x9e37_79b9_7f4a_7c15;
 const DOMAIN_MONITOR: u64 = 0xbf58_476d_1ce4_e5b9;
+const DOMAIN_SETUP: u64 = 0x2545_f491_4f6c_dd1d;
 const DOMAIN_MACHINE: u64 = 0x94d0_49bb_1331_11eb;
 
 #[inline]
@@ -415,6 +416,17 @@ fn plan_contrib(plan_idx: usize) -> u128 {
     mix128_tag(DOMAIN_PLAN, plan_idx as u32, 0x9e37_79b9_7f4a_7c15_u128)
 }
 
+/// The hash of what belongs to no single machine and can change. It is cheap, so
+/// [`incremental_state_hash`] computes it anew each time.
+#[inline]
+pub(crate) fn shared_contrib(rt: &Runtime) -> u128 {
+    if rt.in_setup {
+        mix128_tag(DOMAIN_SETUP, 0, 1)
+    } else {
+        0
+    }
+}
+
 /// Recomputes the complete `u128` state hash from scratch with zero cached state,
 /// skipping write-only unhashed fields (`code.is_field_unhashed`).
 pub fn hash_full(rt: &Runtime) -> u128 {
@@ -431,7 +443,7 @@ pub fn hash_full_with_unhashed(rt: &Runtime, respect_unhashed: bool) -> u128 {
     for m in &rt.machines {
         acc ^= hash_machine_instance(&rt.code, &rt.strings, m, respect_unhashed);
     }
-    acc
+    acc ^ shared_contrib(rt)
 }
 
 /// Computes the `u128` state hash incrementally in O(k) time for `k` touched machines/monitors.
@@ -456,7 +468,7 @@ pub fn incremental_state_hash(rt: &mut Runtime) -> u128 {
         }
         rt.combined_hash = acc;
         rt.hash_initialized = true;
-        return acc;
+        return acc ^ shared_contrib(rt);
     }
 
     // Drain dirty monitors (O(k_mon)).
@@ -489,5 +501,5 @@ pub fn incremental_state_hash(rt: &mut Runtime) -> u128 {
         m.dirty = false;
     }
 
-    rt.combined_hash
+    rt.combined_hash ^ shared_contrib(rt)
 }

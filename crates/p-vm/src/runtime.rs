@@ -290,8 +290,8 @@ struct StepCtx {
     budget: Option<usize>,
     /// Something another machine could react to (a send, an observed `announce`, a `new`, or the
     /// decision that no message was available) has happened since the last point where other
-    /// machines could run. Every step begins at such a point, so this never outlives a step and
-    /// is not part of the state.
+    /// machines could run. Every step begins at such a point, except in the setup, where a `new`
+    /// counts until the setup ends. So this is not part of the state.
     visible: bool,
     /// What the outermost function returned.
     returned: Option<Value>,
@@ -339,6 +339,14 @@ impl StepCtx {
 /// A step also ends, in [`MachineStage::PendingEntry`], after a `goto` to a state whose entry code
 /// can lead back to that state (SEMANTICS 2.5b). Otherwise the step might never end.
 ///
+/// # The setup
+///
+/// The first segment of the main machine up to its first `send` or `announce` is the setup
+/// (SEMANTICS 2.1a). Until it ends, only the main machine has actions, so that a system is complete
+/// before any part of it runs. Nothing is lost by that: what the other machines could have done
+/// earlier commutes with the rest of the setup. An `assume` that fails is the exception, because it
+/// drops what they did. So it ends the setup, too, if there are other machines.
+///
 /// The rule looks only at the event, the kind of the target and the configuration, never at the
 /// state of another machine. Partial-order reduction relies on that. Spec code never pauses.
 #[derive(Clone, Debug)]
@@ -356,6 +364,8 @@ pub struct Runtime {
     pub(crate) dirty_monitors: Vec<usize>,
     pub(crate) dirty_machines: Vec<usize>,
     pub(crate) step_count: u64,
+    /// The setup is not over (see [`Runtime`], "The setup").
+    pub(crate) in_setup: bool,
     pub(crate) trace: Option<TraceRecorder>,
     pub(crate) coverage: Option<CoverageTracker>,
     /// What the last step did if it failed (see [`Runtime::take_failed_meta`]).
@@ -431,6 +441,7 @@ impl Runtime {
                 });
             let args = rt.test_arguments(main_mid, main_args)?;
             let _ = rt.instantiate_machine(None, main_mid, main_iface, args)?;
+            rt.in_setup = true;
         }
 
         Ok(rt)
@@ -481,6 +492,7 @@ impl Runtime {
             dirty_monitors: Vec::new(),
             dirty_machines: Vec::new(),
             step_count: 0,
+            in_setup: false,
             trace,
             coverage,
             failed_meta: None,
@@ -498,6 +510,7 @@ impl Runtime {
         machines: Vec<MachineInstance>,
         next_instance_id: u32,
         step_count: u64,
+        in_setup: bool,
     ) -> Self {
         let dirty_monitors = (0..monitors.len()).collect();
         let dirty_machines = (0..machines.len()).collect();
@@ -515,6 +528,7 @@ impl Runtime {
             dirty_monitors,
             dirty_machines,
             step_count,
+            in_setup,
             trace: None,
             coverage: None,
             failed_meta: None,
@@ -561,6 +575,24 @@ impl Runtime {
     #[inline]
     pub fn step_count(&self) -> u64 {
         self.step_count
+    }
+
+    /// The main machine is still creating the system (see [`Runtime`], "The setup").
+    #[inline]
+    pub fn in_setup(&self) -> bool {
+        self.in_setup
+    }
+
+    /// The machines that only wait for the setup to end. They have no actions yet, but fairness
+    /// must treat them as enabled, because each has to start: a setup that never ends would starve
+    /// them.
+    pub fn held_back_by_setup(&self) -> impl Iterator<Item = MachineInstanceId> + '_ {
+        let held = if self.in_setup {
+            self.machines.get(1..).unwrap_or_default()
+        } else {
+            &[]
+        };
+        held.iter().map(|m| m.id)
     }
 
     /// Resolves the declared P machine or monitor name for `id`.
@@ -2234,6 +2266,7 @@ impl Runtime {
                                 "monitor cannot send events".into(),
                             ));
                         };
+                        self.in_setup = false;
                         let sender_id = self.machines[actor_idx].id;
                         let sender_iface = self.machines[actor_idx].interface_id;
                         let target_val = frame.regs[target_reg as usize].clone();
@@ -2338,6 +2371,7 @@ impl Runtime {
                                 "monitor cannot execute 'announce'".into(),
                             ));
                         };
+                        self.in_setup = false;
                         let ev_val = frame.regs[ev_reg as usize].clone();
                         let payload = opt_payload
                             .map(|r| frame.regs[r as usize].clone())
@@ -2691,7 +2725,8 @@ impl Runtime {
                         let ok = frame.regs[cond_reg as usize].as_bool()?;
                         if !ok && ctx.visible && matches!(owner, ExecOwner::Actor(_)) {
                             // Dropping the run here would also drop what other machines do in
-                            // reaction to this handler. Let them run first.
+                            // reaction to this handler. Let them run first, even in the setup.
+                            self.in_setup = false;
                             frame.pc = pc;
                             return Ok(StepOutcome::SuspendYield { frames, cont });
                         }
@@ -3068,6 +3103,19 @@ impl Runtime {
         ctx: &mut StepCtx,
         started: &mut Option<(MachineInstanceId, ActionKind)>,
     ) -> Result<(), VmError> {
+        if self.in_setup && self.machines.len() > 1 {
+            let main = self.machines[0].id;
+            if action.actor() != main {
+                return Err(VmError::InvalidOperation(format!(
+                    "actor {} cannot run before the setup of the main machine {} has ended",
+                    action.actor().0,
+                    main.0
+                )));
+            }
+            // The machines created before a `choose` in the setup have not run since.
+            ctx.visible = true;
+        }
+
         // The message to take, if the action names one.
         let mut explicit_inbox_index = None;
         let (actor, actor_idx, kind, frames, cont) = match action {
@@ -3506,6 +3554,7 @@ impl Runtime {
         };
         *started = Some((actor, kind));
 
+        let mut setup_goes_on = false;
         if !frames.is_empty() || !matches!(cont, TransitionCont::None) {
             match self.run_frames(ExecOwner::Actor(actor_idx), frames, cont, ctx)? {
                 StepOutcome::Done => {
@@ -3529,6 +3578,7 @@ impl Runtime {
                     choices,
                     fair,
                 } => {
+                    setup_goes_on = self.in_setup;
                     self.machines[actor_idx].stage = MachineStage::WaitingChoose {
                         frames,
                         cont,
@@ -3562,6 +3612,7 @@ impl Runtime {
             }
             self.mark_machine_dirty(actor_idx);
         }
+        self.in_setup = setup_goes_on;
 
         self.update_ready_actions(actor_idx, ctx)
     }
@@ -3570,7 +3621,12 @@ impl Runtime {
 impl VmStepper for Runtime {
     fn enabled_actions(&self) -> Vec<StepAction> {
         let mut actions = Vec::new();
-        for m in &self.machines {
+        let able = if self.in_setup {
+            &self.machines[..1]
+        } else {
+            &self.machines[..]
+        };
+        for m in able {
             if m.halted {
                 continue;
             }

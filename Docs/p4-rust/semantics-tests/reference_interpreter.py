@@ -6,7 +6,8 @@ Run it with  python3 -I pref.py  (standard library only, one file on purpose,
 because -I hides sibling modules). See `usage` at the bottom, or run with no args.
 
 PROGRAM  = dict(kinds={name: KIND}, setup=[(id, kind, {field: value}), ...],
-                observes={event,...}, spec=optional SPEC, faults=optional dict)
+                observes={event,...}, spec=optional SPEC, faults=optional dict, main=optional id)
+           main names the machine that a test creates; the other machines in `setup` are then none.
 KIND     = dict(buffer='bag'|'perSender'|'queue', start=STATE, states={STATE: ST},
                 durable={fields}, restart=BODY or absent)
 ST       = dict(entry=BODY, exit=BODY, on={ev: BODY}, defer={ev}, ignore={ev},
@@ -32,17 +33,22 @@ SEMANTIC OPTIONS (class Sem), so that each claim is a comparison of two option s
   ids     path (creator, n) | global (one counter)
   newpause  True: the f20 rule also pauses before `new` (creations are visible to refinement)
   dup     any (a duplicate may stand anywhere after its original) | end (only at the end of the buffer)
+  setup   True: the rule of 2.1a. No other machine runs before the first segment of `main` ends, is about to
+          send or announce, or is at a false `assume` after a `new`
+          'hold': wrong on purpose, a false `assume` does not end the setup
+          'late': wrong on purpose, the setup goes on until the segment ends
   splitcrash  sender crashes between the specs and the enqueue: keep (message still arrives) | drop
 """
 import sys, random, itertools
 from collections import namedtuple, deque
 
-Sem = namedtuple('Sem', 'pause split idle1 entry crash before ids newpause splitcrash assumepause dup',
-                 defaults=('skipfirst', 'queue', False, 'loops', 'any', False, 'path', False, 'keep', False, 'any'))
+Sem = namedtuple('Sem', 'pause split idle1 entry crash before ids newpause splitcrash assumepause dup setup',
+                 defaults=('skipfirst', 'queue', False, 'loops', 'any', False, 'path', False, 'keep', False, 'any', False))
 # status: start (entry pending) | ready | run | wait | crashed | halted
 # boot: (argument,) while the start state's entry code has not finished, else None
 M = namedtuple('M', 'kind st fields status cont buf did src born boot', defaults=(None,))
-C = namedtuple('C', 'ms spec obs sent hist faults err nid')
+# setup: the setup of `main` is not over
+C = namedtuple('C', 'ms spec obs sent hist faults err nid setup', defaults=(False,))
 
 def fz(d): return tuple(sorted(d.items(), key=lambda kv: kv[0]))
 
@@ -93,7 +99,8 @@ class Interp:
             f = dict(s.kinds[kind].get('fields', {}), **f)
             ms[mid] = s.mkstart(M(kind, s.kinds[kind]['start'], fz(f), 'start', (), (), False, '', 0))
         sp = s.p.get('spec')
-        return C(fz(ms), sp['init'] if sp else None, (), (), (), fz(s.p.get('faults', {})), None, 0)
+        return C(fz(ms), sp['init'] if sp else None, (), (), (), fz(s.p.get('faults', {})), None, 0,
+                 bool(s.sem.setup) and bool(s.p.get('main')) and ms[s.p['main']].status == 'start')
 
     def mkstart(s, m):   # no step when there is no entry code (4.11)
         return m._replace(boot=(dict(m.fields).get('_x'),)) if s.S(m).get('entry') else m._replace(status='ready')
@@ -140,6 +147,7 @@ class Interp:
             s.discarded |= not ds
             return [(label, True, d) for d in ds]
         for mid, m in c.ms:
+            if c.setup and mid != s.p['main']: continue
             K = s.kinds[m.kind]
             if m.status == 'run':
                 out += must(mid + ' continues', s.run(c, mid, m, True))
@@ -265,12 +273,16 @@ class Interp:
             if steps > 5000: raise RuntimeError('segment does not end')
             if crashable(c, m): res.append(s.crash(s.put(c, mid, m), mid, m))
             f = dict(m.fields)
+            if c.setup and (not m.cont or m.cont[0][0] in ('recv', '_halted')): c = c._replace(setup=False)
             if not m.cont:                                                   # end of segment
                 f = {k: v for k, v in f.items() if k[0] != '_'}
                 res.append(s.put(c, mid, m._replace(status='ready', fields=fz(f), did=False, src='')))
                 continue
             op, rest = m.cont[0], m.cont[1:]
             k = op[0]
+            if c.setup and k in ('send', 'announce') and s.sem.setup != 'late': c = c._replace(setup=False)
+            if c.setup and k == 'assume' and m.did and s.sem.setup is True and not s.cond(op[1], f): c, go = c._replace(setup=False), False
+            if c.setup: go = True                                            # nobody else could run
             if k in ('send', 'announce', 'new') and not go and s.pauses(op, m, c, f, mid):
                 res.append(s.put(c, mid, m)); continue
             if k == 'assume' and m.did and not go and s.sem.assumepause:
@@ -328,6 +340,7 @@ class Interp:
                 m2 = m._replace(st=op[1]); f = {a: b for a, b in f.items() if a[0] != '_'}
                 ent = tuple(s.S(m2).get('entry', ()))
                 if ent and (m2.kind, op[1]) in s.own:
+                    c = c._replace(setup=False)
                     res.append(s.put(c, mid, m2._replace(status='start', cont=(), fields=fz(f), did=False, src='')))
                 else: nxt(c, m2, cont=ent, fields=fz(f))
             elif k == 'recv': res.append(s.put(c, mid, m._replace(status='wait', did=False, src='')))
@@ -514,6 +527,58 @@ def gen_order(r, feats):
     if r.random() < .5: fl['crash ' + r.choice(sorted(kinds))] = 1
     return dict(kinds=kinds, setup=[(n, n, {}) for n in kinds], faults=fl, observes={'n'} | set(r.sample(evs, r.choice([0, 0, 1]))))
 
+def gen_main(r, feats):
+    "a main machine that creates the others in its entry code and passes references on; see SEMANTICS 2.1a"
+    p = gen(r, feats); evs = ['e1', 'e2', 'e3', 'e4']; old = [n for n in p['kinds'] if n != 'N']
+    def link(b):        # a created machine knows only the machines it was told about
+        q = []
+        for x in b:
+            if x[0] == 'send' and x[1][0] == '@':
+                t = r.choice(['p', 'p', '_x', 'this'])
+                x = ('send', t, x[2], r.choice([None, ('f', 'p'), ('f', '_x')]))
+                if t != 'this': x = ('if', ('!=', t, None), (x,), ())
+            elif x[0] == 'if': x = (x[0], x[1], link(x[2]), link(x[3]))
+            elif x[0] == 'recv': x = ('recv', tuple((e, link(bb)) for e, bb in x[1]))
+            q.append(x)
+        return tuple(q)
+    learn = (('if', ('!=', '_x', None), (('set', 'p', ('f', '_x')),), ()),)
+    for K in p['kinds'].values():
+        K['fields'] = dict(K['fields'], p=None)
+        for q, st in K['states'].items():
+            for k in ('entry', 'exit', 'idle'):
+                if k in st: st[k] = link(st[k])
+            if q == K['start'] and r.random() < .8: st['entry'] = learn + st.get('entry', ())
+            st['on'] = {e: (learn if r.random() < .5 else ()) + link(b) for e, b in st.get('on', {}).items()}
+            if 'actions' in st: st['actions'] = [(a, g, fr, link(b)) for a, g, fr, b in st['actions']]
+    refs = []; b = []
+    def arg(): return ('f', r.choice(refs)) if refs and r.random() < .7 else None
+    def extra(c):
+        if c < .15: return ('set', 'v', r.randrange(3))
+        if c < .35 and 'choose' in feats: return ('choose', 'v', (0, 1))
+        if c < .42 and 'assert' in feats: return ('assert', ('!=', 'v', 1), 'm')
+        if c < .52 and 'assume' in feats: return ('assume', ('!=', 'v', r.randrange(2)))
+        if c < .60: return ('announce', 'nM', None)
+        if c < .85 and refs: return ('send', r.choice(refs), r.choice(evs), arg())
+    for i in range(r.choice([1, 2, 2, 3])):
+        if r.random() < .6: b.append(extra(r.random() * (.6 if r.random() < .8 else 1)))
+        new = ('new', f'r{i}', r.choice(old), arg())
+        if r.random() < .15 and refs: b.append(('if', ('==', 'v', 1), (new,), (('set', f'r{i}', ('f', refs[0])),)))
+        else: b.append(new)
+        refs.append(f'r{i}')
+    for _ in range(r.choice([0, 1, 1, 2, 3])): b.append(extra(r.random()))
+    c = r.random(); s1 = {}
+    if c < .3: b.append(('goto', 's1')); s1['entry'] = tuple(x for x in (extra(r.random()) for _ in range(2)) if x) or (('set', 'v', 2),)
+    elif c < .4 and 'halt' in feats: b.append(('halt',))
+    elif c < .5 and 'recv' in feats: b.append(('recv', ((r.choice(evs), (('set', 'v', 2),)),)))
+    elif c < .6 and 'raise' in feats: b.append(('raise', 'e1', None))
+    on = {'e1': tuple(x for x in [extra(r.random())] if x and x[0] != 'send')}
+    ig = {e for e in evs if e not in on}
+    st = {'s0': dict(entry=tuple(x for x in b if x), on=on, ignore=ig, **({'exit': (('announce', 'xM', None),)} if r.random() < .3 else {})),
+          's1': dict(s1, ignore=set(evs))}
+    p['kinds']['M'] = dict(buffer=r.choice(feats['buffers']), start='s0', states=st, fields=dict(v=0, k=0, r0=None, r1=None, r2=None))
+    p['setup'] = [('M', 'M', {})]; p['main'] = 'M'; p['observes'] |= {'nM', 'xM'}
+    return p
+
 def shrink(prog, bad):
     "delete statements, handlers and machines while the counterexample survives"
     import copy
@@ -610,6 +675,15 @@ CLAIMS = {
  'T1-order':      (O('bag', 'perSender', 'queue'), {'every': (REFI, None), 'fix': (FIX._replace(crash='points'), None)}, [('every', 'fix'), ('fix', 'every')], ('quiet', 'both', 'final', 'dead', 'obs'), ('obs', 'sent')),
  'X-dupend':      (O('perSender'), {'every': (REFI._replace(dup='end'), None), 'fix': (FIX._replace(crash='points', dup='end'), None)}, [('every', 'fix')], ('quiet', 'both', 'final', 'dead', 'obs'), ('obs', 'sent')),
  'T1-assume':     (F('bag', 'perSender', 'queue', idle=True, asserts=True, assume=True, crash=True), {'every': (REFI._replace(assumepause=True), None), 'fix': (FIX._replace(assumepause=True, crash='points'), None)}, [('every', 'fix'), ('fix', 'every')], ('verdict',), ('obs',)),
+ # the setup (2.1a): nothing is lost if no other machine runs before the main machine has created the system
+ 'SETUP':         (dict(F('bag', 'perSender', 'queue'), main=1), {'every': (REF, None), 'setup': (REF._replace(setup=True), None)}, [('every', 'setup'), ('setup', 'every')], ALL + ('both',), ('obs', 'sent')),
+ 'SETUP-idle':    (dict(F('bag', 'perSender', 'queue', idle=True), main=1), {'every': (REFI, None), 'setup': (REFI._replace(setup=True), None)}, [('every', 'setup'), ('setup', 'every')], ALL + ('both',), ('obs', 'sent')),
+ 'SETUP-fix':     (dict(F('bag', 'perSender', 'queue', idle=True), main=1), {'every': (REFI, None), 'fix': (FIX._replace(setup=True), None)}, [('every', 'fix'), ('fix', 'every')], ALL + ('both',), ('obs', 'sent')),
+ 'SETUP-verdict': (dict(F('bag', 'perSender', 'queue', idle=True, asserts=True), main=1), {'every': (REFI, None), 'fix': (FIX._replace(setup=True), None)}, [('every', 'fix'), ('fix', 'every')], ('verdict',), ('obs',)),
+ 'X-setup-assume': (dict(F('bag', 'perSender', 'queue', idle=True, asserts=True, assume=True), main=1), {'every': (REFI._replace(assumepause=True), None), 'setup': (REFI._replace(assumepause=True, setup='hold'), None)}, [('every', 'setup'), ('setup', 'every')], ('verdict',), ('obs',)),
+ 'SETUP-assume': (dict(F('bag', 'perSender', 'queue', idle=True, asserts=True, assume=True), main=1), {'every': (REFI._replace(assumepause=True), None), 'fix': (FIX._replace(assumepause=True, setup=True), None)}, [('every', 'fix'), ('fix', 'every')], ('verdict',), ('obs',)),
+ 'SETUP-actions': (dict(F('bag', 'perSender', 'queue', idle=True), main=1, actions=1), {'every': (REFI, None), 'fix': (FIX._replace(setup=True), None)}, [('every', 'fix'), ('fix', 'every')], ALL + ('both',), ('obs', 'sent')),
+ 'X-setup':       (dict(F('bag', 'perSender', 'queue'), main=1), {'every': (REF, None), 'late': (REF._replace(setup='late'), None)}, [('every', 'late')], ALL, ('obs', 'sent')),
  'B4-faults':     (F('bag', net=True), {'q': (REF, 'queue'), 'p': (REF, 'perSender'), 'b': (REF, 'bag')}, [('q', 'p'), ('p', 'b')], ALL, ('obs', 'sent')),
  'B4-crashdrop':  (F('bag', crash=True), {'q': (REF._replace(splitcrash='drop'), 'queue'), 'b': (REF, 'bag')}, [('q', 'b')], ('final',), ('obs',)),
 }
@@ -625,7 +699,7 @@ def check(name, prog, limit=20000):
 def fuzz(name, n, seed=1, do_shrink=True, only=None):
     feats = CLAIMS[name][0]; used = skipped = 0
     for i in range(n):
-        p = (gen_order if 'order' in feats else gen)(random.Random(f'{seed}/{i}'), feats)
+        p = (gen_order if 'order' in feats else gen_main if 'main' in feats else gen)(random.Random(f'{seed}/{i}'), feats)
         r = check(name, p, 6000)
         if r is None: skipped += 1; continue
         used += 1

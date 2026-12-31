@@ -6,7 +6,8 @@
 //!
 //! Fairness model (matching P / Zing / PChecker semantics):
 //! - **Weak scheduling fairness**: every actor that is continuously enabled across all states
-//!   of an accepting SCC must execute at least one transition inside the SCC.
+//!   of an accepting SCC must execute at least one transition inside the SCC. Machines that wait
+//!   for the setup to end count as enabled, so a setup that never ends is not a fair cycle.
 //!   A plain `action` is never due, so an actor with nothing else to do does not count as enabled.
 //! - **Strong fairness per message**: a message that can be taken again and again is taken
 //!   (SEMANTICS 8.3). With a `queue` and no actions this follows from the rule above, because a
@@ -38,7 +39,7 @@ pub struct StateNode {
     /// [`StateGraph::spec_monitors`]). `Scenario` monitors are excluded.
     pub spec_monitor_temps: Vec<Temperature>,
     /// Deduplicated actors with at least one enabled action in this state that is not a plain
-    /// `action` of the model.
+    /// `action` of the model, and those that only wait for the setup to end.
     pub enabled_actors: Vec<MachineInstanceId>,
     /// Actors suspended on a fair `$$` choice in this state, with their choice domain size
     /// (typically `2` for boolean `$$`).
@@ -178,6 +179,7 @@ impl StateGraph {
                 }
             }
         }
+        enabled_actors.extend(rt.held_back_by_setup());
 
         let mut fair_choose_actors = Vec::new();
         let mut ready_actors = Vec::new();

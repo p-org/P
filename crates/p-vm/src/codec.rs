@@ -582,6 +582,7 @@ pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
     enc.write_u32(rt.plan_idx as u32);
     enc.write_u32(rt.next_instance_id);
     enc.write_var_u64(rt.step_count);
+    enc.write_u8(u8::from(rt.in_setup));
     enc.write_opt_usize(rt.config.max_queue_size);
     enc.write_opt_usize(rt.config.max_instructions_per_step);
     enc.write_u8(rt.config.default_buffer as u8);
@@ -714,6 +715,7 @@ pub fn encode_state_key(rt: &Runtime, respect_unhashed: bool) -> Box<[u8]> {
     let mut buf = Vec::with_capacity(256);
     buf.extend_from_slice(&STATE_KEY_MAGIC);
     sk_write_var_u64(&mut buf, rt.plan_idx as u64);
+    buf.push(u8::from(rt.in_setup));
 
     let code = &rt.code;
     let strings = &rt.strings;
@@ -1052,6 +1054,7 @@ pub fn decode_canonical_with(
     }
     let next_instance_id = dec.read_u32()?;
     let step_count = dec.read_var_u64()?;
+    let in_setup = dec.read_u8()? != 0;
     let max_queue_size = dec.read_opt_usize()?;
     let max_instructions_per_step = dec.read_opt_usize()?;
     let tag = dec.read_u8()?;
@@ -1242,5 +1245,6 @@ pub fn decode_canonical_with(
         machines,
         next_instance_id,
         step_count,
+        in_setup,
     ))
 }

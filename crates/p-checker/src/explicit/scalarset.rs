@@ -2784,6 +2784,7 @@ fn encode_permuted_state(
     let mut buf = Vec::with_capacity(256);
     buf.extend_from_slice(b"PSS1");
     write_var_u64(&mut buf, rt.plan_idx() as u64);
+    buf.push(u8::from(rt.in_setup()));
 
     // Monitors (never permuted; fields remapped by `perm`).
     write_var_u64(&mut buf, num_monitors as u64);

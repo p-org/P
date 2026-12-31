@@ -718,7 +718,7 @@ event eJump: (int, string);
 event eResult: int;
 
 machine Worker {
-    start state Ready {}
+    start state Ready { ignore eResult; }
 }
 
 machine Accumulator {

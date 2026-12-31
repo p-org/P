@@ -255,7 +255,7 @@ fn all_four_report_views_on_buggy_program_via_memhost() {
             start state Wait {}
         }
         machine Client {
-            var s: Server;
+            var s: machine;
             start state Init {
                 entry {
                     s = new Server();

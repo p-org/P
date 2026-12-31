@@ -94,8 +94,8 @@ impl BodyChecker<'_> {
         let is_choice = matches!(e, Expr::If { .. }) && some_side_is_none(self, e);
         match other {
             PType::Error => PType::Error,
-            ty if is_choice && invalid_option(ty).is_none() => PType::Option(Box::new(ty.clone())),
-            ty => ty.clone(),
+            ty if is_choice && invalid_option(ty).is_none() => PType::Option(Box::new(ty.beside())),
+            ty => ty.beside(),
         }
     }
 

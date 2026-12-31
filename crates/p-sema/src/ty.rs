@@ -53,6 +53,21 @@ impl PType {
         )
     }
 
+    /// Whether values of this type are machines.
+    pub fn is_machine(&self) -> bool {
+        *self == PType::Machine || self.is_permission()
+    }
+
+    /// What a value next to one of this type can be. Machines of any type can stand together, as in
+    /// `[server, client]` or `server == client`.
+    pub(crate) fn beside(&self) -> PType {
+        match self {
+            t if t.is_machine() => PType::Machine,
+            PType::Option(t) => PType::Option(Box::new(t.beside())),
+            t => t.clone(),
+        }
+    }
+
     pub fn is_numeric(&self) -> bool {
         matches!(self, PType::Int | PType::Float)
     }
@@ -140,6 +155,10 @@ pub fn is_assignable_from(target: &PType, source: &PType, perms: &dyn Permission
         PType::Foreign(a) => matches!(source, PType::Foreign(b) if a == b),
         PType::EventInstance(a) => matches!(source, PType::EventInstance(b) if a == b),
         PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
+            // Two machines are two types, even if they take the same events.
+            if let (PType::NamedMachine(a), PType::NamedMachine(b)) = (target, source) {
+                return a == b;
+            }
             if !source.is_permission() {
                 return false;
             }

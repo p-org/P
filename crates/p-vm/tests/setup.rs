@@ -17,7 +17,10 @@ const FIRST: MachineInstanceId = MachineInstanceId(1);
 
 /// The program whose main machine has this entry code.
 fn start(entry: &str) -> Runtime {
-    start_with(&format!("entry {{ {entry} }}"), RuntimeConfig::default())
+    start_with(
+        &format!("entry {{ {entry} }} ignore e;"),
+        RuntimeConfig::default(),
+    )
 }
 
 fn start_with(state: &str, config: RuntimeConfig) -> Runtime {

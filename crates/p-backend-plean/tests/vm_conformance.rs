@@ -405,6 +405,8 @@ machine Main {
       }
       goto Active;
     }
+    // Never in this state when it arrives.
+    ignore eUnexpected;
   }
 
   state Active {

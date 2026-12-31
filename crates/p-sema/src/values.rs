@@ -29,11 +29,11 @@ impl BodyChecker<'_> {
             ),
             None if self.says_less(then, other) => {
                 let other = self.check_expr(other)?;
-                (self.check_expr_with(then, Some(&other.ty))?, other)
+                (self.check_expr_with(then, Some(&other.ty.beside()))?, other)
             }
             None => {
                 let then = self.check_expr(then)?;
-                let other = self.check_expr_with(other, Some(&then.ty))?;
+                let other = self.check_expr_with(other, Some(&then.ty.beside()))?;
                 (then, other)
             }
         };
@@ -62,6 +62,8 @@ impl BodyChecker<'_> {
             .find(|ty| !blocks && fits_both(ty))
         {
             ty.clone()
+        } else if expected.is_none() && then.ty.is_machine() && other.ty.is_machine() {
+            PType::Machine
         } else {
             let wrong = expected.map_or(Vec::new(), |ty| {
                 let wrong = [&then, &other].into_iter().filter(|value| !fits(ty, value));

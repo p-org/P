@@ -2154,6 +2154,11 @@ impl Gen {
             let _ = writeln!(source, "event {}{payload};", e.name);
         }
         source.push_str(&self.constants());
+        let events: Vec<&str> = self.events.iter().map(|e| e.name.as_str()).collect();
+        let ignore = match events.is_empty() {
+            true => String::new(),
+            false => format!("ignore {}; ", events.join(", ")),
+        };
         for (i, helper) in self.helpers.iter().enumerate() {
             let (params, entry) = match helper {
                 Helper::Plain => (String::new(), String::new()),
@@ -2162,7 +2167,7 @@ impl Gen {
             };
             let _ = writeln!(
                 source,
-                "machine Helper{i}{params} {{ start state S {{{entry}}} }}"
+                "machine Helper{i}{params} {{ start state S {{{entry}{ignore}}} }}"
             );
         }
         source.push('\n');

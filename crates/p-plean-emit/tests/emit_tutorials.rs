@@ -880,7 +880,9 @@ fn specs_run_when_an_observed_event_is_released() {
 spec W observes e, f { var n: int; start state S {
   on e do (x: int) { assert x > n; n = x; }
   on f do { n = 0; } } }
-machine M { start state S { entry { send this, e, 1; send this, f; send this, quiet; } } }
+machine M { start state S {
+  entry { send this, e, 1; send this, f; send this, quiet; }
+  ignore e, f, quiet; } }
 invariant w: forall (a: e) :: unsent a ==> W.n == 0;
 invariant q: forall (a: quiet) :: !(unsent a);
 ";

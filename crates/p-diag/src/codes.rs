@@ -63,6 +63,7 @@ pub const E_FUN_CAPABILITY: &str = "E0311";
 pub const E_UNDECLARED_SEND: &str = "E0313";
 pub const E_ACTION_CONDITION: &str = "E0314";
 pub const E_QUERY_EFFECT: &str = "E0315";
+pub const E_NEVER_TAKEN: &str = "E0316";
 
 // ---- E0400–E0449: p-sema (Module algebra, param & twise) ----
 pub const E_MODULE_ERROR: &str = "E0401";

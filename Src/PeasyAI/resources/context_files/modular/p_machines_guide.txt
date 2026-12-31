@@ -198,9 +198,9 @@ machine TaskManager {
 Each machine declares after its name which waiting message it can take next:
 
 ```p
-machine Disk   [buffer = queue]     { ... }  // the oldest message (this is the default)
-machine Server [buffer = perSender] { ... }  // the oldest message of any one sender, like TCP connections
-machine Gossip [buffer = bag]       { ... }  // any message: the network can reorder all of them
+machine Disk [buffer = queue] { on eWrite do (n: int) { } }  // the oldest message (this is the default)
+machine Server [buffer = perSender] { on eRequest do { } }  // the oldest message of any one sender, like TCP connections
+machine Gossip [buffer = bag] { on eUpdate do (n: int) { } }  // any message: the network can reorder all of them
 ```
 
 Choose the weakest order that the real network gives. A protocol that is meant to work over an unreliable network should use `bag`.

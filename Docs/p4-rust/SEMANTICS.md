@@ -47,7 +47,7 @@ If a segment fails, a checker that skips switches may report that failure instea
 - **3.1** Each machine has a `bag` (the default), `perSender` or `queue` buffer. **[D]**
 - **3.2 What can be taken.** Only a ready or waiting machine takes messages. Skip messages the machine cannot take now: deferred ones or, in `receive`, those that match no case and are not `halt`. Then `bag` offers any message, `perSender` the oldest from each sender, and `queue` the oldest. "Oldest" follows the order of entering the buffer. `halt` is a message like any other, so in a `bag` it can overtake messages sent before it. **[D]**
 - **3.3** Taking a message with no handler is an error, except `halt`.
-- **3.4 Each kind allows more than the one before:** `queue`, then `perSender`, then `bag`. This covers machine states, messages, errors, deadlocks and what specs see. It says nothing about liveness. **Tested.**
+- **3.4 Each kind allows more than the one before:** `queue`, then `perSender`, then `bag`. This covers machine states, messages, errors, deadlocks and what specs see. **Tested.** For liveness: with any of the three, a message that can be taken again and again is taken (8.3), so a fair run with `queue` or `perSender` is also a fair run with a `bag`. A liveness property that holds with a `bag` therefore holds with all three. This is argued, not proved or tested.
 - **3.5 `on idle`** and `case idle` start only if no message can be taken. A message may arrive after it starts, before its first visible operation.
 
 ## 4. Actions
@@ -88,8 +88,8 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 
 - **8.1 When a step counts as available.** For taking messages, `on idle`, `case idle` and `fair action`, look only at moments when the machine is ready or waiting, and only if there are infinitely many. Finishing a segment and entry code are judged at every moment. Otherwise a machine that pauses in a handler would switch off its own actions for an instant, and a `fair action` might never have to fire.
 - **8.2 Weak fairness:** a step that is available at almost all of those moments is eventually taken. **Strong fairness:** a step that is available infinitely often is eventually taken.
-- **8.3 Weak:** finishing a segment, entry code, `on idle`, `case idle`, and each `fair action` counted separately. **Strong:** taking each message, unless a property names something weaker. **[D]** **None:** plain actions.
-- **8.4** `$` and `choose` promise nothing: the same result may come up forever. `$$`, if reached infinitely often, gives each result infinitely often.
+- **8.3 Weak:** finishing a segment, entry code, `on idle`, `case idle`, and each `fair action` counted separately. **Strong:** taking each message, counted one by one and not per kind of event, unless a property names something weaker. **[D]** **None:** plain actions.
+- **8.4** `$` and `choose` promise nothing: the same result may come up forever. `$$` is a coin: each toss is independent of everything before it. A liveness property must hold with probability 1, whatever the scheduler does. It would not be enough to say that each result comes up infinitely often. Then a run in which `$$` loses every message to one server and none to the other would count, although the coin never does that.
 - **8.5 A liveness bug** is a fair infinite run in which a spec is hot infinitely often and cold only finitely often, or a run that ends with a hot spec. **[P3]** Random testing may report the first kind only under a fair scheduler.
 
 ## 9. End of a run
@@ -167,4 +167,5 @@ The project owner has not confirmed this section yet, and `FORMAL_SEMANTICS.md` 
 
 - How a Lean proof talks about messages still in an outbox.
 - Fairness was tested on one small family of programs only.
+- `assume` in a spec. `FORMAL_SEMANTICS.md` (A2) has none, but the compiler accepts it. There the checker discards the run, and `p observe` skips the `assume`.
 - Section 12 was tested by simulation on a few hand-written systems. The ModP proofs would have to be redone for these rules.

@@ -68,6 +68,7 @@ pub fn run_auto_with_context(
             );
             out.stats.dpor_pruned_actions = red.first.pruned_count();
             out.stats.symmetry_pruned_actions = red.second.pruned_count();
+            out.stats.choices_skipped = red.second.pruned_count();
             out
         }
         (true, false) => {

@@ -24,6 +24,6 @@ pub use crate::quality::{CoverageAggregator, LintOutcome, ShrinkResult};
 pub use crate::report::{
     BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CheckRunReport, CoverageSummary,
     EXIT_INCONCLUSIVE, ExecutionTrace, Exploration, InfiniteRunCheck, LivenessSummary,
-    NotEvaluated, TraceStep, Verdict, exit_code_for,
+    NotEvaluated, ReductionWithoutEffect, TraceStep, Verdict, exit_code_for,
 };
 pub use p_vm::TransportMode;

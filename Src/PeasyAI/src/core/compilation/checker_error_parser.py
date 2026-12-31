@@ -77,6 +77,10 @@ def describe_unchecked(data: Any) -> List[str]:
         f"No event reached spec {name} in any run, so the check says nothing about it."
         for name in data.get("specs_without_events") or []
     ]
+    notes.extend(
+        f"--{unused.get('reduction')} had no effect: {unused.get('reason')}."
+        for unused in data.get("reductions_without_effect") or []
+    )
     ignored = data.get("not_evaluated") or {}
     counts = [
         f"{ignored[key]} `{keyword}`"

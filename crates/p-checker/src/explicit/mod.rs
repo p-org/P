@@ -124,6 +124,10 @@ pub struct ExplicitStats {
     pub exhaustive_completed: bool,
     pub dpor_pruned_actions: usize,
     pub symmetry_pruned_actions: usize,
+    /// Values of a `choose` or `$` that the `choose(n)` symmetry skipped.
+    pub choices_skipped: usize,
+    /// Whether the scalarset symmetry merged any states; `None` if it was not used.
+    pub scalarset_merged: Option<bool>,
     pub handed_off_to_bugfinding: bool,
     pub liveness_sccs_checked: usize,
     /// `true` if the state graph was recorded and searched for hot cycles.

@@ -2,20 +2,15 @@
 
 use std::sync::Arc;
 
-use p_checker::explicit::auto::{
-    MutationReport, run_auto_with_reduction_and_context, run_mutation_check,
-};
-use p_checker::explicit::dpor::{ActorDporReduction, run_source_set_dpor_with_context};
+use p_checker::explicit::auto::{MutationReport, run_mutation_check};
 use p_checker::explicit::engine::ExplicitEngine;
-use p_checker::explicit::symmetry::{ChooseSymmetryReduction, CompositeReduction};
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
 use p_checker::{
     BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport, ExecutionTrace,
-    ExplicitConfig, ExplicitMode, NotEvaluated, ProgressEvent, StateKeyMode, Strategy,
-    TimelineRepr, Verdict, exit_code_for,
+    ExplicitConfig, ExplicitMode, NotEvaluated, ProgressEvent, ReductionWithoutEffect,
+    StateKeyMode, Strategy, TimelineRepr, Verdict, exit_code_for,
 };
 use p_diag::Severity;
-use p_span::SourceMap;
 use p_vm::ForeignRegistry;
 use p_vm::compile::compile_program;
 use serde::Serialize;
@@ -485,6 +480,7 @@ Options:
                                  a spec that is hot when a run ends is still reported
   --dpor / --symmetry            Enable Receiver-FIFO Actor DPOR / choose(n) symmetry in PEx
   --scalarset                    Enable opt-in scalarset machine-ID symmetry reduction in PEx
+                                 (the report says if a reduction that you ask for had no effect, and why)
   --transport <fifo|bag>         How buffers deliver messages, in every mode: oldest first (default), or any message
                                  (bag: --dpor has no effect and PEx has no cycle check for liveness)
   --max-states <N>               State cap for PEx/Auto modes (default: 250000)
@@ -691,6 +687,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             };
             report.lints = lint_out.json_diagnostics;
             report.not_evaluated = NotEvaluated::of(core);
+            report.reductions_without_effect = reductions_for_random(&opts.explicit);
             report.apply_expect_bug(opts.explicit.expect_bug);
             emit_report(host, &opts, &report, fb.first_bug_trace.as_ref(), several);
             if !(opts.ndjson || opts.json || opts.mermaid) {
@@ -705,14 +702,17 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         }
 
         let mut outcome: CheckOutcome = match opts.mode.as_str() {
-            "pex" | "explicit" | "dfs" | "bfs" | "iddfs" | "auto" => run_explicit_plan(
-                core,
-                Arc::clone(&code),
-                plan_idx,
-                Arc::clone(&registry),
-                Some(&compiled.source_map),
-                &opts,
-            ),
+            "pex" | "explicit" | "dfs" | "bfs" | "iddfs" | "auto" => {
+                ExplicitEngine::run_with_context(
+                    core,
+                    Arc::clone(&code),
+                    plan_idx,
+                    Arc::clone(&registry),
+                    Some(&compiled.source_map),
+                    &opts.explicit,
+                )
+                .check
+            }
             _ => {
                 let mut bf_out = if opts.ndjson {
                     let mut progress_cb = |ev: ProgressEvent| {
@@ -738,6 +738,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                         None,
                     )
                 };
+                bf_out.report.reductions_without_effect = reductions_for_random(&opts.explicit);
                 bf_out.report.apply_expect_bug(opts.explicit.expect_bug);
                 bf_out
             }
@@ -849,72 +850,20 @@ fn emit_report(
     }
 }
 
-fn run_explicit_plan(
-    core: &p_ir::CoreProgram,
-    code: Arc<p_vm::code::Code>,
-    plan_idx: usize,
-    registry: Arc<ForeignRegistry>,
-    sm: Option<&SourceMap>,
-    opts: &CheckCliOptions,
-) -> CheckOutcome {
-    let cfg = &opts.explicit;
-    let has_queue_bound = cfg.max_queue_size.is_some();
-    if cfg.transport_mode == p_checker::TransportMode::UnorderedBag {
-        // The search over bags applies its own reductions: `cfg.enable_symmetry`, but not DPOR.
-        return ExplicitEngine::run_with_context(core, code, plan_idx, registry, sm, cfg).check;
-    }
-    let exp = match (cfg.mode, cfg.enable_dpor, cfg.enable_symmetry) {
-        (ExplicitMode::Auto, true, true) => {
-            let mut red = CompositeReduction::new(
-                ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
-                    .with_queue_bound(has_queue_bound),
-                ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx),
-            );
-            run_auto_with_reduction_and_context(core, code, plan_idx, registry, sm, cfg, &mut red)
-        }
-        (ExplicitMode::Auto, true, false) => {
-            let mut red = ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
-                .with_queue_bound(has_queue_bound);
-            run_auto_with_reduction_and_context(core, code, plan_idx, registry, sm, cfg, &mut red)
-        }
-        (ExplicitMode::Auto, false, true) => {
-            let mut red = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx);
-            run_auto_with_reduction_and_context(core, code, plan_idx, registry, sm, cfg, &mut red)
-        }
-        (ExplicitMode::Auto, false, false) => {
-            ExplicitEngine::run_with_context(core, code, plan_idx, registry, sm, cfg)
-        }
-        (ExplicitMode::Dfs, true, false) if !cfg.check_liveness => {
-            run_source_set_dpor_with_context(core, code, plan_idx, registry, sm, cfg)
-        }
-        (_, true, true) => {
-            let mut red = CompositeReduction::new(
-                ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
-                    .with_queue_bound(has_queue_bound),
-                ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx),
-            );
-            ExplicitEngine::run_with_reduction_and_context(
-                core, code, plan_idx, registry, sm, cfg, &mut red,
-            )
-        }
-        (_, true, false) => {
-            let mut red = ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
-                .with_queue_bound(has_queue_bound);
-            ExplicitEngine::run_with_reduction_and_context(
-                core, code, plan_idx, registry, sm, cfg, &mut red,
-            )
-        }
-        (_, false, true) => {
-            let mut red = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx);
-            ExplicitEngine::run_with_reduction_and_context(
-                core, code, plan_idx, registry, sm, cfg, &mut red,
-            )
-        }
-        (_, false, false) => {
-            ExplicitEngine::run_with_context(core, code, plan_idx, registry, sm, cfg)
-        }
-    };
-    exp.check
+/// The reductions in `config`, none of which random testing can use.
+fn reductions_for_random(config: &ExplicitConfig) -> Vec<ReductionWithoutEffect> {
+    [
+        ("dpor", config.enable_dpor),
+        ("symmetry", config.enable_symmetry),
+        ("scalarset", config.enable_scalarset),
+    ]
+    .into_iter()
+    .filter(|(_, asked_for)| *asked_for)
+    .map(|(reduction, _)| ReductionWithoutEffect {
+        reduction: reduction.to_string(),
+        reason: "only an exhaustive search uses it (--mode pex)".to_string(),
+    })
+    .collect()
 }
 
 /// The plans that can be run. A model without tests has a plan that starts nothing, unless it has a

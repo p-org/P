@@ -13,7 +13,7 @@ use crate::limits::LimitHit;
 ///
 /// Version 3 put the reports of all selected tests into one [`CheckRunReport`]. The report of one
 /// test, which is also what an NDJSON result line holds, got the verdict `no_tests` and the
-/// optional fields `not_evaluated` and `specs_without_events`.
+/// optional fields `not_evaluated`, `specs_without_events` and `reductions_without_effect`.
 ///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
@@ -190,6 +190,14 @@ impl NotEvaluated {
     }
 }
 
+/// A reduction that was asked for but made the search no smaller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReductionWithoutEffect {
+    /// The command-line option without its dashes: `dpor`, `symmetry` or `scalarset`.
+    pub reduction: String,
+    pub reason: String,
+}
+
 impl CheckReport {
     /// One sentence per thing that the reader must know to judge the verdict: what was covered,
     /// what was not, and why. Used by the text views.
@@ -260,6 +268,12 @@ impl CheckReport {
             notes.push(format!(
                 "Liveness was checked only where runs end, not for specs that stay hot forever: {}.",
                 live.reason.as_deref().unwrap_or("not supported here")
+            ));
+        }
+        for unused in &self.reductions_without_effect {
+            notes.push(format!(
+                "--{} had no effect: {}.",
+                unused.reduction, unused.reason
             ));
         }
         if !self.specs_without_events.is_empty() {
@@ -337,6 +351,8 @@ pub struct CheckReport {
     /// Left out, like an empty list, if a bug ended the check early.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub specs_without_events: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub reductions_without_effect: Vec<ReductionWithoutEffect>,
     /// Left out if the model has no such declarations.
     #[serde(skip_serializing_if = "NotEvaluated::is_empty", default)]
     pub not_evaluated: NotEvaluated,
@@ -366,6 +382,7 @@ impl CheckReport {
             exploration: Exploration::default(),
             liveness: None,
             specs_without_events: Vec::new(),
+            reductions_without_effect: Vec::new(),
             not_evaluated: NotEvaluated::default(),
             bugs_found: 0,
             lints: Vec::new(),

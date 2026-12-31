@@ -1057,3 +1057,109 @@ fn a_spec_that_saw_no_event_is_named_but_passes() {
     assert_eq!(rc, 1);
     assert!(only_report(&host.stdout).specs_without_events.is_empty());
 }
+
+#[test]
+fn a_reduction_without_effect_is_named() {
+    let unused = |src: &str, extra: &[&str]| {
+        let mut extra = extra.to_vec();
+        extra.push("--json");
+        let (_, host) = check_model(src, &extra);
+        let report = only_report(&host.stdout);
+        let list = report.reductions_without_effect.into_iter();
+        let list: Vec<(String, String)> = list.map(|r| (r.reduction, r.reason)).collect();
+        (list, report.exploration.states)
+    };
+
+    // The workers can be exchanged, although a number that came with a worker is compared.
+    let pool = include_str!("../../../Tst/runtime/scalarset_numbers_next_to_machines.p")
+        .replace("assert m.round >= last", "assert m.round > 0");
+    let (_, all_states) = unused(&pool, &["--mode", "pex"]);
+    for bag in [
+        &[][..],
+        &["--transport", "bag"],
+        &["--exact-state"],
+        &["--mode", "auto"],
+    ] {
+        let (list, states) = unused(&pool, &[bag, &["--scalarset"]].concat());
+        assert_eq!(list, [], "{bag:?}");
+        assert!(states < all_states, "{bag:?}: {states:?} {all_states:?}");
+    }
+
+    // Here every worker has a number of its own.
+    let numbered = pool
+        .replace("new Worker(this);", "new Worker((this, i));")
+        .replace(
+            "entry (x: machine) {",
+            "entry (y: (machine, int)) { var x: machine;",
+        )
+        .replace("boss = x;", "x = y.0; boss = x; round = 10 * y.1;");
+    let (list, states) = unused(&numbered, &["--scalarset"]);
+    assert_eq!(list.len(), 1);
+    assert!(
+        list[0]
+            .1
+            .starts_with("no two states differed only in which machine")
+    );
+    assert_eq!(states, unused(&numbered, &["--mode", "pex"]).1);
+
+    // Here the program can tell the workers apart.
+    let text = pool.replace("last = m.round;", "text = format(\"{0}\", m.from);");
+    let text = text.replace("var last: int;", "var last: int; var text: string;");
+    let (list, _) = unused(&(text + "fun f(s: string) {}"), &["--scalarset"]);
+    let why = "cannot be exchanged, because the program uses text made from one";
+    assert_eq!(list[0].0, "scalarset");
+    assert_eq!(list[0].1, format!("Worker, Main {why}"));
+
+    // Ordinary machines send to each other, so only source sets skip steps.
+    for (extra, reason) in [
+        (&["--dpor"][..], "this form of it helps only if"),
+        (
+            &["--dpor", "--transport", "bag"],
+            "it relies on messages that arrive in order",
+        ),
+        (
+            &["--dpor", "--mode", "bugfinding"],
+            "only an exhaustive search uses it",
+        ),
+        (
+            &["--dpor", "--mode", "feedbackpct"],
+            "only an exhaustive search uses it",
+        ),
+    ] {
+        let (list, _) = unused(&pool, extra);
+        assert_eq!(list.len(), 1, "{extra:?}");
+        assert_eq!(list[0].0, "dpor");
+        assert!(list[0].1.starts_with(reason), "{extra:?}: {}", list[0].1);
+    }
+    assert_eq!(unused(&pool, &["--dpor", "--no-liveness"]).0, []);
+
+    let choice = |used| {
+        format!(
+            "machine Main {{ var n: int; start state S {{ entry {{ var b: bool; b = $; \
+             if ({used}) {{ n = 1; }} }} }} }}"
+        )
+    };
+    for mode in [
+        &[][..],
+        &["--dpor"],
+        &["--scalarset"],
+        &["--transport", "bag"],
+    ] {
+        let extra = [mode, &["--symmetry"]].concat();
+        let names = |src: &str| {
+            let (list, _) = unused(src, &extra);
+            list.into_iter().any(|(name, _)| name == "symmetry")
+        };
+        assert!(names(&choice("b")), "{mode:?}");
+        assert!(!names(&choice("true")), "{mode:?}");
+    }
+
+    // The text report says it too, and nothing is said about reductions that nobody asked for.
+    let (_, host) = check_model(&numbered, &["--scalarset"]);
+    assert!(
+        host.stdout
+            .contains("--scalarset had no effect: no two states")
+    );
+    let (_, host) = check_model(&numbered, &["--mode", "pex"]);
+    assert!(!host.stdout.contains("had no effect"));
+}

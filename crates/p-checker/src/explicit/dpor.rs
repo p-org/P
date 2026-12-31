@@ -1884,5 +1884,6 @@ fn run_source_set_dpor_inner(
     }
 
     stats.exhaustive_completed = stats.limits.is_empty() && found_bug.is_none();
+    stats.scalarset_merged = keyer.scalarset_merged();
     SearchRunResult { found_bug, stats }
 }

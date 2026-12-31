@@ -133,6 +133,10 @@ class TestFrozenFixtures:
         assert report.bug is None
         assert report.limits == [{"limit": "depth", "bound": 500}]
         assert report.exploration["states"] == 501
+        assert report.unchecked == []
+        payload = json.loads(raw)["reports"][0]
+        payload["reductions_without_effect"] = [{"reduction": "dpor", "reason": "a bag has no order"}]
+        assert parse_check_report(payload).unchecked == ["--dpor had no effect: a bag has no order."]
         reason = describe_inconclusive(json.loads(raw)["reports"][0])
         assert "depth (500)" in reason and "inconclusive" in reason
 

@@ -47,6 +47,7 @@ use crate::quality::trace_convert::{
 };
 use crate::report::{
     BugCategory, BugSummary, CheckReport, ExecutionTrace, Exploration, LivenessSummary,
+    ReductionWithoutEffect, Verdict,
 };
 
 /// Number of lock-striped visited-set shards used during multi-core frontier exploration.
@@ -111,6 +112,29 @@ pub(crate) fn storage_limit(states: usize, config: &ExplicitConfig) -> LimitKind
 pub(crate) struct StateKeyer {
     scalarset: Option<ScalarsetSymmetry>,
     respect_unhashed: bool,
+    merges: MergeLog,
+}
+
+/// Finds out whether the scalarset symmetry gave two different states the same key.
+#[derive(Default)]
+struct MergeLog {
+    merged: AtomicBool,
+    /// The plain hash of the first state with each key; no longer needed after the first merge.
+    first: Mutex<FxHashMap<u128, u128>>,
+}
+
+impl MergeLog {
+    fn record(&self, key: u128, plain_hash: impl FnOnce() -> u128) {
+        if self.merged.load(Ordering::Relaxed) {
+            return;
+        }
+        let plain_hash = plain_hash();
+        let mut first = self.first.lock().expect("merge log poisoned");
+        if *first.entry(key).or_insert(plain_hash) != plain_hash {
+            self.merged.store(true, Ordering::Relaxed);
+            *first = FxHashMap::default();
+        }
+    }
 }
 
 impl StateKeyer {
@@ -130,6 +154,22 @@ impl StateKeyer {
         Self {
             scalarset,
             respect_unhashed,
+            merges: MergeLog::default(),
+        }
+    }
+
+    /// Whether the scalarset symmetry merged any states; `None` if it was not used.
+    pub(crate) fn scalarset_merged(&self) -> Option<bool> {
+        self.scalarset
+            .as_ref()
+            .map(|_| self.merges.merged.load(Ordering::Relaxed))
+    }
+
+    fn plain_hash(&self, rt: &mut Runtime) -> u128 {
+        if self.respect_unhashed {
+            rt.state_hash_u128()
+        } else {
+            hash_full_with_unhashed(rt, false)
         }
     }
 
@@ -142,10 +182,8 @@ impl StateKeyer {
     pub(crate) fn state_hash(&self, rt: &mut Runtime) -> u128 {
         if let Some(ref sym) = self.scalarset {
             sym.canonical_state_hash_with_bag(rt, false)
-        } else if self.respect_unhashed {
-            rt.state_hash_u128()
         } else {
-            hash_full_with_unhashed(rt, false)
+            self.plain_hash(rt)
         }
     }
 
@@ -165,11 +203,13 @@ impl StateKeyer {
             }
             (Some(sym), StateKeyMode::Hash128) => {
                 let h = sym.canonical_state_hash_with_bag(rt, false);
+                self.merges.record(h, || self.plain_hash(rt));
                 (h, StateKey::Hash128(h))
             }
             (Some(sym), StateKeyMode::ExactBytes) => {
                 let bytes = sym.canonical_state_bytes_with_bag(rt, false);
                 let h = hash128_bytes(&bytes);
+                self.merges.record(h, || self.plain_hash(rt));
                 (h, StateKey::ExactBytes(bytes))
             }
         }
@@ -177,13 +217,14 @@ impl StateKeyer {
 
     #[inline]
     fn bag_state_key(&self, mode: StateKeyMode, rt: &Runtime) -> (u128, StateKey) {
+        let plain_hash = || bag_state_hash_with_unhashed(rt, self.respect_unhashed);
         match (&self.scalarset, mode) {
             (None, StateKeyMode::Hash128) => {
-                let h = bag_state_hash_with_unhashed(rt, self.respect_unhashed);
+                let h = plain_hash();
                 (h, StateKey::Hash128(h))
             }
             (None, StateKeyMode::ExactBytes) => {
-                let h = bag_state_hash_with_unhashed(rt, self.respect_unhashed);
+                let h = plain_hash();
                 (
                     h,
                     StateKey::ExactBytes(bag_canonical_bytes_with_unhashed(
@@ -194,11 +235,13 @@ impl StateKeyer {
             }
             (Some(sym), StateKeyMode::Hash128) => {
                 let h = sym.canonical_state_hash_with_bag(rt, true);
+                self.merges.record(h, plain_hash);
                 (h, StateKey::Hash128(h))
             }
             (Some(sym), StateKeyMode::ExactBytes) => {
                 let bytes = sym.canonical_state_bytes_with_bag(rt, true);
                 let h = hash128_bytes(&bytes);
+                self.merges.record(h, plain_hash);
                 (h, StateKey::ExactBytes(bytes))
             }
         }
@@ -280,6 +323,21 @@ impl ExplicitEngine {
         sm: Option<&SourceMap>,
         config: &ExplicitConfig,
     ) -> ExplicitOutcome {
+        let mut out = Self::run_configured(core, Arc::clone(&code), plan_idx, registry, sm, config);
+        out.check.report.reductions_without_effect =
+            reductions_without_effect(&code, plan_idx, config, &out);
+        out
+    }
+
+    /// Runs the search and the reductions that `config` asks for.
+    fn run_configured(
+        core: &CoreProgram,
+        code: Arc<Code>,
+        plan_idx: usize,
+        registry: Arc<ForeignRegistry>,
+        sm: Option<&SourceMap>,
+        config: &ExplicitConfig,
+    ) -> ExplicitOutcome {
         if config.transport_mode == TransportMode::UnorderedBag && config.mode != ExplicitMode::Auto
         {
             let start_time = Instant::now();
@@ -294,7 +352,7 @@ impl ExplicitEngine {
                 .map(|ms| start_time + Duration::from_millis(ms));
             let runtime_config = runtime_config_for(&code, config);
             let keyer = StateKeyer::for_config(&code, plan_idx, config);
-            let run_res = run_bag_explicit(
+            let mut run_res = run_bag_explicit(
                 Arc::clone(&code),
                 plan_idx,
                 Arc::clone(&registry),
@@ -303,6 +361,7 @@ impl ExplicitEngine {
                 &keyer,
                 deadline,
             );
+            run_res.stats.scalarset_merged = keyer.scalarset_merged();
             return finalize_outcome(
                 core,
                 code,
@@ -342,6 +401,7 @@ impl ExplicitEngine {
                 );
                 out.stats.dpor_pruned_actions = red.first.pruned_count();
                 out.stats.symmetry_pruned_actions = red.second.pruned_count();
+                out.stats.choices_skipped = red.second.pruned_count();
                 return out;
             }
             (true, false) => {
@@ -384,7 +444,7 @@ impl ExplicitEngine {
                 .timeout_ms
                 .map(|ms| start_time + Duration::from_millis(ms));
             let runtime_config = runtime_config_for(&code, config);
-            let run_res = match config.mode {
+            let mut run_res = match config.mode {
                 ExplicitMode::Bfs => run_parallel_bfs(
                     Arc::clone(&code),
                     plan_idx,
@@ -405,6 +465,7 @@ impl ExplicitEngine {
                 ),
                 ExplicitMode::Iddfs | ExplicitMode::Auto => unreachable!(),
             };
+            run_res.stats.scalarset_merged = keyer.scalarset_merged();
             return finalize_outcome(
                 core,
                 code,
@@ -479,7 +540,7 @@ impl ExplicitEngine {
             let keyer = StateKeyer::for_config(&code, plan_idx, config);
             // Safety-only invariant: ignore FIFO `reduction` / DPOR under `UnorderedBag`
             // (transport-independent `enable_symmetry` is applied directly inside `run_bag_explicit`).
-            let run_res = run_bag_explicit(
+            let mut run_res = run_bag_explicit(
                 Arc::clone(&code),
                 plan_idx,
                 Arc::clone(&registry),
@@ -488,6 +549,7 @@ impl ExplicitEngine {
                 &keyer,
                 deadline,
             );
+            run_res.stats.scalarset_merged = keyer.scalarset_merged();
             return finalize_outcome(
                 core,
                 code,
@@ -555,9 +617,11 @@ impl ExplicitEngine {
             ExplicitMode::Auto => unreachable!(),
         };
 
+        run_res.stats.scalarset_merged = keyer.scalarset_merged();
         let pruned = reduction.pruned_count();
         if pruned > 0 {
             if config.enable_symmetry && !config.enable_dpor {
+                run_res.stats.choices_skipped = pruned;
                 run_res.stats.symmetry_pruned_actions =
                     run_res.stats.symmetry_pruned_actions.saturating_add(pruned);
             } else {
@@ -579,6 +643,68 @@ impl ExplicitEngine {
             run_res,
         )
     }
+}
+
+/// The reductions that `config` asks for but that made the search no smaller, and why.
+fn reductions_without_effect(
+    code: &Code,
+    plan_idx: usize,
+    config: &ExplicitConfig,
+    out: &ExplicitOutcome,
+) -> Vec<ReductionWithoutEffect> {
+    let mut found = Vec::new();
+    let mut add = |reduction: &str, reason: String| {
+        found.push(ReductionWithoutEffect {
+            reduction: reduction.to_string(),
+            reason,
+        });
+    };
+    let stats = &out.stats;
+    // A bug ends the search early, so a reduction that did nothing until then is no news.
+    let searched = !matches!(out.check.report.verdict, Verdict::Bug | Verdict::NotRun);
+    let bag = config.transport_mode == TransportMode::UnorderedBag;
+    let source_sets = config.mode == ExplicitMode::Dfs && !config.check_liveness;
+    if config.enable_dpor && bag {
+        add(
+            "dpor",
+            "it relies on messages that arrive in order, which a bag does not give".into(),
+        );
+    } else if config.enable_dpor && searched && stats.dpor_pruned_actions == 0 {
+        add(
+            "dpor",
+            if source_sets {
+                "the search found no step whose order does not matter".into()
+            } else {
+                "this form of it helps only if every machine but the main one works alone: it \
+                 sends nothing to others, creates nothing, and no spec sees its events. \
+                 `--mode pex --no-liveness` uses a stronger form"
+                    .into()
+            },
+        );
+    }
+    if config.enable_symmetry && searched && stats.choices_skipped == 0 {
+        add(
+            "symmetry",
+            "it skips the values of a `choose` or `$` whose result is never used, and the search \
+             found none"
+                .into(),
+        );
+    }
+    if config.enable_scalarset && searched && stats.scalarset_merged != Some(true) {
+        let symmetry = ScalarsetSymmetry::analyze(code, plan_idx, &ScalarsetConfig::default());
+        let mut reason = symmetry.describe_rejections(code, plan_idx);
+        if stats.scalarset_merged == Some(false) || reason.is_empty() {
+            if !reason.is_empty() {
+                reason.push_str("; for the other machines, ");
+            }
+            reason.push_str(
+                "no two states differed only in which machine is which. A place in a `seq` or a \
+                 number of its own is enough to tell a machine from the others",
+            );
+        }
+        add("scalarset", reason);
+    }
+    found
 }
 
 pub(crate) fn runtime_config_for(code: &Code, config: &ExplicitConfig) -> RuntimeConfig {
@@ -2527,6 +2653,7 @@ fn run_bag_explicit(
     }
 
     if let Some(sym) = choose_sym {
+        stats.choices_skipped = sym.pruned_count();
         stats.symmetry_pruned_actions = stats
             .symmetry_pruned_actions
             .saturating_add(sym.pruned_count());

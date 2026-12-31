@@ -66,13 +66,15 @@ impl Ty {
         )
     }
 
-    fn contains_any(&self) -> bool {
+    /// Whether an expression where this type is expected can have a narrower one: anything goes
+    /// into `any`, and `this` has the type of its own machine.
+    fn has_subtypes(&self) -> bool {
         match self {
-            Ty::Any => true,
-            Ty::Seq(t) | Ty::Set(t) => t.contains_any(),
-            Ty::Map(k, v) => k.contains_any() || v.contains_any(),
-            Ty::Tuple(ts) => ts.iter().any(Ty::contains_any),
-            Ty::Named(fs) => fs.iter().any(|(_, t)| t.contains_any()),
+            Ty::Any | Ty::Machine => true,
+            Ty::Seq(t) | Ty::Set(t) => t.has_subtypes(),
+            Ty::Map(k, v) => k.has_subtypes() || v.has_subtypes(),
+            Ty::Tuple(ts) => ts.iter().any(Ty::has_subtypes),
+            Ty::Named(fs) => fs.iter().any(|(_, t)| t.has_subtypes()),
             _ => false,
         }
     }
@@ -576,7 +578,8 @@ impl Gen {
 
     /// An expression whose static type is `ty`, and not one that `ty` accepts.
     fn exact_expr(&mut self, ty: &Ty, depth: usize) -> Option<String> {
-        if !ty.contains_any() {
+        // Any two machines can be compared.
+        if *ty == Ty::Machine || !ty.has_subtypes() {
             return Some(self.expr(ty, depth));
         }
         let places = self.places(ty, true);

@@ -2,14 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_diag::Diagnostic;
-use p_ir::p_sema::hir::{HirExpr, HirLValue, HirLValueKind, HirStmt, StateId, VarId};
+use p_ir::p_sema::hir::{
+    EVENT_HALT, EVENT_NULL, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStmt, StateId, VarId,
+};
 use p_ir::p_sema::ty::PType;
 use p_ir::{CoreProgram, IrFun, IrPure};
 
 use crate::expr::{
-    EmitCtx, coerce_expr_with_reg, emit_event_construction, emit_expr, emit_fun_call_expr,
-    emit_payload_expr, expr_uses_ghost_or_verif, fun_uses_flow,
+    EmitCtx, EmitLog, coerce_expr_with_reg, emit_event_construction, emit_expr, emit_fun_call_expr,
+    emit_new_machine, emit_payload_expr, expr_has_effects, expr_uses_ghost_or_verif,
 };
 use crate::types::{
     RustTypeRegistry, claim_unique, event_expr_is_ghost, lvalue_is_ghost, sanitize_ident,
@@ -54,7 +55,7 @@ pub(crate) fn emit_pure_fun(
     core: &CoreProgram,
     reg: &RustTypeRegistry,
     p: &IrPure,
-    warnings: &mut Vec<Diagnostic>,
+    log: &mut EmitLog,
 ) {
     let fname = reg
         .pure_fun_names
@@ -95,18 +96,16 @@ pub(crate) fn emit_pure_fun(
                     ret_var: None,
                     ret_ty: p.ret.clone(),
                     tmp_counter: 0,
-                    warnings,
+                    log,
                 };
                 let expr_code = emit_expr(&mut ctx, body, Some(&p.ret));
                 w.writeln(&format!("std::result::Result::Ok({expr_code})"));
             } else {
-                warnings.push(Diagnostic::warning(
+                log.unsupported(
                     p.span,
-                    format!(
-                        "abstract pure function '{}' has no body; emitting deterministic default stub",
-                        p.name
-                    ),
-                ));
+                    format_args!("'{}', a `pure` function without a body", p.name),
+                    HELP_BODY,
+                );
                 w.writeln(&format!(
                     "std::result::Result::Ok({})",
                     reg.default_expr(&p.ret, false)
@@ -122,7 +121,7 @@ pub(crate) fn emit_global_fun(
     core: &CoreProgram,
     reg: &RustTypeRegistry,
     f: &IrFun,
-    warnings: &mut Vec<Diagnostic>,
+    log: &mut EmitLog,
 ) {
     let fname = reg
         .global_fun_names
@@ -142,7 +141,7 @@ pub(crate) fn emit_global_fun(
             Some(format!("mut {pname}: {}", reg.format_ptype(&v.ty, false)))
         })
         .collect();
-    param_list.push("effects: &mut std::vec::Vec<Effect>".to_string());
+    param_list.push("effects: &mut Outbox<'_>".to_string());
     let ret_ty_str = reg.format_ptype(&f.ret, false);
 
     w.block(
@@ -152,13 +151,11 @@ pub(crate) fn emit_global_fun(
         ),
         |w| {
             if f.is_foreign {
-                warnings.push(Diagnostic::warning(
+                log.unsupported(
                     f.span,
-                    format!(
-                        "foreign global function '{}' emitted as default stub; implement via Rust foreign hook",
-                        f.name
-                    ),
-                ));
+                    format_args!("the foreign function '{}'", f.name),
+                    HELP_BODY,
+                );
                 w.writeln(&format!(
                     "std::result::Result::Ok({})",
                     reg.default_expr(&f.ret, false)
@@ -180,12 +177,14 @@ pub(crate) fn emit_global_fun(
                 ret_var: f.ret_var,
                 ret_ty: f.ret.clone(),
                 tmp_counter: 0,
-                warnings,
+                log,
             };
             emit_fun_body(w, &mut ctx, f);
         },
     );
 }
+
+pub(crate) const HELP_BODY: &str = "write its body in P, or export only the machines and specs that do not call it (`--machine <name>`, `--machines-only`)";
 
 /// Emits the interior of a P function body (declaring `ret_var` and non-ghost `locals`,
 /// lowering all statements, and emitting the fall-through return value).
@@ -254,24 +253,24 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
             });
         }
         HirStmt::Assert { cond, msg, .. } => {
-            if expr_uses_ghost_or_verif(ctx.core, cond) {
-                return;
-            }
-            let c = emit_expr(ctx, cond, Some(&PType::Bool));
-            let m = match msg {
-                Some(mexpr) if !expr_uses_ghost_or_verif(ctx.core, mexpr) => {
-                    emit_expr(ctx, mexpr, Some(&PType::String))
-                }
-                _ => "\"assertion failed\".to_string()".to_string(),
-            };
-            w.block(&format!("if !({c})"), |w| {
-                w.writeln(&format!(
-                    "return std::result::Result::Err({err}::AssertionFailed({m}));"
-                ));
-            });
+            emit_check(
+                w,
+                ctx,
+                cond,
+                msg.as_ref(),
+                "AssertionFailed",
+                "assertion failed",
+            );
         }
-        HirStmt::Assume { .. } => {
-            // Verification-only assume stripped from runtime Rust codegen.
+        HirStmt::Assume { cond, msg, .. } => {
+            emit_check(
+                w,
+                ctx,
+                cond,
+                msg.as_ref(),
+                "AssumptionFailed",
+                "assumption failed",
+            );
         }
         HirStmt::Print { msg, .. } => {
             let m = emit_expr(ctx, msg, Some(&PType::String));
@@ -400,36 +399,12 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
         HirStmt::Ctor {
             interface, args, ..
         } => {
-            let iface_name = ctx
-                .core
-                .interfaces
-                .get(interface.0 as usize)
-                .map(|i| i.name.as_str())
-                .unwrap_or("Unknown");
-            let payload_opt = if args.is_empty() {
-                "std::option::Option::None".to_string()
-            } else {
-                let p = emit_payload_expr(ctx, args, None);
-                format!("std::option::Option::Some(format!(\"{{:?}}\", {p}))")
-            };
-            if ctx.has_effects {
-                let cid = ctx.next_tmp("cid");
-                let eff = ctx.next_tmp("eff");
-                let id_alloc = if ctx.current_machine.is_some() && !ctx.is_monitor {
-                    "self.alloc_child_id()".to_string()
-                } else {
-                    format!(
-                        "{pfx}MachineId(((effects.len() as u64).wrapping_add(1)) | (1u64 << 63))"
-                    )
-                };
-                w.writeln(&format!(
-                    "{{ let {cid} = {id_alloc}; let {eff} = {pfx}Effect::Create {{ id: {cid}, machine_type: {iface_name:?}, payload: {payload_opt} }}; effects.push({eff}); }}"
-                ));
-            }
+            let new = emit_new_machine(ctx, *interface, args);
+            let tmp = ctx.next_tmp("new");
+            w.writeln(&format!("{{ let {tmp} = {new}; effects.create({tmp})?; }}"));
         }
         HirStmt::FunCall { fun, args, .. } => {
             let call = emit_fun_call_expr(ctx, *fun, args);
-            let _ = fun_uses_flow;
             w.writeln(&format!("let _ = {call};"));
         }
         HirStmt::Raise { event, args, .. } => {
@@ -437,11 +412,7 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
             let ev_tmp = ctx.next_tmp("ev");
             w.block("", |w| {
                 w.writeln(&format!("let {ev_tmp} = {ev};"));
-                w.block(&format!("if matches!({ev_tmp}, {pfx}Event::Null)"), |w| {
-                    w.writeln(&format!(
-                        "return std::result::Result::Err({err}::InvalidOperation(\"cannot raise null event\".to_string()));"
-                    ));
-                });
+                emit_event_check(w, ctx, event, &ev_tmp, "raise");
                 if let Some(flow) = &ctx.flow_enum {
                     w.writeln(&format!(
                         "return std::result::Result::Ok({flow}::Raise({ev_tmp}));"
@@ -471,11 +442,12 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
             w.block("", |w| {
                 w.writeln(&format!("let {t_tmp} = {t};"));
                 w.writeln(&format!("let {ev_tmp} = {ev};"));
-                w.block(&format!("if matches!({ev_tmp}, {pfx}Event::Null)"), |w| {
+                w.block(&format!("if {t_tmp} == {pfx}MachineId(0)"), |w| {
                     w.writeln(&format!(
-                        "return std::result::Result::Err({err}::InvalidOperation(\"cannot send null event\".to_string()));"
+                        "return std::result::Result::Err({err}::NullTarget);"
                     ));
                 });
+                emit_event_check(w, ctx, event, &ev_tmp, "send");
                 if ctx.has_effects {
                     w.writeln(&format!(
                         "let {eff_tmp} = {pfx}Effect::Send {{ target: {t_tmp}, event: {ev_tmp} }};"
@@ -498,11 +470,7 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
             let eff_tmp = ctx.next_tmp("eff");
             w.block("", |w| {
                 w.writeln(&format!("let {ev_tmp} = {ev};"));
-                w.block(&format!("if matches!({ev_tmp}, {pfx}Event::Null)"), |w| {
-                    w.writeln(&format!(
-                        "return std::result::Result::Err({err}::InvalidOperation(\"cannot announce null event\".to_string()));"
-                    ));
-                });
+                emit_event_check(w, ctx, event, &ev_tmp, "announce");
                 if ctx.has_effects {
                     w.writeln(&format!(
                         "let {eff_tmp} = {pfx}Effect::Announce {{ event: {ev_tmp} }};"
@@ -515,15 +483,73 @@ pub(crate) fn emit_stmt(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, stmt: &HirStm
             emit_goto_stmt(w, ctx, *target, args);
         }
         HirStmt::Receive { span, .. } => {
-            ctx.warnings.push(Diagnostic::warning(
+            ctx.log.unsupported(
                 *span,
-                "blocking `receive` statement is not supported in synchronous Sans-I/O step; lowered to runtime InvalidOperation",
-            ));
-            w.writeln(&format!(
-                "return std::result::Result::Err({err}::InvalidOperation(\"blocking receive is not supported in synchronous Sans-I/O step\".to_string()));"
-            ));
+                "`receive`, which waits inside a handler",
+                HELP_RECEIVE,
+            );
         }
         HirStmt::Empty(_) | HirStmt::Error(_) => {}
+    }
+}
+
+const HELP_RECEIVE: &str = "wait in a state instead: go to a state that handles the event, and `defer` the others; or export only the machines that you need with `--machine <name>`";
+
+/// Emits `assert` or `assume`. A check that reads ghost state or is for proofs only is left out,
+/// as in the checker.
+fn emit_check(
+    w: &mut RustWriter,
+    ctx: &mut EmitCtx<'_>,
+    cond: &HirExpr,
+    msg: Option<&HirExpr>,
+    error_variant: &str,
+    default_msg: &str,
+) {
+    if expr_uses_ghost_or_verif(ctx.core, cond) {
+        return;
+    }
+    let err = ctx.step_err();
+    let c = emit_expr(ctx, cond, Some(&PType::Bool));
+    let m = match msg {
+        Some(mexpr) if !expr_uses_ghost_or_verif(ctx.core, mexpr) => {
+            emit_expr(ctx, mexpr, Some(&PType::String))
+        }
+        _ => format!("{default_msg:?}.to_string()"),
+    };
+    w.block(&format!("if !({c})"), |w| {
+        w.writeln(&format!(
+            "return std::result::Result::Err({err}::{error_variant}({m}));"
+        ));
+    });
+}
+
+/// Emits the check that an event held in a variable is not `null`, and for `announce` not `halt`.
+fn emit_event_check(
+    w: &mut RustWriter,
+    ctx: &EmitCtx<'_>,
+    event: &HirExpr,
+    ev_tmp: &str,
+    verb: &str,
+) {
+    let pfx = ctx.types_prefix();
+    let err = ctx.step_err();
+    let (may_be_null, may_be_halt) = match event.kind {
+        HirExprKind::EventRef(eid) => (eid == EVENT_NULL, eid == EVENT_HALT),
+        _ => (true, true),
+    };
+    let mut bad = Vec::new();
+    if may_be_null {
+        bad.push(("Null", "null"));
+    }
+    if may_be_halt && verb == "announce" {
+        bad.push(("Halt", "halt"));
+    }
+    for (variant, name) in bad {
+        w.block(&format!("if matches!({ev_tmp}, {pfx}Event::{variant})"), |w| {
+            w.writeln(&format!(
+                "return std::result::Result::Err({err}::InvalidOperation(\"cannot {verb} {name} event\".to_string()));"
+            ));
+        });
     }
 }
 
@@ -705,8 +731,43 @@ fn emit_walk_lvalue_ref(
     lv_ref
 }
 
-fn emit_lvalue_assign(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue, rhs: &HirExpr) {
+/// Writes `{val}` to the place that `steps` leads to in `root_place` as it is now.
+fn emit_store(
+    w: &mut RustWriter,
+    ctx: &mut EmitCtx<'_>,
+    root_place: &str,
+    steps: &[LvStep<'_>],
+    idx_temps: &[Option<String>],
+    val: &str,
+) {
     let err = ctx.step_err();
+    let Some((last, parents)) = steps.split_last() else {
+        w.writeln(&format!("{root_place} = {val};"));
+        return;
+    };
+    let LvStep::Index { base_ty, .. } = last else {
+        let lv_ref = emit_walk_lvalue_ref(w, ctx, root_place, steps, idx_temps);
+        w.writeln(&format!("*{lv_ref} = {val};"));
+        return;
+    };
+    let last_idx = idx_temps.last().and_then(|o| o.as_deref()).unwrap_or("0");
+    let lv_ref = emit_walk_lvalue_ref(w, ctx, root_place, parents, &idx_temps[..parents.len()]);
+    if matches!(base_ty, PType::Map(_, _)) {
+        w.writeln(&format!("{lv_ref}.insert({last_idx}, {val});"));
+        return;
+    }
+    let u_tmp = ctx.next_tmp("u");
+    w.writeln(&format!(
+        "let {u_tmp} = usize::try_from({last_idx}).map_err(|_| {err}::InvalidOperation(format!(\"sequence index {{{last_idx}}} out of bounds\")))?;"
+    ));
+    w.writeln(&format!(
+        "if {u_tmp} >= {lv_ref}.len() {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"sequence index {{{last_idx}}} out of bounds\"))); }}"
+    ));
+    w.writeln(&format!("{lv_ref}[{u_tmp}] = {val};"));
+}
+
+/// `a[i] = e`: evaluates `i`, then `e`, then writes.
+fn emit_lvalue_assign(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue, rhs: &HirExpr) {
     let mut steps = Vec::new();
     let Some(root_vid) = flatten_lvalue(ctx, lhs, &mut steps) else {
         return;
@@ -721,38 +782,58 @@ fn emit_lvalue_assign(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue
     }
 
     w.block("", |w| {
+        let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
         let rhs_code = emit_expr(ctx, rhs, Some(&lhs.ty));
         let rhs_tmp = ctx.next_tmp("rhs");
         w.writeln(&format!("let {rhs_tmp} = {rhs_code};"));
-        let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
+        emit_store(w, ctx, &root_place, &steps, &idx_temps, &rhs_tmp);
+    });
+}
 
-        if let Some(LvStep::Index { base_ty, .. }) = steps.last() {
-            let last_idx = idx_temps.last().and_then(|o| o.as_deref()).unwrap_or("0");
-            let lv_ref = emit_walk_lvalue_ref(
-                w,
-                ctx,
-                &root_place,
-                &steps[..steps.len() - 1],
-                &idx_temps[..idx_temps.len() - 1],
-            );
-            match base_ty {
-                PType::Map(_, _) => {
-                    w.writeln(&format!("{lv_ref}.insert({last_idx}, {rhs_tmp});"));
-                }
-                _ => {
-                    let u_tmp = ctx.next_tmp("u");
-                    w.writeln(&format!(
-                        "let {u_tmp} = usize::try_from({last_idx}).map_err(|_| {err}::InvalidOperation(format!(\"sequence index {{{last_idx}}} out of bounds\")))?;"
-                    ));
-                    w.writeln(&format!(
-                        "if {u_tmp} >= {lv_ref}.len() {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"sequence index {{{last_idx}}} out of bounds\"))); }}"
-                    ));
-                    w.writeln(&format!("{lv_ref}[{u_tmp}] = {rhs_tmp};"));
-                }
-            }
-        } else {
+/// `x += e` and `x -= e`: reads the container, evaluates `operands` in order, then writes.
+///
+/// `mutate` gets the name of a `&mut` to the container and those of the operands. If an operand
+/// has effects, it works on a copy of the container from before them.
+fn emit_container_update(
+    w: &mut RustWriter,
+    ctx: &mut EmitCtx<'_>,
+    lhs: &HirLValue,
+    operands: &[(&HirExpr, Option<&PType>)],
+    mutate: impl FnOnce(&mut RustWriter, &mut EmitCtx<'_>, &str, &[String]),
+) {
+    let mut steps = Vec::new();
+    let Some(root_vid) = flatten_lvalue(ctx, lhs, &mut steps) else {
+        return;
+    };
+    let Some(root_place) = ctx.var_place(root_vid) else {
+        return;
+    };
+    w.block("", |w| {
+        let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
+        let copy = operands.iter().any(|(e, _)| expr_has_effects(e)).then(|| {
             let lv_ref = emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
-            w.writeln(&format!("*{lv_ref} = {rhs_tmp};"));
+            let copy = ctx.next_tmp("copy");
+            w.writeln(&format!("let mut {copy} = {lv_ref}.clone();"));
+            copy
+        });
+        let mut names = Vec::with_capacity(operands.len());
+        for (expr, ty) in operands {
+            let code = emit_expr(ctx, expr, *ty);
+            let tmp = ctx.next_tmp("arg");
+            w.writeln(&format!("let {tmp} = {code};"));
+            names.push(tmp);
+        }
+        match copy {
+            Some(copy) => {
+                let lv_ref = ctx.next_tmp("lv_ref");
+                w.writeln(&format!("let {lv_ref} = &mut {copy};"));
+                mutate(w, ctx, &lv_ref, &names);
+                emit_store(w, ctx, &root_place, &steps, &idx_temps, &copy);
+            }
+            None => {
+                let lv_ref = emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
+                mutate(w, ctx, &lv_ref, &names);
+            }
         }
     });
 }
@@ -764,113 +845,76 @@ fn emit_lvalue_insert(
     index: &HirExpr,
     value: &HirExpr,
 ) {
-    let err = ctx.step_err();
-    let mut steps = Vec::new();
-    let Some(root_vid) = flatten_lvalue(ctx, lhs, &mut steps) else {
-        return;
-    };
-    let Some(root_place) = ctx.var_place(root_vid) else {
-        return;
-    };
-    let (idx_exp, val_exp) = match &lhs.ty {
+    let (idx_ty, val_ty) = match &lhs.ty {
         PType::Map(k, v) => (Some(k.as_ref()), Some(v.as_ref())),
         PType::Seq(v) => (Some(&PType::Int), Some(v.as_ref())),
         _ => (None, None),
     };
-
-    w.block("", |w| {
-        let idx_code = emit_expr(ctx, index, idx_exp);
-        let val_code = emit_expr(ctx, value, val_exp);
-        let idx_tmp = ctx.next_tmp("idx");
-        let val_tmp = ctx.next_tmp("val");
-        w.writeln(&format!("let {idx_tmp} = {idx_code};"));
-        w.writeln(&format!("let {val_tmp} = {val_code};"));
-        let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
-        let lv_ref = emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
-        match &lhs.ty {
-            PType::Map(_, _) => {
+    let is_map = matches!(lhs.ty, PType::Map(_, _));
+    emit_container_update(
+        w,
+        ctx,
+        lhs,
+        &[(index, idx_ty), (value, val_ty)],
+        |w, ctx, lv_ref, args| {
+            let err = ctx.step_err();
+            let (idx, val) = (&args[0], &args[1]);
+            if is_map {
                 w.writeln(&format!(
-                    "if {lv_ref}.contains_key(&{idx_tmp}) {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"duplicate key {{{idx_tmp}:?}} inserted into map\"))); }}"
+                    "if {lv_ref}.contains_key(&{idx}) {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"duplicate key {{{idx}:?}} inserted into map\"))); }}"
                 ));
-                w.writeln(&format!("{lv_ref}.insert({idx_tmp}, {val_tmp});"));
+                w.writeln(&format!("{lv_ref}.insert({idx}, {val});"));
+                return;
             }
-            _ => {
-                let u_tmp = ctx.next_tmp("u");
-                w.writeln(&format!(
-                    "let {u_tmp} = usize::try_from({idx_tmp}).map_err(|_| {err}::InvalidOperation(format!(\"seq insert index {{{idx_tmp}}} out of bounds\")))?;"
-                ));
-                w.writeln(&format!(
-                    "if {u_tmp} > {lv_ref}.len() {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"seq insert index {{{idx_tmp}}} out of bounds\"))); }}"
-                ));
-                w.writeln(&format!("{lv_ref}.insert({u_tmp}, {val_tmp});"));
-            }
-        }
-    });
+            let u_tmp = ctx.next_tmp("u");
+            w.writeln(&format!(
+                "let {u_tmp} = usize::try_from({idx}).map_err(|_| {err}::InvalidOperation(format!(\"seq insert index {{{idx}}} out of bounds\")))?;"
+            ));
+            w.writeln(&format!(
+                "if {u_tmp} > {lv_ref}.len() {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"seq insert index {{{idx}}} out of bounds\"))); }}"
+            ));
+            w.writeln(&format!("{lv_ref}.insert({u_tmp}, {val});"));
+        },
+    );
 }
 
 fn emit_lvalue_add(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue, value: &HirExpr) {
-    let mut steps = Vec::new();
-    let Some(root_vid) = flatten_lvalue(ctx, lhs, &mut steps) else {
-        return;
-    };
-    let Some(root_place) = ctx.var_place(root_vid) else {
-        return;
-    };
-    let val_exp = match &lhs.ty {
+    let val_ty = match &lhs.ty {
         PType::Set(t) | PType::Seq(t) => Some(t.as_ref()),
         _ => None,
     };
-
-    w.block("", |w| {
-        let val_code = emit_expr(ctx, value, val_exp);
-        let val_tmp = ctx.next_tmp("val");
-        w.writeln(&format!("let {val_tmp} = {val_code};"));
-        let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
-        let lv_ref = emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
-        match &lhs.ty {
-            PType::Set(_) => w.writeln(&format!("{lv_ref}.insert({val_tmp});")),
-            _ => w.writeln(&format!("{lv_ref}.push({val_tmp});")),
-        }
+    let method = match &lhs.ty {
+        PType::Set(_) => "insert",
+        _ => "push",
+    };
+    emit_container_update(w, ctx, lhs, &[(value, val_ty)], |w, _, lv_ref, args| {
+        w.writeln(&format!("{lv_ref}.{method}({});", args[0]));
     });
 }
 
 fn emit_lvalue_remove(w: &mut RustWriter, ctx: &mut EmitCtx<'_>, lhs: &HirLValue, key: &HirExpr) {
-    let err = ctx.step_err();
-    let mut steps = Vec::new();
-    let Some(root_vid) = flatten_lvalue(ctx, lhs, &mut steps) else {
-        return;
-    };
-    let Some(root_place) = ctx.var_place(root_vid) else {
-        return;
-    };
-    let key_exp = match &lhs.ty {
+    let key_ty = match &lhs.ty {
         PType::Map(k, _) => Some(k.as_ref()),
         PType::Set(t) => Some(t.as_ref()),
         PType::Seq(_) => Some(&PType::Int),
         _ => None,
     };
-
-    w.block("", |w| {
-        let key_code = emit_expr(ctx, key, key_exp);
-        let key_tmp = ctx.next_tmp("key");
-        w.writeln(&format!("let {key_tmp} = {key_code};"));
-        let idx_temps = emit_pre_eval_indices(w, ctx, &steps);
-        let lv_ref = emit_walk_lvalue_ref(w, ctx, &root_place, &steps, &idx_temps);
-        match &lhs.ty {
-            PType::Map(_, _) | PType::Set(_) => {
-                // Silent no-op on missing key (matches `p-vm`, `VmMonitor`, and legacy P `PMap.cs`).
-                w.writeln(&format!("{lv_ref}.remove(&{key_tmp});"));
-            }
-            _ => {
-                let u_tmp = ctx.next_tmp("u");
-                w.writeln(&format!(
-                    "let {u_tmp} = usize::try_from({key_tmp}).map_err(|_| {err}::InvalidOperation(format!(\"seq remove index {{{key_tmp}}} out of bounds\")))?;"
-                ));
-                w.writeln(&format!(
-                    "if {u_tmp} >= {lv_ref}.len() {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"seq remove index {{{key_tmp}}} out of bounds\"))); }}"
-                ));
-                w.writeln(&format!("{lv_ref}.remove({u_tmp});"));
-            }
+    let is_seq = matches!(lhs.ty, PType::Seq(_));
+    emit_container_update(w, ctx, lhs, &[(key, key_ty)], |w, ctx, lv_ref, args| {
+        let err = ctx.step_err();
+        let key = &args[0];
+        if !is_seq {
+            // Removing a key that is not there does nothing.
+            w.writeln(&format!("{lv_ref}.remove(&{key});"));
+            return;
         }
+        let u_tmp = ctx.next_tmp("u");
+        w.writeln(&format!(
+            "let {u_tmp} = usize::try_from({key}).map_err(|_| {err}::InvalidOperation(format!(\"seq remove index {{{key}}} out of bounds\")))?;"
+        ));
+        w.writeln(&format!(
+            "if {u_tmp} >= {lv_ref}.len() {{ return std::result::Result::Err({err}::InvalidOperation(format!(\"seq remove index {{{key}}} out of bounds\"))); }}"
+        ));
+        w.writeln(&format!("{lv_ref}.remove({u_tmp});"));
     });
 }

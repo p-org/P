@@ -53,7 +53,7 @@ Supported header directives: `mode` (`compile-pass | compile-fail | lint | check
 
 ## 3. Cross-Engine Differential Oracles
 
-1. **Oracle A (`p-vm` ↔ `p-rust-emit`)**: Executes identical event schedules on `p-vm` bytecode and live `rustc --edition 2024 -D warnings` compiled Sans-I/O state machines & monitors; asserts step-by-step equality of states, scalar fields, emitted actions, halted flags, and errors.
+1. **Oracle A (`p-vm` ↔ `p-rust-emit`)**: Executes identical event schedules on `p-vm` bytecode and live `rustc --edition 2024 -D warnings` compiled Sans-I/O state machines & monitors; asserts step-by-step equality of states, fields of every type but foreign ones, effects (with targets, ids and arguments of new machines, and also those before a failure), halted flags, and errors.
 2. **Oracle B (`PObserve` VM ↔ Compiled Rust ↔ Multi-Core Shards)**: Feeds identical multi-partition JSONL streams through `VmMonitorFactory` (`workers=1` vs `workers=4`) and compiled native Rust monitors; asserts identical verdicts, partition/event violations, and end-of-stream liveness/scenario status.
 3. **Oracle C (8-Way `PEx` Reduction Soundness)**: Asserts 100% verdict identity across `pex`, `pex+dpor`, `pex+ample`, `pex+symmetry`, `pex+scalarset`, `pex+bfs`, `pex+iddfs`, and `pex+exact`, plus `incremental_state_hash == hash_full` and `decode_canonical(encode_canonical(s)) == s`. No engine may stop at a limit.
 4. **Oracle D (`p-vm` ↔ `PLean.step`)**: Executes shared protocols on both Rust `p-vm` and Lean 4 `PLean.step` (`NetSem.fifo`), kernel-checked by `lake env leanchecker` with zero `sorry`.

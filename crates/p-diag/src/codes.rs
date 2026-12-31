@@ -91,3 +91,7 @@ pub const L_UNINIT_REF: &str = "L0104";
 pub const V_UNSUPPORTED_PLEAN: &str = "V0101";
 pub const V_TOOLCHAIN_ERROR: &str = "V0102";
 pub const V_VERIFY_FAILED: &str = "V0103";
+
+// ---- R0100–R0199: p-rust-emit ----
+pub const R_UNSUPPORTED_RUST: &str = "R0101";
+pub const R_UNKNOWN_MACHINE: &str = "R0102";

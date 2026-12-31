@@ -2,15 +2,40 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_diag::Diagnostic;
+use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{
-    EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, MachineId, PureId, VarId, VarRole,
+    EVENT_HALT, EVENT_NULL, EventId, FunId, HirExpr, HirExprKind, InterfaceId, MachineId, PureId,
+    VarId, VarRole,
 };
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind, UnaryOp};
 use p_ir::{CoreProgram, IrFun};
+use p_span::Span;
 
 use crate::types::{NormType, RustTypeRegistry, normalize_type};
+
+/// What the emission of machines, monitors and functions finds out on the way.
+#[derive(Default)]
+pub(crate) struct EmitLog {
+    /// Constructs that generated Rust cannot run. Any of them makes the export fail.
+    pub(crate) errors: Vec<Diagnostic>,
+    /// Global functions and pure functions that the emitted code calls.
+    pub(crate) called_funs: BTreeSet<FunId>,
+    pub(crate) called_pures: BTreeSet<PureId>,
+}
+
+impl EmitLog {
+    pub(crate) fn unsupported(&mut self, span: Span, what: impl std::fmt::Display, help: &str) {
+        self.errors.push(
+            Diagnostic::error(span, format!("generated Rust cannot run {what}"))
+                .with_code(codes::R_UNSUPPORTED_RUST)
+                .with_help(help),
+        );
+    }
+}
+
+/// Help for constructs that a machine cannot use if it is to become a Rust state machine.
+pub(crate) const HELP_OTHER_MACHINE: &str = "let another machine do this and send the result, or export only the machines that you need with `--machine <name>`";
 
 /// Codegen context passed through expression & statement lowering.
 pub(crate) struct EmitCtx<'a> {
@@ -20,9 +45,9 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) qualify_types: bool,
     /// Current machine ID (`None` for global/pure functions).
     pub(crate) current_machine: Option<MachineId>,
-    /// True if emitting inside a `spec` / `scenario` monitor (no `effects: &mut Vec<Effect>` parameter).
+    /// True if emitting inside a `spec` / `scenario` monitor (no `effects: &mut Outbox` parameter).
     pub(crate) is_monitor: bool,
-    /// True if an `effects: &mut Vec<Effect>` mutable borrow is in scope.
+    /// True if an `effects: &mut Outbox` mutable borrow is in scope.
     pub(crate) has_effects: bool,
     /// Name of the machine's `<M>Flow` enum if the current function returns `Result<<M>Flow<T>, StepError>`.
     pub(crate) flow_enum: Option<String>,
@@ -40,8 +65,7 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) ret_ty: PType,
     /// Monotonic counter for hygienic `__p_tmp_*` codegen temporaries.
     pub(crate) tmp_counter: usize,
-    /// Accumulated non-fatal codegen warnings (e.g., `choose`, `receive`, foreign functions).
-    pub(crate) warnings: &'a mut Vec<Diagnostic>,
+    pub(crate) log: &'a mut EmitLog,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -142,6 +166,10 @@ fn expr_uses_ghost_or_verif_inner(
         | HirExprKind::Keys(e)
         | HirExprKind::Values(e)
         | HirExprKind::Sizeof(e) => expr_uses_ghost_or_verif_inner(core, e, visited_pures),
+        HirExprKind::Binary {
+            op: BinOp::Precedes,
+            ..
+        } => true,
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {
             base: lhs,
@@ -160,6 +188,32 @@ fn expr_uses_ghost_or_verif_inner(
             .iter()
             .any(|(_, e)| expr_uses_ghost_or_verif_inner(core, e, visited_pures)),
         HirExprKind::Choose(Some(e)) => expr_uses_ghost_or_verif_inner(core, e, visited_pures),
+        _ => false,
+    }
+}
+
+/// Returns `true` if evaluating `expr` can do more than give a value or an error: it calls a
+/// function or creates a machine.
+pub(crate) fn expr_has_effects(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::Call { .. } | HirExprKind::New { .. } => true,
+        HirExprKind::Unary { expr: e, .. }
+        | HirExprKind::Cast { expr: e, .. }
+        | HirExprKind::FieldAccess { base: e, .. }
+        | HirExprKind::TupleAccess { base: e, .. }
+        | HirExprKind::Keys(e)
+        | HirExprKind::Values(e)
+        | HirExprKind::Sizeof(e)
+        | HirExprKind::Choose(Some(e)) => expr_has_effects(e),
+        HirExprKind::Binary { lhs, rhs, .. }
+        | HirExprKind::Index {
+            base: lhs,
+            index: rhs,
+        } => expr_has_effects(lhs) || expr_has_effects(rhs),
+        HirExprKind::Tuple(es)
+        | HirExprKind::Format { args: es, .. }
+        | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_has_effects),
+        HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_has_effects(e)),
         _ => false,
     }
 }
@@ -338,15 +392,15 @@ pub(crate) fn emit_box_norm_to_any(
         NormType::Int => format!("{pfx}PAny::Int({code})"),
         NormType::Float => format!("{pfx}PAny::Float({code})"),
         NormType::String => format!("{pfx}PAny::String({code})"),
-        NormType::MachineRef => format!("{pfx}PAny::Machine({code})"),
-        NormType::EventMsg => format!("{pfx}PAny::Event(Box::new({code}))"),
+        NormType::MachineRef => format!("{pfx}PAny::from_machine({code})"),
+        NormType::EventMsg => format!("{pfx}PAny::from_event({code})"),
         NormType::Enum(eid) => {
-            let orig = reg
+            let name = reg
                 .enum_metas
                 .get(eid.0 as usize)
-                .map(|e| e.orig_name.as_str())
+                .map(|e| e.rust_name.as_str())
                 .unwrap_or("");
-            format!("{pfx}PAny::Enum({orig:?}, ({code}).as_i64())")
+            format!("{pfx}PAny::Enum({pfx}PEnum::{name}({code}))")
         }
         NormType::Foreign(fid) => {
             let orig = reg
@@ -432,49 +486,6 @@ pub(crate) fn emit_checked_from_any(
     target_ty: &PType,
     tmp_counter: &mut usize,
 ) -> String {
-    emit_checked_from_any_inner(reg, qualify, code, target_ty, tmp_counter, false)
-}
-
-/// Checked downcast from `PAny` used by `Event::with_payload`, additionally supporting
-/// 1-tuple unpacking/packing and positional-tuple-to-named-tuple payload adaptation.
-pub(crate) fn emit_checked_from_any_payload(
-    reg: &RustTypeRegistry,
-    qualify: bool,
-    code: String,
-    target_ty: &PType,
-    tmp_counter: &mut usize,
-) -> String {
-    let pfx = if qualify { "crate::types::" } else { "" };
-    if !matches!(
-        target_ty,
-        PType::Tuple(_) | PType::NamedTuple(_) | PType::Any | PType::Data
-    ) {
-        let unwrapped = alloc_tmp(tmp_counter, "unw");
-        let xs = alloc_tmp(tmp_counter, "t1");
-        let other = alloc_tmp(tmp_counter, "o");
-        let inner = emit_checked_from_any_inner(
-            reg,
-            qualify,
-            unwrapped.clone(),
-            target_ty,
-            tmp_counter,
-            false,
-        );
-        return format!(
-            "{{ let {unwrapped} = match {code} {{ {pfx}PAny::Tuple(mut {xs}) if {xs}.len() == 1 => {xs}.remove(0), {other} => {other} }}; {inner} }}"
-        );
-    }
-    emit_checked_from_any_inner(reg, qualify, code, target_ty, tmp_counter, true)
-}
-
-fn emit_checked_from_any_inner(
-    reg: &RustTypeRegistry,
-    qualify: bool,
-    code: String,
-    target_ty: &PType,
-    tmp_counter: &mut usize,
-    allow_payload_adapt: bool,
-) -> String {
     let pfx = if qualify { "crate::types::" } else { "" };
     let err = if qualify {
         "crate::types::StepError"
@@ -558,12 +569,11 @@ fn emit_checked_from_any_inner(
                     "return std::result::Result::Err({err}::InvalidOperation(\"unknown enum type in 'as' cast\".to_string()))"
                 );
             };
-            let en_var = alloc_tmp(tmp_counter, "en");
-            let disc = alloc_tmp(tmp_counter, "disc");
+            let v = alloc_tmp(tmp_counter, "en");
             let orig = en.orig_name.as_str();
             let rname = &en.rust_name;
             format!(
-                "match {code} {{ {pfx}PAny::Enum({en_var}, {disc}) if {en_var} == {orig:?} => {pfx}{rname}::from_i64({disc}).ok_or_else(|| {err}::InvalidOperation(format!(\"invalid enum discriminant {{{disc}}} for {orig}\")))?, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to enum {orig}\".to_string())) }}"
+                "match {code} {{ {pfx}PAny::Enum({pfx}PEnum::{rname}({v})) => {v}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to enum {orig}\".to_string())) }}"
             )
         }
         PType::Foreign(fid) => {
@@ -585,8 +595,7 @@ fn emit_checked_from_any_inner(
         }
         PType::Option(inner) => {
             let v = alloc_tmp(tmp_counter, "opt");
-            let conv =
-                emit_checked_from_any_inner(reg, qualify, v.clone(), inner, tmp_counter, false);
+            let conv = emit_checked_from_any(reg, qualify, v.clone(), inner, tmp_counter);
             format!(
                 "match {code} {{ {pfx}PAny::Null => std::option::Option::None, {v} => std::option::Option::Some({conv}) }}"
             )
@@ -595,8 +604,7 @@ fn emit_checked_from_any_inner(
             let xs = alloc_tmp(tmp_counter, "xs");
             let out = alloc_tmp(tmp_counter, "seq");
             let item = alloc_tmp(tmp_counter, "el");
-            let conv =
-                emit_checked_from_any_inner(reg, qualify, item.clone(), elem, tmp_counter, false);
+            let conv = emit_checked_from_any(reg, qualify, item.clone(), elem, tmp_counter);
             format!(
                 "match {code} {{ {pfx}PAny::Seq({xs}) => {{ let mut {out} = std::vec::Vec::with_capacity({xs}.len()); for {item} in {xs} {{ {out}.push({conv}); }} {out} }}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to seq\".to_string())) }}"
             )
@@ -605,8 +613,7 @@ fn emit_checked_from_any_inner(
             let xs = alloc_tmp(tmp_counter, "xs");
             let out = alloc_tmp(tmp_counter, "set");
             let item = alloc_tmp(tmp_counter, "el");
-            let conv =
-                emit_checked_from_any_inner(reg, qualify, item.clone(), elem, tmp_counter, false);
+            let conv = emit_checked_from_any(reg, qualify, item.clone(), elem, tmp_counter);
             format!(
                 "match {code} {{ {pfx}PAny::Set({xs}) => {{ let mut {out} = std::collections::BTreeSet::new(); for {item} in {xs} {{ {out}.insert({conv}); }} {out} }}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to set\".to_string())) }}"
             )
@@ -616,8 +623,8 @@ fn emit_checked_from_any_inner(
             let out = alloc_tmp(tmp_counter, "map");
             let ki = alloc_tmp(tmp_counter, "mk");
             let vi = alloc_tmp(tmp_counter, "mv");
-            let ck = emit_checked_from_any_inner(reg, qualify, ki.clone(), k, tmp_counter, false);
-            let cv = emit_checked_from_any_inner(reg, qualify, vi.clone(), v, tmp_counter, false);
+            let ck = emit_checked_from_any(reg, qualify, ki.clone(), k, tmp_counter);
+            let cv = emit_checked_from_any(reg, qualify, vi.clone(), v, tmp_counter);
             format!(
                 "match {code} {{ {pfx}PAny::Map({m}) => {{ let mut {out} = std::collections::BTreeMap::new(); for ({ki}, {vi}) in {m} {{ {out}.insert({ck}, {cv}); }} {out} }}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to map\".to_string())) }}"
             )
@@ -637,7 +644,7 @@ fn emit_checked_from_any_inner(
             for t in ts {
                 let ev = alloc_tmp(tmp_counter, "te");
                 let raw = format!("{it}.next().unwrap()");
-                let conv = emit_checked_from_any_inner(reg, qualify, raw, t, tmp_counter, false);
+                let conv = emit_checked_from_any(reg, qualify, raw, t, tmp_counter);
                 stmts.push(format!("let {ev} = {conv};"));
                 vars.push(ev);
             }
@@ -646,27 +653,11 @@ fn emit_checked_from_any_inner(
             } else {
                 format!("({})", vars.join(", "))
             };
-            if allow_payload_adapt && ts.len() == 1 {
-                let other = alloc_tmp(tmp_counter, "o");
-                let conv_other = emit_checked_from_any_inner(
-                    reg,
-                    qualify,
-                    other.clone(),
-                    &ts[0],
-                    tmp_counter,
-                    false,
-                );
-                format!(
-                    "match {code} {{ {pfx}PAny::Tuple({xs}) if {xs}.len() == 1 => {{ {} {tup_expr} }}, {other} => ({conv_other},) }}",
-                    stmts.join(" ")
-                )
-            } else {
-                format!(
-                    "match {code} {{ {pfx}PAny::Tuple({xs}) if {xs}.len() == {} => {{ {} {tup_expr} }}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to tuple\".to_string())) }}",
-                    ts.len(),
-                    stmts.join(" ")
-                )
-            }
+            format!(
+                "match {code} {{ {pfx}PAny::Tuple({xs}) if {xs}.len() == {} => {{ {} {tup_expr} }}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to tuple\".to_string())) }}",
+                ts.len(),
+                stmts.join(" ")
+            )
         }
         PType::NamedTuple(fs) => {
             let Some(def) = reg.named_tuple_def(target_ty) else {
@@ -686,8 +677,7 @@ fn emit_checked_from_any_inner(
                 let kn = alloc_tmp(tmp_counter, "fk");
                 let vn = alloc_tmp(tmp_counter, "fv");
                 let fn_var = alloc_tmp(tmp_counter, "fval");
-                let conv =
-                    emit_checked_from_any_inner(reg, qualify, vn.clone(), fty, tmp_counter, false);
+                let conv = emit_checked_from_any(reg, qualify, vn.clone(), fty, tmp_counter);
                 stmts.push(format!("let ({kn}, {vn}) = {fit}.next().unwrap();"));
                 stmts.push(format!(
                     "if {kn} != {:?} {{ return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast: named tuple field mismatch\".to_string())); }}",
@@ -702,41 +692,9 @@ fn emit_checked_from_any_inner(
                 def.name,
                 inits.join(", ")
             );
-            if allow_payload_adapt {
-                let txs = alloc_tmp(tmp_counter, "txs");
-                let tit = alloc_tmp(tmp_counter, "tit");
-                let mut tstmts = Vec::new();
-                let mut tinits = Vec::with_capacity(n);
-                if n > 0 {
-                    tstmts.push(format!("let mut {tit} = {txs}.into_iter();"));
-                }
-                for ((_, fty), (_, rname, _)) in fs.iter().zip(def.fields.iter()) {
-                    let fn_var = alloc_tmp(tmp_counter, "tfval");
-                    let conv = emit_checked_from_any_inner(
-                        reg,
-                        qualify,
-                        format!("{tit}.next().unwrap()"),
-                        fty,
-                        tmp_counter,
-                        false,
-                    );
-                    tstmts.push(format!("let {fn_var} = {conv};"));
-                    tinits.push(format!("{rname}: {fn_var}"));
-                }
-                let pos_arm = format!(
-                    "{pfx}PAny::Tuple({txs}) if {txs}.len() == {n} => {{ {} {pfx}{} {{ {} }} }}",
-                    tstmts.join(" "),
-                    def.name,
-                    tinits.join(", ")
-                );
-                format!(
-                    "match {code} {{ {named_arm}, {pos_arm}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid payload for named tuple\".to_string())) }}"
-                )
-            } else {
-                format!(
-                    "match {code} {{ {named_arm}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to named tuple\".to_string())) }}"
-                )
-            }
+            format!(
+                "match {code} {{ {named_arm}, _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to named tuple\".to_string())) }}"
+            )
         }
     }
 }
@@ -1008,10 +966,8 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
             }
         }
         HirExprKind::Nondet | HirExprKind::FairNondet => {
-            ctx.warnings.push(Diagnostic::warning(
-                expr.span,
-                "non-deterministic `$` lowered to deterministic fallback (`false`) in Sans-I/O Rust codegen",
-            ));
+            ctx.log
+                .unsupported(expr.span, "the choice `$`", HELP_OTHER_MACHINE);
             "false".to_string()
         }
         HirExprKind::Tuple(es) => {
@@ -1124,34 +1080,9 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
         }
         HirExprKind::Default(ty) => ctx.reg.default_expr(ty, ctx.qualify_types),
         HirExprKind::New { interface, args } => {
-            let iface_name = ctx
-                .core
-                .interfaces
-                .get(interface.0 as usize)
-                .map(|i| i.name.as_str())
-                .unwrap_or("Unknown");
-            let payload_opt = if args.is_empty() {
-                "std::option::Option::None".to_string()
-            } else {
-                let p = emit_payload_expr(ctx, args, None);
-                format!("std::option::Option::Some(format!(\"{{:?}}\", {p}))")
-            };
-            if ctx.has_effects {
-                let cid = ctx.next_tmp("cid");
-                let eff = ctx.next_tmp("eff");
-                let id_alloc = if ctx.current_machine.is_some() && !ctx.is_monitor {
-                    "self.alloc_child_id()".to_string()
-                } else {
-                    format!(
-                        "{pfx}MachineId(((effects.len() as u64).wrapping_add(1)) | (1u64 << 63))"
-                    )
-                };
-                format!(
-                    "{{ let {cid} = {id_alloc}; let {eff} = {pfx}Effect::Create {{ id: {cid}, machine_type: {iface_name:?}, payload: {payload_opt} }}; effects.push({eff}); {cid} }}"
-                )
-            } else {
-                format!("{pfx}MachineId(1)")
-            }
+            let new = emit_new_machine(ctx, *interface, args);
+            let tmp = ctx.next_tmp("new");
+            format!("{{ let {tmp} = {new}; effects.create({tmp})? }}")
         }
         HirExprKind::Call { fun, args } => emit_fun_call_expr(ctx, *fun, args),
         HirExprKind::PureCall { pure, args } => {
@@ -1161,8 +1092,14 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
             if let Some(body) = &pdef.body
                 && expr_uses_ghost_or_verif(ctx.core, body)
             {
+                ctx.log.unsupported(
+                    expr.span,
+                    format_args!("'{}', which is for proofs only", pdef.name),
+                    HELP_PROOF_ONLY,
+                );
                 return ctx.reg.default_expr(&expr.ty, ctx.qualify_types);
             }
+            ctx.log.called_pures.insert(*pure);
             let pname = ctx
                 .reg
                 .pure_fun_names
@@ -1202,46 +1139,11 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
             target,
             kind,
         } => emit_cast(ctx, inner, target, *kind),
-        HirExprKind::Choose(arg) => {
-            ctx.warnings.push(Diagnostic::warning(
-                expr.span,
-                "non-deterministic `choose` lowered to deterministic fallback in Sans-I/O Rust codegen",
-            ));
-            match arg {
-                None => "false".to_string(),
-                Some(inner) => {
-                    let icode = emit_expr(ctx, inner, None);
-                    match &inner.ty {
-                        PType::Int => {
-                            let n = ctx.next_tmp("n");
-                            format!(
-                                "{{ let {n} = {icode}; if {n} < 0 {{ return std::result::Result::Err({err}::InvalidOperation(\"choose(n) requires n >= 0\".to_string())); }} 0i64 }}"
-                            )
-                        }
-                        PType::Seq(_) => {
-                            let s = ctx.next_tmp("s");
-                            format!(
-                                "{{ let {s} = {icode}; {s}.first().cloned().ok_or_else(|| {err}::InvalidOperation(\"choose(seq) on empty sequence\".to_string()))? }}"
-                            )
-                        }
-                        PType::Set(_) => {
-                            let s = ctx.next_tmp("s");
-                            format!(
-                                "{{ let {s} = {icode}; {s}.iter().next().cloned().ok_or_else(|| {err}::InvalidOperation(\"choose(set) on empty set\".to_string()))? }}"
-                            )
-                        }
-                        PType::Map(_, _) => {
-                            let m = ctx.next_tmp("m");
-                            format!(
-                                "{{ let {m} = {icode}; {m}.keys().next().cloned().ok_or_else(|| {err}::InvalidOperation(\"choose(map) on empty map\".to_string()))? }}"
-                            )
-                        }
-                        _ => ctx.reg.default_expr(&expr.ty, ctx.qualify_types),
-                    }
-                }
-            }
+        HirExprKind::Choose(_) => {
+            ctx.log
+                .unsupported(expr.span, "the choice `choose`", HELP_OTHER_MACHINE);
+            ctx.reg.default_expr(&expr.ty, ctx.qualify_types)
         }
-        // Verification-only expressions should never occur in non-ghost runtime code; degrade safely.
         HirExprKind::SpecRef(_)
         | HirExprKind::MachineFieldAccess { .. }
         | HirExprKind::EventPayloadAccess { .. }
@@ -1254,10 +1156,17 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
         | HirExprKind::StateOf(_)
         | HirExprKind::NewSends { .. }
         | HirExprKind::Quant { .. }
-        | HirExprKind::Error => ctx.reg.default_expr(&expr.ty, ctx.qualify_types),
+        | HirExprKind::Error => {
+            ctx.log
+                .unsupported(expr.span, "an expression for proofs only", HELP_PROOF_ONLY);
+            ctx.reg.default_expr(&expr.ty, ctx.qualify_types)
+        }
     }
 }
 
+const HELP_PROOF_ONLY: &str = "use it in a `ghost` declaration, an `assert` or an `assume`";
+
+/// A `format` argument as a string, written the way the checker writes it.
 fn emit_format_arg(ctx: &mut EmitCtx<'_>, arg: &HirExpr) -> String {
     let code = emit_expr(ctx, arg, None);
     match &arg.ty {
@@ -1275,8 +1184,36 @@ fn emit_format_arg(ctx: &mut EmitCtx<'_>, arg: &HirExpr) -> String {
         | PType::EventInstance(_)
         | PType::Any
         | PType::Data => format!("({code}).to_string()"),
-        _ => format!("format!(\"{{:?}}\", {code})"),
+        _ => {
+            let boxed = emit_box_norm_to_any(
+                ctx.reg,
+                ctx.qualify_types,
+                code,
+                &normalize_type(&arg.ty),
+                &mut ctx.tmp_counter,
+            );
+            format!("({boxed}).to_string()")
+        }
     }
+}
+
+/// `new I(args)` as a value of the generated `NewMachine` enum.
+pub(crate) fn emit_new_machine(
+    ctx: &mut EmitCtx<'_>,
+    interface: InterfaceId,
+    args: &[HirExpr],
+) -> String {
+    let pfx = ctx.types_prefix();
+    let meta = &ctx.reg.new_machines[interface.0 as usize];
+    if meta.is_unit() {
+        return format!("{pfx}NewMachine::{}", meta.variant_name);
+    }
+    let payload = if args.is_empty() {
+        ctx.reg.default_expr(&meta.payload_ptype, ctx.qualify_types)
+    } else {
+        emit_payload_expr(ctx, args, Some(&meta.payload_ptype))
+    };
+    format!("{pfx}NewMachine::{}({payload})", meta.variant_name)
 }
 
 fn emit_binary(ctx: &mut EmitCtx<'_>, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -> String {
@@ -1291,11 +1228,12 @@ fn emit_binary(ctx: &mut EmitCtx<'_>, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -
             if is_type_assignable(et, &lhs.ty) {
                 let l = emit_expr(ctx, lhs, Some(et));
                 let r = emit_expr(ctx, rhs, None);
-                return match &rhs.ty {
-                    PType::Map(_, _) => format!("({r}).contains_key(&({l}))"),
-                    PType::Set(_) | PType::Seq(_) => format!("({r}).contains(&({l}))"),
-                    _ => "false".to_string(),
+                let lv = ctx.next_tmp("in_l");
+                let method = match &rhs.ty {
+                    PType::Map(_, _) => "contains_key",
+                    _ => "contains",
                 };
+                return format!("{{ let {lv} = {l}; ({r}).{method}(&{lv}) }}");
             }
             // Dynamic lookup (e.g., `any` needle in concrete `set[int]` / `map[int, V]`):
             // compare in `PAny` domain so type mismatch returns `false` without throwing.
@@ -1345,8 +1283,12 @@ fn emit_binary(ctx: &mut EmitCtx<'_>, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -
         }
         _ => (None, None),
     };
-    let l = emit_expr(ctx, lhs, lhs_exp);
+    let mut l = emit_expr(ctx, lhs, lhs_exp);
     let r = emit_expr(ctx, rhs, rhs_exp);
+    if expr_has_effects(rhs) && l.starts_with("self.") {
+        // A comparison borrows its left side. Copy the field, as the right side may change it.
+        l = format!("{{ {l} }}");
+    }
     let is_int = matches!(lhs.ty, PType::Int);
     let is_float = matches!(lhs.ty, PType::Float) || matches!(rhs.ty, PType::Float);
     match op {
@@ -1395,7 +1337,7 @@ fn emit_binary(ctx: &mut EmitCtx<'_>, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -
                 format!("(({l}) % ({r}))")
             }
         }
-        BinOp::Lt | BinOp::Precedes => {
+        BinOp::Lt => {
             if is_float {
                 format!("({l}).ieee_lt({r})")
             } else {
@@ -1428,6 +1370,14 @@ fn emit_binary(ctx: &mut EmitCtx<'_>, op: BinOp, lhs: &HirExpr, rhs: &HirExpr) -
         BinOp::And => format!("(({l}) && ({r}))"),
         BinOp::Or => format!("(({l}) || ({r}))"),
         BinOp::Implies => format!("(!({l}) || ({r}))"),
+        BinOp::Precedes => {
+            ctx.log.unsupported(
+                lhs.span.merge(rhs.span),
+                "an expression for proofs only",
+                HELP_PROOF_ONLY,
+            );
+            "false".to_string()
+        }
         BinOp::In => unreachable!(),
     }
 }
@@ -1737,6 +1687,7 @@ pub(crate) fn emit_fun_call_expr(ctx: &mut EmitCtx<'_>, fun: FunId, args: &[HirE
             format!("{{ {} {body} }}", arg_bindings.join(" "))
         }
     } else {
+        ctx.log.called_funs.insert(fun);
         let pfx = ctx.types_prefix();
         let gname = ctx
             .reg
@@ -1748,7 +1699,7 @@ pub(crate) fn emit_fun_call_expr(ctx: &mut EmitCtx<'_>, fun: FunId, args: &[HirE
         if ctx.has_effects {
             call_args.push("effects".to_string());
         } else {
-            call_args.push("&mut std::vec::Vec::new()".to_string());
+            call_args.push(format!("&mut {pfx}Outbox::new()"));
         }
         let call = format!("{pfx}{gname}({})?", call_args.join(", "));
         if arg_bindings.is_empty() {
@@ -1808,7 +1759,8 @@ pub(crate) fn emit_event_construction(
     }
     let ev_code = emit_expr(ctx, event_expr, Some(&PType::Event));
     if args.is_empty() {
-        return ev_code;
+        let pfx = ctx.types_prefix();
+        return format!("({ev_code}).with_payload({pfx}PAny::Null)?");
     }
     let pany_code = if args.len() == 1 {
         let raw = emit_expr(ctx, &args[0], None);

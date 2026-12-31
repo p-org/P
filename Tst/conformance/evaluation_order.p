@@ -1,6 +1,6 @@
 //@ mode: conformance
 //@ expect: pass
-//@ engines: pex
+//@ engines: pex, rust-emit
 
 // Everything is evaluated from left to right, also when a part has side effects.
 // 'x += (e)' reads 'x' before 'e' runs, so what 'e' does to 'x' is overwritten.

@@ -4,7 +4,10 @@
 //! Architectural invariant:
 //! - Strictly zero I/O, zero dependency on `p-vm` or `p-checker`.
 //! - Generates readable `#![forbid(unsafe_code)]` Rust code:
-//!   - Deterministic `implementation` machines: `fn step(&mut self, ev: Event) -> Result<Vec<Effect>, StepError>`
+//!   - Deterministic machines: `fn step(&mut self, ev: Event) -> Result<Vec<Effect>, StepFailure>`.
+//!     A step returns all its effects at once, in order, and a failed step the ones from before
+//!     the failure. `step` of a machine that creates others also takes a function that gives out
+//!     their ids.
 //!   - Compiled native Rust `spec` / `scenario` monitors ready for in-process Rust tests or
 //!     high-throughput parallel `PObserve` pipelines.
 
@@ -15,9 +18,11 @@ mod stmt;
 mod types;
 mod writer;
 
-use p_diag::Diagnostic;
-use p_ir::CoreProgram;
+use p_diag::{Diagnostic, codes};
+use p_ir::p_sema::MachineKind;
+use p_ir::{CoreProgram, IrMachine};
 
+use crate::expr::EmitLog;
 use crate::machines::emit_machines_rs;
 use crate::monitors::emit_monitors_rs;
 use crate::types::{RustTypeRegistry, emit_types_rs, sanitize_crate_name};
@@ -28,8 +33,10 @@ use crate::writer::RustWriter;
 pub struct RustEmitOptions {
     /// Target Rust crate name (sanitized to snake_case if omitted).
     pub crate_name: Option<String>,
-    /// Emit deterministic implementation state machines (`step(&mut self, ev) -> Result<Vec<Effect>, StepError>`).
+    /// Emit deterministic implementation state machines (`step(&mut self, ev) -> Result<Vec<Effect>, StepFailure>`).
     pub emit_machines: bool,
+    /// The machines to emit, by name. `None` means all of them.
+    pub machines: Option<Vec<String>>,
     /// Emit compiled native Rust `spec` and `scenario` monitors.
     pub emit_monitors: bool,
     /// Optional `p-observe-core` path override for generated `Cargo.toml` monitor integration.
@@ -41,6 +48,7 @@ impl Default for RustEmitOptions {
         Self {
             crate_name: None,
             emit_machines: true,
+            machines: None,
             emit_monitors: true,
             p_observe_core_path: None,
         }
@@ -56,10 +64,12 @@ pub struct EmittedRust {
     pub types_rs: String,
     pub machines_rs: String,
     pub monitors_rs: String,
-    pub warnings: Vec<Diagnostic>,
 }
 
 /// Lowers a frozen [`CoreProgram`] into a self-contained Sans-I/O Rust crate.
+///
+/// Fails if an emitted machine or monitor, or a function that one of them calls, uses something
+/// that generated Rust cannot run, such as `choose` or `receive`.
 pub fn emit_rust(
     core: &CoreProgram,
     opts: &RustEmitOptions,
@@ -70,24 +80,63 @@ pub fn emit_rust(
         .map(sanitize_crate_name)
         .unwrap_or_else(|| "p_generated".to_string());
 
+    let machines = if opts.emit_machines {
+        Some(select_machines(core, opts.machines.as_deref())?)
+    } else {
+        None
+    };
     let reg = RustTypeRegistry::build(core);
-    let mut warnings = Vec::new();
+    let mut log = EmitLog::default();
 
-    let types_rs = emit_types_rs(core, &reg, &mut warnings);
-    let machines_rs = emit_machines_rs(core, &reg, opts.emit_machines, &mut warnings);
-    let monitors_rs = emit_monitors_rs(core, &reg, opts.emit_monitors, &mut warnings);
-    let lib_rs = emit_lib_rs();
-    let cargo_toml = emit_cargo_toml(&crate_name, opts.p_observe_core_path.as_deref());
+    let machines_rs = emit_machines_rs(core, &reg, machines.as_deref(), &mut log);
+    let monitors_rs = emit_monitors_rs(core, &reg, opts.emit_monitors, &mut log);
+    let types_rs = emit_types_rs(core, &reg, &mut log);
+    if !log.errors.is_empty() {
+        let mut errors: Vec<Diagnostic> = Vec::new();
+        for e in log.errors {
+            if !errors.contains(&e) {
+                errors.push(e);
+            }
+        }
+        return Err(errors);
+    }
 
     Ok(EmittedRust {
+        cargo_toml: emit_cargo_toml(&crate_name, opts.p_observe_core_path.as_deref()),
         crate_name,
-        cargo_toml,
-        lib_rs,
+        lib_rs: emit_lib_rs(),
         types_rs,
         machines_rs,
         monitors_rs,
-        warnings,
     })
+}
+
+/// The machines called `names`, or all machines.
+fn select_machines<'a>(
+    core: &'a CoreProgram,
+    names: Option<&[String]>,
+) -> Result<Vec<&'a IrMachine>, Vec<Diagnostic>> {
+    let mut machines: Vec<&IrMachine> = core
+        .machines
+        .iter()
+        .filter(|m| m.kind == MachineKind::Machine)
+        .collect();
+    let Some(names) = names else {
+        return Ok(machines);
+    };
+    let unknown: Vec<Diagnostic> = names
+        .iter()
+        .filter(|n| !machines.iter().any(|m| m.name == n.as_str()))
+        .map(|n| {
+            Diagnostic::bare_error(format!("there is no machine '{n}'"))
+                .with_code(codes::R_UNKNOWN_MACHINE)
+        })
+        .collect();
+    if !unknown.is_empty() {
+        return Err(unknown);
+    }
+    machines.retain(|m| names.iter().any(|n| m.name == n.as_str()));
+    Ok(machines)
 }
 
 fn emit_lib_rs() -> String {
@@ -100,6 +149,7 @@ fn emit_lib_rs() -> String {
     w.writeln("unused_assignments,");
     w.writeln("dead_code,");
     w.writeln("unused_parens,");
+    w.writeln("unused_braces,");
     w.writeln("unused_imports,");
     w.writeln("unreachable_code,");
     w.writeln("unreachable_patterns,");
@@ -116,7 +166,11 @@ fn emit_lib_rs() -> String {
     w.writeln("pub mod machines;");
     w.writeln("pub mod monitors;");
     w.blank();
-    w.writeln("pub use crate::types::{Effect, Event, MachineId, PAny, PFloat, StepError};");
+    w.writeln("pub use crate::types::{");
+    w.indent();
+    w.writeln("Effect, Event, MachineId, NewMachine, PAny, PFloat, StepError, StepFailure,");
+    w.dedent();
+    w.writeln("};");
     w.finish()
 }
 
@@ -180,6 +234,5 @@ mod tests {
         assert!(emitted.types_rs.contains("pub enum Event"));
         assert!(emitted.types_rs.contains("pub enum Effect"));
         assert!(emitted.types_rs.contains("pub enum StepError"));
-        assert!(emitted.warnings.is_empty());
     }
 }

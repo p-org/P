@@ -23,6 +23,7 @@ use p_observe_core::{
     EventRecord, MonitorVerdict, ObserveEngineConfig, ObserveReport, ParallelObserveEngine,
     VmMonitorFactory, parse_jsonl_line,
 };
+use p_rust_emit::RustEmitOptions;
 use p_vm::ForeignRegistry;
 use p_vm::compile::compile_program;
 
@@ -150,7 +151,12 @@ pub fn verify_observe_records_differential(
     let selected_monitors = select_monitors(&core, monitor_filter)?;
     let tmp = TempDirGuard::new(&format!("obs_{tag}"))?;
     let crate_name = sanitize_crate_name(&format!("obs_{tag}"));
-    let (emitted, rlib_path) = emit_and_compile_rust_lib(&core, &crate_name, &tmp.path)?;
+    let opts = RustEmitOptions {
+        crate_name: Some(crate_name),
+        emit_machines: false,
+        ..RustEmitOptions::default()
+    };
+    let (emitted, rlib_path) = emit_and_compile_rust_lib(&core, &opts, &tmp.path)?;
 
     let harness_src = build_observe_rust_harness(
         &core,

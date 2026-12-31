@@ -33,6 +33,11 @@ impl RustWriter {
         self.buf.push('\n');
     }
 
+    /// Appends the output of another writer.
+    pub(crate) fn raw(&mut self, text: &str) {
+        self.buf.push_str(text);
+    }
+
     pub(crate) fn blank(&mut self) {
         if !self.buf.ends_with("\n\n") && !self.buf.is_empty() {
             self.buf.push('\n');

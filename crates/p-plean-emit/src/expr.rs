@@ -2212,7 +2212,7 @@ impl<'a> HandlerExprCtx<'a> {
                 // `checks` refuses this inside a loop, where PLean only expects `pnew`.
                 let m_name = resolve_interface_machine_name(self.core, *interface);
                 let tmp = self.fresh_tmp("new");
-                if let Some(machine) = self.emit_machine_with_params(*interface, args) {
+                if let Some(machine) = self.emit_machine_with_fields(*interface, args, false) {
                     self.hoisted
                         .push(format!("let {tmp} ← PLean.H.new ({machine})"));
                 } else if args.is_empty() {
@@ -2440,19 +2440,46 @@ impl<'a> HandlerExprCtx<'a> {
         )
     }
 
-    /// The state of a new machine with parameters, or `None` if it has none. `pnew` can only pass
-    /// an argument to the entry code, but parameters have their value before that code runs.
-    pub(crate) fn emit_machine_with_params(
+    /// The state of a new machine with parameters or with fields that need a value, or `None` if it
+    /// has neither. `pnew` can only pass an argument to the entry code, and starts every field with
+    /// the default of its type. The solvers cannot look into that if it is a tuple. But PLean's
+    /// loops know `pnew` only, so there it has to do.
+    pub(crate) fn emit_machine_with_fields(
         &mut self,
         interface: InterfaceId,
         args: &[HirExpr],
+        in_loop: bool,
     ) -> Option<String> {
         let machine = resolve_interface_machine(self.core, interface)?;
-        let params = &machine.fields[..machine.param_count];
-        if params.is_empty() {
+        let (params, others) = machine.fields.split_at(machine.param_count);
+        let inits: Vec<(&VarId, String)> = (others.iter())
+            .filter_map(|id| {
+                let var = &self.core.vars[id.0 as usize];
+                let mut constant = SpecExprCtx::new(self.core, self.types, self.pures, None, false);
+                match (&var.init, &var.ty) {
+                    (Some(init), _) => Some((id, constant.emit_val(init))),
+                    (None, ty @ (PType::Tuple(_) | PType::NamedTuple(_))) if !in_loop => {
+                        Some((id, self.types.default_expr(self.core, ty)))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        if params.is_empty() && inits.is_empty() {
             return None;
         }
+        let name = sanitize_ident(&machine.name);
+        let module = &self.pures.module_name;
+        let mut entry_arg = format!("{module}.G.none");
         let values: Vec<String> = match args {
+            _ if params.is_empty() => {
+                if !args.is_empty() {
+                    let ty = resolve_interface_payload_type(self.core, interface);
+                    let arg = self.emit_payload_arg_expected(args, ty.as_ref());
+                    entry_arg = format!("({name}.start_garg ({arg}))");
+                }
+                Vec::new()
+            }
             [
                 HirExpr {
                     kind: HirExprKind::NamedTuple(fields),
@@ -2475,9 +2502,7 @@ impl<'a> HandlerExprCtx<'a> {
                     .collect()
             }
         };
-        let name = sanitize_ident(&machine.name);
-        let module = &self.pures.module_name;
-        let fields: Vec<String> = (params.iter().zip(values))
+        let fields: Vec<String> = (params.iter().zip(values).chain(inits))
             .map(|(v, value)| {
                 let field = sanitize_ident(&self.core.vars[v.0 as usize].name);
                 format!("{name}_{field} := {value}")
@@ -2485,7 +2510,7 @@ impl<'a> HandlerExprCtx<'a> {
             .collect();
         let types = ["S", "E", "F", "G", "W"].map(|t| format!("{module}.{t}"));
         Some(format!(
-            "{{ (PLean.MachineState.fresh {name}.start_st {module}.G.none : PLean.MachineState {}) \
+            "{{ (PLean.MachineState.fresh {name}.start_st {entry_arg} : PLean.MachineState {}) \
              with fields := {{ (default : {module}.F) with {} }} }}",
             types.join(" "),
             fields.join(", ")

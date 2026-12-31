@@ -812,6 +812,46 @@ fn parameters_are_set_when_the_machine_is_created_and_start_with_any_value() {
 }
 
 #[test]
+fn a_new_machine_starts_with_the_values_of_its_fields() {
+    let src = |fields: &str, create: &str| {
+        format!(
+            "event e;
+            machine Node {{
+                {fields}
+                start state S {{ entry (n: int) {{ }} ignore e; }}
+            }}
+            machine Main {{
+                start state S {{ entry {{ var i: int; {create} }} ignore e; }}
+            }}
+            invariant z: forall (m: Node) :: m.n == m.n;
+            test tc {{ system {{ Main, Node }}; main Main; }}"
+        )
+    };
+    let with_value = "var n: int = 1; var other: int; var row: (a: int, b: bool);";
+    let state = "{ (PLean.MachineState.fresh Node.start_st (Node.start_garg (7)) : \
+                 PLean.MachineState Protocol.S Protocol.E Protocol.F Protocol.G Protocol.W) with \
+                 fields := { (default : Protocol.F) with Node_n := 1, ";
+    for create in ["new Node(7);", "var m = new Node(7);"] {
+        let emitted = emit_with_diagnostics(&src(with_value, create));
+        assert!(error_messages(&emitted).is_empty(), "{emitted:?}");
+        let lean = &emitted.protocol_lean;
+        assert!(lean.contains(state), "{lean}");
+        assert!(lean.contains("Node_row := "), "{lean}");
+        assert!(!lean.contains("Node_other :="), "{lean}");
+    }
+
+    // Without values, `pnew` starts the machine in the same way.
+    let in_loop = "while (i < 3) { new Node(i); i = i + 1; }";
+    let plain = emit_with_diagnostics(&src("var n: int; var row: (a: int, b: bool);", in_loop));
+    assert!(error_messages(&plain).is_empty(), "{plain:?}");
+    assert!(plain.protocol_lean.contains("pnew Node, i"));
+    assert_eq!(
+        error_messages(&emit_with_diagnostics(&src(with_value, in_loop))),
+        ["PLean cannot follow a machine with a value for a field created inside a loop"]
+    );
+}
+
+#[test]
 fn every_invariant_is_a_claim_and_is_proved_by_default() {
     let plain = emit_with_diagnostics(TWO_INVARIANTS);
     let claims: Vec<_> = (plain.claims.iter())

@@ -178,9 +178,11 @@ pub enum DiagExpectKind {
     Error,
     Warn,
     Help,
+    /// `p check` reports its bug at this line, or at another one with this annotation.
+    Bug,
 }
 
-/// A single `//~ ERROR|WARN|HELP ...` expectation anchored to a 1-based source line.
+/// A single `//~ ERROR|WARN|HELP|BUG ...` expectation anchored to a 1-based source line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagExpectation {
     /// 1-based line number in the `.p` file to which this expectation applies.
@@ -470,9 +472,10 @@ fn parse_diag_expectation(
         "ERROR" => DiagExpectKind::Error,
         "WARN" => DiagExpectKind::Warn,
         "HELP" => DiagExpectKind::Help,
+        "BUG" if rest.is_empty() => DiagExpectKind::Bug,
         other => {
             return Err(format!(
-                "line {raw_line_no}: invalid `//~` directive kind '{other}' (expected ERROR | WARN | HELP)"
+                "line {raw_line_no}: invalid `//~` directive kind '{other}' (expected ERROR | WARN | HELP, or BUG alone)"
             ));
         }
     };
@@ -690,11 +693,15 @@ machine Main { start state S {} }
         assert_eq!(d.max_queue_size, Some(2));
         assert!(!d.liveness);
         assert_eq!(d.expect_note.as_deref(), Some("where runs end"));
+        let d = parse_directives("//@ mode: check\n\nassert x; //~ BUG\n").expect("parses");
+        assert_eq!(d.diag_expectations[0].kind, DiagExpectKind::Bug);
+        assert_eq!(d.diag_expectations[0].line, 3);
 
         assert!(parse_directives("//@ mode: check\n//@ expect: incomplete(patience)\n").is_err());
         assert!(parse_directives("//@ mode: check\n//@ max-depth: 0\n").is_err());
         assert!(parse_directives("//@ mode: check\n//@ buffer: fifo=pass\n").is_err());
         assert!(parse_directives("//@ mode: check\n//@ buffer: bag\n").is_err());
+        assert!(parse_directives("//@ mode: check\nx; //~ BUG E0201\n").is_err());
     }
 
     #[test]

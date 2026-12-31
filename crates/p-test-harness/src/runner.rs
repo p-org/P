@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use p_checker::bugfinding::scheduler::Scheduler;
-use p_checker::explicit::dpor::{ActorDporReduction, run_source_set_dpor};
+use p_checker::explicit::dpor::{ActorDporReduction, run_source_set_dpor_with_context};
 use p_checker::explicit::engine::{ExplicitEngine, dpor_obstacle};
 use p_checker::explicit::symmetry::ChooseSymmetryReduction;
 use p_checker::quality::shrink::{
@@ -195,6 +195,12 @@ fn run_static_mode(
         }
     }
 
+    if lines_with_bugs(dirs).next().is_some() {
+        return Err(format!(
+            "'{name}' says where `p check` finds a bug (//~ BUG), but its mode is '{}'",
+            dirs.mode.as_str()
+        ));
+    }
     let err_exps: Vec<&DiagExpectation> = dirs
         .diag_expectations
         .iter()
@@ -768,6 +774,11 @@ fn run_check_or_conformance_mode(
     };
 
     let default_engines = vec![EngineKind::BugFinding, EngineKind::Pex];
+    let mut bug_lines = std::collections::BTreeSet::new();
+    let mut note_line = |outcome: &CheckOutcome| {
+        let span = outcome.report.bug.as_ref().and_then(|b| b.span.as_ref());
+        bug_lines.extend(span.map(|s| s.line));
+    };
 
     for plan_idx in 0..code.plans.len() {
         // Verify `hash_incremental == hash_full` and `decode(encode(s)) == s` codec round-trip.
@@ -823,6 +834,7 @@ fn run_check_or_conformance_mode(
                             &bf_cfg,
                             None,
                         );
+                        note_line(&outcome);
                         verify_outcome_matches(
                             name,
                             "bugfinding",
@@ -854,7 +866,9 @@ fn run_check_or_conformance_mode(
                             plan_idx,
                             eng,
                             limits,
+                            Some(&compiled.source_map),
                         );
+                        note_line(&exp_out.check);
                         let eng_label = format!("{}({:?})", eng.as_str(), buffer);
                         verify_outcome_matches(
                             name,
@@ -905,7 +919,20 @@ fn run_check_or_conformance_mode(
         }
     }
 
-    Ok(())
+    let missed = lines_with_bugs(dirs).find(|line| !bug_lines.contains(line));
+    match missed {
+        Some(line) => Err(format!(
+            "'{name}' expected a bug in line {line}, but every test finds one elsewhere"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The lines that are marked with `//~ BUG`.
+fn lines_with_bugs(dirs: &TestDirectives) -> impl Iterator<Item = u32> + '_ {
+    (dirs.diag_expectations.iter())
+        .filter(|e| e.kind == DiagExpectKind::Bug)
+        .map(|e| e.line)
 }
 
 /// Runs a single explicit `PEx` engine variant (`Pex`, `PexDpor`, `PexAmple`, `PexSymmetry`, `PexScalarset`,
@@ -926,7 +953,7 @@ pub fn run_explicit_engine(
         shrink_bug_trace: shrink,
         ..ExplicitConfig::default()
     };
-    run_explicit_engine_with(core, code, plan_idx, engine, limits)
+    run_explicit_engine_with(core, code, plan_idx, engine, limits, None)
 }
 
 /// Runs a single explicit `PEx` engine variant. `limits` gives the bounds and the default buffer; its
@@ -937,6 +964,7 @@ pub fn run_explicit_engine_with(
     plan_idx: usize,
     engine: EngineKind,
     limits: ExplicitConfig,
+    sm: Option<&SourceMap>,
 ) -> ExplicitOutcome {
     let dpor_works = dpor_obstacle(&code, plan_idx, limits.default_buffer).is_none();
     let has_hot_spec = code.machines.iter().any(|m| {
@@ -962,42 +990,46 @@ pub fn run_explicit_engine_with(
 
     let reg = Arc::new(ForeignRegistry::new());
     match engine {
-        EngineKind::Pex => ExplicitEngine::run(core, code, plan_idx, reg, &cfg),
+        EngineKind::Pex => ExplicitEngine::run_with_context(core, code, plan_idx, reg, sm, &cfg),
         EngineKind::PexBfs => {
             cfg.mode = ExplicitMode::Bfs;
             cfg.check_liveness = false;
-            ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
+            ExplicitEngine::run_with_context(core, code, plan_idx, reg, sm, &cfg)
         }
         EngineKind::PexIddfs => {
             cfg.mode = ExplicitMode::Iddfs;
             cfg.check_liveness = false;
-            ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
+            ExplicitEngine::run_with_context(core, code, plan_idx, reg, sm, &cfg)
         }
         EngineKind::PexExact => {
             cfg.state_key_mode = StateKeyMode::ExactBytes;
-            ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
+            ExplicitEngine::run_with_context(core, code, plan_idx, reg, sm, &cfg)
         }
         EngineKind::PexScalarset => {
             cfg.enable_scalarset = true;
             cfg.check_liveness = false;
-            ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
+            ExplicitEngine::run_with_context(core, code, plan_idx, reg, sm, &cfg)
         }
         EngineKind::PexDpor | EngineKind::PexAmple => {
             cfg.enable_dpor = true;
             if !dpor_works {
-                ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
+                ExplicitEngine::run_with_context(core, code, plan_idx, reg, sm, &cfg)
             } else if !cfg.check_liveness && engine == EngineKind::PexDpor {
-                run_source_set_dpor(core, code, plan_idx, reg, &cfg)
+                run_source_set_dpor_with_context(core, code, plan_idx, reg, sm, &cfg)
             } else {
                 let mut red = ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
                     .with_queue_bound(cfg.max_queue_size.is_some());
-                ExplicitEngine::run_with_reduction(core, code, plan_idx, reg, &cfg, &mut red)
+                ExplicitEngine::run_with_reduction_and_context(
+                    core, code, plan_idx, reg, sm, &cfg, &mut red,
+                )
             }
         }
         EngineKind::PexSymmetry => {
             cfg.enable_symmetry = true;
             let mut red = ChooseSymmetryReduction::for_plan(Arc::clone(&code), plan_idx);
-            ExplicitEngine::run_with_reduction(core, code, plan_idx, reg, &cfg, &mut red)
+            ExplicitEngine::run_with_reduction_and_context(
+                core, code, plan_idx, reg, sm, &cfg, &mut red,
+            )
         }
         other => panic!("run_explicit_engine called with non-explicit engine {other:?}"),
     }
@@ -1097,6 +1129,13 @@ fn verify_outcome_matches(
                 return Err(format!(
                     "'{name}' [{engine_label}] expected message containing '{exp_msg}', got '{}'",
                     bug.message
+                ));
+            }
+            let lines: Vec<u32> = lines_with_bugs(dirs).collect();
+            let line = bug.span.as_ref().map(|s| s.line);
+            if !lines.is_empty() && !line.is_some_and(|l| lines.contains(&l)) {
+                return Err(format!(
+                    "'{name}' [{engine_label}] expected the bug in line {lines:?}, got {line:?}"
                 ));
             }
             if dirs.verify_shrink && bug.shrunk_steps > bug.original_steps {

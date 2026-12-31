@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use p_test_harness::runner::run_p_file;
+use p_test_harness::runner::{run_p_file, run_p_source};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -100,4 +100,28 @@ fn suite_tst_runtime() {
 #[test]
 fn suite_tst_conformance() {
     run_suite("Tst/conformance", 4);
+}
+
+#[test]
+fn a_bug_has_to_be_reported_at_the_marked_line() {
+    let src = |mode: &str, header: &str, first: &str, second: &str| {
+        format!(
+            "//@ mode: {mode}\n{header}\nevent eGo;\nmachine M {{\n    entry {{\n        \
+             send this, eGo;{first}\n        assert false;{second}\n    }}\n    ignore eGo;\n}}\n\
+             test tc {{\n    system {{ M }};\n    main M;\n}}\n"
+        )
+    };
+    let bug = "//@ expect: bug(AssertionFailure)\n//@ engines: bugfinding, pex, pex+dpor, \
+               pex+bfs, pex+iddfs, pex+exact, pex+ample, pex+symmetry, pex+scalarset\n";
+    let run = |src: String| run_p_source("bug.p", &src).map(|_| ());
+    assert_eq!(run(src("check", bug, "", " //~ BUG")), Ok(()));
+    let elsewhere = run(src("check", bug, " //~ BUG", "")).unwrap_err();
+    assert!(
+        elsewhere.contains("expected the bug in line [8], got Some(9)"),
+        "{elsewhere}"
+    );
+    let only_one = run(src("check", bug, " //~ BUG", " //~ BUG")).unwrap_err();
+    assert!(only_one.contains("expected a bug in line 8"), "{only_one}");
+    let not_run = run(src("compile-pass", "", "", " //~ BUG")).unwrap_err();
+    assert!(not_run.contains("its mode is 'compile-pass'"), "{not_run}");
 }

@@ -20,7 +20,7 @@ def register_query_tools(mcp, get_services, with_metadata):
 
     @mcp.tool(
         name="peasy-ai-syntax-help",
-        description="Get syntax help and examples for P language constructs. Provide a topic like 'state machines', 'events', 'types', 'enums', 'statements', 'specs', 'monitors', 'tests', 'modules', 'send', 'goto', 'raise', 'compiler', or 'errors'. Returns relevant documentation from the P language guides."
+        description="Get syntax help and examples for P language constructs. Provide a topic like 'state machines', 'events', 'types', 'enums', 'statements', 'specs', 'monitors', 'tests', 'invariants', 'modules', 'send', 'goto', 'raise', 'compiler', or 'errors'. Returns relevant documentation from the P language guides."
     )
     def syntax_help(params: SyntaxHelperParams) -> Dict[str, Any]:
         logger.info(f"[TOOL] peasy-ai-syntax-help: {params.topic}")
@@ -40,6 +40,8 @@ def register_query_tools(mcp, get_services, with_metadata):
             "spec": "modular/p_spec_monitors_guide.txt",
             "monitor": "modular/p_spec_monitors_guide.txt",
             "test": "modular/p_test_cases_guide.txt",
+            "invariant": "modular/p_test_cases_guide.txt",
+            "reachable": "modular/p_test_cases_guide.txt",
             "module": "modular/p_module_system_guide.txt",
             "syntax": "P_syntax_guide.txt",
             "basic": "modular/p_basics.txt",

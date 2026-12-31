@@ -214,6 +214,7 @@ class CompilationService(BaseService):
         timeout: Optional[int] = None,
         test_name: Optional[str] = None,
         max_steps: int = 10000,
+        invariants: bool = False,
     ) -> CheckerResult:
         """
         Run PChecker on a P project.
@@ -224,6 +225,8 @@ class CompilationService(BaseService):
             timeout: Timeout in seconds per test (None = no timeout, rely on schedule count)
             test_name: Optional specific test to run
             max_steps: Maximum steps per schedule before PChecker moves on
+            invariants: Also evaluate the invariants, init conditions, axioms and `reachable`
+                declarations of the model
             
         Returns:
             CheckerResult with test results
@@ -245,6 +248,7 @@ class CompilationService(BaseService):
                 timeout=timeout,
                 max_steps=max_steps,
                 test_name=test_name,
+                invariants=invariants,
             )
             
             # Build results

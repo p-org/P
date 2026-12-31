@@ -1,6 +1,6 @@
 """Compilation-related MCP tools."""
 
-from typing import Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 import logging
 
@@ -33,6 +33,10 @@ class PCheckParams(BaseModel):
         default=None,
         description="Optional specific test case name to check (runs all discovered tests if omitted)"
     )
+    invariants: bool = Field(
+        default=False,
+        description="Also evaluate each `invariant` in every state in which no handler is running, each `init-condition` and `axiom` when the setup of a test ends, and look for a state that satisfies each `reachable`. The result for each one is in 'properties'."
+    )
 
 
 def _describe_failures(result) -> Dict[str, Any]:
@@ -47,6 +51,14 @@ def _describe_failures(result) -> Dict[str, Any]:
         else:
             failures[test] = {"lints": report.get("lints", [])}
     return failures
+
+
+def _results_of_properties(result) -> Dict[str, List[Dict[str, Any]]]:
+    """The result for each invariant, init-condition, axiom and reachable, in each test."""
+    return {
+        test: [{k: v for k, v in p.items() if k != "span"} for p in report.get("properties") or []]
+        for test, report in result.reports.items()
+    }
 
 
 def register_compilation_tools(mcp, get_services, with_metadata):
@@ -111,7 +123,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
 
     @mcp.tool(
         name="peasy-ai-check",
-        description="Run PChecker on a compiled P project to verify correctness via model checking. The project must compile successfully first (use peasy-ai-compile). Explores random schedules to find concurrency bugs like deadlocks, assertion failures, and unhandled events. For each failed test, 'bugs' has the message, the place in the code, the steps that lead to the bug and a replay string. For each test, also a passed one, 'unchecked' names what the check says nothing about."
+        description="Run PChecker on a compiled P project to verify correctness via model checking. The project must compile successfully first (use peasy-ai-compile). Explores random schedules to find concurrency bugs like deadlocks, assertion failures, and unhandled events. For each failed test, 'bugs' has the message, the place in the code, the steps that lead to the bug and a replay string. For each test, also a passed one, 'unchecked' names what the check says nothing about. Set 'invariants' for a model with `invariant`, `init-condition`, `axiom` or `reachable` declarations; without it they are ignored."
     )
     def p_check(params: PCheckParams) -> Dict[str, Any]:
         logger.info(f"[TOOL] peasy-ai-check: {params.path}")
@@ -130,6 +142,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
             timeout=params.timeout,
             test_name=params.test_name,
             max_steps=params.max_steps,
+            invariants=params.invariants,
         )
 
         payload = {
@@ -145,6 +158,8 @@ def register_compilation_tools(mcp, get_services, with_metadata):
         coverage = getattr(result, "coverage", None)
         if coverage:
             payload["coverage"] = coverage
+        if params.invariants:
+            payload["properties"] = _results_of_properties(result)
         return with_metadata("peasy-ai-check", payload)
 
     return {"p_compile": p_compile, "p_check": p_check}

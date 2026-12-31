@@ -96,26 +96,34 @@ def _normalize_seed(seed: Any) -> int:
 
 
 def run_pchecker_test_case(
-    test_name: str,
+    test_name: Optional[str],
     project_path: str,
     schedules: int = 100,
     timeout_seconds: Optional[int] = 300,
     seed: str = "default-seed",
     max_steps: int = 10000,
     json_output: bool = True,
+    invariants: bool = False,
+    seconds_per_test: Optional[int] = None,
 ) -> Tuple[bool, Optional[subprocess.CompletedProcess]]:
-    """Run a PChecker test case via ``p check --json``.
+    """Run a PChecker test case, or all of them if ``test_name`` is ``None``, via ``p check --json``.
 
-    The name of a parametric test runs all its variants, and all of them must pass.
+    The name of a parametric test runs all its variants, and all of them must pass. After
+    ``timeout_seconds`` the command is stopped and gives no report. After ``seconds_per_test`` the
+    checker itself goes on to the next test, and reports what it found so far.
     """
     p_bin = EnvironmentDetector._find_p_compiler() or "p"
     cmd = [p_bin, "check"]
     if json_output:
         cmd.append("--json")
+    if invariants:
+        cmd.append("--invariants")
+    if test_name is not None:
+        cmd.extend(["-tc", test_name])
+    if seconds_per_test is not None:
+        cmd.extend(["--timeout", str(seconds_per_test)])
     cmd.extend(
         [
-            "-tc",
-            test_name,
             "-s",
             str(schedules),
             "--max-steps",
@@ -188,8 +196,12 @@ def try_pchecker_with_reports(
     max_steps: int = 10000,
     test_name: Optional[str] = None,
     persist_reports: bool = True,
+    invariants: bool = False,
 ) -> Tuple[Dict[str, bool], Dict[str, Dict[str, Any]], Dict[str, Any], Dict[str, str]]:
     """Run discovered (or a single named) PChecker test case(s) via ``p check --json``.
+
+    With ``invariants``, also evaluate the ``invariant``, ``init-condition``, ``axiom`` and
+    ``reachable`` declarations of the model.
 
     Returns:
         ``(results, reports, trace_dicts, trace_logs)`` where:
@@ -219,15 +231,27 @@ def try_pchecker_with_reports(
     trace_dicts: Dict[str, Any] = {}
     trace_logs: Dict[str, str] = {}
 
-    for current_test in tests:
+    # Each run is one command, with the tests that it checks.
+    runs: List[Tuple[Optional[str], List[str]]] = [(test, [test]) for test in tests]
+    if invariants and not test_name and len(tests) > 1:
+        # One test that gets to a `reachable` is enough, and only one command for all tests can
+        # tell whether there is one.
+        runs = [(None, tests)]
+
+    for selected, checked_tests in runs:
+        current_test = selected or "all_tests"
+        together = selected is None
         is_pass, result_obj = run_pchecker_test_case(
-            current_test,
+            selected,
             project_path,
             schedules=schedules,
-            timeout_seconds=timeout,
+            # Shrinking a bug takes some time more.
+            timeout_seconds=(timeout + 10) * len(tests) if together and timeout is not None else timeout,
+            seconds_per_test=timeout if together else None,
             seed=seed,
             max_steps=max_steps,
             json_output=True,
+            invariants=invariants,
         )
         out_dir = f"{captured_streams_output_dir}/{current_test}" if captured_streams_output_dir else None
         if out_dir:
@@ -237,32 +261,34 @@ def try_pchecker_with_reports(
             file_utils.write_output_streams(result_obj, out_dir)
 
         if result_obj is None:
-            results[current_test] = False
-            timeout_report = {
-                "schema_version": 3,
-                "ok": False,
-                "verdict": "incomplete",
-                "test_case": current_test,
-                "mode": "bugfinding",
-                "limits": [
-                    {
-                        "limit": "time",
-                        "bound": None if timeout is None else int(timeout * 1000),
-                        "detail": "`p check` gave no result in time",
-                    }
-                ],
-                "exploration": {"exhaustive": False},
-                "bugs_found": 0,
-                "lints": [],
-                "bug": None,
-                "coverage": None,
-                "scenarios": None,
-            }
-            reports[current_test] = timeout_report
-            if persist_reports:
-                persist_check_report(project_path, current_test, timeout_report)
-            if out_dir:
-                file_utils.write_file(f"{out_dir}/report.json", json.dumps(timeout_report, indent=2))
+            for name in checked_tests:
+                timeout_report = {
+                    "schema_version": 3,
+                    "ok": False,
+                    "verdict": "incomplete",
+                    "test_case": name,
+                    "mode": "bugfinding",
+                    "limits": [
+                        {
+                            "limit": "time",
+                            "bound": None if timeout is None else int(timeout * 1000),
+                            "detail": "`p check` gave no result in time",
+                        }
+                    ],
+                    "exploration": {"exhaustive": False},
+                    "bugs_found": 0,
+                    "lints": [],
+                    "bug": None,
+                    "coverage": None,
+                    "scenarios": None,
+                }
+                results[name] = False
+                reports[name] = timeout_report
+                if persist_reports:
+                    persist_check_report(project_path, name, timeout_report)
+                if out_dir:
+                    report_file = f"{_safe_test_filename(name)}.report.json" if together else "report.json"
+                    file_utils.write_file(f"{out_dir}/{report_file}", json.dumps(timeout_report, indent=2))
             continue
 
         stdout_text = _decode_stream(result_obj.stdout)
@@ -285,7 +311,7 @@ def try_pchecker_with_reports(
             continue
 
         # Fallback only if the binary did not emit JSON CheckReport
-        results[current_test] = is_pass
+        results.update((name, is_pass) for name in checked_tests)
         if not is_pass:
             bug_finding_dir = f"{project_path}/PCheckerOutput/BugFinding"
             trace_json_files = glob(f"{bug_finding_dir}/*.trace.json")
@@ -313,6 +339,7 @@ def try_pchecker(
     max_steps: int = 10000,
     test_name: Optional[str] = None,
     persist_reports: bool = True,
+    invariants: bool = False,
 ):
     """Run all discovered (or a single named) PChecker test case(s) via ``p check --json``."""
     results, _, trace_dicts, trace_logs = try_pchecker_with_reports(
@@ -324,5 +351,6 @@ def try_pchecker(
         max_steps=max_steps,
         test_name=test_name,
         persist_reports=persist_reports,
+        invariants=invariants,
     )
     return results, trace_dicts, trace_logs

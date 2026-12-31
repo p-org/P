@@ -99,7 +99,7 @@ Set `P_CLI_PATH` to use a `p` binary that is not on your `PATH`. There is nothin
 | **Project** | `peasy-ai-create-project` | Create a P project skeleton (`PSrc/`, `PSpec/`, `PTst/`, `.pproj`) |
 | | `peasy-ai-save-file` | Save P code to a file and compile the project |
 | **Checking** | `peasy-ai-compile` | Compile a P project via `p compile --json` |
-| | `peasy-ai-check` | Check a P project via `p check --json`. For each failed test it returns the bug, the steps that lead to it and a replay string, and for every test what the check says nothing about |
+| | `peasy-ai-check` | Check a P project via `p check --json`. For each failed test it returns the bug, the steps that lead to it and a replay string, and for every test what the check says nothing about. The option `invariants` also evaluates each `invariant`, `init-condition`, `axiom` and `reachable` |
 | **Language help** | `peasy-ai-syntax-help` | P language syntax help by topic |
 | | `peasy-ai-search-examples` | Search the example P programs |
 | | `peasy-ai-get-context` | Get examples and hints for a machine, spec, test or type |

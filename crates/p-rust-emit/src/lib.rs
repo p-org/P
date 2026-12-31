@@ -155,6 +155,7 @@ fn emit_lib_rs() -> String {
     w.writeln("unreachable_patterns,");
     w.writeln("non_camel_case_types,");
     w.writeln("non_snake_case,");
+    w.writeln("unexpected_cfgs,");
     w.writeln("clippy::all");
     w.dedent();
     w.writeln(")]");

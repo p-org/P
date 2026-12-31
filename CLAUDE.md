@@ -78,7 +78,7 @@ Stages are gated: semantic analysis runs only if there are no syntax errors, and
 
 Backends all consume `CoreProgram`:
 
-- **`p-vm`**: compiles IR to register bytecode and executes it without threads; owns the three buffer kinds (`queue`, `perSender`, `bag`; `buffer.rs`), declared per machine with `[buffer = bag]`, incremental state hashing, canonical state codec and replay.
+- **`p-vm`**: compiles IR to register bytecode and executes it without threads; owns the three buffer kinds (`queue`, `perSender`, `bag`; `buffer.rs`), declared per machine with `[buffer = bag]`, the actions of a state (`fair action retry when n > 0 { ... }`; a run may end where only plain actions are left, `may_end`), incremental state hashing, canonical state codec and replay.
 - **`p-checker`**: every checking mode drives `p-vm`. `bugfinding/` is randomized scheduling (random, PCT, POS, ...), `explicit/` is exhaustive PEx search (DFS/BFS/IDDFS, DPOR, symmetry, liveness), `fest/` is scenario coverage, `quality/` is mutation testing and trace shrinking.
 - **`p-observe-core`** (pure engine) and **`p-observe-io`** (JSONL/OTel/stdin/TCP ingestion): runtime log monitoring by running spec monitors on `p-vm`. The verdict is `pass` only if every line was understood and the log fixes the order of the events that each spec observes; otherwise it is `inconclusive` (exit code 3). Compiled monitors must decode and judge logs alike (`observe_vm_vs_compiled` in `p-test-harness`). `p-emit` is the small standalone crate services use to emit those logs.
 - **`p-rust-emit`**: pure text emitter producing runtime-free Rust state machines and compiled monitors (`p export --rust`). Rust is the only codegen target; C, C# and Java codegen and foreign code are permanently dropped.

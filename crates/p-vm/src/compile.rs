@@ -16,9 +16,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
 use crate::code::{
-    CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeConst, CodeEnum, CodeEvent, CodeField, CodeFun,
-    CodeGlobalParam, CodeInterface, CodeMachine, CodePlan, CodeState, ConstIdx, FuncId, Instr, Pc,
-    RecvCaseCode, Reg, StateActionCode, TypeIdx,
+    CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeAction, CodeConst, CodeEnum, CodeEvent, CodeField,
+    CodeFun, CodeGlobalParam, CodeInterface, CodeMachine, CodePlan, CodeState, ConstIdx, FuncId,
+    Instr, Pc, RecvCaseCode, Reg, StateActionCode, TypeIdx,
 };
 use crate::value::{EMPTY_STR_ID, StrId, StringInterner, Value};
 
@@ -421,6 +421,15 @@ impl<'a> CodeBuilder<'a> {
                     exit: s.exit.map(|f| f.0),
                     entry_is_own_step: own_steps.contains(&s.id),
                     handlers,
+                    actions: (s.actions.iter())
+                        .map(|a| CodeAction {
+                            name: a.name.clone(),
+                            is_fair: a.is_fair,
+                            when: a.when.map(|f| f.0),
+                            body: a.body.0,
+                            span: a.span,
+                        })
+                        .collect(),
                     span: s.span,
                 });
             }

@@ -438,6 +438,9 @@ pub struct LockstepCase {
     pub machine: String,
     pub arg: LockstepVal,
     pub events: Vec<LockstepEvent>,
+    /// Which action to start after the entry code and after each event: number `n % possible` of
+    /// the possible ones. Nothing is started where there is no number or no possible action.
+    pub picks: Vec<usize>,
 }
 
 impl LockstepCase {
@@ -459,6 +462,8 @@ pub struct MachineStepSnapshot {
     pub halted: bool,
     pub effects: Vec<String>,
     pub fields: Vec<(String, String)>,
+    /// The actions that are possible now, as `State.action`.
+    pub possible: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -478,6 +483,8 @@ pub struct MonitorStepSnapshot {
 pub struct LockstepReport {
     pub target_name: String,
     pub steps_compared: usize,
+    /// How many of the steps are actions.
+    pub actions: usize,
     pub ended_with_error: Option<String>,
 }
 
@@ -598,6 +605,7 @@ pub fn verify_machine_lockstep(
         machine: machine_name.to_string(),
         arg: LockstepVal::Unit,
         events: events.to_vec(),
+        picks: Vec::new(),
     };
     let mut reports = verify_machine_lockstep_cases(tag, p_src, &[case])?;
     Ok(reports.remove(0))
@@ -645,12 +653,9 @@ pub fn verify_machine_lockstep_cases(
                 .zip(&rust)
                 .position(|(v, r)| v != r)
                 .unwrap_or(run.steps.len().min(rust.len()));
-            let event = step
-                .checked_sub(1)
-                .and_then(|i| case.events.get(i))
-                .map_or("start".to_string(), |e| format!("{e:?}"));
+            let input = run.inputs.get(step).map_or("?", String::as_str);
             return Err(format!(
-                "p-vm <-> p-rust-emit LOCKSTEP MISMATCH for machine '{}' in '{tag}' (case {idx}) at step {step} ({event}):\n--- p-vm ({} steps) ---\n{:#?}\n--- p-rust-emit ({} steps) ---\n{:#?}",
+                "p-vm <-> p-rust-emit LOCKSTEP MISMATCH for machine '{}' in '{tag}' (case {idx}) at step {step} ({input}):\n--- p-vm ({} steps) ---\n{:#?}\n--- p-rust-emit ({} steps) ---\n{:#?}",
                 case.machine,
                 run.steps.len(),
                 run.steps.get(step),
@@ -661,6 +666,7 @@ pub fn verify_machine_lockstep_cases(
         reports.push(LockstepReport {
             target_name: case.machine.clone(),
             steps_compared: run.steps.len(),
+            actions: run.actions,
             ended_with_error: run.steps.last().and_then(|s| s.error.clone()),
         });
     }
@@ -766,6 +772,7 @@ fn compare_monitor(
     Ok(LockstepReport {
         target_name: monitor_name.to_string(),
         steps_compared: vm_steps.len(),
+        actions: 0,
         ended_with_error,
     })
 }
@@ -797,6 +804,9 @@ pub fn compile_p_to_core(name: &str, src: &str) -> Result<CoreProgram, String> {
 /// What one [`LockstepCase`] did in `p-vm`.
 struct VmMachineRun {
     steps: Vec<MachineStepSnapshot>,
+    /// What started each step.
+    inputs: Vec<String>,
+    actions: usize,
     ids: LockstepMachines,
     /// The ids of the machines that the target created, in order.
     created: Vec<u64>,
@@ -959,36 +969,66 @@ fn run_machine_in_vm(
         .map_err(|e| format!("lockstep driver init failed: {e:?}"))?;
     let target_id = find_instance_by_name(&rt, machine_name)?;
 
-    // Step 0b: execute target's start entry (`start()`).
-    let mut created = Vec::new();
-    let mut snapshots = Vec::with_capacity(events.len() + 1);
-    let trace_start = rt.trace().map_or(0, |t| t.events().len());
-    let start_err = drain_actor(&mut rt, target_id)?;
-    let start_effects = collect_actor_effects(&rt, target_id, trace_start, &mut created);
-    let snap0 = snapshot_machine(&rt, &code, target_id, 0, start_effects, start_err);
-    let mut failed = snap0.error.is_some();
-    snapshots.push(snap0);
-
-    // Steps 1..=N: send each event via driver, then drain target actor.
-    for k in 0..events.len() {
-        if failed {
+    // Step 0 runs the target's start entry (`start()`). Then the driver sends the events one by
+    // one, and the target handles each completely. An action may follow each of these steps.
+    let mut run = VmMachineRun {
+        steps: Vec::new(),
+        inputs: Vec::new(),
+        actions: 0,
+        ids: machine_ids(&rt, target_id.0 as u64),
+        created: Vec::new(),
+    };
+    for k in 0..=events.len() {
+        let input = if k == 0 {
+            "start".to_string()
+        } else {
+            rt.run_handler(StepAction::RunActor(driver_id))
+                .map_err(|e| format!("lockstep driver step {k} failed: {e:?}"))?;
+            format!("{:?}", events[k - 1])
+        };
+        if run.step(&mut rt, target_id, input, None)? {
             break;
         }
-        rt.run_handler(StepAction::RunActor(driver_id))
-            .map_err(|e| format!("lockstep driver step {k} failed: {e:?}"))?;
-        let trace_mark = rt.trace().map_or(0, |t| t.events().len());
-        let step_err = drain_actor(&mut rt, target_id)?;
-        let effects = collect_actor_effects(&rt, target_id, trace_mark, &mut created);
-        let snap = snapshot_machine(&rt, &code, target_id, k + 1, effects, step_err);
-        failed = snap.error.is_some();
-        snapshots.push(snap);
+        let possible: Vec<StepAction> = (rt.enabled_actions().into_iter())
+            .filter(|a| a.actor() == target_id && rt.action_code(*a).is_some())
+            .collect();
+        if let Some(n) = case.picks.get(k)
+            && !possible.is_empty()
+        {
+            let action = possible[n % possible.len()];
+            if run.step(&mut rt, target_id, format!("{action:?}"), Some(action))? {
+                break;
+            }
+        }
     }
+    Ok(run)
+}
 
-    Ok(VmMachineRun {
-        steps: snapshots,
-        ids: machine_ids(&rt, target_id.0 as u64),
-        created,
-    })
+impl VmMachineRun {
+    /// Starts `action`, if there is one, and lets `target` run until it has nothing to do. Returns
+    /// `true` if it failed.
+    fn step(
+        &mut self,
+        rt: &mut Runtime,
+        target: MachineInstanceId,
+        input: String,
+        action: Option<StepAction>,
+    ) -> Result<bool, String> {
+        let trace_mark = rt.trace().map_or(0, |t| t.events().len());
+        let mut err = action.and_then(|action| rt.step(action).err());
+        if err.is_none() {
+            err = drain_actor(rt, target)?;
+        }
+        let failed = err.is_some();
+        let effects = collect_actor_effects(rt, target, trace_mark, &mut self.created);
+        let code = Arc::clone(rt.code());
+        let index = self.steps.len();
+        let snapshot = snapshot_machine(rt, &code, target, index, effects, err);
+        self.steps.push(snapshot);
+        self.inputs.push(input);
+        self.actions += usize::from(action.is_some());
+        Ok(failed)
+    }
 }
 
 /// The ids of the target and of the synthetic sink and peers, which the driver creates in that
@@ -1242,12 +1282,19 @@ fn snapshot_machine(
         e => vm_error_tag(e),
     });
 
+    let possible = (rt.enabled_actions().into_iter())
+        .filter(|a| a.actor() == actor && error.is_none())
+        .filter_map(|a| rt.action_code(a))
+        .map(|(state, action)| format!("{}.{}", state.name, action.name))
+        .collect();
+
     MachineStepSnapshot {
         step_index,
         state,
         halted: inst.halted,
         effects,
         fields,
+        possible,
         error,
     }
 }
@@ -1470,14 +1517,14 @@ fn build_machine_rust_harness(
     h.push_str("    }\n");
     h.push_str("    parts\n}\n\n");
 
-    h.push_str("fn emit_step(case: usize, step: usize, state: &str, halted: bool, effects: &[String], fields: &[(String, String)], err: Option<&StepError>) {\n");
+    h.push_str("fn emit_step(case: usize, step: usize, state: &str, halted: bool, effects: &[String], fields: &[(String, String)], possible: &[String], err: Option<&StepError>) {\n");
     h.push_str(
         "    let err = err.map(|e| match e { StepError::AssertionFailed(m) => format!(\"AssertionFailed: {m}\"), e => err_tag(e).to_string() });\n",
     );
     h.push_str(
         "    let err_json = match &err { Some(e) => json_str(e), None => \"null\".to_string() };\n",
     );
-    h.push_str("    println!(\"{{\\\"kind\\\":\\\"step\\\",\\\"case\\\":{case},\\\"step\\\":{step},\\\"state\\\":{},\\\"halted\\\":{halted},\\\"effects\\\":{},\\\"fields\\\":{},\\\"error\\\":{err_json}}}\", json_str(state), json_str_array(effects), json_kv_array(fields));\n");
+    h.push_str("    println!(\"{{\\\"kind\\\":\\\"step\\\",\\\"case\\\":{case},\\\"step\\\":{step},\\\"state\\\":{},\\\"halted\\\":{halted},\\\"effects\\\":{},\\\"fields\\\":{},\\\"possible\\\":{},\\\"error\\\":{err_json}}}\", json_str(state), json_str_array(effects), json_kv_array(fields), json_str_array(possible));\n");
     h.push_str("}\n\n");
 
     for (idx, (case, run)) in cases.iter().zip(runs).enumerate() {
@@ -1503,16 +1550,21 @@ fn build_machine_rust_harness(
             let _ = writeln!(h, "        {expr},");
         }
         h.push_str("    ];\n");
-        let creates = core
-            .machines
-            .iter()
-            .any(|m| m.name == case.machine.as_str() && !m.creates.is_empty());
+        let machine = (core.machines.iter()).find(|m| m.name == case.machine.as_str());
+        let creates = machine.is_some_and(|m| !m.creates.is_empty());
+        let acts = machine.is_some_and(|m| m.states.iter().any(|s| !s.actions.is_empty()));
         let ids = if creates { ", &mut new_id" } else { "" };
         let _ = writeln!(h, "    let mut ids = {:?}.into_iter();", run.created);
         h.push_str("    let mut new_id = || MachineId(ids.next().unwrap_or(0u64));\n");
         let _ = writeln!(h, "    let mut result = m.start({arg}{ids});");
         h.push_str("    let mut events = events.into_iter();\n");
-        h.push_str("    for step in 0.. {\n");
+        let _ = writeln!(
+            h,
+            "    let mut picks = <[usize]>::iter(&{:?}).copied();",
+            case.picks
+        );
+        h.push_str("    let mut acted = false;\n");
+        h.push_str("    for step in 0usize.. {\n");
         h.push_str("        let mut effects = Vec::new();\n");
         h.push_str("        let mut to_self = VecDeque::new();\n");
         h.push_str("        let mut error = None;\n");
@@ -1531,11 +1583,33 @@ fn build_machine_rust_harness(
         h.push_str("            let Some(ev) = to_self.pop_front() else { break };\n");
         let _ = writeln!(h, "            result = m.step(ev{ids});");
         h.push_str("        }\n");
+        if acts {
+            h.push_str("        let mut actions = Vec::new();\n");
+            h.push_str("        if error.is_none() {\n");
+            h.push_str("            match m.enabled_actions() { Ok(a) => actions = a, Err(e) => error = Some(e) }\n");
+            h.push_str("        }\n");
+            h.push_str("        let possible: Vec<String> = actions.iter().map(|a| a.name().to_string()).collect();\n");
+        } else {
+            h.push_str("        let possible: Vec<String> = Vec::new();\n");
+        }
         let _ = writeln!(
             h,
-            "        emit_step({idx}, step, m.state.name(), m.halted, &effects, &fields_of_{rust_type}(&m), error.as_ref());"
+            "        emit_step({idx}, step, m.state.name(), m.halted, &effects, &fields_of_{rust_type}(&m), &possible, error.as_ref());"
         );
         h.push_str("        if error.is_some() { break; }\n");
+        if acts {
+            h.push_str(
+                "        if !acted && let Some(n) = picks.next() && !actions.is_empty() {\n",
+            );
+            h.push_str("            acted = true;\n");
+            let _ = writeln!(
+                h,
+                "            result = m.act(actions[n % actions.len()]{ids});"
+            );
+            h.push_str("            continue;\n");
+            h.push_str("        }\n");
+            h.push_str("        acted = false;\n");
+        }
         h.push_str("        let Some(ev) = events.next() else { break };\n");
         let _ = writeln!(h, "        result = m.step(ev{ids});");
         h.push_str("    }\n");
@@ -1898,16 +1972,20 @@ fn parse_machine_stdout(stdout: &str) -> Result<BTreeMap<usize, Vec<MachineStepS
         let halted = v["halted"]
             .as_bool()
             .ok_or_else(|| format!("missing halted in '{trimmed}'"))?;
-        let effects = v["effects"]
-            .as_array()
-            .ok_or_else(|| format!("missing effects in '{trimmed}'"))?
-            .iter()
-            .map(|e| {
-                e.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| format!("non-string effect {e}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let strings = |key: &str| -> Result<Vec<String>, String> {
+            v[key]
+                .as_array()
+                .ok_or_else(|| format!("missing {key} in '{trimmed}'"))?
+                .iter()
+                .map(|e| {
+                    e.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("{e} in {key} is not a string"))
+                })
+                .collect()
+        };
+        let effects = strings("effects")?;
+        let possible = strings("possible")?;
         let fields = parse_json_kv_fields(&v["fields"])?;
         let error = v["error"].as_str().map(str::to_string);
         let case = v["case"]
@@ -1919,6 +1997,7 @@ fn parse_machine_stdout(stdout: &str) -> Result<BTreeMap<usize, Vec<MachineStepS
             halted,
             effects,
             fields,
+            possible,
             error,
         });
     }

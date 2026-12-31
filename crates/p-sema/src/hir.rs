@@ -236,7 +236,50 @@ pub struct HirState {
     pub exit: Option<FunId>,
     pub handlers: BTreeMap<EventId, HirStateAction>,
     pub handler_order: Vec<EventId>,
+    /// In the order of the source.
+    pub actions: Vec<HirAction>,
     pub span: Span,
+}
+
+/// `action name when cond { ... }`: a step that the machine may take whenever it is ready in the
+/// state and the condition holds.
+#[derive(Debug, Clone)]
+pub struct HirAction {
+    pub name: SmolStr,
+    /// A fair action that stays possible has to happen at some point.
+    pub is_fair: bool,
+    /// Returns the condition. It reads nothing but the machine's own fields and changes nothing.
+    pub when: Option<FunId>,
+    pub body: FunId,
+    pub span: Span,
+}
+
+impl HirState {
+    /// All functions that run because of this state: its entry and exit code, its handlers, and
+    /// its actions with their conditions.
+    pub fn code(&self) -> impl Iterator<Item = FunId> + '_ {
+        (self.entry.into_iter())
+            .chain(self.exit)
+            .chain(self.handlers.values().filter_map(HirStateAction::code))
+            .chain(self.actions.iter().flat_map(HirAction::code))
+    }
+}
+
+impl HirAction {
+    pub fn code(&self) -> impl Iterator<Item = FunId> + use<> {
+        self.when.into_iter().chain([self.body])
+    }
+}
+
+impl HirStateAction {
+    /// The function that runs when the event arrives.
+    pub fn code(&self) -> Option<FunId> {
+        match self {
+            Self::Do { handler, .. } => Some(*handler),
+            Self::Goto { transition_fn, .. } => *transition_fn,
+            Self::Defer(_) | Self::Ignore(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +306,10 @@ pub enum FunRole {
     EventHandler,
     TransitionFunction,
     ReceiveHandler,
+    /// The body of an [`HirAction`].
+    ActionBody,
+    /// The condition of an [`HirAction`].
+    ActionCondition,
 }
 
 #[derive(Debug, Clone, Default)]

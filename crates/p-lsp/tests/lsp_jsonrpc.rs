@@ -870,6 +870,154 @@ machine F { var xs: seq[int]; start state S { entry { xs[|
     }
 }
 
+#[test]
+fn actions_appear_in_the_outline_and_their_bodies_are_understood() {
+    let uri = "file:///virtual/p_lsp_action/sample.p";
+    let text = "\
+event eReq: int;
+machine Client {
+    var next: int;
+    start state Asking {
+        entry {}
+        action ask when Below(next) {
+            var id: int;
+            id = next + 1;
+            send this, eReq, id;
+        }
+        fair action giveUp { goto Done; }
+        ignore eReq;
+    }
+    state Done { ignore eReq; }
+    fun Below(n: int): bool { return n < 3; }
+}
+machine Main { start state S {} }
+";
+    let doc = json!({ "uri": uri });
+    let ask = |id: i64, method: &str, needle: &str| {
+        let (line, character) = pos_of(text, needle);
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": format!("textDocument/{method}"),
+            "params": {
+                "textDocument": doc,
+                "position": { "line": line, "character": character },
+                "context": { "includeDeclaration": true }
+            }
+        })
+    };
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_action", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument":
+                { "uri": uri, "languageId": "p", "version": 1, "text": text } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentSymbol",
+            "params": { "textDocument": doc }
+        }),
+        ask(3, "hover", "Asking"),
+        ask(4, "hover", "Done"),
+        ask(5, "hover", "id = next"),
+        ask(6, "completion", "id = next"),
+        ask(7, "definition", "Below(next)"),
+        ask(8, "references", "next: int"),
+        json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+    let result = |id| &find_response(&responses, id)["result"];
+    let member = |symbols: &Value, name: &str| -> Value {
+        (symbols.as_array().unwrap().iter())
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no '{name}' in {symbols}"))
+            .clone()
+    };
+
+    let client = member(result(2), "Client");
+    let asking = member(&client["children"], "Asking");
+    let actions: Vec<(&str, &str)> = (asking["children"].as_array().unwrap().iter())
+        .map(|a| (a["name"].as_str().unwrap(), a["detail"].as_str().unwrap()))
+        .collect();
+    assert_eq!(actions, [("ask", "action"), ("giveUp", "fair action")]);
+    let (line, character) = pos_of(text, "ask when");
+    assert_eq!(
+        asking["children"][0]["selectionRange"]["start"],
+        json!({ "line": line, "character": character })
+    );
+    assert!(member(&client["children"], "Done")["children"].is_null());
+
+    let asking = result(3).to_string();
+    assert!(asking.contains("actions: `ask, giveUp`"), "{asking}");
+    assert!(!result(4).to_string().contains("actions"));
+
+    // Names in the body and in the condition of an action.
+    assert!(result(5).to_string().contains("int"), "{}", result(5));
+    let labels: Vec<&str> = (result(6).as_array().unwrap().iter())
+        .map(|item| item["label"].as_str().unwrap())
+        .collect();
+    for word in ["next", "Below", "action", "fair", "when"] {
+        assert!(labels.contains(&word), "{word} is missing in {labels:?}");
+    }
+    let (line, _) = pos_of(text, "fun Below");
+    assert!(
+        (result(7).to_string()).contains(&format!("\"line\":{line}")),
+        "{}",
+        result(7)
+    );
+    assert_eq!(result(8).as_array().unwrap().len(), 3);
+
+    // The local variable of the action is a candidate for a name that is typed wrong.
+    let title = |actions: &Value| -> Vec<String> {
+        (actions.as_array().unwrap().iter())
+            .map(|a| a["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let wrong = text.replace("eReq, id;", "eReq, idd;");
+    let (line, character) = pos_of(&wrong, "idd");
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_action", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument":
+                { "uri": uri, "languageId": "p", "version": 1, "text": wrong } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": doc,
+                "range": {
+                    "start": { "line": line, "character": character },
+                    "end": { "line": line, "character": character + 3 }
+                },
+                "context": { "diagnostics": [] }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+    let titles = title(&find_response(&responses, 2)["result"]);
+    assert!(titles.iter().any(|t| t.contains("'id'")), "{titles:?}");
+}
+
 /// Escapes `/` and `~` for JSON Pointer lookups (RFC 6901).
 fn escape_ptr(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")

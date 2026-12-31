@@ -16,7 +16,7 @@ P 4.0 (Clean-Room Rust Rewrite — `p4-rust`)
 
 === Unified Register Bytecode VM (`p-vm`), BugFinding, Explicit `PEx` & Fest ===
 - `p-vm` + `p-checker`: threadless receiver-FIFO 3-address register VM with 16-byte `Value`, $O(1)$ incremental 128-bit state hashing, canonical `Box<[u8]>` codec, post-bug trace shrinking, and versioned `CheckReport` v2 JSON/NDJSON/Mermaid renderers.
-- Unified explicit-state `PEx` (DFS/BFS/IDDFS, `--exact-state`, Receiver-FIFO Actor DPOR, `choose(n)` symmetry, opt-in `--scalarset` symmetry, a `queue`, `perSender` buffer or bag for each machine (`[buffer = bag]`, `--default-buffer`), Emerson-Lei SCC fair-cycle liveness, `Auto` hybrid handoff, bytecode mutation testing) and Fest 4-timeline scenario coverage (`--sch-feedbackpct`, `p merge-scenario-coverage`).
+- Unified explicit-state `PEx` (DFS/BFS/IDDFS, `--exact-state`, Receiver-FIFO Actor DPOR, `choose(n)` symmetry, opt-in `--scalarset` symmetry, a `queue`, `perSender` buffer or bag for each machine (`[buffer = bag]`, `--default-buffer`), actions that a state takes on its own (`fair action retry when n > 0 { ... }`), Emerson-Lei SCC fair-cycle liveness, `Auto` hybrid handoff, bytecode mutation testing) and Fest 4-timeline scenario coverage (`--sch-feedbackpct`, `p merge-scenario-coverage`).
 - Verified 276/276 legacy dynamic checker parity (68×–134× faster than legacy `.NET`), 16+2 `Tst/PortfolioTests/` distributed protocols, and 3/3 Fest eval suites.
 
 === Sans-I/O Rust Codegen & Parallel Rust `PObserve` ===

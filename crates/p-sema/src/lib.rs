@@ -2,6 +2,7 @@
 //! Arena-indexed typed HIR, `SemanticIndex`, and P 3.0+ multi-error semantic analyzer.
 
 pub mod check;
+mod conditions;
 pub mod effects;
 pub mod env;
 pub mod hir;
@@ -89,6 +90,7 @@ fn run_passes(
 
     // Pass 2C: Capability propagation & `creates` inference.
     check::check_capabilities_and_creates(prog, diag)?;
+    conditions::check_action_conditions(prog, diag)?;
 
     // Pass 2D: What each machine can send, and sends that its `sends` list does not allow.
     effects::infer_send_sets(prog, diag)?;

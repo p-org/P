@@ -108,11 +108,12 @@ pub fn replay_for_bug_report(
     let cov = rt.take_coverage().map(|c| c.snapshot()).unwrap_or_default();
 
     let mut steps = convert_recorded_events(&code, &rt, &recorded.events);
+    let may_end = rt.may_end(&rt.enabled_actions());
 
     let (category, message, failing_machine, state, event, sender, raw_span) =
         if let Some(ref err) = triggered_err {
             extract_vm_error_details(&code, &rt, &recorded.events, err, expected_category)
-        } else if stuck.is_some() || (rt.enabled_actions().is_empty() && rt.has_hot_monitor()) {
+        } else if stuck.is_some() || (may_end && rt.has_hot_monitor()) {
             let (m_label, st_name, sp) = match stuck {
                 Some((id, _)) => {
                     let (st, sp) = instance_state_and_span(&code, &rt, id);
@@ -128,14 +129,7 @@ pub fn replay_for_bug_report(
                     liveness_threshold,
                 )
             } else {
-                match (&m_label, &st_name) {
-                    (Some(m), Some(s)) => format!(
-                        "Liveness violation: monitor {m} ended in hot state '{s}' at termination"
-                    ),
-                    _ => {
-                        "Liveness violation: monitor ended in hot state at termination".to_string()
-                    }
-                }
+                hot_at_end_message(&code, &rt)
             };
             steps.push(TraceStep {
                 step: executed_steps,
@@ -156,7 +150,7 @@ pub fn replay_for_bug_report(
                 None,
                 sp,
             )
-        } else if rt.enabled_actions().is_empty() && rt.is_deadlocked() {
+        } else if rt.is_deadlocked() {
             let (m_label, st_name, sp) = find_deadlocked_machine_info(&code, &rt);
             let msg = deadlock_message(&code, &rt);
             steps.push(TraceStep {
@@ -355,8 +349,53 @@ pub fn find_deadlocked_machine_info(
     (None, None, None)
 }
 
-/// Describes a deadlock: which machine is stuck, and what it waits for (SEMANTICS 9.3).
+/// Describes a run that ends while a spec is hot.
+pub(crate) fn hot_at_end_message(code: &Code, rt: &Runtime) -> String {
+    let mut text = match find_hot_monitor_info(code, rt) {
+        (Some(m), Some(s), _) => {
+            format!("Liveness violation: monitor {m} ended in hot state '{s}' at termination")
+        }
+        _ => "Liveness violation: monitor ended in hot state at termination".to_string(),
+    };
+    push_optional_steps(&mut text, rt);
+    text
+}
+
+/// Names the plain actions that could still happen at the end of a run. One of them may be what
+/// the run waited for.
+fn push_optional_steps(text: &mut String, rt: &Runtime) {
+    let mut names: Vec<String> = Vec::new();
+    for action in rt.enabled_actions() {
+        if let Some((_, code)) = rt.action_code(action) {
+            let name = format!("`{}` of {}", code.name, format_instance(rt, action.actor()));
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let more = names.len().saturating_sub(3);
+    names.truncate(3);
+    text.push_str("; the run may stop here, because a plain action never has to happen: ");
+    text.push_str(&names.join(", "));
+    if more > 0 {
+        text.push_str(&format!(" and {more} more"));
+    }
+    text.push_str(". Write `fair action` for one that must");
+}
+
+/// Describes a deadlock: which machine is stuck, what it waits for, and which steps could have
+/// helped (SEMANTICS 9.3).
 pub(crate) fn deadlock_message(code: &Code, rt: &Runtime) -> String {
+    let mut text = stuck_message(code, rt);
+    push_optional_steps(&mut text, rt);
+    text
+}
+
+/// The part of [`deadlock_message`] that a shorter run with the same bug must have too.
+pub(crate) fn stuck_message(code: &Code, rt: &Runtime) -> String {
     let (Some(machine), Some(state), _) = find_deadlocked_machine_info(code, rt) else {
         return "Deadlock detected: no enabled actions remain".to_string();
     };
@@ -673,6 +712,21 @@ fn convert_recorded_events(code: &Code, rt: &Runtime, events: &[TraceEvent]) -> 
                 target: None,
                 payload: non_null_payload(payload),
                 detail: None,
+            },
+            TraceEventKind::Act {
+                machine_name,
+                machine_id,
+                state_name,
+                action_name,
+            } => TraceStep {
+                step,
+                kind: "action".to_string(),
+                machine: format!("{machine_name}({})", machine_id.0),
+                state: Some(state_name.clone()),
+                event: None,
+                target: None,
+                payload: None,
+                detail: Some(action_name.clone()),
             },
             TraceEventKind::GotoState {
                 machine_name,

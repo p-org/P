@@ -526,6 +526,66 @@ fn trace_shrinking_reduces_irrelevant_interleaved_steps() {
 }
 
 #[test]
+fn a_run_that_may_end_among_plain_actions_is_shortened() {
+    // `Noise` can always do something, but nothing that has to happen. What is wrong at the end does
+    // not depend on it.
+    let source = |main: &str, test: &str| {
+        format!(
+            r#"
+            event eGo; event eOpen;
+            spec Closes observes eOpen {{
+                start cold state Closed {{ on eOpen goto Open; }}
+                hot state Open {{ ignore eOpen; }}
+            }}
+            machine Noise {{
+                var n: int;
+                start state S {{ action spin when n < 1 {{ n = n + 1; }} }}
+            }}
+            machine Main {{
+                start state S {{ entry {{ new Noise(); new Noise(); announce eOpen; {main} }} }}
+            }}
+            test tc [main=Main]: {test};
+            "#
+        )
+    };
+    for (main, test, category) in [
+        (
+            "receive { case eGo: {} }",
+            "{ Main, Noise }",
+            BugCategory::Deadlock,
+        ),
+        (
+            "",
+            "assert Closes in { Main, Noise }",
+            BugCategory::LivenessViolation,
+        ),
+    ] {
+        let (_sm, _core, code) = compile_src(&source(main, test));
+        let mut shortened = 0;
+        let mut lengths = std::collections::BTreeSet::new();
+        for seed in 0..40 {
+            let cfg = CheckConfig {
+                schedules: 1,
+                seed,
+                strategy: Strategy::Random,
+                ..CheckConfig::default()
+            };
+            let registry = Arc::new(ForeignRegistry::new());
+            let out = BugFindingEngine::check_plan(Arc::clone(&code), 0, registry, &cfg);
+            let bug = out.report.bug.as_ref().expect("expected bug");
+            assert_eq!(bug.category, category);
+            let message = &bug.message;
+            assert!(message.contains("`spin` of Noise("), "{message}");
+            lengths.insert(bug.shrunk_steps);
+            shortened += usize::from(bug.shrunk_steps < bug.original_steps);
+        }
+        assert!(shortened > 5, "{shortened}");
+        // Only the steps of `Main` are left.
+        assert_eq!(lengths.len(), 1, "{lengths:?}");
+    }
+}
+
+#[test]
 fn blocking_lints_reported_and_enforced_when_strict() {
     // Dead state triggers L0101 blocking lint.
     let src = r#"

@@ -1263,6 +1263,7 @@ impl<'a> Formatter<'a> {
     fn format_state_item(&mut self, item: &StateItem) {
         self.write_indent();
         match item {
+            StateItem::Action(action) => self.format_action(action),
             StateItem::Entry(h, sp) => {
                 self.out.push_str("entry");
                 self.format_handler_ref(h, sp.start + 5, sp.end);
@@ -1342,6 +1343,40 @@ impl<'a> Formatter<'a> {
                 }
             }
         }
+    }
+
+    fn format_action(&mut self, action: &ActionDecl) {
+        // The words are not keywords, so the lexer calls them names.
+        let mut end = action.span.start;
+        if action.is_fair {
+            self.out.push_str("fair ");
+            end += 4;
+            if let Some(word) =
+                self.find_token_in_range(TokenKind::Ident, end, action.name.span.start)
+            {
+                self.flush_inline_comments(word.span.start, Some(end), true, false);
+                end = word.span.end;
+            }
+        } else {
+            end += 6;
+        }
+        self.out.push_str("action ");
+        self.flush_inline_comments(action.name.span.start, Some(end), true, false);
+        self.out.push_str(action.name.as_str());
+        end = action.name.span.end;
+        if let Some(when) = &action.when {
+            let start = when.span().start;
+            if let Some(word) = self.find_token_in_range(TokenKind::Ident, end, start) {
+                self.flush_inline_comments(word.span.start, Some(end), false, false);
+                end = word.span.end;
+            }
+            self.push_space_unless_line_indent();
+            self.out.push_str("when ");
+            self.flush_inline_comments(start, Some(end), true, false);
+            self.format_expr(when, 0, true);
+            end = when.span().end;
+        }
+        self.format_anon_handler(&action.handler, end);
     }
 
     fn format_handler_ref(&mut self, h: &HandlerRef, kw_end: u32, item_end: u32) {
@@ -3471,6 +3506,7 @@ fn state_item_span(item: &StateItem) -> Span {
         | StateItem::Ignore(_, sp)
         | StateItem::OnDo { span: sp, .. }
         | StateItem::OnGoto { span: sp, .. } => *sp,
+        StateItem::Action(action) => action.span,
     }
 }
 

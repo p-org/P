@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use p_ir::CoreProgram;
 use p_span::SourceMap;
 use p_vm::code::{
-    CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeConst, FuncId, Instr, Reg, StateActionCode,
+    CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeConst, CodeState, FuncId, Instr, Reg,
+    StateActionCode,
 };
 use p_vm::runtime::{Runtime, RuntimeConfig};
 use p_vm::{ActionKind, ForeignRegistry, MachineInstanceId, StepAction, TransitionMeta, VmStepper};
@@ -499,34 +500,10 @@ fn collect_reachable_funs(code: &Code, roots: &[FuncId]) -> FxHashSet<FuncId> {
 }
 
 fn collect_machine_root_funs(code: &Code, machine_id: u32) -> Vec<FuncId> {
-    let mut roots = Vec::new();
-    let Some(mdef) = code.machines.get(machine_id as usize) else {
-        return roots;
-    };
-    for st in &mdef.states {
-        if let Some(f) = st.entry {
-            roots.push(f);
-        }
-        if let Some(f) = st.exit {
-            roots.push(f);
-        }
-        for act in st.handlers.values() {
-            match *act {
-                StateActionCode::Do { handler } => roots.push(handler),
-                StateActionCode::Goto {
-                    transition_fn: Some(tf),
-                    ..
-                } => roots.push(tf),
-                StateActionCode::Defer
-                | StateActionCode::Ignore
-                | StateActionCode::Goto {
-                    transition_fn: None,
-                    ..
-                } => {}
-            }
-        }
-    }
-    roots
+    (code.machines.get(machine_id as usize).into_iter())
+        .flat_map(|m| &m.states)
+        .flat_map(CodeState::code)
+        .collect()
 }
 
 fn has_nondet_in_loop(code: &Code, fun_idx: usize, fun_has_nondet: &[bool]) -> bool {

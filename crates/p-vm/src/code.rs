@@ -302,7 +302,43 @@ pub struct CodeState {
     pub entry_is_own_step: bool,
     /// Handlers keyed by dense non-ghost event ID (`0 = null`, `1 = halt`).
     pub handlers: BTreeMap<u32, StateActionCode>,
+    pub actions: Vec<CodeAction>,
     pub span: Span,
+}
+
+/// `fair action name when cond { ... }` of a [`CodeState`].
+#[derive(Clone, Debug)]
+pub struct CodeAction {
+    pub name: SmolStr,
+    pub is_fair: bool,
+    /// Returns whether the action is possible, and changes nothing.
+    pub when: Option<FuncId>,
+    pub body: FuncId,
+    pub span: Span,
+}
+
+impl CodeMachine {
+    /// Whether any state of the machine has an action.
+    pub fn has_actions(&self) -> bool {
+        self.states.iter().any(|s| !s.actions.is_empty())
+    }
+}
+
+impl CodeState {
+    /// All functions that run because of this state: its entry and exit code, its handlers, and
+    /// its actions with their conditions.
+    pub fn code(&self) -> impl Iterator<Item = FuncId> + '_ {
+        let handlers = self.handlers.values().filter_map(|action| match action {
+            StateActionCode::Do { handler } => Some(*handler),
+            StateActionCode::Goto { transition_fn, .. } => *transition_fn,
+            StateActionCode::Defer | StateActionCode::Ignore => None,
+        });
+        let actions = (self.actions.iter()).flat_map(|a| a.when.into_iter().chain([a.body]));
+        (self.entry.into_iter())
+            .chain(self.exit)
+            .chain(handlers)
+            .chain(actions)
+    }
 }
 
 /// Compiled machine, spec monitor, or scenario monitor metadata.

@@ -21,7 +21,7 @@ use p_vm::codec::{decode_canonical, encode_canonical, encode_state_key};
 use p_vm::hash::hash_full_with_unhashed;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
 use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
-use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
+use p_vm::{BufferKind, ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bugfinding::{CheckOutcome, plan_has_hot_spec, specs_without_events};
@@ -40,7 +40,7 @@ use crate::quality::coverage::CoverageAggregator;
 use crate::quality::lint::run_lints;
 use crate::quality::shrink::{DEFAULT_MAX_SHRINK_REPLAYS, shrink_bug_trace};
 use crate::quality::trace_convert::{
-    deadlock_message, find_hot_monitor_info, format_vm_error, replay_for_bug_report,
+    deadlock_message, format_vm_error, hot_at_end_message, replay_for_bug_report,
 };
 use crate::report::{
     BugCategory, BugSummary, CheckReport, ExecutionTrace, Exploration, LivenessSummary,
@@ -303,7 +303,8 @@ impl ExplicitEngine {
             );
         }
 
-        let enable_dpor = config.enable_dpor && only_queues(&code, plan_idx, config);
+        let enable_dpor =
+            config.enable_dpor && dpor_obstacle(&code, plan_idx, config.default_buffer).is_none();
         let has_queue_bound = config.max_queue_size.is_some();
         match (enable_dpor, config.enable_symmetry) {
             (true, false) if config.mode == ExplicitMode::Dfs && !config.check_liveness => {
@@ -416,8 +417,8 @@ impl ExplicitEngine {
     /// Runs explicit-state exploration with a caller-supplied [`Reduction`] (e.g., DPOR,
     /// symmetry reduction, or composite reduction provided by `W3-A2`).
     ///
-    /// The caller must make sure that `reduction` is correct for the buffers in this test: the
-    /// partial-order reductions of this crate need [`only_queues`].
+    /// The caller must make sure that `reduction` is correct for this test: the partial-order
+    /// reductions of this crate need a test without a [`dpor_obstacle`].
     pub fn run_with_reduction<R: Reduction>(
         core: &CoreProgram,
         code: Arc<Code>,
@@ -540,18 +541,13 @@ fn reductions_without_effect(
     let stats = &out.stats;
     // A bug ends the search early, so a reduction that did nothing until then is no news.
     let searched = !matches!(out.check.report.verdict, Verdict::Bug | Verdict::NotRun);
-    let unordered = code.unordered_machines(plan_idx, config.default_buffer);
+    let obstacle = dpor_obstacle(code, plan_idx, config.default_buffer);
     let source_sets =
         config.mode == ExplicitMode::Dfs && !config.check_liveness && !config.enable_symmetry;
-    if config.enable_dpor && !unordered.is_empty() {
-        add(
-            "dpor",
-            format!(
-                "it needs `[buffer = queue]` on every machine, which {} {} not have",
-                list_names(&unordered),
-                if unordered.len() == 1 { "does" } else { "do" }
-            ),
-        );
+    if config.enable_dpor
+        && let Some(reason) = &obstacle
+    {
+        add("dpor", reason.clone());
     } else if config.enable_dpor && searched && stats.dpor_pruned_actions == 0 {
         add(
             "dpor",
@@ -586,7 +582,7 @@ fn reductions_without_effect(
                 "no two states differed only in which machine is which. A place in a `seq` or a \
                  number of its own is enough to tell a machine from the others",
             );
-            if config.enable_dpor && source_sets && unordered.is_empty() {
+            if config.enable_dpor && source_sets && obstacle.is_none() {
                 reason.push_str(". It also leaves `--dpor` hardly any step to skip");
             }
         }
@@ -603,10 +599,25 @@ fn list_names(names: &[&str]) -> String {
     }
 }
 
-/// Whether every machine of the test has a `queue`, which partial-order reduction needs.
-pub(crate) fn only_queues(code: &Code, plan_idx: usize, config: &ExplicitConfig) -> bool {
-    code.unordered_machines(plan_idx, config.default_buffer)
-        .is_empty()
+/// What partial-order reduction cannot handle in the test, if anything. It takes the messages of a
+/// machine to come in one order, and a machine to have one thing to do at a time.
+pub fn dpor_obstacle(code: &Code, plan_idx: usize, default_buffer: BufferKind) -> Option<String> {
+    let unordered = code.unordered_machines(plan_idx, default_buffer);
+    if !unordered.is_empty() {
+        return Some(format!(
+            "it needs `[buffer = queue]` on every machine, which {} {} not have",
+            list_names(&unordered),
+            if unordered.len() == 1 { "does" } else { "do" }
+        ));
+    }
+    let acting = code.machines_with_actions(plan_idx);
+    (!acting.is_empty()).then(|| {
+        format!(
+            "it does not support actions, which {} {}",
+            list_names(&acting),
+            if acting.len() == 1 { "has" } else { "have" }
+        )
+    })
 }
 
 pub(crate) fn runtime_config_for(code: &Code, config: &ExplicitConfig) -> RuntimeConfig {
@@ -827,27 +838,21 @@ fn classify_action(rt: &Runtime, action: StepAction) -> (MachineInstanceId, bool
             let is_fair = rt.is_waiting_fair_choose(actor);
             (actor, is_fair, Some(choice))
         }
-        StepAction::Deliver { actor, .. } => (actor, false, None),
+        StepAction::Deliver { actor, .. } | StepAction::Act { actor, .. } => (actor, false, None),
     }
 }
 
-/// Checks quiescence bugs (hot `spec` monitor or blocked `receive` deadlock) on a terminal state.
+/// Checks quiescence bugs (hot `spec` monitor or blocked `receive` deadlock) on a state in which the
+/// run may end ([`Runtime::may_end`]).
 pub(crate) fn check_quiescence_bug(
     code: &Code,
     rt: &Runtime,
     actions: &[StepAction],
 ) -> Option<FoundExplicitBug> {
     if rt.has_hot_monitor() {
-        let (m_label, st_name, _) = find_hot_monitor_info(code, rt);
-        let message = match (m_label, st_name) {
-            (Some(m), Some(s)) => {
-                format!("Liveness violation: monitor {m} ended in hot state '{s}' at termination")
-            }
-            _ => "Liveness violation: monitor ended in hot state at termination".to_string(),
-        };
         return Some(FoundExplicitBug {
             category: BugCategory::LivenessViolation,
-            message,
+            message: hot_at_end_message(code, rt),
             actions: actions.to_vec(),
             is_liveness_cycle: false,
             liveness_ce: None,
@@ -1121,7 +1126,7 @@ fn run_dfs<R: Reduction>(
         let child_depth = frame.depth + 1;
 
         let (actor, is_fair_choose, chosen_branch) = classify_action(&frame.rt, action);
-        let delivered = graph.as_mut().and_then(|g| g.message_of(&frame.rt, action));
+        let fair_step = graph.as_mut().and_then(|g| g.step_of(&frame.rt, action));
         let mut child_rt = frame.rt.clone();
 
         match stats.step(&mut child_rt, action) {
@@ -1167,7 +1172,7 @@ fn run_dfs<R: Reduction>(
                                 is_fair_choose,
                                 chosen_branch,
                                 visited_cold_monitors: meta.cold_visited_monitors.clone(),
-                                delivered,
+                                fair_step,
                             },
                         );
                     }
@@ -1175,7 +1180,8 @@ fn run_dfs<R: Reduction>(
                 }
 
                 let child_enabled = child_rt.enabled_actions();
-                if child_enabled.is_empty() {
+                let may_end = child_rt.may_end(&child_enabled);
+                if may_end {
                     let mut candidate_actions = action_path.clone();
                     candidate_actions.push(action);
                     if let Some(bug) = check_quiescence_bug(&code, &child_rt, &candidate_actions) {
@@ -1219,13 +1225,13 @@ fn run_dfs<R: Reduction>(
                             is_fair_choose,
                             chosen_branch,
                             visited_cold_monitors: meta.cold_visited_monitors.clone(),
-                            delivered,
+                            fair_step,
                         },
                     );
                 }
 
+                stats.final_states += usize::from(may_end);
                 if child_enabled.is_empty() {
-                    stats.final_states += 1;
                     if let Some(ref mut g) = graph {
                         g.mark_fully_expanded(child_id);
                     }
@@ -1427,7 +1433,8 @@ fn run_bfs<R: Reduction>(
                     }
 
                     let child_enabled = child_rt.enabled_actions();
-                    if child_enabled.is_empty() {
+                    let may_end = child_rt.may_end(&child_enabled);
+                    if may_end {
                         let path = reconstruct_bfs_path(&parents, node.state_id, action);
                         if let Some(bug) = check_quiescence_bug(&code, &child_rt, &path) {
                             found_bug = Some(bug);
@@ -1453,9 +1460,8 @@ fn run_bfs<R: Reduction>(
                         stats.max_depth_reached = child_depth;
                     }
 
-                    if child_enabled.is_empty() {
-                        stats.final_states += 1;
-                    } else {
+                    stats.final_states += usize::from(may_end);
+                    if !child_enabled.is_empty() {
                         if child_depth >= config.max_depth {
                             stats.limits.hit(LimitKind::Depth);
                         } else {
@@ -1611,7 +1617,8 @@ fn run_parallel_bfs(
                                 Ok(_) => {
                                     let child_hash = keyer.state_hash(&mut child_rt);
                                     let child_enabled = child_rt.enabled_actions();
-                                    if child_enabled.is_empty()
+                                    let may_end = child_rt.may_end(&child_enabled);
+                                    if may_end
                                         && let Some(qbug) =
                                             check_quiescence_bug(&code_c, &child_rt, &[])
                                     {
@@ -1644,9 +1651,8 @@ fn run_parallel_bfs(
                                         ShardedInsertStatus::Inserted => {
                                             local.max_depth_reached =
                                                 local.max_depth_reached.max(next_depth);
-                                            if child_enabled.is_empty() {
-                                                local.final_states += 1;
-                                            } else {
+                                            local.final_states += usize::from(may_end);
+                                            if !child_enabled.is_empty() {
                                                 if next_depth >= config.max_depth {
                                                     local.limits.hit(LimitKind::Depth);
                                                 } else {
@@ -1820,7 +1826,8 @@ fn run_parallel_split_dfs(
                     Ok(_) => {
                         let child_hash = keyer.state_hash(&mut child_rt);
                         let child_enabled = child_rt.enabled_actions();
-                        if child_enabled.is_empty() {
+                        let may_end = child_rt.may_end(&child_enabled);
+                        if may_end {
                             let mut bug_path = path.clone();
                             bug_path.push(action);
                             if let Some(bug) = check_quiescence_bug(&code, &child_rt, &bug_path) {
@@ -1845,9 +1852,8 @@ fn run_parallel_split_dfs(
                                 if cur_depth + 1 > stats.max_depth_reached {
                                     stats.max_depth_reached = cur_depth + 1;
                                 }
-                                if child_enabled.is_empty() {
-                                    stats.final_states += 1;
-                                } else {
+                                stats.final_states += usize::from(may_end);
+                                if !child_enabled.is_empty() {
                                     if cur_depth + 1 >= config.max_depth {
                                         stats.limits.hit(LimitKind::Depth);
                                     } else {
@@ -1988,7 +1994,8 @@ fn run_parallel_split_dfs(
                             Ok(_) => {
                                 let child_hash = keyer.state_hash(&mut child_rt);
                                 let child_enabled = child_rt.enabled_actions();
-                                if child_enabled.is_empty() {
+                                let may_end = child_rt.may_end(&child_enabled);
+                                if may_end {
                                     let mut bug_path = path.clone();
                                     bug_path.push(action);
                                     if let Some(qbug) =
@@ -2026,8 +2033,8 @@ fn run_parallel_split_dfs(
                                     ShardedInsertStatus::Inserted => {
                                         local.max_depth_reached =
                                             local.max_depth_reached.max(child_depth);
+                                        local.final_states += usize::from(may_end);
                                         if child_enabled.is_empty() {
-                                            local.final_states += 1;
                                             continue;
                                         }
                                         path.push(action);
@@ -2203,7 +2210,8 @@ fn run_iddfs<R: Reduction>(
                     }
 
                     let child_enabled = child_rt.enabled_actions();
-                    if child_enabled.is_empty() {
+                    let may_end = child_rt.may_end(&child_enabled);
+                    if may_end {
                         let mut bug_actions = action_path.clone();
                         bug_actions.push(action);
                         if let Some(bug) = check_quiescence_bug(&code, &child_rt, &bug_actions) {
@@ -2230,8 +2238,8 @@ fn run_iddfs<R: Reduction>(
                         stats.max_depth_reached = child_depth;
                     }
 
+                    stats.final_states += usize::from(may_end);
                     if child_enabled.is_empty() {
-                        stats.final_states += 1;
                         continue;
                     }
 

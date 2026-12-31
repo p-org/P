@@ -14,9 +14,9 @@ use smol_str::SmolStr;
 
 use crate::hir::{
     EVENT_HALT, EVENT_NULL, EnumElemId, EnumId, EventId, EventSetId, ForeignTypeId, FunId, FunRole,
-    HirEnum, HirEnumElem, HirEvent, HirEventSet, HirFun, HirInterface, HirMachine, HirModuleDecl,
-    HirPure, HirState, HirStateAction, HirTestDecl, HirTypeDef, HirVar, ImplId, InterfaceId,
-    MachineId, ModuleId, Program, PureId, StateId, TestId, TypeDefId, VarId, VarRole,
+    HirAction, HirEnum, HirEnumElem, HirEvent, HirEventSet, HirFun, HirInterface, HirMachine,
+    HirModuleDecl, HirPure, HirState, HirStateAction, HirTestDecl, HirTypeDef, HirVar, ImplId,
+    InterfaceId, MachineId, ModuleId, Program, PureId, StateId, TestId, TypeDefId, VarId, VarRole,
 };
 use crate::index::SymbolRef;
 use crate::ty::PType;
@@ -69,6 +69,19 @@ pub enum FunAstRef {
         item_idx: usize,
     },
     AnonOnGoto {
+        file_idx: usize,
+        decl_idx: usize,
+        state_idx: usize,
+        item_idx: usize,
+    },
+    ActionBody {
+        file_idx: usize,
+        decl_idx: usize,
+        state_idx: usize,
+        item_idx: usize,
+    },
+    /// Its body is an expression, see [`lookup_action_condition`].
+    ActionCondition {
         file_idx: usize,
         decl_idx: usize,
         state_idx: usize,
@@ -1214,6 +1227,7 @@ fn resolve_machine_decl(
             exit: None,
             handlers: BTreeMap::new(),
             handler_order: Vec::new(),
+            actions: Vec::new(),
             span: st.name.span,
         });
         prog.machines[mid.0 as usize]
@@ -1231,6 +1245,76 @@ fn resolve_machine_decl(
         };
         for (item_idx, item) in st.items.iter().enumerate() {
             match item {
+                StateItem::Action(action) => {
+                    if is_monitor {
+                        diag.report(
+                            Diagnostic::error(
+                                action.span,
+                                "a spec has no actions: it only reacts to the events that it \
+                                 observes",
+                            )
+                            .with_code(codes::E_SPEC_PURITY),
+                        )?;
+                        continue;
+                    }
+                    let state = &prog.machines[mid.0 as usize].states[sid.0 as usize];
+                    let same_name = |a: &&HirAction| a.name == action.name.name;
+                    if let Some(first) = state.actions.iter().find(same_name) {
+                        diag.report(
+                            Diagnostic::error(
+                                action.name.span,
+                                format!(
+                                    "state '{}' has two actions named '{}'",
+                                    st.name.as_str(),
+                                    action.name.as_str()
+                                ),
+                            )
+                            .with_code(codes::E_DUP_HANDLER)
+                            .with_secondary(first.span, "the first one is here"),
+                        )?;
+                        continue;
+                    }
+                    let when = action.when.as_ref().map(|cond| {
+                        add_anon_fun(
+                            mid,
+                            FunRole::ActionCondition,
+                            Vec::new(),
+                            PType::Bool,
+                            cond.span(),
+                            FunAstRef::ActionCondition {
+                                file_idx,
+                                decl_idx,
+                                state_idx,
+                                item_idx,
+                            },
+                            prog,
+                            ast_index,
+                        )
+                    });
+                    let body = add_anon_fun(
+                        mid,
+                        FunRole::ActionBody,
+                        Vec::new(),
+                        PType::Null,
+                        action.handler.span,
+                        FunAstRef::ActionBody {
+                            file_idx,
+                            decl_idx,
+                            state_idx,
+                            item_idx,
+                        },
+                        prog,
+                        ast_index,
+                    );
+                    let state = &mut prog.machines[mid.0 as usize].states[sid.0 as usize];
+                    state.actions.push(HirAction {
+                        name: action.name.name.clone(),
+                        is_fair: action.is_fair,
+                        when,
+                        body,
+                        span: action.name.span,
+                    });
+                }
                 StateItem::Entry(href, sp) => {
                     if prog.machines[mid.0 as usize].states[sid.0 as usize]
                         .entry
@@ -1543,7 +1627,6 @@ fn resolve_handler_ref(
             }
         }
         HandlerRef::Anon(anon) => {
-            let fid = FunId(prog.funs.len() as u32);
             let mut params = Vec::new();
             if let Some(p) = &anon.param {
                 let _ = check_global_param_collision(&p.name, "parameter", prog, diag)?;
@@ -1559,31 +1642,55 @@ fn resolve_handler_ref(
                 );
                 params.push(vid);
             }
-            prog.funs.push(HirFun {
-                id: fid,
-                name: SmolStr::new(format!("__anon_{}", fid.0)),
-                owner: Some(mid),
+            Ok(Some(add_anon_fun(
+                mid,
                 role,
-                is_anon: true,
-                is_foreign: false,
                 params,
-                ret: PType::Null,
-                ret_var: None,
-                declared_creates: None,
-                creates: BTreeSet::new(),
-                locals: Vec::new(),
-                body: Vec::new(),
-                requires: Vec::new(),
-                ensures: Vec::new(),
-                caps: Default::default(),
-                callees: Vec::new(),
-                span: anon.span,
-            });
-            prog.machines[mid.0 as usize].funs.push(fid);
-            ast_index.fun_ast.insert(fid, anon_ref);
-            Ok(Some(fid))
+                PType::Null,
+                anon.span,
+                anon_ref,
+                prog,
+                ast_index,
+            )))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_anon_fun(
+    mid: MachineId,
+    role: FunRole,
+    params: Vec<VarId>,
+    ret: PType,
+    span: Span,
+    ast_ref: FunAstRef,
+    prog: &mut Program,
+    ast_index: &mut AstIndex,
+) -> FunId {
+    let fid = FunId(prog.funs.len() as u32);
+    prog.funs.push(HirFun {
+        id: fid,
+        name: SmolStr::new(format!("__anon_{}", fid.0)),
+        owner: Some(mid),
+        role,
+        is_anon: true,
+        is_foreign: false,
+        params,
+        ret,
+        ret_var: None,
+        declared_creates: None,
+        creates: BTreeSet::new(),
+        locals: Vec::new(),
+        body: Vec::new(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        caps: Default::default(),
+        callees: Vec::new(),
+        span,
+    });
+    prog.machines[mid.0 as usize].funs.push(fid);
+    ast_index.fun_ast.insert(fid, ast_ref);
+    fid
 }
 
 fn insert_state_action(
@@ -1613,9 +1720,44 @@ fn insert_state_action(
     Ok(())
 }
 
+/// The `when` condition of an action.
+pub fn lookup_action_condition(files: &[ProgramFile], r: FunAstRef) -> Option<&ast::Expr> {
+    let FunAstRef::ActionCondition {
+        file_idx,
+        decl_idx,
+        state_idx,
+        item_idx,
+    } = r
+    else {
+        return None;
+    };
+    if let TopDecl::Machine(m) = &files[file_idx].decls[decl_idx]
+        && let StateItem::Action(action) = &m.states[state_idx].items[item_idx]
+    {
+        action.when.as_ref()
+    } else {
+        None
+    }
+}
+
 /// Utility to look up a `FunBody` from `AstIndex` for Pass 2.
 pub fn lookup_fun_body(files: &[ProgramFile], r: FunAstRef) -> Option<&ast::FunBody> {
     match r {
+        FunAstRef::ActionCondition { .. } => None,
+        FunAstRef::ActionBody {
+            file_idx,
+            decl_idx,
+            state_idx,
+            item_idx,
+        } => {
+            if let TopDecl::Machine(m) = &files[file_idx].decls[decl_idx]
+                && let StateItem::Action(action) = &m.states[state_idx].items[item_idx]
+            {
+                Some(&action.handler.body)
+            } else {
+                None
+            }
+        }
         FunAstRef::GlobalFun { file_idx, decl_idx } => {
             if let TopDecl::Fun(f) = &files[file_idx].decls[decl_idx] {
                 f.body.as_ref()

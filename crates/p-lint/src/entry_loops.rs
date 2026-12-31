@@ -21,7 +21,7 @@ pub(crate) fn check(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
                 )
                 .with_code(codes::W_ENTRY_LOOP)
                 .with_help(
-                    "other machines run between two rounds, but the machine takes no message while it loops; to let it take messages, do one round per event, for example one that the machine sends to itself",
+                    "other machines run between two rounds, but the machine takes no message while it loops; to let it take messages, make each round a `fair action` of the state",
                 ),
             );
         }

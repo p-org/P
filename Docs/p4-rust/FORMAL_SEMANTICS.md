@@ -129,7 +129,10 @@ Resume    st = wait(cases, κ),  j ∈ can(a),  b[j] = (_, ev, v)
 Idle      st = ready, acc(a) = ∅, idle(q) = s̄                →  st := run(s̄, false)
           st = wait(cases, κ), acc(a) = ∅, cases(idle) = s̄   →  st := run(s̄; κ, false)
 Act       st = ready, (g, _, s̄) ∈ act(q), ⟦g⟧σ = true        →  st := run(s̄, false)
+                                          ⟦g⟧σ = err         →  ↯
 ```
+
+A checker may report a guard that fails as soon as the machine is ready, because this step is then possible.
 
 `fin` marks the end of entry code. It sets `i := •`. It also takes effect if the entry code ends early by `goto` or `raise`.
 

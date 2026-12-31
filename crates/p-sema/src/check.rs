@@ -10,8 +10,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
 use crate::env::{
-    AstIndex, alloc_var, check_global_param_collision, lookup_fun_body, resolve_event_ref,
-    resolve_type_expr,
+    AstIndex, alloc_var, check_global_param_collision, lookup_action_condition, lookup_fun_body,
+    resolve_event_ref, resolve_type_expr,
 };
 use crate::hir::{
     EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,
@@ -267,6 +267,10 @@ pub fn check_function_bodies(
         let Some(&ast_ref) = ast_index.fun_ast.get(&fid) else {
             continue;
         };
+        if let Some(cond) = lookup_action_condition(files, ast_ref) {
+            check_action_condition(fid, cond, prog, diag)?;
+            continue;
+        }
         let Some(body) = lookup_fun_body(files, ast_ref) else {
             continue; // Foreign / abstract function
         };
@@ -416,6 +420,44 @@ pub fn check_capabilities_and_creates(
         }
     }
 
+    Ok(())
+}
+
+/// Turns the condition into the body `return cond;`.
+fn check_action_condition(
+    fid: FunId,
+    cond: &Expr,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let mut ctx = BodyChecker {
+        fid,
+        owner: prog.funs[fid.0 as usize].owner,
+        locals: FxHashMap::default(),
+        loop_depth: 0,
+        verif_mode: false,
+        quant_binders: Vec::new(),
+        prog,
+        diag,
+    };
+    let value = ctx.check_expr(cond)?;
+    if !value.ty.is_error() && !is_same_type(&value.ty, &PType::Bool, prog) {
+        diag.report(
+            Diagnostic::error(
+                value.span,
+                format!(
+                    "a `when` condition is a 'bool', but this has type '{}'",
+                    format_type(&value.ty, prog)
+                ),
+            )
+            .with_code(codes::E_TYPE_MISMATCH),
+        )?;
+    }
+    let span = value.span;
+    prog.funs[fid.0 as usize].body = vec![HirStmt::Return {
+        value: Some(value),
+        span,
+    }];
     Ok(())
 }
 

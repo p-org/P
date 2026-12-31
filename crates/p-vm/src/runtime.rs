@@ -11,14 +11,15 @@ use p_ir::p_sema::{MachineKind, Temperature};
 use crate::VmStepper;
 use crate::buffer::{self, BufferKind};
 use crate::code::{
-    CODE_EVENT_HALT, CODE_EVENT_NULL, Code, FuncId, Instr, Pc, RecvCaseCode, Reg, StateActionCode,
+    CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeAction, CodeState, FuncId, Instr, Pc, RecvCaseCode,
+    Reg, StateActionCode,
 };
 use crate::codec;
 use crate::foreign::ForeignRegistry;
 use crate::hash;
 use crate::meta::{
-    ActionKind, MachineInstanceId, SendTarget, StepAction, TemperatureSummary, TransitionMeta,
-    VmError,
+    ActionKind, FairStep, MachineInstanceId, SendTarget, StepAction, TemperatureSummary,
+    TransitionMeta, VmError,
 };
 use crate::replay::{CoverageTracker, TraceEventKind, TraceRecorder};
 use crate::value::{StringInterner, Value};
@@ -213,6 +214,10 @@ pub struct MachineInstance {
     pub state: u32,
     pub queue: VecDeque<QueuedEvent>,
     pub stage: MachineStage,
+    /// The actions of the state whose condition holds, worked out each time the machine becomes
+    /// ready. Conditions read only the fields, so nothing else can change this, and it is not a
+    /// part of the state that is hashed.
+    pub ready_actions: Vec<u32>,
     pub halted: bool,
     pub(crate) hashed_contrib: Option<u128>,
     pub(crate) dirty: bool,
@@ -284,6 +289,8 @@ struct StepCtx {
     /// machines could run. Every step begins at such a point, so this never outlives a step and
     /// is not part of the state.
     visible: bool,
+    /// What the outermost function returned.
+    returned: Option<Value>,
 }
 
 impl StepCtx {
@@ -612,11 +619,11 @@ impl Runtime {
             .collect()
     }
 
-    /// Returns `true` when no action is enabled yet at least one live actor is blocked
-    /// in `receive`. (Deferred-only events in an `Idle` machine at quiescence are valid P
+    /// Returns `true` if the run may end here while at least one live actor is blocked in
+    /// `receive`. (Deferred-only events in an `Idle` machine at quiescence are valid P
     /// termination, matching `Integration/Correct/SEM_OneMachine_18`.)
     pub fn is_deadlocked(&self) -> bool {
-        self.enabled_actions().is_empty() && self.has_blocked_receives()
+        self.has_blocked_receives() && self.may_end(&self.enabled_actions())
     }
 
     /// Returns what the last step did before it failed, if it failed after it had started.
@@ -885,6 +892,7 @@ impl Runtime {
             state: start_state,
             queue: VecDeque::new(),
             stage: MachineStage::PendingEntry { payload },
+            ready_actions: Vec::new(),
             halted: false,
             hashed_contrib: None,
             dirty: true,
@@ -1063,7 +1071,99 @@ impl Runtime {
         Ok(meta)
     }
 
+    /// The action that `action` starts, with the state it belongs to.
+    pub fn action_code(&self, action: StepAction) -> Option<(&CodeState, &CodeAction)> {
+        let StepAction::Act { actor, index } = action else {
+            return None;
+        };
+        let m = &self.machines[self.actor_index(actor)?];
+        let state = &self.code.machines[m.machine_id as usize].states[m.state as usize];
+        Some((state, state.actions.get(index)?))
+    }
+
+    /// Returns `true` if nothing ever forces `action` to happen: it starts a plain action.
+    pub fn is_optional(&self, action: StepAction) -> bool {
+        self.action_code(action).is_some_and(|(_, a)| !a.is_fair)
+    }
+
+    /// Returns `true` if a run may end here, although it can also go on with the `enabled` steps:
+    /// only plain actions are possible (SEMANTICS 9.1).
+    pub fn may_end(&self, enabled: &[StepAction]) -> bool {
+        enabled.iter().all(|&action| self.is_optional(action))
+    }
+
+    /// The step that fairness counts when `action` is taken, if it counts it apart from the other
+    /// steps of the machine.
+    ///
+    /// Without actions, a machine with a `queue` has only one step at a time, so that being fair to
+    /// the machine is enough. This leaves out those steps.
+    pub fn fair_step(&self, action: StepAction) -> Option<FairStep> {
+        let actor = action.actor();
+        let m = &self.machines[self.actor_index(actor)?];
+        match action {
+            StepAction::Deliver { queue_index, .. } => {
+                Some(FairStep::Message(self.encode_message(actor, queue_index)?))
+            }
+            StepAction::Act { index, .. } => {
+                let (_, code) = self.action_code(action)?;
+                code.is_fair.then_some(FairStep::Action {
+                    state: m.state,
+                    index: index as u32,
+                })
+            }
+            StepAction::RunActor(_) if self.code.machines[m.machine_id as usize].has_actions() => {
+                let message = match &m.stage {
+                    MachineStage::Idle => self.find_next_dequeue_index(m),
+                    MachineStage::WaitingReceive { cases, .. } => {
+                        Self::find_receive_match_or_halt(&m.queue, cases).map(|(i, _)| i)
+                    }
+                    _ => return None,
+                };
+                match message {
+                    Some(index) => Some(FairStep::Message(self.encode_message(actor, index)?)),
+                    // In `receive` a machine has no actions, so there is nothing that could run
+                    // again and again in place of `case null`.
+                    None if m.stage == MachineStage::Idle => {
+                        Some(FairStep::Null { state: m.state })
+                    }
+                    None => None,
+                }
+            }
+            StepAction::RunActor(_) | StepAction::Choose { .. } => None,
+        }
+    }
+
     // ---- Execution core ----
+
+    /// Works out which actions are possible, if the machine is ready.
+    fn update_ready_actions(&mut self, actor_idx: usize, ctx: &mut StepCtx) -> Result<(), VmError> {
+        let m = &mut self.machines[actor_idx];
+        m.ready_actions.clear();
+        let declared = &self.code.machines[m.machine_id as usize].states[m.state as usize].actions;
+        if declared.is_empty() || m.halted || m.stage != MachineStage::Idle {
+            return Ok(());
+        }
+        let conditions: Vec<Option<FuncId>> = declared.iter().map(|a| a.when).collect();
+        let mut ready = Vec::new();
+        for (index, when) in conditions.into_iter().enumerate() {
+            let holds = match when {
+                None => true,
+                Some(func_id) => {
+                    let frame =
+                        self.make_frame_with_optional_payload(func_id, Value::Null, None)?;
+                    let owner = ExecOwner::Actor(actor_idx);
+                    ctx.returned = None;
+                    self.run_frames(owner, vec![frame], TransitionCont::None, ctx)?;
+                    ctx.returned == Some(Value::Bool(true))
+                }
+            };
+            if holds {
+                ready.push(index as u32);
+            }
+        }
+        self.machines[actor_idx].ready_actions = ready;
+        Ok(())
+    }
 
     fn make_frame_with_optional_payload(
         &self,
@@ -1361,6 +1461,7 @@ impl Runtime {
         self.machines[actor_idx].halted = true;
         self.machines[actor_idx].queue.clear();
         self.machines[actor_idx].stage = MachineStage::Idle;
+        self.machines[actor_idx].ready_actions.clear();
         self.mark_machine_dirty(actor_idx);
 
         if let Some(ref mut trace) = self.trace {
@@ -1907,10 +2008,13 @@ impl Runtime {
                             .map(|r| frame.regs[r as usize].clone())
                             .unwrap_or(Value::Null);
                         let popped = frames.pop().unwrap();
-                        if let Some(caller) = frames.last_mut()
-                            && let Some(dst) = popped.return_dst
-                        {
-                            caller.regs[dst as usize] = ret_val;
+                        match frames.last_mut() {
+                            Some(caller) => {
+                                if let Some(dst) = popped.return_dst {
+                                    caller.regs[dst as usize] = ret_val;
+                                }
+                            }
+                            None => ctx.returned = Some(ret_val),
                         }
                     }
 
@@ -2766,6 +2870,47 @@ impl Runtime {
         // The message to take, if the action names one.
         let mut explicit_inbox_index = None;
         let (actor, actor_idx, kind, frames, cont) = match action {
+            StepAction::Act { actor, index } => {
+                let ready = self.actor_index(actor).filter(|&idx| {
+                    let m = &self.machines[idx];
+                    !m.halted && m.ready_actions.contains(&(index as u32))
+                });
+                let Some(actor_idx) = ready else {
+                    return Err(VmError::InvalidOperation(format!(
+                        "actor {} cannot start action {index} now",
+                        actor.0
+                    )));
+                };
+                let m = &self.machines[actor_idx];
+                let (machine_id, state_id) = (m.machine_id, m.state);
+                let mdef = &self.code.machines[machine_id as usize];
+                let state = &mdef.states[state_id as usize];
+                let body = state.actions[index].body;
+                if let Some(ref mut trace) = self.trace {
+                    trace.record(
+                        self.step_count,
+                        TraceEventKind::Act {
+                            machine_name: mdef.name.to_string(),
+                            machine_id: actor,
+                            state_name: state.name.to_string(),
+                            action_name: state.actions[index].name.to_string(),
+                        },
+                        Some(state.actions[index].span),
+                    );
+                }
+                if let Some(ref mut cov) = self.coverage {
+                    cov.record_action(machine_id, state_id, index as u32);
+                }
+                self.mark_machine_dirty(actor_idx);
+                let frame = self.make_frame_with_optional_payload(body, Value::Null, None)?;
+                (
+                    actor,
+                    actor_idx,
+                    ActionKind::Control,
+                    vec![frame],
+                    TransitionCont::None,
+                )
+            }
             StepAction::Choose { actor, choice } => {
                 let Some(actor_idx) = self.actor_index(actor) else {
                     return Err(VmError::InvalidOperation(format!(
@@ -3217,7 +3362,7 @@ impl Runtime {
             self.mark_machine_dirty(actor_idx);
         }
 
-        Ok(())
+        self.update_ready_actions(actor_idx, ctx)
     }
 }
 
@@ -3258,6 +3403,10 @@ impl VmStepper for Runtime {
                     }
                 }
             }
+            actions.extend(m.ready_actions.iter().map(|&index| StepAction::Act {
+                actor: m.id,
+                index: index as usize,
+            }));
         }
         actions
     }

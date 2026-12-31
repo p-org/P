@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 
 pub use p_ir::BufferKind;
 
-use crate::code::Code;
+use crate::code::{Code, CodeMachine};
 use crate::runtime::QueuedEvent;
 use crate::value::StringInterner;
 
@@ -77,17 +77,28 @@ impl Code {
 
     /// The machines of the plan whose buffer is not a `queue`, by name.
     pub fn unordered_machines(&self, plan_idx: usize, default: BufferKind) -> Vec<&str> {
-        let Some(plan) = self.plans.get(plan_idx) else {
-            return Vec::new();
-        };
-        let mut ids: Vec<u32> = plan.interface_def.values().copied().collect();
-        ids.extend(plan.main);
-        ids.sort_unstable();
-        ids.dedup();
-        ids.into_iter()
-            .filter(|&id| self.buffer_of(id, default) != BufferKind::Queue)
-            .filter_map(|id| self.machines.get(id as usize))
+        self.machines_of_plan(plan_idx)
+            .filter(|m| self.buffer_of(m.id, default) != BufferKind::Queue)
             .map(|m| m.name.as_str())
             .collect()
+    }
+
+    /// The machines of the plan that have actions, by name.
+    pub fn machines_with_actions(&self, plan_idx: usize) -> Vec<&str> {
+        self.machines_of_plan(plan_idx)
+            .filter(|m| m.has_actions())
+            .map(|m| m.name.as_str())
+            .collect()
+    }
+
+    /// The kinds of machines that a run of the plan can contain, each once.
+    fn machines_of_plan(&self, plan_idx: usize) -> impl Iterator<Item = &CodeMachine> {
+        let plan = self.plans.get(plan_idx);
+        let mut ids: Vec<u32> = (plan.iter())
+            .flat_map(|plan| plan.interface_def.values().copied().chain(plan.main))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        (ids.into_iter()).filter_map(|id| self.machines.get(id as usize))
     }
 }

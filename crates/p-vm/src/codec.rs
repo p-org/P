@@ -643,6 +643,10 @@ pub fn encode_canonical(rt: &Runtime) -> Box<[u8]> {
             }
             MachineStage::Idle => {
                 enc.write_u8(1);
+                enc.write_var_u64(m.ready_actions.len() as u64);
+                for &index in &m.ready_actions {
+                    enc.write_u32(index);
+                }
             }
             MachineStage::WaitingReceive {
                 frames,
@@ -1139,12 +1143,23 @@ pub fn decode_canonical_with(
             });
         }
 
+        let mut ready_actions = Vec::new();
         let stage = match dec.read_u8()? {
             0 => {
                 let payload = dec.read_value(&strings, &registry, foreign_decoder)?;
                 MachineStage::PendingEntry { payload }
             }
-            1 => MachineStage::Idle,
+            1 => {
+                let declared = &code.machines[machine_id as usize].states[state as usize].actions;
+                for _ in 0..dec.read_usize()? {
+                    let index = dec.read_u32()?;
+                    if (index as usize) >= declared.len() {
+                        return Err(format!("invalid action {index} in state {state}"));
+                    }
+                    ready_actions.push(index);
+                }
+                MachineStage::Idle
+            }
             2 => {
                 let frames = dec.read_frames(&code, &strings, &registry, foreign_decoder)?;
                 let cont = dec.read_cont(&strings, &registry, foreign_decoder)?;
@@ -1206,6 +1221,7 @@ pub fn decode_canonical_with(
             state,
             queue,
             stage,
+            ready_actions,
             halted,
             hashed_contrib: None,
             dirty: true,

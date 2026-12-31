@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_ir::p_sema::hir::{EVENT_HALT, EVENT_NULL, EventId, FunId, HirStateAction, VarId};
-use p_ir::{BufferKind, CoreProgram, IrMachine};
+use p_ir::p_sema::hir::{EVENT_HALT, EVENT_NULL, EventId, FunId, HirAction, HirStateAction, VarId};
+use p_ir::{BufferKind, CoreProgram, IrMachine, IrState};
 
 use crate::expr::{EmitCtx, EmitLog, adapt_event_payload, fun_uses_flow};
 use crate::stmt::{HELP_BODY, build_local_names, emit_fun_body, state_entry_param_type};
-use crate::types::{RustTypeRegistry, claim_unique, sanitize_ident};
+use crate::types::{RustTypeRegistry, claim_unique, sanitize_ident, to_upper_ident};
 use crate::writer::RustWriter;
 
 pub(crate) fn emit_machines_rs(
@@ -134,12 +134,10 @@ fn build_method_names(core: &CoreProgram, m: &IrMachine) -> (BTreeMap<FunId, Str
         }
     };
     for st in &m.states {
-        if let Some(ef) = st.entry {
-            register_handler(ef);
-        }
-        if let Some(xf) = st.exit {
-            register_handler(xf);
-        }
+        (st.entry.into_iter())
+            .chain(st.exit)
+            .chain(st.actions.iter().flat_map(|a| a.code()))
+            .for_each(&mut register_handler);
         for (eid, act) in &st.handlers {
             if core.events.get(eid.0 as usize).is_some_and(|e| e.is_ghost) {
                 continue;
@@ -212,6 +210,9 @@ fn emit_machine(
         });
     });
     w.blank();
+
+    let actions = action_variants(reg, m);
+    emit_action_enum(w, &mname, &actions);
 
     // 2. Private Goto & Flow enums
     w.block(&format!("enum {goto_enum}"), |w| {
@@ -384,6 +385,11 @@ fn emit_machine(
             },
         );
         w.blank();
+
+        if !actions.is_empty() {
+            let names = &method_names;
+            emit_action_methods(w, core, reg, m, &actions, names, ids_param, new_outbox);
+        }
 
         // `run_loop` (iterative outer loop: O(1) stack depth for deferred draining + bounded `on null`)
         w.block(
@@ -863,6 +869,152 @@ fn emit_machine(
             );
         }
     });
+}
+
+/// An action of a state, with the name of its variant in the generated `<Machine>Action`.
+struct ActionVariant<'a> {
+    name: String,
+    state: &'a IrState,
+    action: &'a HirAction,
+}
+
+fn action_variants<'a>(reg: &RustTypeRegistry, m: &'a IrMachine) -> Vec<ActionVariant<'a>> {
+    let mut used = BTreeSet::new();
+    let mut out = Vec::new();
+    for state in &m.states {
+        for action in &state.actions {
+            let state_name = &reg.state_names[&(m.id, state.id)];
+            let base = format!("{state_name}{}", to_upper_ident(&action.name));
+            out.push(ActionVariant {
+                name: claim_unique(&mut used, &base),
+                state,
+                action,
+            });
+        }
+    }
+    out
+}
+
+/// `<Machine>Action`, if the machine has actions.
+fn emit_action_enum(w: &mut RustWriter, mname: &str, actions: &[ActionVariant<'_>]) {
+    if actions.is_empty() {
+        return;
+    }
+    let action_enum = format!("{mname}Action");
+    w.writeln("/// The actions of the model. The host decides when to start one that is possible.");
+    w.writeln("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]");
+    w.block(&format!("pub enum {action_enum}"), |w| {
+        for a in actions {
+            w.writeln(&format!("{},", a.name));
+        }
+    });
+    w.blank();
+    w.block(&format!("impl {action_enum}"), |w| {
+        w.writeln("/// The state and the name of the action in the model.");
+        w.block("pub fn name(self) -> &'static str", |w| {
+            w.block("match self", |w| {
+                for a in actions {
+                    let name = format!("{}.{}", a.state.name, a.action.name);
+                    w.writeln(&format!("Self::{} => {name:?},", a.name));
+                }
+            });
+        });
+        w.blank();
+        w.writeln("/// Whether the model says `fair action`: if it stays possible, the host must start it");
+        w.writeln("/// sooner or later. Nothing requires any other action to happen.");
+        w.block("pub fn is_fair(self) -> bool", |w| {
+            w.block("match self", |w| {
+                for a in actions {
+                    w.writeln(&format!("Self::{} => {},", a.name, a.action.is_fair));
+                }
+            });
+        });
+    });
+    w.blank();
+}
+
+/// `enabled_actions` and `act`.
+#[allow(clippy::too_many_arguments)]
+fn emit_action_methods(
+    w: &mut RustWriter,
+    core: &CoreProgram,
+    reg: &RustTypeRegistry,
+    m: &IrMachine,
+    actions: &[ActionVariant<'_>],
+    method_names: &BTreeMap<FunId, String>,
+    ids_param: &str,
+    new_outbox: &str,
+) {
+    let mname = &reg.machine_names[&m.id];
+    let (action_enum, state_enum) = (format!("{mname}Action"), format!("{mname}State"));
+    let (flow_enum, goto_enum) = (format!("{mname}Flow"), format!("{mname}Goto"));
+
+    w.writeln(
+        "/// The actions that are possible now, between two calls of `step`. Changes nothing.",
+    );
+    w.block(
+        &format!("pub fn enabled_actions(&mut self) -> std::result::Result<std::vec::Vec<{action_enum}>, StepError>"),
+        |w| {
+            w.writeln("let mut __p_tmp_found = std::vec::Vec::new();");
+            w.block("if !self.started || self.halted", |w| {
+                w.writeln("return std::result::Result::Ok(__p_tmp_found);");
+            });
+            for a in actions {
+                let state = &reg.state_names[&(m.id, a.state.id)];
+                let mut test = format!("matches!(self.state, {state_enum}::{state})");
+                if let Some(when) = a.action.when {
+                    let when = &method_names[&when];
+                    test.push_str(&format!(" && self.{when}(&mut Outbox::new())?"));
+                }
+                w.block(&format!("if {test}"), |w| {
+                    w.writeln(&format!("__p_tmp_found.push({action_enum}::{});", a.name));
+                });
+            }
+            w.writeln("std::result::Result::Ok(__p_tmp_found)");
+        },
+    );
+    w.blank();
+
+    w.writeln("/// Starts `action`, which must be possible. Fails with the effects from before the failure.");
+    w.block(
+        &format!("pub fn act(&mut self, action: {action_enum}{ids_param}) -> std::result::Result<std::vec::Vec<Effect>, StepFailure>"),
+        |w| {
+            w.writeln(&format!("let mut effects = {new_outbox};"));
+            w.writeln("let result = self.act_into(action, &mut effects);");
+            w.writeln("effects.finish(result)");
+        },
+    );
+    w.blank();
+    w.block(
+        &format!("fn act_into(&mut self, action: {action_enum}, effects: &mut Outbox<'_>) -> std::result::Result<(), StepError>"),
+        |w| {
+            w.block("if !self.enabled_actions()?.contains(&action)", |w| {
+                w.writeln("return std::result::Result::Err(StepError::InvalidOperation(format!(\"action '{}' is not possible now\", action.name())));");
+            });
+            w.writeln("let __p_tmp_next = self.dispatch_action(action, effects)?;");
+            w.writeln("self.run_loop(__p_tmp_next, effects)");
+        },
+    );
+    w.blank();
+    w.block(
+        &format!("fn dispatch_action(&mut self, action: {action_enum}, effects: &mut Outbox<'_>) -> std::result::Result<{flow_enum}<()>, StepError>"),
+        |w| {
+            w.block("match action", |w| {
+                for a in actions {
+                    w.block(&format!("{action_enum}::{} =>", a.name), |w| {
+                        let body = HirStateAction::Do {
+                            handler: a.action.body,
+                            span: a.action.span,
+                        };
+                        emit_null_action_body(
+                            w, core, reg, m, &flow_enum, &goto_enum, method_names, &body,
+                        );
+                    });
+                }
+            });
+        },
+    );
+    w.blank();
 }
 
 #[allow(clippy::too_many_arguments)]

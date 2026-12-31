@@ -2060,3 +2060,117 @@ fn main() {
 "#;
     compile_and_run_generated("buffers", &emitted, Some(harness));
 }
+
+#[test]
+fn the_host_asks_for_the_possible_actions_and_starts_one() {
+    // The names in the model must not clash with the generated ones.
+    let src = r#"
+event eReq: int;
+event eResp;
+
+machine Client {
+    var server: machine;
+    var next: int;
+    var items: seq[int];
+    var ClientAction: int;
+
+    start state Asking {
+        entry (s: machine) { server = s; }
+        action ask when next < 2 {
+            next = next + 1;
+            send server, eReq, next;
+        }
+        fair action enabled_actions when next == 2 { goto Done; }
+        on eResp do { next = 0; }
+    }
+    state Done {
+        entry { send server, eReq, 0; }
+        action act { raise halt; }
+        action broken when items[next] == 1 {}
+        ignore eResp;
+    }
+}
+machine Spawner {
+    start state S {
+        action spawn { new Client(this); }
+    }
+}
+machine Plain { start state S { ignore eResp; } }
+"#;
+    let core = compile_source("Actions.p", src);
+    let options = RustEmitOptions {
+        crate_name: Some("actions_gen".to_string()),
+        ..RustEmitOptions::default()
+    };
+    let emitted = emit_rust(&core, &options).expect("emit Actions");
+    let harness = r#"
+use actions_gen::machines::{Client, ClientAction, Plain, Spawner, SpawnerAction};
+use actions_gen::types::{Effect, Event, MachineId, StepError};
+
+fn main() {
+    let server = MachineId(9);
+    let request = |n| Effect::Send { target: server, event: Event::EReq(n) };
+    let mut c = Client::new(MachineId(1));
+    // Not started yet.
+    assert_eq!(c.enabled_actions().unwrap(), []);
+    assert!(c.start(Some(server)).unwrap().is_empty());
+
+    let ask = c.enabled_actions().unwrap();
+    assert_eq!(ask.len(), 1);
+    assert_eq!(ask[0].name(), "Asking.ask");
+    assert!(!ask[0].is_fair());
+    assert_eq!(c.act(ask[0]).unwrap(), [request(1)]);
+    assert_eq!(c.act(ask[0]).unwrap(), [request(2)]);
+
+    // `ask` is not possible any more, and nothing happens if the host starts it.
+    let leave = c.enabled_actions().unwrap();
+    assert_eq!(leave.len(), 1);
+    assert_eq!(leave[0].name(), "Asking.enabled_actions");
+    assert!(leave[0].is_fair());
+    let failure = c.act(ask[0]).unwrap_err();
+    assert!(matches!(failure.error, StepError::InvalidOperation(_)), "{failure}");
+    assert!(failure.effects.is_empty());
+    assert_eq!(c.next, 2);
+
+    // The entry code of the next state belongs to the action.
+    let mut other = c.clone();
+    assert_eq!(c.act(leave[0]).unwrap(), [request(0)]);
+
+    // A condition that fails is an error, not an action that is impossible.
+    let error = c.enabled_actions().unwrap_err();
+    assert!(!error.to_string().is_empty());
+    c.items = vec![0, 0, 1];
+    let names = |c: &mut Client| -> Vec<&str> {
+        c.enabled_actions().unwrap().into_iter().map(ClientAction::name).collect()
+    };
+    assert_eq!(names(&mut c), ["Done.act", "Done.broken"]);
+    // An action of another state.
+    assert!(c.act(ask[0]).is_err());
+    let halt = c.enabled_actions().unwrap()[0];
+    assert_eq!(c.act(halt).unwrap(), [Effect::Halt]);
+    assert!(c.halted);
+    assert_eq!(c.enabled_actions().unwrap(), []);
+    assert!(c.act(halt).is_err());
+
+    // A message can make an action possible again.
+    assert!(other.step(Event::EResp).unwrap().is_empty());
+    assert_eq!(names(&mut other), ["Asking.ask"]);
+
+    // The host gives the ids of new machines, as for `step`.
+    let mut s = Spawner::new(MachineId(2));
+    let mut new_id = || MachineId(40);
+    s.start(None, &mut new_id).unwrap();
+    let spawn: SpawnerAction = s.enabled_actions().unwrap()[0];
+    let effects = s.act(spawn, &mut new_id).unwrap();
+    assert!(matches!(effects[..], [Effect::Create { id: MachineId(40), .. }]));
+
+    let mut p = Plain::new(MachineId(3));
+    p.start(None).unwrap();
+}
+"#;
+    compile_and_run_generated("actions", &emitted, Some(harness));
+    // A machine without actions has none of this.
+    let plain = &emitted.machines_rs[emitted.machines_rs.find("impl Plain {").unwrap()..];
+    assert!(!plain.contains("fn enabled_actions") && !plain.contains("fn act("));
+    assert!(!emitted.machines_rs.contains("PlainAction"));
+}

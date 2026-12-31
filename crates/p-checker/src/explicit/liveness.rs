@@ -7,10 +7,14 @@
 //! Fairness model (matching P / Zing / PChecker semantics):
 //! - **Weak scheduling fairness**: every actor that is continuously enabled across all states
 //!   of an accepting SCC must execute at least one transition inside the SCC.
+//!   A plain `action` is never due, so an actor with nothing else to do does not count as enabled.
 //! - **Strong fairness per message**: a message that can be taken again and again is taken
-//!   (SEMANTICS 8.3). With a `queue` this follows from the rule above, because a machine that runs
-//!   must take its oldest message. With `perSender` or a bag it may keep taking others, so an SCC
-//!   that never takes some message loses the states in which that message could be taken.
+//!   (SEMANTICS 8.3). With a `queue` and no actions this follows from the rule above, because a
+//!   machine that runs must take its oldest message. Otherwise it may keep doing something else, so
+//!   an SCC that never takes some message loses the states in which that message could be taken.
+//! - **Weak fairness per `fair action` and `on null`** ([`FairStep`]): one that is possible every
+//!   time the machine is ready is taken. An SCC that never takes it, and in which it is possible
+//!   whenever its machine is ready, loses the states in which the machine is ready.
 //! - **Strong fair-choice fairness (`$$`)**: every state inside an accepting SCC that is
 //!   suspended on a fair nondeterministic choice (`$$`) must have **all** of its choice
 //!   branches remain inside the SCC; otherwise that state cannot participate in any fair
@@ -22,7 +26,7 @@ use std::collections::VecDeque;
 
 use p_ir::p_sema::Temperature;
 use p_vm::runtime::{MachineStage, Runtime};
-use p_vm::{MachineInstanceId, StepAction};
+use p_vm::{FairStep, MachineInstanceId, StepAction};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// A single node in the explicit reachable [`StateGraph`].
@@ -33,22 +37,27 @@ pub struct StateNode {
     /// Current temperature of each `MachineKind::Spec` monitor (aligned with
     /// [`StateGraph::spec_monitors`]). `Scenario` monitors are excluded.
     pub spec_monitor_temps: Vec<Temperature>,
-    /// Deduplicated actors that have at least one enabled action in this state.
+    /// Deduplicated actors with at least one enabled action in this state that is not a plain
+    /// `action` of the model.
     pub enabled_actors: Vec<MachineInstanceId>,
     /// Actors suspended on a fair `$$` choice in this state, with their choice domain size
     /// (typically `2` for boolean `$$`).
     pub fair_choose_actors: Vec<(MachineInstanceId, usize)>,
-    /// The messages that can be taken in this state out of buffers other than a `queue`.
-    pub takeable: Vec<MessageId>,
+    /// The possible steps that must be taken if they are possible again and again: the messages.
+    pub strong_steps: Vec<StepId>,
+    /// The possible steps that must be taken if they are possible whenever their machine is ready.
+    pub weak_steps: Vec<(MachineInstanceId, StepId)>,
+    /// The machines with actions that are ready, or waiting in `receive`.
+    pub ready_actors: Vec<MachineInstanceId>,
     /// `true` once all enabled outgoing transitions from this state have been explored.
     /// Restricting liveness checks to fully expanded nodes guarantees zero false positives
     /// even when exploration stops early on a state/depth/time bound.
     pub fully_expanded: bool,
 }
 
-/// A message of a [`StateGraph`]: its receiver, sender, event and payload. Equal messages share an
-/// id, because it makes no difference which of them is taken.
-pub type MessageId = u32;
+/// A [`FairStep`] of one machine in a [`StateGraph`]. Equal steps share an id, because it makes no
+/// difference which of them is taken.
+pub type StepId = u32;
 
 /// A directed transition edge in [`StateGraph`].
 #[derive(Debug, Clone)]
@@ -61,8 +70,8 @@ pub struct GraphEdge {
     /// Spec monitors that entered a `Temperature::Cold` state at any point during this transition
     /// (including transient mid-step `Hot -> Cold -> Hot` visits).
     pub visited_cold_monitors: Vec<MachineInstanceId>,
-    /// The message that this step takes out of a buffer other than a `queue`.
-    pub delivered: Option<MessageId>,
+    /// The step of [`StateNode::strong_steps`] or [`StateNode::weak_steps`] that this is.
+    pub fair_step: Option<StepId>,
 }
 
 /// Directed state graph recorded during explicit DFS for Emerson-Lei liveness checking.
@@ -72,7 +81,7 @@ pub struct StateGraph {
     pub spec_monitors: Vec<(MachineInstanceId, String)>,
     pub nodes: Vec<StateNode>,
     pub edges: Vec<Vec<GraphEdge>>,
-    message_ids: FxHashMap<(MachineInstanceId, Box<[u8]>), MessageId>,
+    step_ids: FxHashMap<(MachineInstanceId, FairStep), StepId>,
 }
 
 impl StateGraph {
@@ -82,18 +91,18 @@ impl StateGraph {
             spec_monitors,
             nodes: Vec::new(),
             edges: Vec::new(),
-            message_ids: FxHashMap::default(),
+            step_ids: FxHashMap::default(),
         }
     }
 
-    /// The message that `action` takes in `rt`, if it chooses one.
-    pub fn message_of(&mut self, rt: &Runtime, action: StepAction) -> Option<MessageId> {
-        let StepAction::Deliver { actor, queue_index } = action else {
-            return None;
-        };
-        let bytes = rt.encode_message(actor, queue_index)?;
-        let next = self.message_ids.len() as MessageId;
-        Some(*self.message_ids.entry((actor, bytes)).or_insert(next))
+    /// The step that `action` is in `rt`, if fairness counts it on its own.
+    pub fn step_of(&mut self, rt: &Runtime, action: StepAction) -> Option<StepId> {
+        Some(self.id_of(action.actor(), rt.fair_step(action)?))
+    }
+
+    fn id_of(&mut self, actor: MachineInstanceId, step: FairStep) -> StepId {
+        let next = self.step_ids.len() as StepId;
+        *self.step_ids.entry((actor, step)).or_insert(next)
     }
 
     /// Creates an empty [`StateGraph`] inspecting `rt` for all `MachineKind::Spec` monitors.
@@ -153,37 +162,49 @@ impl StateGraph {
             .collect();
 
         let mut enabled_actors = Vec::new();
+        let (mut strong_steps, mut weak_steps) = (Vec::new(), Vec::new());
         for &act in enabled {
             let actor = action_actor(act);
-            if !enabled_actors.contains(&actor) {
+            if !enabled_actors.contains(&actor) && !rt.is_optional(act) {
                 enabled_actors.push(actor);
+            }
+            if let Some(step) = rt.fair_step(act) {
+                let strong = step.is_strong();
+                let id = self.id_of(actor, step);
+                if strong {
+                    strong_steps.push(id);
+                } else {
+                    weak_steps.push((actor, id));
+                }
             }
         }
 
         let mut fair_choose_actors = Vec::new();
-        for m in rt.machines() {
-            if !m.halted
-                && let MachineStage::WaitingChoose {
+        let mut ready_actors = Vec::new();
+        for m in rt.machines().iter().filter(|m| !m.halted) {
+            match &m.stage {
+                MachineStage::WaitingChoose {
                     fair: true,
                     choices,
                     ..
-                } = &m.stage
-            {
-                fair_choose_actors.push((m.id, choices.len()));
+                } => fair_choose_actors.push((m.id, choices.len())),
+                MachineStage::Idle | MachineStage::WaitingReceive { .. }
+                    if rt.code().machines[m.machine_id as usize].has_actions() =>
+                {
+                    ready_actors.push(m.id);
+                }
+                _ => {}
             }
         }
-
-        let takeable = enabled
-            .iter()
-            .filter_map(|&action| self.message_of(rt, action))
-            .collect();
         let node = StateNode {
             state_id,
             hash,
             spec_monitor_temps,
             enabled_actors,
             fair_choose_actors,
-            takeable,
+            strong_steps,
+            weak_steps,
+            ready_actors,
             fully_expanded: false,
         };
         if state_id == self.nodes.len() {
@@ -216,9 +237,16 @@ impl StateGraph {
         let edge_count: usize = self.edges.iter().map(Vec::len).sum();
         let edge_bytes = edge_count * std::mem::size_of::<GraphEdge>()
             + self.edges.len() * std::mem::size_of::<Vec<GraphEdge>>();
-        let takeable: usize = self.nodes.iter().map(|n| n.takeable.len()).sum();
-        let messages: usize = self.message_ids.keys().map(|(_, m)| m.len() + 32).sum();
-        node_bytes + edge_bytes + takeable * std::mem::size_of::<MessageId>() + messages
+        let steps: usize = (self.nodes.iter())
+            .map(|n| n.strong_steps.len() + 2 * n.weak_steps.len() + n.ready_actors.len())
+            .sum();
+        let kinds: usize = (self.step_ids.keys())
+            .map(|(_, step)| match step {
+                FairStep::Message(bytes) => bytes.len() + 48,
+                FairStep::Action { .. } | FairStep::Null { .. } => 48,
+            })
+            .sum();
+        node_bytes + edge_bytes + steps * std::mem::size_of::<StepId>() + kinds
     }
 }
 
@@ -491,20 +519,30 @@ pub fn check_liveness(graph: &StateGraph) -> LivenessCheckResult {
                 continue;
             }
 
-            // 4. Strong fairness per message: a cycle that never takes some message must avoid
-            //    every state in which it could be taken.
-            let delivered: FxHashSet<MessageId> = scc
+            // 4. Steps that fairness counts on their own. A cycle that never takes some message must
+            //    avoid every state in which it could be taken. A cycle that never takes some other
+            //    step must avoid every state in which the machine is ready, unless it is ready
+            //    somewhere without being able to take the step.
+            let taken: FxHashSet<StepId> = scc
                 .iter()
                 .flat_map(|&u| graph.edges[u].iter().zip(&edge_allowed[u]))
                 .filter(|(e, allowed)| **allowed && in_scc[e.to])
-                .filter_map(|(e, _)| e.delivered)
+                .filter_map(|(e, _)| e.fair_step)
+                .collect();
+            let due: FxHashSet<MachineInstanceId> = scc
+                .iter()
+                .flat_map(|&u| &graph.nodes[u].weak_steps)
+                .filter(|(_, step)| !taken.contains(step))
+                .filter(|&&step| find_ready_without(graph, &scc, step).is_none())
+                .map(|(actor, _)| *actor)
                 .collect();
             let ignored: Vec<usize> = scc
                 .iter()
                 .copied()
                 .filter(|&u| {
-                    let takeable = &graph.nodes[u].takeable;
-                    takeable.iter().any(|m| !delivered.contains(m))
+                    let node = &graph.nodes[u];
+                    node.strong_steps.iter().any(|step| !taken.contains(step))
+                        || node.ready_actors.iter().any(|actor| due.contains(actor))
                 })
                 .collect();
             if !ignored.is_empty() {
@@ -546,6 +584,18 @@ pub fn check_liveness(graph: &StateGraph) -> LivenessCheckResult {
     }
 }
 
+/// The first of `nodes` in which the machine of `step` is ready but cannot take the step.
+fn find_ready_without(
+    graph: &StateGraph,
+    nodes: &[usize],
+    step: (MachineInstanceId, StepId),
+) -> Option<usize> {
+    nodes.iter().copied().find(|&u| {
+        let node = &graph.nodes[u];
+        node.ready_actors.contains(&step.0) && !node.weak_steps.contains(&step)
+    })
+}
+
 /// Computes the intersection of `enabled_actors` across all states in `scc`.
 fn compute_always_enabled(graph: &StateGraph, scc: &[usize]) -> Vec<MachineInstanceId> {
     let Some(&first) = scc.first() else {
@@ -568,7 +618,8 @@ fn compute_always_enabled(graph: &StateGraph, scc: &[usize]) -> Vec<MachineInsta
 ///    - iteratively discharges weak scheduling fairness over the *actually visited cycle nodes*
 ///      (either executing every continuously enabled actor or visiting a state in `scc` where it
 ///      is disabled),
-///    - takes every message that can be taken somewhere along the cycle, and
+///    - takes every message that can be taken somewhere along the cycle, and every `fair action`
+///      that is possible whenever its machine is ready along the cycle, and
 ///    - covers every allowed branch of every fair `$$` choice touched anywhere along the cycle,
 ///      including along the return path back to `h`.
 #[allow(clippy::too_many_arguments)]
@@ -614,8 +665,8 @@ fn reconstruct_lasso(
     visited_nodes_set.insert(hot_state_id);
     let mut visited_fair_pairs: FxHashSet<(usize, MachineInstanceId)> = FxHashSet::default();
     let mut executed_actors: FxHashSet<MachineInstanceId> = FxHashSet::default();
-    // Messages that the cycle takes, or that are already scheduled.
-    let mut taken: FxHashSet<MessageId> = FxHashSet::default();
+    // The steps counted on their own that the cycle takes, or that are already scheduled.
+    let mut taken: FxHashSet<StepId> = FxHashSet::default();
     let mut cur = hot_state_id;
 
     // Seed fair-choose edges if the starting hot node has allowed fair `$$` edges in `scc`.
@@ -637,7 +688,7 @@ fn reconstruct_lasso(
                     let e = &graph.edges[from_node][step_ei];
                     cycle_actions.push(e.action);
                     executed_actors.insert(e.actor);
-                    taken.extend(e.delivered);
+                    taken.extend(e.fair_step);
                     cur = e.to;
                     if visited_nodes_set.insert(cur) {
                         visited_nodes_vec.push(cur);
@@ -656,7 +707,7 @@ fn reconstruct_lasso(
             let edge = &graph.edges[src][edge_i];
             cycle_actions.push(edge.action);
             executed_actors.insert(edge.actor);
-            taken.extend(edge.delivered);
+            taken.extend(edge.fair_step);
             cur = edge.to;
             if visited_nodes_set.insert(cur) {
                 visited_nodes_vec.push(cur);
@@ -682,7 +733,7 @@ fn reconstruct_lasso(
                     let e = &graph.edges[from_node][step_ei];
                     cycle_actions.push(e.action);
                     executed_actors.insert(e.actor);
-                    taken.extend(e.delivered);
+                    taken.extend(e.fair_step);
                     cur = e.to;
                     if visited_nodes_set.insert(cur) {
                         visited_nodes_vec.push(cur);
@@ -716,7 +767,7 @@ fn reconstruct_lasso(
                 let e = &graph.edges[from_node][step_ei];
                 cycle_actions.push(e.action);
                 executed_actors.insert(e.actor);
-                taken.extend(e.delivered);
+                taken.extend(e.fair_step);
                 cur = e.to;
                 if visited_nodes_set.insert(cur) {
                     visited_nodes_vec.push(cur);
@@ -759,25 +810,42 @@ fn reconstruct_lasso(
             }
         }
 
-        // The same for messages: one that can be taken along the cycle must be taken in it.
-        let cycle_nodes: Vec<usize> = visited_nodes_vec.clone();
-        for m in cycle_nodes
-            .iter()
-            .flat_map(|&u| graph.nodes[u].takeable.iter().copied())
-        {
-            if !taken.insert(m) {
-                continue;
-            }
-            let edge = scc.iter().find_map(|&u| {
+        // The same for the steps counted on their own. A message that can be taken along the cycle
+        // must be taken in it. Any other step must be taken too, or the cycle must pass a state in
+        // which the machine is ready but cannot take it.
+        let edge_with = |step: StepId| {
+            scc.iter().find_map(|&u| {
                 let ei = (0..graph.edges[u].len()).find(|&ei| {
                     let e = &graph.edges[u][ei];
-                    edge_allowed[u][ei] && in_scc[e.to] && e.delivered == Some(m)
+                    edge_allowed[u][ei] && in_scc[e.to] && e.fair_step == Some(step)
                 })?;
                 Some((u, ei))
-            });
-            if let Some(edge) = edge {
-                required_edges.push_back(edge);
-                added_weak_fairness = true;
+            })
+        };
+        let cycle_nodes: Vec<usize> = visited_nodes_vec.clone();
+        for &u in &cycle_nodes {
+            for &step in &graph.nodes[u].strong_steps {
+                if taken.insert(step)
+                    && let Some(edge) = edge_with(step)
+                {
+                    required_edges.push_back(edge);
+                    added_weak_fairness = true;
+                }
+            }
+            for &step in &graph.nodes[u].weak_steps {
+                if taken.contains(&step.1)
+                    || find_ready_without(graph, &cycle_nodes, step).is_some()
+                {
+                    continue;
+                }
+                taken.insert(step.1);
+                if let Some(edge) = edge_with(step.1) {
+                    required_edges.push_back(edge);
+                    added_weak_fairness = true;
+                } else if let Some(node) = find_ready_without(graph, scc, step) {
+                    required_nodes.push_back(node);
+                    added_weak_fairness = true;
+                }
             }
         }
 
@@ -1029,7 +1097,9 @@ mod tests {
             spec_monitor_temps: vec![Temperature::Hot],
             enabled_actors: vec![a, b],
             fair_choose_actors: Vec::new(),
-            takeable: Vec::new(),
+            strong_steps: Vec::new(),
+            weak_steps: Vec::new(),
+            ready_actors: Vec::new(),
             fully_expanded: true,
         });
         let n1 = g.add_node(StateNode {
@@ -1038,7 +1108,9 @@ mod tests {
             spec_monitor_temps: vec![Temperature::Hot],
             enabled_actors: vec![a, b],
             fair_choose_actors: Vec::new(),
-            takeable: Vec::new(),
+            strong_steps: Vec::new(),
+            weak_steps: Vec::new(),
+            ready_actors: Vec::new(),
             fully_expanded: true,
         });
         let n2 = g.add_node(StateNode {
@@ -1047,7 +1119,9 @@ mod tests {
             spec_monitor_temps: vec![Temperature::Hot],
             enabled_actors: vec![a],
             fair_choose_actors: Vec::new(),
-            takeable: Vec::new(),
+            strong_steps: Vec::new(),
+            weak_steps: Vec::new(),
+            ready_actors: Vec::new(),
             fully_expanded: true,
         });
 
@@ -1060,7 +1134,7 @@ mod tests {
                 is_fair_choose: false,
                 chosen_branch: None,
                 visited_cold_monitors: Vec::new(),
-                delivered: None,
+                fair_step: None,
             },
         );
         // Distinct actions on n1 so trace_cycle resolves unambiguously.
@@ -1076,7 +1150,7 @@ mod tests {
                 is_fair_choose: false,
                 chosen_branch: None,
                 visited_cold_monitors: Vec::new(),
-                delivered: None,
+                fair_step: None,
             },
         );
         g.add_edge(
@@ -1091,7 +1165,7 @@ mod tests {
                 is_fair_choose: false,
                 chosen_branch: None,
                 visited_cold_monitors: Vec::new(),
-                delivered: None,
+                fair_step: None,
             },
         );
         g.add_edge(
@@ -1103,7 +1177,7 @@ mod tests {
                 is_fair_choose: false,
                 chosen_branch: None,
                 visited_cold_monitors: Vec::new(),
-                delivered: None,
+                fair_step: None,
             },
         );
 
@@ -1151,7 +1225,9 @@ mod tests {
             spec_monitor_temps: vec![Temperature::Hot],
             enabled_actors: vec![a],
             fair_choose_actors: Vec::new(),
-            takeable: Vec::new(),
+            strong_steps: Vec::new(),
+            weak_steps: Vec::new(),
+            ready_actors: Vec::new(),
             fully_expanded: true,
         });
         let n1 = g.add_node(StateNode {
@@ -1160,7 +1236,9 @@ mod tests {
             spec_monitor_temps: vec![Temperature::Hot],
             enabled_actors: vec![b],
             fair_choose_actors: Vec::new(),
-            takeable: Vec::new(),
+            strong_steps: Vec::new(),
+            weak_steps: Vec::new(),
+            ready_actors: Vec::new(),
             fully_expanded: true,
         });
         let n2 = g.add_node(StateNode {
@@ -1169,7 +1247,9 @@ mod tests {
             spec_monitor_temps: vec![Temperature::Hot],
             enabled_actors: vec![p],
             fair_choose_actors: vec![(p, 2)],
-            takeable: Vec::new(),
+            strong_steps: Vec::new(),
+            weak_steps: Vec::new(),
+            ready_actors: Vec::new(),
             fully_expanded: true,
         });
 
@@ -1182,7 +1262,7 @@ mod tests {
                 is_fair_choose: false,
                 chosen_branch: None,
                 visited_cold_monitors: Vec::new(),
-                delivered: None,
+                fair_step: None,
             },
         );
         g.add_edge(
@@ -1194,7 +1274,7 @@ mod tests {
                 is_fair_choose: false,
                 chosen_branch: None,
                 visited_cold_monitors: Vec::new(),
-                delivered: None,
+                fair_step: None,
             },
         );
         g.add_edge(
@@ -1209,7 +1289,7 @@ mod tests {
                 is_fair_choose: true,
                 chosen_branch: Some(0),
                 visited_cold_monitors: Vec::new(),
-                delivered: None,
+                fair_step: None,
             },
         );
         g.add_edge(
@@ -1224,7 +1304,7 @@ mod tests {
                 is_fair_choose: true,
                 chosen_branch: Some(1),
                 visited_cold_monitors: Vec::new(),
-                delivered: None,
+                fair_step: None,
             },
         );
 
@@ -1244,10 +1324,7 @@ mod tests {
 
     /// A graph over one hot spec and the machine 1, which always runs. A node is the list of
     /// messages that can be taken in it; an edge is `(from, to, message taken)`.
-    fn message_graph(
-        nodes: &[&[MessageId]],
-        edges: &[(usize, usize, Option<MessageId>)],
-    ) -> StateGraph {
+    fn message_graph(nodes: &[&[StepId]], edges: &[(usize, usize, Option<StepId>)]) -> StateGraph {
         let actor = MachineInstanceId(1);
         let mut g = StateGraph::new(vec![(MachineInstanceId(0), "M".to_string())]);
         for (state_id, takeable) in nodes.iter().enumerate() {
@@ -1257,7 +1334,9 @@ mod tests {
                 spec_monitor_temps: vec![Temperature::Hot],
                 enabled_actors: vec![actor],
                 fair_choose_actors: Vec::new(),
-                takeable: takeable.to_vec(),
+                strong_steps: takeable.to_vec(),
+                weak_steps: Vec::new(),
+                ready_actors: Vec::new(),
                 fully_expanded: true,
             });
         }
@@ -1272,21 +1351,21 @@ mod tests {
                     is_fair_choose: false,
                     chosen_branch: None,
                     visited_cold_monitors: Vec::new(),
-                    delivered,
+                    fair_step: delivered,
                 },
             );
         }
         g
     }
 
-    fn messages_taken(g: &StateGraph, cx: &LivenessCounterexample) -> Vec<MessageId> {
-        let mut taken: Vec<MessageId> = cx
+    fn messages_taken(g: &StateGraph, cx: &LivenessCounterexample) -> Vec<StepId> {
+        let mut taken: Vec<StepId> = cx
             .cycle_actions
             .iter()
             .filter_map(|a| match a {
                 StepAction::Choose { choice, .. } => {
                     g.edges.iter().flatten().find_map(|e| match e.action {
-                        StepAction::Choose { choice: c, .. } if c == *choice => Some(e.delivered),
+                        StepAction::Choose { choice: c, .. } if c == *choice => Some(e.fair_step),
                         _ => None,
                     })?
                 }
@@ -1406,8 +1485,17 @@ mod tests {
             })
             && nodes
                 .iter()
-                .flat_map(|&n| &g.nodes[n].takeable)
-                .all(|m| edges.iter().any(|(_, e)| e.delivered == Some(*m)))
+                .flat_map(|&n| &g.nodes[n].strong_steps)
+                .all(|step| edges.iter().any(|(_, e)| e.fair_step == Some(*step)))
+            && nodes
+                .iter()
+                .flat_map(|&n| &g.nodes[n].weak_steps)
+                .all(|step| {
+                    let ready = |n: &&usize| g.nodes[**n].ready_actors.contains(&step.0);
+                    edges.iter().any(|(_, e)| e.fair_step == Some(step.1))
+                        || !(nodes.iter().filter(ready))
+                            .all(|&n| g.nodes[n].weak_steps.contains(step))
+                })
     }
 
     /// A small random graph with two machines, three messages, cold steps and fair choices.
@@ -1422,33 +1510,54 @@ mod tests {
         let actors = [MachineInstanceId(1), MachineInstanceId(2)];
         let mut g = StateGraph::new(vec![(MachineInstanceId(0), "M".to_string())]);
         let size = 2 + below(5);
-        // What can happen in a node, which decides its edges.
-        type Step = (MachineInstanceId, Option<MessageId>, Option<usize>);
+        // What can happen in a node, which decides its edges: whose step it is, the step that
+        // fairness counts, the branch of a fair choice, and whether it is a plain action.
+        type Step = (MachineInstanceId, Option<StepId>, Option<usize>, bool);
         let mut steps: Vec<Vec<Step>> = Vec::new();
         for state_id in 0..size {
-            let mut here = Vec::new();
+            let mut here: Vec<Step> = Vec::new();
             let mut fair_choose_actors = Vec::new();
+            let mut ready_actors = Vec::new();
+            let mut weak_steps = Vec::new();
             for (i, &actor) in actors.iter().enumerate() {
                 match below(5) {
                     0 => {}
                     1 => {
                         fair_choose_actors.push((actor, 2));
-                        here.extend([(actor, None, Some(0)), (actor, None, Some(1))]);
+                        here.push((actor, None, Some(0), false));
+                        here.push((actor, None, Some(1), false));
                     }
-                    2 => here.push((actor, None, None)),
+                    2 => here.push((actor, None, None, false)),
                     _ => {
-                        // Messages belong to one receiver.
-                        let own = [3 * i as MessageId, 3 * i as MessageId + 1];
-                        let first = below(2);
-                        here.push((actor, Some(own[first]), None));
-                        if below(2) == 0 {
-                            here.push((actor, Some(own[1 - first]), None));
+                        // Steps belong to one machine. Messages come first.
+                        let own = |k: usize| (4 * i + k) as StepId;
+                        for k in 0..2 {
+                            if below(5) < 2 {
+                                here.push((actor, Some(own(k)), None, false));
+                            }
+                        }
+                        // A machine without actions is not recorded as ready.
+                        if below(4) != 0 {
+                            ready_actors.push(actor);
+                            for k in 2..4 {
+                                if below(2) == 0 {
+                                    here.push((actor, Some(own(k)), None, false));
+                                    weak_steps.push((actor, own(k)));
+                                }
+                            }
+                            if below(3) == 0 {
+                                here.push((actor, None, None, true));
+                            }
                         }
                     }
                 }
             }
-            let mut enabled_actors: Vec<_> = here.iter().map(|step| step.0).collect();
+            let mut enabled_actors: Vec<_> = (here.iter())
+                .filter(|step| !step.3)
+                .map(|step| step.0)
+                .collect();
             enabled_actors.dedup();
+            let weak = |id: &StepId| weak_steps.iter().any(|(_, w)| w == id);
             g.add_node(StateNode {
                 state_id,
                 hash: state_id as u128,
@@ -1459,14 +1568,18 @@ mod tests {
                 }],
                 enabled_actors,
                 fair_choose_actors,
-                takeable: here.iter().filter_map(|step| step.1).collect(),
+                strong_steps: (here.iter().filter_map(|step| step.1))
+                    .filter(|id| !weak(id))
+                    .collect(),
+                weak_steps,
+                ready_actors,
                 fully_expanded: true,
             });
             steps.push(here);
         }
         let mut count = 0;
         for (from, here) in steps.into_iter().enumerate() {
-            for (actor, delivered, chosen_branch) in here {
+            for (actor, fair_step, chosen_branch, _) in here {
                 let cold = below(12) == 0;
                 g.add_edge(
                     from,
@@ -1484,7 +1597,7 @@ mod tests {
                         } else {
                             Vec::new()
                         },
-                        delivered,
+                        fair_step,
                     },
                 );
                 count += 1;
@@ -1495,7 +1608,7 @@ mod tests {
 
     #[test]
     fn random_graphs_give_the_verdict_of_the_definition() {
-        let (mut bugs, mut starved) = (0, 0);
+        let (mut bugs, mut starved, mut idle_actions) = (0, 0, 0);
         for seed in 0..40_000 {
             let g = random_graph(seed);
             let mut reachable = 1u32;
@@ -1524,12 +1637,19 @@ mod tests {
                 }
                 assert!(is_fair_set(&only_cycle, set), "seed {seed}: {cx:?} {g:#?}");
             } else {
-                // How often the rule for messages decides.
+                // How often the rule for messages decides, and the one for the other steps.
                 let mut without = g.clone();
-                without.nodes.iter_mut().for_each(|n| n.takeable.clear());
+                without
+                    .nodes
+                    .iter_mut()
+                    .for_each(|n| n.strong_steps.clear());
                 starved += usize::from(fair(&without));
+                let mut without = g.clone();
+                without.nodes.iter_mut().for_each(|n| n.weak_steps.clear());
+                idle_actions += usize::from(fair(&without));
             }
         }
-        assert!(bugs > 1_000 && starved > 1_000, "{bugs} {starved}");
+        let counts = [bugs, starved, idle_actions];
+        assert!(counts.iter().all(|&n| n > 500), "{counts:?}");
     }
 }

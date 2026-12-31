@@ -112,6 +112,20 @@ fn emit_state(
         emitted_any_item = true;
     }
 
+    for action in &state.actions {
+        diags.push(
+            Diagnostic::error(
+                action.span,
+                format!(
+                    "action '{}' of state '{}.{}' is not supported by PLean deductive verification",
+                    action.name, machine.name, state.name
+                ),
+            )
+            .with_code(codes::V_UNSUPPORTED_PLEAN)
+            .with_help("`p check` explores actions. For a proof, write the step as the handler of an event that another machine sends"),
+        );
+    }
+
     // 1b. Exit handler: PLean has no state `exit` handlers; report V0101 instead of silently dropping.
     if let Some(exit_id) = state.exit
         && let Some(fun) = core.funs.get(exit_id.0 as usize)

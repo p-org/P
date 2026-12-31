@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::bugfinding::prng::mix64;
 use crate::bugfinding::{BugFindingEngine, CheckConfig, CheckOutcome, Strategy};
 use crate::explicit::engine::{
-    ExplicitEngine, check_blocking_lints_early, configured_bound, only_queues,
+    ExplicitEngine, check_blocking_lints_early, configured_bound, dpor_obstacle,
 };
 use crate::explicit::{ExplicitConfig, ExplicitMode, ExplicitOutcome, NoReduction, Reduction};
 use crate::limits::LimitKind;
@@ -53,7 +53,8 @@ pub fn run_auto_with_context(
     config: &ExplicitConfig,
 ) -> ExplicitOutcome {
     let has_queue_bound = config.max_queue_size.is_some();
-    let enable_dpor = config.enable_dpor && only_queues(&code, plan_idx, config);
+    let enable_dpor =
+        config.enable_dpor && dpor_obstacle(&code, plan_idx, config.default_buffer).is_none();
     match (enable_dpor, config.enable_symmetry) {
         (true, true) => {
             let mut red = crate::explicit::symmetry::CompositeReduction::new(

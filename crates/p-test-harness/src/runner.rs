@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use p_checker::bugfinding::scheduler::Scheduler;
 use p_checker::explicit::dpor::{ActorDporReduction, run_source_set_dpor};
-use p_checker::explicit::engine::ExplicitEngine;
+use p_checker::explicit::engine::{ExplicitEngine, dpor_obstacle};
 use p_checker::explicit::symmetry::ChooseSymmetryReduction;
 use p_checker::quality::shrink::{
     DEFAULT_MAX_SHRINK_REPLAYS, LivenessTracker, classify_vm_error, shrink_bug_trace,
@@ -938,9 +938,7 @@ pub fn run_explicit_engine_with(
     engine: EngineKind,
     limits: ExplicitConfig,
 ) -> ExplicitOutcome {
-    let only_queues = code
-        .unordered_machines(plan_idx, limits.default_buffer)
-        .is_empty();
+    let dpor_works = dpor_obstacle(&code, plan_idx, limits.default_buffer).is_none();
     let has_hot_spec = code.machines.iter().any(|m| {
         m.kind == MachineKind::Spec && m.states.iter().any(|s| s.temperature == Temperature::Hot)
     });
@@ -986,7 +984,7 @@ pub fn run_explicit_engine_with(
         }
         EngineKind::PexDpor | EngineKind::PexAmple => {
             cfg.enable_dpor = true;
-            if !only_queues {
+            if !dpor_works {
                 ExplicitEngine::run(core, code, plan_idx, reg, &cfg)
             } else if !cfg.check_liveness && engine == EngineKind::PexDpor {
                 run_source_set_dpor(core, code, plan_idx, reg, &cfg)
@@ -1386,11 +1384,7 @@ fn verify_bug_replay_and_shrink(
                 }
             }
         }
-        if !reproduced
-            && rt.enabled_actions().is_empty()
-            && ((target_cat == BugCategory::Deadlock && rt.is_deadlocked())
-                || (target_cat == BugCategory::LivenessViolation && rt.has_hot_monitor()))
-        {
+        if !reproduced && rt.may_end(&rt.enabled_actions()) && is_bug_at_end(&rt, target_cat) {
             reproduced = true;
         }
         if !reproduced {
@@ -1403,6 +1397,15 @@ fn verify_bug_replay_and_shrink(
     }
 
     Ok(())
+}
+
+/// Whether a run that ends in `rt` has a bug of the kind `category`.
+fn is_bug_at_end(rt: &Runtime, category: BugCategory) -> bool {
+    match category {
+        BugCategory::Deadlock => rt.is_deadlocked(),
+        BugCategory::LivenessViolation => rt.has_hot_monitor(),
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1491,19 +1494,13 @@ fn run_scheduled_capture(
 
     for step in 0..max_steps {
         let enabled = rt.enabled_actions();
+        if rt.may_end(&enabled) && is_bug_at_end(&rt, target_cat) {
+            return Some(CapturedBugTrace {
+                actions,
+                vm_error: None,
+            });
+        }
         if enabled.is_empty() {
-            if target_cat == BugCategory::LivenessViolation && rt.has_hot_monitor() {
-                return Some(CapturedBugTrace {
-                    actions,
-                    vm_error: None,
-                });
-            }
-            if target_cat == BugCategory::Deadlock && rt.is_deadlocked() {
-                return Some(CapturedBugTrace {
-                    actions,
-                    vm_error: None,
-                });
-            }
             return None;
         }
         let act = sched.pick_action(step, &enabled);
@@ -1556,20 +1553,11 @@ fn bfs_capture_actions(
     while let Some((bytes, path)) = q.pop_front() {
         let rt = decode_canonical(Arc::clone(code), Arc::clone(reg), &bytes).ok()?;
         let enabled = rt.enabled_actions();
-        if enabled.is_empty() {
-            if target_cat == BugCategory::Deadlock && rt.is_deadlocked() {
-                return Some(CapturedBugTrace {
-                    actions: path,
-                    vm_error: None,
-                });
-            }
-            if target_cat == BugCategory::LivenessViolation && rt.has_hot_monitor() {
-                return Some(CapturedBugTrace {
-                    actions: path,
-                    vm_error: None,
-                });
-            }
-            continue;
+        if rt.may_end(&enabled) && is_bug_at_end(&rt, target_cat) {
+            return Some(CapturedBugTrace {
+                actions: path,
+                vm_error: None,
+            });
         }
         for act in enabled {
             let mut next = decode_canonical(Arc::clone(code), Arc::clone(reg), &bytes).ok()?;
@@ -1761,6 +1749,8 @@ fn extract_deterministic_trace_events(
                         machine: machine_name.clone(),
                         arg,
                         events: Vec::new(),
+                        // An action after every event, whatever the trace does.
+                        picks: (0..512).collect(),
                     };
                     machines.insert(machine_id.0, (names, case));
                 }

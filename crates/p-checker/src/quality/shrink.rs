@@ -11,8 +11,8 @@ use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, TransitionMeta, VmErr
 
 use crate::limits::LimitKind;
 use crate::quality::trace_convert::{
-    deadlock_message, failing_machine, find_deadlocked_machine_info, find_hot_monitor_info,
-    format_vm_error, instance_state_and_span,
+    failing_machine, find_deadlocked_machine_info, find_hot_monitor_info, format_vm_error,
+    instance_state_and_span, stuck_message,
 };
 use crate::report::BugCategory;
 
@@ -333,7 +333,7 @@ fn replay_signature(
         }
     }
 
-    if !rt.enabled_actions().is_empty() {
+    if !rt.may_end(&rt.enabled_actions()) {
         return None;
     }
     let sig = if rt.has_hot_monitor() {
@@ -348,7 +348,7 @@ fn replay_signature(
         let (_, state, span) = find_deadlocked_machine_info(&code, &rt);
         BugSignature {
             category: BugCategory::Deadlock,
-            message: deadlock_message(&code, &rt),
+            message: stuck_message(&code, &rt),
             state,
             span,
         }

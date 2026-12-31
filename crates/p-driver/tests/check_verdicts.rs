@@ -216,7 +216,14 @@ fn expect_bug_never_succeeds_without_a_bug() {
 
 #[test]
 fn the_reported_replay_argument_reproduces_the_run() {
-    for strategy in ["random", "pct:3", "fairpct:3", "pos", "probabilistic"] {
+    for strategy in [
+        "mixed",
+        "random",
+        "pct:3",
+        "fairpct:3",
+        "pos",
+        "probabilistic",
+    ] {
         for seed in ["1", "77", "4096"] {
             let args = [
                 "--no-shrink",
@@ -252,6 +259,18 @@ fn the_reported_replay_argument_reproduces_the_run() {
             );
             assert_eq!(again.schedules_explored, 1);
         }
+    }
+}
+
+#[test]
+fn without_a_strategy_the_mix_runs() {
+    for seed in ["0", "1", "2", "3"] {
+        let args = ["--no-shrink", "--seed", seed, "-s", "50"];
+        let (rc, default) = check_json(RACE, &args);
+        let (_, mixed) = check_json(RACE, &[&args[..], &["--strategy", "mixed"]].concat());
+        assert_eq!(rc, 1);
+        assert_eq!(default.replay, mixed.replay);
+        assert_eq!(default.schedules_explored, mixed.schedules_explored);
     }
 }
 

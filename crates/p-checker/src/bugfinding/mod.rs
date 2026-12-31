@@ -69,7 +69,7 @@ impl Default for CheckConfig {
             max_steps: 10_000,
             max_fair_steps: None,
             seed: 0,
-            strategy: Strategy::Random,
+            strategy: Strategy::default(),
             workers: 1,
             timeout_ms: None,
             max_queue_size: None,
@@ -90,9 +90,14 @@ impl CheckConfig {
             .unwrap_or_else(|| self.max_steps.saturating_mul(10))
     }
 
-    /// Step bound of one schedule under the configured strategy.
+    /// Step bound of one schedule: the one for fair schedules if the strategy has any.
     pub fn step_bound(&self) -> usize {
-        if self.strategy.is_fair() {
+        self.step_bound_of(&self.strategy)
+    }
+
+    /// Step bound of a schedule that runs `strategy`.
+    fn step_bound_of(&self, strategy: &Strategy) -> usize {
+        if strategy.is_fair() {
             self.fair_step_bound()
         } else {
             self.max_steps
@@ -108,10 +113,10 @@ impl CheckConfig {
             .max(1)
     }
 
-    /// The threshold to enforce while running schedules. An unfair strategy may starve the very
-    /// machine that would cool the spec down, so it can only judge how a run ends.
-    fn enforced_liveness_threshold(&self) -> usize {
-        if self.strategy.is_fair() {
+    /// The threshold to enforce in a schedule that runs `strategy`. An unfair strategy may starve
+    /// the very machine that would cool the spec down, so it can only judge how a run ends.
+    fn enforced_liveness_threshold(&self, strategy: &Strategy) -> usize {
+        if strategy.is_fair() {
             self.effective_liveness_threshold()
         } else {
             usize::MAX
@@ -127,7 +132,7 @@ impl CheckConfig {
         if !plan_has_hot_spec(code, plan_idx) {
             return None;
         }
-        let threshold = self.enforced_liveness_threshold();
+        let threshold = self.enforced_liveness_threshold(&self.strategy);
         Some(if !self.strategy.is_fair() {
             LivenessSummary::not_checked(format!(
                 "strategy '{}' is not fair, so a spec that stays hot may only have been starved",
@@ -201,6 +206,8 @@ pub struct FoundBug {
     pub category: BugCategory,
     pub message: String,
     pub actions: Vec<StepAction>,
+    /// The strategy of this schedule, never `Mixed`.
+    pub strategy: Strategy,
     /// Run length that PCT spread its priority changes over; part of what replay needs.
     pub estimated_depth: usize,
 }
@@ -211,6 +218,7 @@ pub struct CheckOutcome {
     pub report: CheckReport,
     pub trace: Option<ExecutionTrace>,
     pub coverage_snapshot: CoverageSnapshot,
+    /// The strategy that found the bug, or the one that was asked for if there is none.
     pub strategy_name: String,
     pub seed: u64,
     pub winning_seed: Option<u64>,
@@ -333,7 +341,6 @@ impl BugFindingEngine {
         let deadline = config
             .timeout_ms
             .map(|ms| start_time + Duration::from_millis(ms));
-        let liveness_threshold = config.enforced_liveness_threshold();
         let runtime_config = RuntimeConfig {
             spec_events: Some(SpecEventLog::new(&code)),
             ..config.runtime_config()
@@ -348,7 +355,6 @@ impl BugFindingEngine {
                 &test_case,
                 config,
                 &runtime_config,
-                liveness_threshold,
                 total_schedules,
                 start_time,
                 deadline,
@@ -362,7 +368,6 @@ impl BugFindingEngine {
                 &test_case,
                 config,
                 &runtime_config,
-                liveness_threshold,
                 total_schedules,
                 workers,
                 start_time,
@@ -375,12 +380,15 @@ impl BugFindingEngine {
 
         // 3. Post-bug shrinking + single traced replay to build canonical `ExecutionTrace` & `BugSummary`.
         let mut replay = None;
+        let mut strategy_name = config.strategy.name();
         let (bug_summary, exec_trace, winning_seed) = if let Some(found) = totals.winning_bug {
             replay = Some(
-                config
+                found
                     .strategy
                     .replay_spec(found.schedule_seed, found.estimated_depth),
             );
+            strategy_name = found.strategy.name();
+            let liveness_threshold = config.enforced_liveness_threshold(&found.strategy);
             let original_steps = found.actions.len();
             let final_actions = if config.shrink_bug_trace && original_steps > 1 {
                 let shrunk = shrink_bug_trace(
@@ -439,6 +447,7 @@ impl BugFindingEngine {
                 discarded_by_assume: totals.pruned,
                 schedules_cut_at_step_bound: totals.cut_at_step_bound,
                 step_bound: Some(config.step_bound()),
+                unfair_step_bound: (config.strategy == Strategy::Mixed).then_some(config.max_steps),
                 ..Exploration::default()
             },
             liveness: config.liveness_summary(&code, plan_idx),
@@ -455,7 +464,7 @@ impl BugFindingEngine {
             report,
             trace: exec_trace,
             coverage_snapshot: totals.coverage.into_snapshot(),
-            strategy_name: config.strategy.name().to_string(),
+            strategy_name: strategy_name.to_string(),
             seed: config.seed,
             winning_seed,
             pruned_schedules: totals.pruned,
@@ -473,7 +482,6 @@ fn run_single_threaded(
     test_case: &str,
     config: &CheckConfig,
     runtime_config: &RuntimeConfig,
-    liveness_threshold: usize,
     total_schedules: usize,
     start_time: Instant,
     deadline: Option<Instant>,
@@ -496,7 +504,6 @@ fn run_single_threaded(
             Arc::clone(&registry),
             config,
             runtime_config,
-            liveness_threshold,
             sched_idx,
             deadline,
         );
@@ -573,7 +580,6 @@ fn run_multi_threaded(
     test_case: &str,
     config: &CheckConfig,
     runtime_config: &RuntimeConfig,
-    liveness_threshold: usize,
     total_schedules: usize,
     workers: usize,
     start_time: Instant,
@@ -631,7 +637,6 @@ fn run_multi_threaded(
                             Arc::clone(&reg_c),
                             config,
                             runtime_config,
-                            liveness_threshold,
                             sched_idx,
                             deadline,
                         );
@@ -790,10 +795,11 @@ fn execute_one_schedule(
     registry: Arc<ForeignRegistry>,
     config: &CheckConfig,
     runtime_config: &RuntimeConfig,
-    liveness_threshold: usize,
     schedule_index: usize,
     deadline: Option<Instant>,
 ) -> SingleScheduleResult {
+    let strategy = config.strategy.of_schedule(schedule_index);
+    let liveness_threshold = config.enforced_liveness_threshold(strategy);
     let schedule_seed = match &config.strategy {
         Strategy::Replay { seed, .. } if schedule_index == 0 => *seed,
         _ => seed_of_schedule(config.seed, schedule_index),
@@ -828,6 +834,7 @@ fn execute_one_schedule(
                         category,
                         message: format_vm_error(&code, None, &err),
                         actions: Vec::new(),
+                        strategy: strategy.clone(),
                         estimated_depth,
                     },
                     coverage: None,
@@ -836,12 +843,12 @@ fn execute_one_schedule(
         }
     };
 
-    let mut scheduler = Scheduler::new(&config.strategy, schedule_seed, estimated_depth);
+    let mut scheduler = Scheduler::new(strategy, schedule_seed, estimated_depth);
     let mut actions = Vec::with_capacity(config.max_steps.min(256));
     let mut liveness = crate::quality::shrink::LivenessTracker::new(&rt);
     let unfair_bias = unfair_bias(schedule_seed);
 
-    for step in 0..config.step_bound() {
+    for step in 0..config.step_bound_of(strategy) {
         if step & 0xFF == 0
             && let Some(dl) = deadline
             && Instant::now() >= dl
@@ -876,6 +883,7 @@ fn execute_one_schedule(
                         category: BugCategory::LivenessViolation,
                         message: msg,
                         actions,
+                        strategy: strategy.clone(),
                         estimated_depth,
                     },
                     coverage: cov,
@@ -890,6 +898,7 @@ fn execute_one_schedule(
                         category: BugCategory::Deadlock,
                         message: msg,
                         actions,
+                        strategy: strategy.clone(),
                         estimated_depth,
                     },
                     coverage: cov,
@@ -941,6 +950,7 @@ fn execute_one_schedule(
                             category: BugCategory::LivenessViolation,
                             message: msg,
                             actions,
+                            strategy: strategy.clone(),
                             estimated_depth,
                         },
                         coverage: cov,
@@ -968,6 +978,7 @@ fn execute_one_schedule(
                             category,
                             message: format_vm_error(&code, Some(&rt), &err),
                             actions,
+                            strategy: strategy.clone(),
                             estimated_depth,
                         },
                         coverage: cov,

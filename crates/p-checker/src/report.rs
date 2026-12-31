@@ -126,6 +126,9 @@ pub struct Exploration {
     pub schedules_cut_at_step_bound: usize,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub step_bound: Option<usize>,
+    /// The lower bound of the unfair schedules, if a check runs both fair and unfair ones.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub unfair_step_bound: Option<usize>,
 }
 
 /// How infinite runs were checked against `hot` states.
@@ -242,6 +245,12 @@ impl CheckReport {
             ));
         }
         if let (true, Some(bound)) = (ex.schedules_cut_at_step_bound > 0, ex.step_bound) {
+            let bound = match ex.unfair_step_bound {
+                Some(unfair) if unfair != bound => {
+                    format!("{bound} for fair schedules, {unfair} for others")
+                }
+                _ => bound.to_string(),
+            };
             notes.push(format!(
                 "{} schedule(s) were still running at the step bound ({bound}).",
                 ex.schedules_cut_at_step_bound

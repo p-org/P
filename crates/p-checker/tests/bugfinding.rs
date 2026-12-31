@@ -352,6 +352,7 @@ fn all_strategies_and_multicore_reproducibility() {
     "#;
     let (_sm, _core, code) = compile_src(src);
     let strategies = [
+        Strategy::Mixed,
         Strategy::Random,
         Strategy::Pct {
             max_priority_switch_points: 3,
@@ -1096,4 +1097,193 @@ fn h8_shrink_bug_trace_preserves_exact_bug_signature_and_truncates_tail() {
             }
         }
     }
+}
+
+/// Two workers each send one message; the server fails if the second one is faster.
+const ORDER_BUG: &str = r#"
+    event eFirst;
+    event eSecond;
+    machine Server {
+        var first: bool;
+        start state S {
+            on eFirst do { first = true; }
+            on eSecond do { assert first, "wrong order"; }
+        }
+    }
+    machine A { start state S { entry (s: Server) { send s, eFirst; } } }
+    machine B { start state S { entry (s: Server) { send s, eSecond; } } }
+    machine Main {
+        start state S {
+            entry { var s: Server; s = new Server(); new A(s); new B(s); }
+        }
+    }
+"#;
+
+fn check(code: &Arc<Code>, cfg: &CheckConfig) -> p_checker::CheckOutcome {
+    BugFindingEngine::check_plan(Arc::clone(code), 0, Arc::new(ForeignRegistry::new()), cfg)
+}
+
+#[test]
+fn a_bug_found_by_the_mix_names_its_strategy_and_replays() {
+    let (_, _, code) = compile_src(ORDER_BUG);
+    let mut found_by = std::collections::BTreeSet::new();
+    for seed in 0..60 {
+        let cfg = CheckConfig {
+            seed,
+            shrink_bug_trace: false,
+            ..CheckConfig::default()
+        };
+        let first = check(&code, &cfg);
+        assert_eq!(first.report.verdict, Verdict::Bug);
+        let bug = first.report.bug.unwrap();
+        let replay = Strategy::parse(&first.report.replay.unwrap()).unwrap();
+        assert_eq!(first.strategy_name, replay.effective().name());
+        found_by.insert(first.strategy_name);
+
+        let again = check(
+            &code,
+            &CheckConfig {
+                seed: 999,
+                strategy: replay,
+                ..cfg
+            },
+        );
+        assert_eq!(again.report.schedules_explored, 1);
+        let same = again.report.bug.unwrap();
+        assert_eq!(
+            (same.message, same.original_steps),
+            (bug.message, bug.original_steps)
+        );
+    }
+    let found_by: Vec<_> = found_by.iter().map(String::as_str).collect();
+    assert_eq!(found_by, ["pct", "pos", "random"]);
+}
+
+#[test]
+fn the_mix_gives_the_same_result_with_any_number_of_workers() {
+    let (_, _, code) = compile_src(ORDER_BUG);
+    for seed in [1, 2, 3] {
+        let run = |workers| {
+            let out = check(
+                &code,
+                &CheckConfig {
+                    seed,
+                    workers,
+                    stop_on_first_bug: false,
+                    ..CheckConfig::default()
+                },
+            );
+            assert_eq!(out.report.schedules_explored, 100);
+            (out.report.bugs_found, out.report.replay, out.winning_seed)
+        };
+        let one = run(1);
+        assert!(one.0 > 0 && one.0 < 100);
+        assert_eq!(run(4), one);
+    }
+}
+
+/// `Busy` keeps itself going forever, and `Server` answers only if it gets a turn.
+fn busy_and_server(answer: &str) -> String {
+    format!(
+        r#"
+        event eTick;
+        event eReq;
+        event eResp;
+        spec Reply observes eReq, eResp {{
+            start cold state Idle {{ on eReq goto Waiting; }}
+            hot state Waiting {{ on eResp goto Idle; }}
+        }}
+        machine Busy {{ start state S {{ entry {{ send this, eTick; }} on eTick do {{ send this, eTick; }} }} }}
+        machine Server {{ start state S {{ on eReq do {{ {answer} }} }} }}
+        machine Main {{
+            start state S {{
+                entry {{
+                    var s: Server;
+                    if (false) {{ announce eResp; }}
+                    s = new Server();
+                    new Busy();
+                    send s, eReq;
+                }}
+            }}
+        }}
+        test tc [main=Main]: assert Reply in {{ Busy, Server, Main }};
+        "#
+    )
+}
+
+#[test]
+fn only_the_fair_schedules_of_the_mix_judge_a_spec_that_stays_hot() {
+    let cfg = |strategy| CheckConfig {
+        strategy,
+        max_steps: 300,
+        max_fair_steps: Some(1000),
+        liveness_temperature_threshold: Some(200),
+        ..CheckConfig::default()
+    };
+    // The server answers. `pos` and `pct` may starve it, which is not a bug.
+    let (_, _, ok) = compile_src(&busy_and_server("announce eResp;"));
+    let out = check(&ok, &cfg(Strategy::Mixed));
+    assert_eq!(out.report.verdict, Verdict::Pass, "{:?}", out.report.bug);
+    assert_eq!(out.report.schedules_explored, 100);
+
+    // The server never answers. A fair schedule shows it, and only a fair one may.
+    let (_, _, bad) = compile_src(&busy_and_server(""));
+    for seed in 0..5 {
+        let out = check(
+            &bad,
+            &CheckConfig {
+                seed,
+                ..cfg(Strategy::Mixed)
+            },
+        );
+        let bug = out.report.bug.expect("the server never answers");
+        assert_eq!(bug.category, BugCategory::LivenessViolation);
+        assert_eq!(out.strategy_name, "random");
+    }
+    for unfair in [
+        Strategy::Pos,
+        Strategy::Pct {
+            max_priority_switch_points: 3,
+        },
+    ] {
+        let out = check(&bad, &cfg(unfair));
+        assert_eq!(out.report.verdict, Verdict::Pass);
+        let live = out.report.liveness.unwrap();
+        assert_eq!(live.infinite_runs, p_checker::InfiniteRunCheck::NotChecked);
+    }
+}
+
+#[test]
+fn the_report_gives_both_step_bounds_of_the_mix() {
+    let (_, _, code) = compile_src(&busy_and_server("announce eResp;"));
+    let cfg = CheckConfig {
+        schedules: 6,
+        max_steps: 50,
+        ..CheckConfig::default()
+    };
+    let report = check(&code, &cfg).report;
+    assert_eq!(report.exploration.schedules_cut_at_step_bound, 6);
+    let bounds = (
+        report.exploration.step_bound,
+        report.exploration.unfair_step_bound,
+    );
+    assert_eq!(bounds, (Some(500), Some(50)));
+    let note = "6 schedule(s) were still running at the step bound \
+                (500 for fair schedules, 50 for others).";
+    assert!(
+        report.notes().iter().any(|n| n == note),
+        "{:?}",
+        report.notes()
+    );
+
+    // One strategy has one bound.
+    let one = check(
+        &code,
+        &CheckConfig {
+            strategy: Strategy::Pos,
+            ..cfg
+        },
+    );
+    assert_eq!(one.report.exploration.step_bound, Some(50));
+    assert_eq!(one.report.exploration.unfair_step_bound, None);
 }

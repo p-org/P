@@ -90,7 +90,7 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 - **8.2 Weak fairness:** a step that is available at almost all of those moments is eventually taken. **Strong fairness:** a step that is available infinitely often is eventually taken.
 - **8.3 Weak:** finishing a segment, entry code, `on idle`, `case idle`, and each `fair action` counted separately. **Strong:** taking each message, counted one by one and not per kind of event, unless a property names something weaker. **[D]** **None:** plain actions.
 - **8.4** `$` and `choose` promise nothing: the same result may come up forever. `$$` is a coin: each toss is independent of everything before it. A liveness property must hold with probability 1, whatever the scheduler does. It would not be enough to say that each result comes up infinitely often. Then a run in which `$$` loses every message to one server and none to the other would count, although the coin never does that.
-- **8.5 A liveness bug** is a fair infinite run in which a spec is hot infinitely often and cold only finitely often, or a run that ends with a hot spec. **[P3]** Random testing may report the first kind only under a fair scheduler.
+- **8.5 A liveness bug** is a fair infinite run in which a spec is hot infinitely often and cold only finitely often, or a run that ends with a hot spec. **[P3]** Random testing may report the first kind only under a fair scheduler. By default `p check` takes `random`, `pos` and `pct:3` in turn, one per schedule; only the `random` schedules are fair, so only they report it.
 
 ## 9. End of a run
 

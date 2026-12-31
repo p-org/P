@@ -471,7 +471,8 @@ Options:
                                  (default: 10000,100000; M defaults to 10*N)
   --seed <u64>                   Deterministic base seed (default: 0)
   -j, --jobs, --parallel <N>     Number of parallel worker threads (default: 1)
-  --strategy <name>              random | pct[:d] | fairpct[:d] | pos | probabilistic[:p] | replay[:seed[@depth][:inner]]
+  --strategy <name>              mixed | random | pct[:d] | fairpct[:d] | pos | probabilistic[:p] | replay[:seed[@depth][:inner]]
+                                 (default: mixed, which takes random, pos and pct:3 in turn)
                                  pct and pos are unfair: they judge liveness only where a run ends
   --mode <name>                  bugfinding | pex | bfs | iddfs | auto | feedbackpct
   --bfs / --iddfs                Shortcut for explicit BFS or IDDFS mode

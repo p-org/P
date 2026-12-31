@@ -53,7 +53,7 @@ docker run --rm -v "$PWD":/workspace p p check -tc tcSingleClient -s 100
 | `p check` | Unified Rust register bytecode VM (`p-vm`) model checker supporting BugFinding (`random`, `pct`, `fairpct`, `pos`, `probabilistic`), explicit-state `PEx` (`--mode pex`, `--bfs`, `--iddfs`, `--exact-state`, `--dpor`, `--symmetry`, `--scalarset`, `--transport bag`), `Auto` hybrid handoff, Fest scenario coverage (`--sch-feedbackpct`), mutation testing, and Rust foreign code (`--allow-foreign`). |
 | `p export` | Export read-only Lean 4 `Protocol.lean` (`--lean`, non-clobbering 3-layer companion workflow) or runtime-free Sans-I/O Rust state machines & compiled native monitors (`--rust`). |
 | `p verify` | Deductive verification via external Lean 4 [`PLean`](https://github.com/p-org/PLean) (`--auto` or 3-layer companion `Verify.lean`, kernel-checked with `lake env leanchecker`). |
-| `p observe` | Massively parallel Rust `PObserve` runtime monitoring over JSONL / OpenTelemetry / `--stdin` / TCP streams using compiled Rust or `p-vm` monitors. |
+| `p observe` | Massively parallel Rust `PObserve` runtime monitoring over JSONL / OpenTelemetry / `--stdin` / TCP streams using compiled Rust or `p-vm` monitors. A log that is not fully understood, or that leaves the result open, is `INCONCLUSIVE` (exit code 3), never a pass. |
 | `p fmt` | Lossless, comment-preserving, idempotent canonical P formatter (`--check` for CI, `--stdin` for pipes). |
 | `p lsp` | Clean-room JSON-RPC 2.0 LSP 3.17 language server over stdio (live multi-error diagnostics, lint quick-fixes, hover, definition/references, workspace rename, formatting, completions). |
 | `p merge-scenario-coverage` | Aggregate per-test-case `*_scenario_coverage.json` Fest artifacts into a unified report. |

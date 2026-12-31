@@ -19,13 +19,16 @@ use p_vm::{ForeignBox, ForeignRegistry, MachineInstanceId, StrId, Value, VmError
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
-use crate::{EventRecord, Monitor, MonitorError, MonitorVerdict};
+use crate::{EventRecord, Monitor, MonitorError, MonitorVerdict, RecordError};
 
 /// Default per-event bytecode instruction budget guarding against non-terminating monitor loops.
 pub const DEFAULT_MAX_INSTRUCTIONS_PER_EVENT: usize = 1_000_000;
 
 /// Maximum nested function call depth inside a single monitor event handler.
 const MAX_CALL_DEPTH: usize = 1024;
+
+/// Bit of a machine ID that marks the other bits as the [`StrId`] of the machine's name.
+const NAMED_MACHINE: u32 = 0x8000_0000;
 
 // ---------------------------------------------------------------------------
 // Thread-safe (`Send + Sync`) copy-on-write runtime value mirroring `p_vm::Value`
@@ -555,6 +558,9 @@ impl MonValue {
                 .and_then(|e| e.element_name(*val))
                 .map(str::to_string)
                 .unwrap_or_else(|| val.to_string()),
+            MonValue::Machine(mid) if mid.0 >= NAMED_MACHINE => {
+                format!("machine({})", interner.get(StrId(mid.0 & !NAMED_MACHINE)))
+            }
             MonValue::Machine(mid) => format!("machine({})", mid.0),
             MonValue::Seq(arc) => {
                 let items: Vec<String> = arc
@@ -689,7 +695,12 @@ where
         }
         (MonValue::Event(a), MonValue::Event(b)) => a.cmp(b),
         (MonValue::Enum(ea, va), MonValue::Enum(eb, vb)) => ea.cmp(eb).then_with(|| va.cmp(vb)),
-        (MonValue::Machine(a), MonValue::Machine(b)) => a.cmp(b),
+        (MonValue::Machine(a), MonValue::Machine(b)) => match (a.0, b.0) {
+            (x, y) if a != b && x >= NAMED_MACHINE && y >= NAMED_MACHINE => {
+                str_cmp(StrId(x & !NAMED_MACHINE), StrId(y & !NAMED_MACHINE))
+            }
+            (x, y) => x.cmp(&y),
+        },
         (MonValue::Seq(a), MonValue::Seq(b))
         | (MonValue::Set(a), MonValue::Set(b))
         | (MonValue::Tuple(a), MonValue::Tuple(b)) => {
@@ -985,8 +996,6 @@ pub struct VmMonitor {
     monitors_meta: Arc<Vec<PerMonitorMeta>>,
     meta_idx: usize,
     strings: StringInterner,
-    machine_ids: FxHashMap<String, MachineInstanceId>,
-    next_machine_id: u32,
     fields: Vec<MonValue>,
     state: u32,
     observed_any: bool,
@@ -1050,8 +1059,6 @@ impl VmMonitor {
             monitors_meta,
             meta_idx,
             strings,
-            machine_ids: FxHashMap::default(),
-            next_machine_id: 1,
             fields,
             state: start_state,
             observed_any: false,
@@ -1911,28 +1918,43 @@ impl VmMonitor {
 
     // ---- JSON payload decoding into `MonValue` ----
 
-    fn intern_machine_id(&mut self, name: &str) -> MachineInstanceId {
-        if let Some(&id) = self.machine_ids.get(name) {
-            return id;
-        }
-        // High bit partitions string-interned machine IDs into a disjoint namespace
-        // (`0x8000_0000 | idx`) so symbolic names like `"alice"` can never collide with
-        // numeric machine IDs (`1`, `2`, ...).
-        let idx = self.next_machine_id;
-        self.next_machine_id = self.next_machine_id.wrapping_add(1);
-        let id = MachineInstanceId(0x8000_0000 | (idx & 0x7FFF_FFFF));
-        self.machine_ids.insert(name.to_string(), id);
-        id
+    /// Interns the name of a machine. The high bit keeps names (`0x8000_0000 | StrId`) apart from
+    /// machine IDs that are numbers in the log, and `cmp_values` uses it to order them by name.
+    fn intern_machine_name(&mut self, name: &str) -> MachineInstanceId {
+        MachineInstanceId(NAMED_MACHINE | self.strings.intern(name).0)
     }
 
-    fn decode_machine_str(&mut self, s: &str) -> MachineInstanceId {
-        let trimmed = s.trim();
-        if let Ok(n) = trimmed.parse::<u32>()
-            && (n & 0x8000_0000) == 0
-        {
-            return MachineInstanceId(n);
+    /// A machine ID that is a number. Large ones do not fit below the high bit and become names.
+    fn decode_machine_number(&mut self, n: u64) -> MachineInstanceId {
+        match u32::try_from(n) {
+            Ok(id) if id < NAMED_MACHINE => MachineInstanceId(id),
+            _ => self.intern_machine_name(&n.to_string()),
         }
-        self.intern_machine_id(s)
+    }
+
+    /// `"7"` is the machine `7`, which JSON has to write as a string in the key of an object.
+    fn decode_machine_str(&mut self, s: &str) -> MachineInstanceId {
+        match s.parse::<u64>() {
+            Ok(n) if n.to_string() == s => self.decode_machine_number(n),
+            _ => self.intern_machine_name(s),
+        }
+    }
+
+    /// Decodes the payload of `record`, which the program declares as event `event_id`.
+    fn decode_payload(&mut self, record: &EventRecord, event_id: u32) -> Result<MonValue, String> {
+        let payload_ty_idx = self.shared.code.events[event_id as usize].payload_ty;
+        let payload_ty = self.shared.code.types[payload_ty_idx as usize].clone();
+        self.decode_json_value(&record.payload, &payload_ty)
+    }
+
+    /// Builds a map from decoded pairs, in which no key may appear twice.
+    fn decoded_map(&self, pairs: Vec<(MonValue, MonValue)>) -> Result<MonValue, String> {
+        let count = pairs.len();
+        let map = MonValue::map_from_iter(pairs, &self.strings);
+        if map.container_len()? != count {
+            return Err("the same map key appears twice".to_string());
+        }
+        Ok(map)
     }
 
     fn decode_json_value(
@@ -1941,7 +1963,8 @@ impl VmMonitor {
         ty: &PType,
     ) -> Result<MonValue, String> {
         match ty {
-            PType::Null => Ok(MonValue::Null),
+            PType::Null if json.is_null() => Ok(MonValue::Null),
+            PType::Null => Err(format!("expected no payload, found {json}")),
             PType::Bool => json
                 .as_bool()
                 .map(MonValue::Bool)
@@ -1977,7 +2000,6 @@ impl VmMonitor {
             }
             PType::String => match json {
                 serde_json::Value::String(s) => Ok(MonValue::Str(self.strings.intern(s))),
-                serde_json::Value::Null => Ok(MonValue::Str(EMPTY_STR_ID)),
                 _ => Err(format!("expected JSON string, found {json}")),
             },
             PType::Enum(eid) => {
@@ -1988,7 +2010,6 @@ impl VmMonitor {
                     .get(eid.0 as usize)
                     .ok_or_else(|| format!("invalid enum id {}", eid.0))?;
                 match json {
-                    serde_json::Value::Null => Ok(MonValue::Enum(eid.0, enum_def.default_value)),
                     serde_json::Value::String(name) => {
                         if let Some((_, val)) =
                             enum_def.elements.iter().find(|(n, _)| n.as_str() == name)
@@ -2031,9 +2052,8 @@ impl VmMonitor {
                     serde_json::Value::Number(n) => {
                         let id = n
                             .as_u64()
-                            .and_then(|u| u32::try_from(u).ok())
                             .ok_or_else(|| format!("invalid machine id number {n}"))?;
-                        Ok(MonValue::Machine(MachineInstanceId(id)))
+                        Ok(MonValue::Machine(self.decode_machine_number(id)))
                     }
                     serde_json::Value::String(s) => {
                         Ok(MonValue::Machine(self.decode_machine_str(s)))
@@ -2049,15 +2069,7 @@ impl VmMonitor {
                     };
                     Ok(MonValue::Event(eid))
                 }
-                serde_json::Value::Number(n) => {
-                    let id = n
-                        .as_u64()
-                        .and_then(|u| u32::try_from(u).ok())
-                        .filter(|&id| (id as usize) < self.shared.code.events.len())
-                        .ok_or_else(|| format!("invalid event id number {n}"))?;
-                    Ok(MonValue::Event(id))
-                }
-                _ => Err(format!("expected event name/id/null, found {json}")),
+                _ => Err(format!("expected event name or null, found {json}")),
             },
             PType::Seq(elem_ty) => {
                 let arr = json
@@ -2087,7 +2099,7 @@ impl VmMonitor {
                         let v = self.decode_json_value(v_json, v_ty)?;
                         pairs.push((k, v));
                     }
-                    Ok(MonValue::map_from_iter(pairs, &self.strings))
+                    self.decoded_map(pairs)
                 }
                 serde_json::Value::Array(arr) => {
                     let mut pairs = Vec::with_capacity(arr.len());
@@ -2112,7 +2124,7 @@ impl VmMonitor {
                             }
                         }
                     }
-                    Ok(MonValue::map_from_iter(pairs, &self.strings))
+                    self.decoded_map(pairs)
                 }
                 _ => Err(format!(
                     "expected JSON object or array of [k, v] pairs for map, found {json}"
@@ -2122,15 +2134,10 @@ impl VmMonitor {
                 serde_json::Value::Object(obj) => {
                     let mut elems = Vec::with_capacity(fields.len());
                     for (fname, fty) in fields {
-                        if let Some(fval) = obj.get(fname.as_str()) {
-                            elems.push(self.decode_json_value(fval, fty)?);
-                        } else {
-                            elems.push(MonValue::default_for_type(
-                                fty,
-                                &self.shared.code,
-                                &self.shared.registry,
-                            ));
-                        }
+                        let fval = obj
+                            .get(fname.as_str())
+                            .ok_or_else(|| format!("missing field '{fname}'"))?;
+                        elems.push(self.decode_json_value(fval, fty)?);
                     }
                     if let Some(schema) = self.shared.code.named_tuple_schema_for_fields(fields) {
                         Ok(MonValue::named_tuple(schema, elems))
@@ -2187,11 +2194,7 @@ impl VmMonitor {
             PType::Any | PType::Data | PType::Error => Ok(self.decode_json_dynamic(json)),
             PType::Foreign(_) => {
                 if json.is_null() {
-                    Ok(MonValue::default_for_type(
-                        ty,
-                        &self.shared.code,
-                        &self.shared.registry,
-                    ))
+                    Err("expected a value of a foreign type, found null".to_string())
                 } else {
                     Ok(self.decode_json_dynamic(json))
                 }
@@ -2284,6 +2287,17 @@ impl Monitor for VmMonitor {
             .contains(event_name)
     }
 
+    fn check_record(&mut self, record: &EventRecord) -> Result<(), RecordError> {
+        // `null` is a value of type `event`, but nothing that can happen.
+        let event_id = self.shared.event_by_name.get(record.event.as_str());
+        let Some(&event_id) = event_id.filter(|_| record.event != "null") else {
+            return Err(RecordError::UnknownEvent);
+        };
+        self.decode_payload(record, event_id)
+            .map(|_| ())
+            .map_err(RecordError::BadPayload)
+    }
+
     fn on_event(
         &mut self,
         record: &EventRecord,
@@ -2304,21 +2318,17 @@ impl Monitor for VmMonitor {
             return Ok(());
         }
 
-        let payload_ty_idx = self.shared.code.events[event_id as usize].payload_ty;
-        let payload_ty = self.shared.code.types[payload_ty_idx as usize].clone();
-        let payload = self
-            .decode_json_value(&record.payload, &payload_ty)
-            .map_err(|msg| {
-                Box::new(MonitorError {
-                    monitor: self.name().to_string(),
-                    state: self.current_state().to_string(),
-                    event: record.event.clone(),
-                    message: format!("payload decode error for '{}': {msg}", record.event),
-                    partition: record.key.clone(),
-                    event_index,
-                    timestamp_ns: record.timestamp_ns,
-                })
-            })?;
+        let payload = self.decode_payload(record, event_id).map_err(|msg| {
+            Box::new(MonitorError {
+                monitor: self.name().to_string(),
+                state: self.current_state().to_string(),
+                event: record.event.clone(),
+                message: format!("payload decode error for '{}': {msg}", record.event),
+                partition: record.key.clone(),
+                event_index,
+                timestamp_ns: record.timestamp_ns,
+            })
+        })?;
 
         let mut frames = Vec::new();
         let mut cont = TransitionCont::None;

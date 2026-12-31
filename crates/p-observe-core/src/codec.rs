@@ -19,6 +19,23 @@ pub enum WireFormat {
     Auto,
 }
 
+/// What one line of a log holds.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParsedLine {
+    pub events: Vec<EventRecord>,
+    /// Number of OpenTelemetry records that do not carry a P event.
+    pub not_events: usize,
+}
+
+impl ParsedLine {
+    fn push(&mut self, record: Option<EventRecord>) {
+        match record {
+            Some(event) => self.events.push(event),
+            None => self.not_events += 1,
+        }
+    }
+}
+
 /// Parses a single canonical `EventRecord` JSONL line.
 pub fn parse_jsonl_line(line: &str) -> Result<EventRecord, String> {
     let trimmed = line.trim();
@@ -33,22 +50,31 @@ pub fn parse_jsonl_line(line: &str) -> Result<EventRecord, String> {
 ///
 /// Blank lines return `Ok(Vec::new())`.
 pub fn parse_event_line(line: &str, format: WireFormat) -> Result<Vec<EventRecord>, String> {
+    parse_line(line, format).map(|parsed| parsed.events)
+}
+
+/// Parses a single line according to [`WireFormat`]. A blank line holds nothing.
+pub fn parse_line(line: &str, format: WireFormat) -> Result<ParsedLine, String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ParsedLine::default());
     }
-    match format {
-        WireFormat::Jsonl => Ok(vec![parse_jsonl_line(trimmed)?]),
-        WireFormat::Otel => parse_otel_log_line(trimmed),
-        WireFormat::Auto => {
+    let canonical = match format {
+        WireFormat::Otel => None,
+        WireFormat::Jsonl | WireFormat::Auto => Some(parse_jsonl_line(trimmed)),
+    };
+    match canonical {
+        Some(Ok(event)) => Ok(ParsedLine {
+            events: vec![event],
+            not_events: 0,
+        }),
+        Some(Err(e)) if format == WireFormat::Jsonl => Err(e),
+        not_canonical => {
             let val: Value = serde_json::from_str(trimmed)
                 .map_err(|e| format!("failed to parse JSON line: {e}"))?;
-            if looks_like_otel(&val) {
-                extract_otel_value(&val)
-            } else {
-                let rec: EventRecord = serde_json::from_value(val)
-                    .map_err(|e| format!("failed to decode canonical EventRecord: {e}"))?;
-                Ok(vec![rec])
+            match not_canonical {
+                Some(Err(e)) if !looks_like_otel(&val) => Err(e),
+                _ => extract_otel_value(&val),
             }
         }
     }
@@ -61,14 +87,10 @@ pub fn parse_event_line(line: &str, format: WireFormat) -> Result<Vec<EventRecor
 /// - Standard OTLP Traces/Spans JSON (`resourceSpans[].scopeSpans[].spans[]` and span `events[]`)
 /// - Flat OTel log/span objects carrying `p.event`, `p.payload`, `p.key`, `p.seq`, `p.source`,
 ///   and `timeUnixNano` / `startTimeUnixNano` (directly or under `attributes`).
+///
+/// A record without any `p.` attribute is not a P event and is skipped.
 pub fn parse_otel_log_line(line: &str) -> Result<Vec<EventRecord>, String> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let val: Value = serde_json::from_str(trimmed)
-        .map_err(|e| format!("failed to parse OTel JSON line: {e}"))?;
-    extract_otel_value(&val)
+    parse_event_line(line, WireFormat::Otel)
 }
 
 fn looks_like_otel(val: &Value) -> bool {
@@ -103,7 +125,7 @@ fn require_array<'a>(
 fn extract_scope_logs(
     scope_logs: &[Value],
     default_source: Option<&str>,
-    out: &mut Vec<EventRecord>,
+    out: &mut ParsedLine,
 ) -> Result<(), String> {
     for sl in scope_logs {
         let Some(sl_obj) = sl.as_object() else {
@@ -113,9 +135,7 @@ fn extract_scope_logs(
         };
         if let Some(records) = require_array(sl_obj, "logRecords")? {
             for lr in records {
-                if let Some(rec) = extract_otel_record_object(lr, default_source)? {
-                    out.push(rec);
-                }
+                out.push(extract_otel_record_object(lr, default_source)?);
             }
         }
     }
@@ -125,7 +145,7 @@ fn extract_scope_logs(
 fn extract_spans(
     spans: &[Value],
     default_source: Option<&str>,
-    out: &mut Vec<EventRecord>,
+    out: &mut ParsedLine,
 ) -> Result<(), String> {
     for span in spans {
         let Some(span_obj) = span.as_object() else {
@@ -133,16 +153,16 @@ fn extract_spans(
                 "invalid OTel envelope: spans entry must be an object, found {span}"
             ));
         };
-        if let Some(rec) = extract_otel_record_object(span, default_source)? {
-            out.push(rec);
+        // A span that only wraps P events is not itself worth a remark.
+        let mut found = Vec::new();
+        found.extend(extract_otel_record_object(span, default_source)?);
+        for ev in require_array(span_obj, "events")?.into_iter().flatten() {
+            found.extend(extract_otel_record_object(ev, default_source)?);
         }
-        if let Some(events) = require_array(span_obj, "events")? {
-            for ev in events {
-                if let Some(rec) = extract_otel_record_object(ev, default_source)? {
-                    out.push(rec);
-                }
-            }
+        if found.is_empty() {
+            out.not_events += 1;
         }
+        out.events.append(&mut found);
     }
     Ok(())
 }
@@ -150,7 +170,7 @@ fn extract_spans(
 fn extract_scope_spans(
     scope_spans: &[Value],
     default_source: Option<&str>,
-    out: &mut Vec<EventRecord>,
+    out: &mut ParsedLine,
 ) -> Result<(), String> {
     for ss in scope_spans {
         let Some(ss_obj) = ss.as_object() else {
@@ -165,11 +185,11 @@ fn extract_scope_spans(
     Ok(())
 }
 
-fn extract_otel_value(val: &Value) -> Result<Vec<EventRecord>, String> {
+fn extract_otel_value(val: &Value) -> Result<ParsedLine, String> {
     let Some(obj) = val.as_object() else {
         return Err("OTel line must be a JSON object".to_string());
     };
-    let mut out = Vec::new();
+    let mut out = ParsedLine::default();
     let mut matched_envelope = false;
 
     if let Some(resource_logs) = require_array(obj, "resourceLogs")? {
@@ -195,9 +215,7 @@ fn extract_otel_value(val: &Value) -> Result<Vec<EventRecord>, String> {
     if let Some(records) = require_array(obj, "logRecords")? {
         matched_envelope = true;
         for lr in records {
-            if let Some(rec) = extract_otel_record_object(lr, None)? {
-                out.push(rec);
-            }
+            out.push(extract_otel_record_object(lr, None)?);
         }
     }
 
@@ -244,9 +262,7 @@ fn extract_otel_value(val: &Value) -> Result<Vec<EventRecord>, String> {
         return Err("invalid OTel envelope: unrecognized OTel JSON object".to_string());
     }
 
-    if let Some(rec) = extract_otel_record_object(val, None)? {
-        out.push(rec);
-    }
+    out.push(extract_otel_record_object(val, None)?);
     Ok(out)
 }
 
@@ -323,12 +339,32 @@ fn extract_otel_record_object(
         }
     }
 
+    // A misspelled attribute must not make an event, its key or its timestamp disappear.
+    const P_ATTRIBUTES: [&str; 6] = [
+        "p.event",
+        "p.payload",
+        "p.key",
+        "p.seq",
+        "p.source",
+        "p.timestamp_ns",
+    ];
+    let mut has_p_attribute = false;
+    for name in attrs.keys().filter(|name| name.starts_with("p.")) {
+        if !P_ATTRIBUTES.contains(&name.as_str()) {
+            return Err(format!("unknown attribute '{name}' in OTel record"));
+        }
+        has_p_attribute = true;
+    }
+
     // Resolve event name strictly: reject non-string `p.event` / `event` with `Err`.
     let raw_event = attrs
         .get("p.event")
         .or_else(|| attrs.get("event"))
         .or_else(|| obj.get("event"));
     let event = match raw_event {
+        None if has_p_attribute => {
+            return Err("OTel record has 'p.' attributes but no 'p.event'".to_string());
+        }
         None => return Ok(None),
         Some(Value::String(s)) => s.clone(),
         Some(other) => {
@@ -363,32 +399,49 @@ fn extract_otel_record_object(
         .get("p.key")
         .or_else(|| attrs.get("key"))
         .or_else(|| obj.get("key"))
-        .and_then(json_scalar_to_string);
+        .map_or(Ok(None), json_scalar_to_string)?;
 
     let seq = attrs
         .get("p.seq")
         .or_else(|| attrs.get("seq"))
         .or_else(|| obj.get("seq"))
-        .and_then(json_to_u64);
+        .map_or(Ok(None), |v| json_to_u64("seq", v))?;
 
-    let timestamp_ns = obj
-        .get("timeUnixNano")
-        .or_else(|| obj.get("observedTimeUnixNano"))
-        .or_else(|| obj.get("startTimeUnixNano"))
-        .or_else(|| obj.get("endTimeUnixNano"))
-        .or_else(|| obj.get("timestamp_ns"))
-        .or_else(|| attrs.get("p.timestamp_ns"))
-        .or_else(|| attrs.get("timestamp_ns"))
-        .and_then(json_to_u64);
+    // OTLP writes an unknown time as 0.
+    let mut timestamp_ns = None;
+    for (name, value) in [
+        ("timeUnixNano", obj.get("timeUnixNano")),
+        ("observedTimeUnixNano", obj.get("observedTimeUnixNano")),
+        ("startTimeUnixNano", obj.get("startTimeUnixNano")),
+        ("endTimeUnixNano", obj.get("endTimeUnixNano")),
+    ] {
+        let Some(value) = value.filter(|_| timestamp_ns.is_none()) else {
+            continue;
+        };
+        timestamp_ns = json_to_u64(name, value)?.filter(|&ts| ts != 0);
+    }
+    if timestamp_ns.is_none() {
+        timestamp_ns = obj
+            .get("timestamp_ns")
+            .or_else(|| attrs.get("p.timestamp_ns"))
+            .or_else(|| attrs.get("timestamp_ns"))
+            .map_or(Ok(None), |v| json_to_u64("timestamp_ns", v))?;
+    }
 
-    let source = attrs
+    let source = match attrs
         .get("p.source")
         .or_else(|| attrs.get("service.name"))
         .or_else(|| attrs.get("source"))
         .or_else(|| obj.get("source"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| default_source.map(str::to_string));
+    {
+        None | Some(Value::Null) => default_source.map(str::to_string),
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(other) => {
+            return Err(format!(
+                "invalid OTel event source: expected string, found {other}"
+            ));
+        }
+    };
 
     Ok(Some(EventRecord {
         timestamp_ns,
@@ -484,28 +537,29 @@ fn decode_otel_any_value(val: &Value) -> Value {
     val.clone()
 }
 
-fn json_to_u64(val: &Value) -> Option<u64> {
-    if let Some(u) = val.as_u64() {
-        return Some(u);
+fn json_to_u64(name: &str, val: &Value) -> Result<Option<u64>, String> {
+    let number = match val {
+        Value::Null => return Ok(None),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        other => other.as_u64(),
+    };
+    match number {
+        Some(n) => Ok(Some(n)),
+        None => Err(format!(
+            "invalid '{name}' in OTel record: expected a non-negative integer, found {val}"
+        )),
     }
-    if let Some(i) = val.as_i64()
-        && i >= 0
-    {
-        return Some(i as u64);
-    }
-    if let Some(s) = val.as_str() {
-        return s.trim().parse::<u64>().ok();
-    }
-    None
 }
 
-fn json_scalar_to_string(val: &Value) -> Option<String> {
+fn json_scalar_to_string(val: &Value) -> Result<Option<String>, String> {
     match val {
-        Value::Null => None,
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        Value::Number(n) => Ok(Some(n.to_string())),
+        Value::Bool(b) => Ok(Some(b.to_string())),
+        _ => Err(format!(
+            "invalid key in OTel record: expected a string, found {val}"
+        )),
     }
 }
 
@@ -640,5 +694,51 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn otel_records_that_are_not_understood_are_errors_and_others_are_counted() {
+        let flat = |attrs: &str| {
+            let line = format!(r#"{{"timeUnixNano":"5","attributes":{{{attrs}}}}}"#);
+            parse_line(&line, WireFormat::Auto)
+        };
+        // A misspelled or badly typed attribute is not silently dropped.
+        for attrs in [
+            r#""p.evnt":"eA""#,
+            r#""p.payload":"1""#,
+            r#""p.event":"eA","p.kye":"k""#,
+            r#""p.event":"eA","p.key":[1]"#,
+            r#""p.event":"eA","p.seq":"first""#,
+            r#""p.event":"eA","p.source":7"#,
+        ] {
+            assert!(flat(attrs).is_err(), "accepted {attrs}");
+        }
+        assert!(
+            parse_line(
+                r#"{"timeUnixNano":"soon","attributes":{"p.event":"eA"}}"#,
+                WireFormat::Auto
+            )
+            .is_err()
+        );
+
+        // An ordinary log record says nothing about P, but is not hidden either.
+        let other = flat(r#""http.status":200"#).unwrap();
+        assert_eq!((other.events.len(), other.not_events), (0, 1));
+
+        // Time 0 means "unknown" in OTLP, so it is not a timestamp.
+        let unknown_time = parse_line(
+            r#"{"timeUnixNano":"0","attributes":{"p.event":"eA"}}"#,
+            WireFormat::Auto,
+        )
+        .unwrap();
+        assert_eq!(unknown_time.events[0].timestamp_ns, None);
+    }
+
+    #[test]
+    fn unknown_fields_of_a_jsonl_line_are_errors() {
+        for format in [WireFormat::Jsonl, WireFormat::Auto] {
+            let err = parse_line(r#"{"timestamp":5,"event":"eA"}"#, format).unwrap_err();
+            assert!(err.contains("unknown field `timestamp`"), "{err}");
+        }
     }
 }

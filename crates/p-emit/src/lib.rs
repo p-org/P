@@ -3,6 +3,14 @@
 //!
 //! Zero P compiler or VM dependencies (`serde` + `serde_json` only), wire-compatible with
 //! `p_observe_core::EventRecord`.
+//!
+//! What a service writes decides what `p observe` can conclude:
+//!
+//! - `timestamp_ns` orders the events of different hosts. Without it, or if two hosts write the
+//!   same one, their order is unknown, and a spec that observes both events is not decided.
+//! - `source` names the host or process, and `seq` counts its events. Together they order the events
+//!   of one host, and with the timestamp they identify an event that is delivered twice.
+//! - `key` says that the event does not concern events with other keys.
 
 use std::fmt;
 use std::io::Write;
@@ -80,19 +88,20 @@ impl<P> EmitRecord<P> {
         self
     }
 
-    /// Sets the monotonic sequence tie-breaker.
+    /// Sets the number that orders this event among those of the same source.
     pub fn with_seq(mut self, seq: u64) -> Self {
         self.seq = Some(seq);
         self
     }
 
-    /// Sets the partition key for parallel key-partitioned `PObserve` sharding.
+    /// Sets the key, such as the account or lock that the event is about. Each spec is also run on
+    /// the events of each key alone, so a key that separates related events changes the result.
     pub fn with_key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
         self
     }
 
-    /// Sets the emitting service or actor identifier.
+    /// Sets the host or process that emits the event, whose events `seq` counts.
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
         self

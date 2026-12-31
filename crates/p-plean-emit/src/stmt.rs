@@ -328,6 +328,7 @@ struct StmtEmitter<'a> {
     kept_items: BTreeSet<VarId>,
     tmp_counter: usize,
     loop_inv_counter: usize,
+    in_loop: bool,
 }
 
 impl<'a> StmtEmitter<'a> {
@@ -357,6 +358,7 @@ impl<'a> StmtEmitter<'a> {
             kept_items: BTreeSet::new(),
             tmp_counter: 0,
             loop_inv_counter: 0,
+            in_loop: false,
         }
     }
 
@@ -450,6 +452,14 @@ impl<'a> StmtEmitter<'a> {
             &self.var_renames,
             &mut self.tmp_counter,
         )
+    }
+
+    /// The body of a loop.
+    fn emit_body(&mut self, w: &mut LeanWriter<'_>, body: &HirStmt) -> bool {
+        let outer = std::mem::replace(&mut self.in_loop, true);
+        let wrote = self.emit_stmt(w, body);
+        self.in_loop = outer;
+        wrote
     }
 
     fn flush_hoisted(w: &mut LeanWriter<'_>, hoisted: Vec<String>) -> bool {
@@ -718,7 +728,7 @@ impl<'a> StmtEmitter<'a> {
                 w.dedent();
                 w.writeln("{");
                 w.indent();
-                if !self.emit_stmt(w, body) {
+                if !self.emit_body(w, body) {
                     w.writeln("pure ()");
                 }
                 w.dedent();
@@ -761,7 +771,7 @@ impl<'a> StmtEmitter<'a> {
                 if let Some(name) = &kept {
                     w.writeln(&format!("{name} = {item_name}"));
                 }
-                if !self.emit_stmt(w, body) && kept.is_none() {
+                if !self.emit_body(w, body) && kept.is_none() {
                     w.writeln("pure ()");
                 }
                 w.dedent();
@@ -772,8 +782,9 @@ impl<'a> StmtEmitter<'a> {
                 interface, args, ..
             } => {
                 let m_name = resolve_interface_machine_name(self.core, *interface);
+                let in_loop = self.in_loop;
                 let mut ec = self.make_ec();
-                if let Some(machine) = ec.emit_machine_with_params(*interface, args) {
+                if let Some(machine) = ec.emit_machine_with_fields(*interface, args, in_loop) {
                     Self::flush_hoisted(w, ec.hoisted);
                     w.writeln(&format!("PLean.H.spawn ({machine})"));
                 } else if args.is_empty() {

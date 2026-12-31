@@ -12,7 +12,7 @@ use p_ir::p_sema::hir::{
 };
 use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, EVENT_HALT, EVENT_NULL, EventId, MachineKind, PureId};
+use p_ir::p_sema::{BinOp, EVENT_HALT, EVENT_NULL, EventId, MachineKind, PureId, VarId};
 use p_ir::{CoreProgram, IrFun};
 use p_span::Span;
 
@@ -353,10 +353,16 @@ impl Checker<'_> {
                 span,
             } => {
                 let machine = resolve_interface_machine(self.core, *interface);
-                if self.in_loop && machine.is_some_and(|m| m.param_count > 0) {
-                    let what =
-                        "PLean cannot follow a machine with parameters created inside a loop";
-                    self.report(*span, what.into());
+                let has_value = |v: &VarId| self.core.vars[v.0 as usize].init.is_some();
+                let what = match machine {
+                    Some(m) if m.param_count > 0 => "parameters",
+                    Some(m) if m.fields.iter().any(has_value) => "a value for a field",
+                    _ => "",
+                };
+                if self.in_loop && !what.is_empty() {
+                    let text =
+                        format!("PLean cannot follow a machine with {what} created inside a loop");
+                    self.report(*span, text);
                 }
                 args.iter().for_each(|a| self.expr(a));
             }

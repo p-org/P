@@ -3,14 +3,15 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use p_ir::p_sema::hir::CollectionOp;
+use p_ir::p_sema::hir::{CollectionOp, QueryOp};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind};
 use smol_str::SmolStr;
 
 use super::record::Place;
 use super::{
-    Binder, Domain, Ex, Plan, Properties, Property, PropertyKind, Quant, Range, Violation, explain,
+    Binder, Domain, Ex, Over, Plan, Properties, Property, PropertyKind, Quant, Query, Range,
+    Violation, explain,
 };
 use crate::builtins::{self, compare_ordered};
 use crate::meta::{MachineInstanceId, VmError};
@@ -153,6 +154,12 @@ pub(super) struct Message {
 
 pub(super) type Env = Vec<Val>;
 
+/// What a query goes through.
+enum Elements {
+    Of(Value),
+    From(i64, i64),
+}
+
 pub(super) struct Eval<'a> {
     pub rt: &'a Runtime,
     pub properties: &'a Properties,
@@ -230,6 +237,7 @@ impl<'a> Eval<'a> {
         self.depth += 1;
         let result = match ex {
             Ex::Quant(q) => self.quant(q, env),
+            Ex::Query(q) => self.query(q, env),
             Ex::Not(a) => self.not(a, env),
             Ex::Bin(op, a, b) => self.binary(*op, a, b, env),
             Ex::Call(f, args) => self.call(*f, args, env),
@@ -424,7 +432,7 @@ impl<'a> Eval<'a> {
                 let at = self.message(m, env)?;
                 Value::Bool(self.messages()[at].place == Place::Taken)
             }
-            Ex::Quant(_) | Ex::Not(_) | Ex::Bin(..) | Ex::Call(..) | Ex::If(_) => {
+            Ex::Quant(_) | Ex::Query(_) | Ex::Not(_) | Ex::Bin(..) | Ex::Call(..) | Ex::If(_) => {
                 self.value(ex, env)?
             }
         })
@@ -648,6 +656,82 @@ impl<'a> Eval<'a> {
             Ok(decided && !plan.can_fail)
         })?;
         Ok(Value::Bool(decided != q.forall))
+    }
+
+    /// Looks at every element, as the code of a machine does.
+    fn query(&mut self, q: &Query, env: &mut Env) -> Result<Value, Stop> {
+        let all = q.op == QueryOp::All;
+        let (mut decided, mut built) = (false, Vec::new());
+        self.each_element(q, env, &mut |me, env| {
+            if let Some(cond) = &q.cond
+                && !me.truth(cond, env)?
+            {
+                return Ok(false);
+            }
+            if q.op == QueryOp::Build {
+                built.push(me.value(&q.body, env)?);
+            } else if me.truth(&q.body, env)? != all {
+                decided = true;
+            }
+            Ok(false)
+        })?;
+        Ok(match (q.op, &q.ty) {
+            (QueryOp::All | QueryOp::Any, _) => Value::Bool(decided != all),
+            (QueryOp::Build, PType::Seq(_)) => Value::seq(built),
+            (QueryOp::Build, _) => Value::set_from_iter_with(built, &self.strings),
+        })
+    }
+
+    /// Calls `f` for all elements that `q` goes through, until it returns `true`.
+    pub(super) fn each_element(
+        &mut self,
+        q: &Query,
+        env: &mut Env,
+        f: &mut dyn FnMut(&mut Self, &mut Env) -> Result<bool, Stop>,
+    ) -> Result<bool, Stop> {
+        let over = match &q.over {
+            Over::Elements(all) => Elements::Of(self.value(all, env)?),
+            Over::Range(low, high) => {
+                let low = self.value(low, env)?.as_i64()?;
+                Elements::From(low, self.value(high, env)?.as_i64()?)
+            }
+        };
+        let mut visit = |me: &mut Self, item: Value, value: Option<Value>| {
+            me.spend(1)?;
+            env[q.item] = Val::Value(item);
+            if let (Some(slot), Some(value)) = (q.value, value) {
+                env[slot] = Val::Value(value);
+            }
+            me.depth += LEVELS_OF_A_VARIABLE;
+            let result = f(me, env);
+            me.depth -= LEVELS_OF_A_VARIABLE;
+            result
+        };
+        match over {
+            Elements::Of(Value::Seq(all) | Value::Set(all)) => {
+                for x in all.iter() {
+                    if visit(self, x.clone(), None)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Elements::Of(Value::Map(all)) => {
+                for (key, value) in all.iter() {
+                    if visit(self, key.clone(), Some(value.clone()))? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Elements::Of(_) => return Err(Stop::Failed("this is not a collection".into())),
+            Elements::From(low, high) => {
+                for x in low..high {
+                    if visit(self, Value::Int(x), None)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Calls `f` for all values of the variables, until it returns `true`.

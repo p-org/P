@@ -614,6 +614,14 @@ impl Value {
         Ok(Value::seq(rc.iter().map(|(k, _)| k.clone()).collect()))
     }
 
+    /// The elements of a sequence or set, or the keys of a map, as a `Value::Seq`.
+    pub fn elements(&self) -> Result<Value, VmError> {
+        match self {
+            Value::Seq(rc) | Value::Set(rc) => Ok(Value::Seq(rc.clone())),
+            _ => self.map_keys(),
+        }
+    }
+
     /// Returns a `Value::Seq` containing all values of the map in canonical key order.
     pub fn map_values(&self) -> Result<Value, VmError> {
         let Value::Map(rc) = self else {

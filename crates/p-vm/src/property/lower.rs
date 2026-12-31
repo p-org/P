@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use p_ir::p_sema::hir::{
-    CollectionOp, EVENT_NULL, EventId, HirExpr, HirExprKind, IsTarget, MachineId, PureId, VarId,
+    CollectionOp, EVENT_NULL, EventId, HirExpr, HirExprKind, IsTarget, MachineId, PureId,
+    QueryOver, VarId,
 };
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, MachineKind, QuantKind, UnaryOp};
@@ -14,8 +15,8 @@ use smol_str::SmolStr;
 
 use super::range::Analysis;
 use super::{
-    Body, Domain, Ex, History, Properties, Property, PropertyKind, Quant, QuantType, QuantVar,
-    UncheckedProperty,
+    Body, Domain, Ex, History, Over, Properties, Property, PropertyKind, Quant, QuantType,
+    QuantVar, Query, UncheckedProperty,
 };
 use crate::code::{Code, CodeConst};
 use crate::value::Value;
@@ -282,9 +283,16 @@ struct Lower<'a> {
 struct Frame {
     slot_of: FxHashMap<VarId, usize>,
     names: Vec<SmolStr>,
+    /// The variables that stand for an element of a collection: a value, even if it is an event.
+    elements: Vec<VarId>,
 }
 
 impl Frame {
+    fn add_value(&mut self, var: &IrVar) -> usize {
+        self.elements.push(var.id);
+        self.add(var)
+    }
+
     fn add(&mut self, var: &IrVar) -> usize {
         let slot = self.names.len();
         self.slot_of.insert(var.id, slot);
@@ -395,7 +403,8 @@ impl Lower<'_> {
 
     fn is_message(&self, e: &HirExpr, frame: &Frame) -> bool {
         is_message_type(&e.ty)
-            && matches!(&e.kind, HirExprKind::Var(v) if frame.slot_of.contains_key(v))
+            && matches!(&e.kind, HirExprKind::Var(v)
+                if frame.slot_of.contains_key(v) && !frame.elements.contains(v))
     }
 
     fn boxed(&mut self, e: &HirExpr, frame: &mut Frame) -> Result<Box<Ex>, Reason> {
@@ -624,6 +633,27 @@ impl Lower<'_> {
                     forall: *kind == QuantKind::Forall,
                     vars: bound,
                     body: self.expr(body, frame)?,
+                }))
+            }
+            HirExprKind::Query(q) => {
+                let over = match &q.over {
+                    QueryOver::Collection(all) => Over::Elements(match &e.ty {
+                        PType::Seq(_) => self.expr(all, frame)?,
+                        _ => *self.unordered(all, frame)?,
+                    }),
+                    QueryOver::Range(low, high) => {
+                        Over::Range(self.expr(low, frame)?, self.expr(high, frame)?)
+                    }
+                };
+                let mut add = |v| frame.add_value(&self.core.vars[v]);
+                Ex::Query(Box::new(Query {
+                    op: q.op,
+                    ty: e.ty.clone(),
+                    item: add(q.item.0 as usize),
+                    value: q.value.map(|v| add(v.0 as usize)),
+                    over,
+                    cond: (q.cond.as_ref()).map(|c| self.expr(c, frame)).transpose()?,
+                    body: self.expr(&q.body, frame)?,
                 }))
             }
             HirExprKind::SpecRef(id) => {

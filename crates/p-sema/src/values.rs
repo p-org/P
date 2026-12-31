@@ -27,7 +27,7 @@ impl BodyChecker<'_> {
                 self.check_expr_with(then, expected)?,
                 self.check_expr_with(other, expected)?,
             ),
-            None if self.needs_type(then) && !self.needs_type(other) => {
+            None if self.says_less(then, other) => {
                 let other = self.check_expr(other)?;
                 (self.check_expr_with(then, Some(&other.ty))?, other)
             }

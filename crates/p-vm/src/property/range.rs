@@ -10,13 +10,13 @@
 
 use std::cell::Cell;
 
-use p_ir::p_sema::hir::CollectionOp;
+use p_ir::p_sema::hir::{CollectionOp, QueryOp};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind};
 use smol_str::SmolStr;
 
 use super::lower::Reason;
-use super::{Binder, Body, Domain, Ex, Plan, Quant, QuantType, QuantVar, Range};
+use super::{Binder, Body, Domain, Ex, Over, Plan, Quant, QuantType, QuantVar, Range};
 use crate::code::{CODE_EVENT_NULL, Code, CodeConst};
 
 /// How deep and how often to follow calls for one property. Beyond that, nothing is known about
@@ -450,6 +450,13 @@ impl<'a> Analysis<'a> {
                     can_fail: self.can_fail(ex, machines, depth),
                 }
             }
+            Ex::Query(q) if q.op != QueryOp::Build => {
+                let body = self.known(&q.body, message, machines, depth);
+                Known {
+                    value: body.value.filter(|&v| v == (q.op == QueryOp::All)),
+                    can_fail: self.can_fail(ex, machines, depth),
+                }
+            }
             _ => Known {
                 value: None,
                 can_fail: self.can_fail(ex, machines, depth),
@@ -682,6 +689,34 @@ impl<'a> Analysis<'a> {
                 let inner = self.range(&q.body, want, slot, open, scope, depth + 1)?;
                 Some(Range::Over(binders, Box::new(inner)))
             }
+            // The same for the elements of a collection.
+            Ex::Query(q) if q.op.is_decided_by(want) && depth < MAX_DEPTH => {
+                let mut unknown = false;
+                q.over
+                    .each(&mut |part| unknown = unknown || hidden.occur_in(part));
+                if unknown {
+                    return None;
+                }
+                let all = match &q.over {
+                    Over::Elements(all) => Range::ElementsOf(all.clone()),
+                    Over::Range(low, high) => {
+                        Range::Between(vec![(low.clone(), 0)], vec![(high.clone(), -1)])
+                    }
+                };
+                let mut binders = vec![Binder {
+                    slot: q.item,
+                    domain: Domain::Limited(all),
+                }];
+                if let (Some(value), Over::Elements(map)) = (q.value, &q.over) {
+                    let of_the_key = Ex::Index(Box::new(map.clone()), Box::new(Ex::Local(q.item)));
+                    binders.push(Binder {
+                        slot: value,
+                        domain: Domain::Limited(Range::Only(of_the_key)),
+                    });
+                }
+                let inner = self.range(&q.body, want, slot, open, scope, depth + 1)?;
+                Some(Range::Over(binders, Box::new(inner)))
+            }
             _ => None,
         }
     }
@@ -695,9 +730,17 @@ impl<'a> Analysis<'a> {
             Range::AnyOf(all) => all.iter().any(|r| self.range_can_fail(r, scope, depth)),
             Range::If(guard, _, inner) => fails(guard) || self.range_can_fail(inner, scope, depth),
             Range::InCall(_, args, _) if args.iter().flatten().any(fails) => true,
-            Range::InCall(_, _, inner) | Range::Over(_, inner) => {
-                // Their variables are other ones, about which nothing is known here.
+            // Their variables are other ones, about which nothing is known here.
+            Range::InCall(_, _, inner) => {
                 self.range_can_fail(inner, &Scope::new(scope.names), depth)
+            }
+            Range::Over(binders, inner) => {
+                let scope = &Scope::new(scope.names);
+                self.range_can_fail(inner, scope, depth)
+                    || (binders.iter()).any(|b| match &b.domain {
+                        Domain::Limited(range) => self.range_can_fail(range, scope, depth),
+                        _ => false,
+                    })
             }
         }
     }

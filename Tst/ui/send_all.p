@@ -44,6 +44,9 @@ machine Main {
         send all if ($) nodes else {first}, ePing;
         send all if ($) {first} else {}, ePing;
         send all if ($) [] else if ($) [] else [first, this], ePing;
+        send all {n for n in nodes if n != this}, ePing;
+        send all if ($) {this for n in nodes} else {peer for peer in peers}, ePing;
+        send all if ($) [first] else [peer for peer in peers], ePing;
         send all peers, halt;
         if ($) send all nodes, ePing; else send all peers, ePing;
         for (group in groups.values()) {

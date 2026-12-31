@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use p_ir::p_sema::hir::CollectionOp;
+use p_ir::p_sema::hir::{CollectionOp, QueryOp};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind};
 use p_span::Span;
@@ -167,6 +167,41 @@ enum Ex {
     Inflight(Box<Ex>),
     Received(Box<Ex>),
     Quant(Box<Quant>),
+    Query(Box<Query>),
+}
+
+/// An expression about all elements of a collection.
+#[derive(Clone, Debug)]
+struct Query {
+    op: QueryOp,
+    /// The type of the result.
+    ty: PType,
+    item: usize,
+    /// The value that a map has for `item`.
+    value: Option<usize>,
+    over: Over,
+    cond: Option<Ex>,
+    body: Ex,
+}
+
+#[derive(Clone, Debug)]
+enum Over {
+    /// A sequence, a set, or the keys of a map.
+    Elements(Ex),
+    /// From the first number up to, and not including, the second.
+    Range(Ex, Ex),
+}
+
+impl Over {
+    fn each<'a>(&'a self, f: &mut dyn FnMut(&'a Ex)) {
+        match self {
+            Over::Elements(all) => f(all),
+            Over::Range(low, high) => {
+                f(low);
+                f(high);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +321,11 @@ impl Ex {
             }
             Ex::If(parts) => parts.iter().for_each(f),
             Ex::Quant(q) => f(&q.body),
+            Ex::Query(q) => {
+                q.over.each(f);
+                q.cond.iter().for_each(&mut *f);
+                f(&q.body);
+            }
         }
     }
 }

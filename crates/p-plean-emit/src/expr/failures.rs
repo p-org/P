@@ -1,4 +1,4 @@
-//! When an expression of a spec or of a `pure` function can be evaluated without an error.
+//! When an expression of a spec or of a query can be evaluated without an error.
 
 use p_ir::p_sema::hir::{CollectionOp, HirExpr, HirExprKind};
 use p_ir::p_sema::literals::keys_to_compare;
@@ -37,6 +37,7 @@ impl SpecExprCtx<'_> {
                 let either = and(implies(&cond, then), implies(&format!("¬ ({cond})"), other));
                 return and(fine, either);
             }
+            HirExprKind::Query(q) => return self.query_does_not_fail(q),
             HirExprKind::PureCall { pure, args } => {
                 let mut fine = "True".to_string();
                 for a in args {

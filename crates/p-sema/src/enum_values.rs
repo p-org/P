@@ -32,11 +32,12 @@ impl BodyChecker<'_> {
     }
 
     /// Whether the type of `e` can depend on the place where it stands.
-    pub(crate) fn needs_type(&self, e: &Expr) -> bool {
+    fn needs_type(&self, e: &Expr) -> bool {
         match e {
             Expr::Tuple(es, _) => es.iter().any(|e| self.needs_type(e)),
             Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| self.needs_type(e)),
             Expr::If { then, other, .. } => self.needs_type(then) && self.needs_type(other),
+            Expr::Build { element, .. } => self.needs_type(element),
             _ => has_literal(e) || self.is_shared_enum_value(e) || self.is_none(e),
         }
     }
@@ -46,9 +47,30 @@ impl BodyChecker<'_> {
         matches!(e, Expr::Tuple(..) | Expr::NamedTuple(..) | Expr::If { .. }) || self.needs_type(e)
     }
 
+    /// Whether `e` has no type of its own, as `{}`, `none` or `[none, none]`.
+    fn has_no_type(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Seq(es, _) | Expr::Set(es, _) => es.iter().all(|e| self.has_no_type(e)),
+            Expr::Map(es, _) => {
+                (es.iter()).all(|(k, v)| self.has_no_type(k) || self.has_no_type(v))
+            }
+            Expr::Build { element, .. } => self.has_no_type(element),
+            Expr::Tuple(es, _) => es.iter().any(|e| self.has_no_type(e)),
+            Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| self.has_no_type(e)),
+            Expr::If { then, other, .. } => self.has_no_type(then) && self.has_no_type(other),
+            _ => self.is_shared_enum_value(e) || self.is_none(e),
+        }
+    }
+
     /// Whether to look at `other` first, as it says more about the type of `e` than `e` itself.
     pub(crate) fn type_comes_from(&self, other: &Expr, e: &Expr) -> bool {
-        self.needs_type(e) && !self.needs_type(other) || self.can_adapt(e) && !self.can_adapt(other)
+        self.says_less(e, other) || self.can_adapt(e) && !self.can_adapt(other)
+    }
+
+    /// Whether `other` says something about its type that `e` does not say.
+    pub(crate) fn says_less(&self, e: &Expr, other: &Expr) -> bool {
+        self.has_no_type(e) && !self.has_no_type(other)
+            || self.needs_type(e) && !self.needs_type(other)
     }
 
     fn enum_expr(&mut self, (eid, elem): (EnumId, EnumElemId), name: Span, span: Span) -> HirExpr {

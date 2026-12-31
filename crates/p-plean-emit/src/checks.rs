@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{
     CollectionOp, FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirLoopInvariant,
-    HirStateAction, HirStmt, VarRole,
+    HirQuery, HirStateAction, HirStmt, QueryOp, VarRole,
 };
 use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
@@ -493,14 +493,22 @@ impl Checker<'_> {
         }
     }
 
+    fn query(&mut self, q: &HirQuery, ty: &PType) {
+        for over in q.over.parts() {
+            // Only a new sequence has an order that means something.
+            let ordered = matches!(ty, PType::Seq(_));
+            self.expr(if ordered { over } else { any_order(over) });
+        }
+        q.cond.iter().for_each(|c| self.expr(c));
+        self.expr(&q.body);
+    }
+
     fn expr(&mut self, e: &HirExpr) {
-        let is_new = matches!(
-            &e.kind,
-            HirExprKind::Collection {
-                op: CollectionOp::Literal,
-                ..
-            }
-        );
+        let is_new = match &e.kind {
+            HirExprKind::Collection { op, .. } => *op == CollectionOp::Literal,
+            HirExprKind::Query(q) => q.op == QueryOp::Build,
+            _ => false,
+        };
         if is_new && let Some(inner) = unordered_key(&e.ty) {
             self.report(
                 e.span,
@@ -623,6 +631,7 @@ impl Checker<'_> {
                  'stateOf'"
                     .into(),
             ),
+            HirExprKind::Query(q) => return self.query(q, &e.ty),
             HirExprKind::New { .. } if self.in_loop => self.report(
                 e.span,
                 "PLean cannot follow a machine created and stored inside a loop".into(),

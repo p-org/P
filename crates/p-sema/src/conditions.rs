@@ -1,9 +1,14 @@
+//! Code that may only read.
+//!
 //! The `when` condition of an action reads the machine's own fields and does nothing else. So only
 //! the machine's own steps can make an action possible or impossible, and the checker may evaluate
 //! the condition once each time the machine becomes ready.
 //!
 //! The arguments that a test gives its driver and its specs are computed before anything exists, so
 //! the same rules hold for them.
+//!
+//! A query such as `forall (x in s) :: e` evaluates `e` for the elements in some order, so `e` must
+//! not do anything for which the order matters.
 
 use std::collections::BTreeSet;
 
@@ -12,64 +17,113 @@ use p_span::Span;
 
 use crate::hir::{
     FunId, FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStmt, IsTarget, Program,
-    PureId, VarRole,
+    PureId, QueryOver, VarRole,
 };
 
-/// Reports every `when` condition and every argument of a test that does more than read. Run it only
-/// on programs without errors.
+/// Reports every `when` condition, every argument of a test and every query that does more than
+/// read. Those in `pure` functions cannot. Run it only on programs without errors.
 pub fn check_code_without_effects(
     prog: &Program,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
     for f in &prog.funs {
-        let in_test = match f.role {
-            FunRole::ActionCondition => false,
-            FunRole::TestArguments => true,
-            _ => continue,
+        let place = match f.role {
+            FunRole::ActionCondition => Place::Condition,
+            FunRole::TestArguments => Place::Test,
+            _ => {
+                let mut roots = Vec::new();
+                f.body
+                    .iter()
+                    .for_each(|s| s.each_expr(&mut |e| roots.push(e)));
+                (roots.into_iter()).try_for_each(|e| check_queries(e, prog, diag))?;
+                continue;
+            }
         };
-        let mut search = Search {
-            prog,
-            in_test,
-            seen: BTreeSet::new(),
-            seen_pures: BTreeSet::new(),
-            found: None,
-        };
+        let mut search = Search::new(prog, place);
         search.function(f.id);
-        let Some((span, what)) = search.found else {
-            continue;
-        };
-        let (message, code) = if in_test {
-            let message = format!(
-                "the arguments in a test only use constants and its parameters, but this {what}"
-            );
-            (message, codes::E_TEST_ARGUMENT)
-        } else {
-            let message = format!(
-                "a `when` condition only reads the machine's own fields, but this one {what}"
-            );
-            (message, codes::E_ACTION_CONDITION)
-        };
-        let own = f.span.start <= span.start && span.end <= f.span.end && f.span.file == span.file;
-        let d = if own {
-            Diagnostic::error(span, message)
-        } else {
-            Diagnostic::error(f.span, message).with_secondary(span, "here")
-        };
-        diag.report(d.with_code(code))?;
+        search.report(f.span, diag)?;
     }
     Ok(())
 }
 
-/// Looks for the first thing that a condition may not do, in its own code and in what it calls.
+/// Reports the queries in `e`. What a query goes through is evaluated once, before the elements.
+fn check_queries(e: &HirExpr, prog: &Program, diag: &mut DiagnosticBag) -> Result<(), StrictAbort> {
+    let HirExprKind::Query(q) = &e.kind else {
+        return (e.children().into_iter()).try_for_each(|x| check_queries(x, prog, diag));
+    };
+    let mut search = Search::new(prog, Place::Query);
+    q.cond.iter().for_each(|c| search.expr(c));
+    search.expr(&q.body);
+    search.report(e.span, diag)?;
+    match &q.over {
+        QueryOver::Collection(all) => check_queries(all, prog, diag),
+        QueryOver::Range(lo, hi) => {
+            check_queries(lo, prog, diag)?;
+            check_queries(hi, prog, diag)
+        }
+    }
+}
+
+/// Where code may only read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Condition,
+    Test,
+    Query,
+}
+
+/// Looks for the first thing that the code may not do, itself and in what it calls.
 struct Search<'a> {
     prog: &'a Program,
-    in_test: bool,
+    place: Place,
     seen: BTreeSet<FunId>,
     seen_pures: BTreeSet<PureId>,
     found: Option<(Span, String)>,
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
+    fn new(prog: &'a Program, place: Place) -> Self {
+        Search {
+            prog,
+            place,
+            seen: BTreeSet::new(),
+            seen_pures: BTreeSet::new(),
+            found: None,
+        }
+    }
+
+    /// `code` is the condition, the argument or the query.
+    fn report(self, code: Span, diag: &mut DiagnosticBag) -> Result<(), StrictAbort> {
+        let Some((span, what)) = self.found else {
+            return Ok(());
+        };
+        let (message, error) = match self.place {
+            Place::Condition => (
+                format!(
+                    "a `when` condition only reads the machine's own fields, but this one {what}"
+                ),
+                codes::E_ACTION_CONDITION,
+            ),
+            Place::Test => (
+                format!(
+                    "the arguments in a test only use constants and its parameters, but this {what}"
+                ),
+                codes::E_TEST_ARGUMENT,
+            ),
+            Place::Query => (
+                format!("what is evaluated for each element only reads, but this {what}"),
+                codes::E_QUERY_EFFECT,
+            ),
+        };
+        let own = code.start <= span.start && span.end <= code.end && code.file == span.file;
+        let d = if own {
+            Diagnostic::error(span, message)
+        } else {
+            Diagnostic::error(code, message).with_secondary(span, "here")
+        };
+        diag.report(d.with_code(error))
+    }
+
     fn note(&mut self, span: Span, what: impl Into<String>) {
         if self.found.is_none() {
             self.found = Some((span, what.into()));
@@ -170,6 +224,11 @@ impl Search<'_> {
                 args.iter().for_each(|e| self.expr(e));
                 self.call(*fun, *span);
             }
+            // An error is the same for every order.
+            HirStmt::Assert { cond, msg, .. } if self.place == Place::Query => {
+                self.expr(cond);
+                msg.iter().for_each(|m| self.expr(m));
+            }
             HirStmt::Assert { span, .. } => self.note(*span, "contains an `assert`"),
             HirStmt::Assume { span, .. } => self.note(*span, "contains an `assume`"),
             HirStmt::Print { span, .. } => self.note(*span, "prints something"),
@@ -187,14 +246,12 @@ impl Search<'_> {
         e.children().into_iter().for_each(|x| self.expr(x));
         match &e.kind {
             HirExprKind::Nondet | HirExprKind::FairNondet | HirExprKind::Choose(_) => {
-                self.note(
-                    e.span,
-                    if self.in_test {
-                        "makes a choice"
-                    } else {
-                        "makes a choice; choose in the body of the action instead"
-                    },
-                );
+                let what = match self.place {
+                    Place::Condition => "makes a choice; choose in the body of the action instead",
+                    Place::Test => "makes a choice",
+                    Place::Query => "makes a choice; use a loop instead",
+                };
+                self.note(e.span, what);
             }
             HirExprKind::New { .. } => self.note(e.span, "creates a machine"),
             HirExprKind::Call { fun, .. } => self.call(*fun, e.span),
@@ -205,6 +262,8 @@ impl Search<'_> {
                     self.expr(body);
                 }
             }
+            // Only specifications have these, and their queries can use them.
+            _ if self.place == Place::Query => {}
             HirExprKind::SpecRef(_)
             | HirExprKind::MachineFieldAccess { .. }
             | HirExprKind::StateOf(_)
@@ -223,7 +282,7 @@ impl Search<'_> {
             }
             HirExprKind::Var(vid) => {
                 let v = &self.prog.vars[vid.0 as usize];
-                if self.in_test && v.role == VarRole::GlobalParam {
+                if self.place == Place::Test && v.role == VarRole::GlobalParam {
                     self.note(e.span, format!("reads the global param '{}'", v.name));
                 }
             }

@@ -166,6 +166,12 @@ pub enum Instr {
     Remove(Reg, Reg),
     /// `regs[dst] = regs[map].map_keys()`
     Keys(Reg, Reg),
+    /// `regs[dst] = ` a sequence of the elements of `regs[coll]`, or of its keys, for code that
+    /// treats all of them alike, so that their order does not matter. The flag tells whether an
+    /// element can hold a set or a map.
+    Elements(Reg, Reg, bool),
+    /// `regs[dst] = ` element `regs[i]` of `regs[seq]`, a sequence that `Elements` made.
+    ElementAt(Reg, Reg, Reg),
     /// `regs[dst] = regs[map].map_values()`
     Values(Reg, Reg),
     /// `regs[dst] = Value::Int(regs[coll].container_len() as i64)`

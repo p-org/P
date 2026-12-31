@@ -241,6 +241,41 @@ for (i in 0 ..< 3) {
 </for_loop_incorrect_example>
 </about_for_loop>
 
+<about_queries>
+A query asks about all elements of a collection, or makes a set or a sequence from them. Use it instead of a loop that fills a `bool` or a set.
+Syntax:: forall (iden in collection) :: condition, exists (iden in collection) :: condition, {value for iden in collection if condition}, [value for iden in collection if condition]
+1. A query goes through the same things as a `for` loop: a collection, the keys and values of a map (`k, v in m`) or a range (`i in 0 ..< n`).
+2. `forall` and `exists` need the parentheses and the `::`. Inside `{ }` and `[ ]` there are no parentheses after `for`. The `if` part can be left out.
+3. `forall` is true and `exists` is false if there are no elements. There is no `any`, `all`, `count` or `filter`: to count, write `{n for n in nodes if votes[n]}.size()`.
+4. The parts for each element only read. They cannot use `choose`, `$`, `new`, `send` or `print`, also not in a function that they call. Use a loop for that.
+5. If a part fails for one element, for example because a key is missing, the whole query fails. Write `k in m && m[k] > 0` if the key can be missing.
+6. `[.. for ..]` goes through a sequence or a range, not through a set or a map, because these have no order. A map cannot be built this way; fill it in a loop.
+7. The variable is new and only visible in the query. Do not use a name that is already visible.
+
+Here is an example of queries:
+<queries_example>
+var votes: map[int, bool];
+var log: seq[int];
+var yes: set[int];
+var waiting: bool;
+
+yes = {node for node, vote in votes if vote};
+if (2 * yes.size() > votes.size()) {
+  log = [id for id in log if id > 0];
+}
+waiting = exists (node in votes) :: !votes[node];
+assert forall (i in 1 ..< log.size()) :: log[i - 1] <= log[i], "the log is sorted";
+</queries_example>
+
+Here is an INCORRECT example of a query:
+<queries_incorrect_example>
+var log: seq[int];
+var big: set[int];
+// 'for' has no parentheses here
+big = {x for (x in log) if x > 3};
+</queries_incorrect_example>
+</about_queries>
+
 <about_foreach_statement>
 foreach is the older loop over a collection. Prefer `for`, which declares its variable.
 Syntax:: foreach (iden in expr)

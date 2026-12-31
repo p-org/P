@@ -6,7 +6,8 @@ use std::sync::Arc;
 use p_diag::{Diagnostic, codes};
 use p_ir::p_sema::hir::{
     CollectionOp, ConstVal, EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind,
-    HirLValue, HirLValueKind, HirStateAction, HirStmt, PureId, VarId, VarRole,
+    HirLValue, HirLValueKind, HirQuery, HirStateAction, HirStmt, PureId, QueryOp, QueryOver, VarId,
+    VarRole,
 };
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, CastKind, EnumElemId, EnumId, MachineKind, UnaryOp};
@@ -1867,14 +1868,15 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     std::array::from_fn(|n| base + n as u16)
                 };
                 self.emit(Instr::LoadDefault(dst, ty), span);
-                self.emit(Instr::Keys(keys, map), span);
+                let nested = matches!(&expr.ty, PType::Set(k) if holds_unordered(k));
+                self.emit(Instr::Elements(keys, map, nested), span);
                 self.emit(Instr::Sizeof(size, keys), span);
                 self.emit(Instr::LoadConst(i, c0), span);
                 self.emit(Instr::LoadConst(one, c1), span);
                 let start = self.current_pc();
                 self.emit(Instr::Lt(more, i, size), span);
                 let done = self.emit(Instr::JumpIfFalse(more, 0), span);
-                self.emit(Instr::IndexGet(key, keys, i), span);
+                self.emit(Instr::ElementAt(key, keys, i), span);
                 self.emit(Instr::SetAdd(dst, key), span);
                 self.emit(Instr::Add(i, i, one), span);
                 self.emit(Instr::Jump(start), span);
@@ -1984,6 +1986,104 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
     /// Compiles `expr` and returns a register holding its value (read-only: callers MUST NOT
     /// mutate the returned register in-place because it may alias a local variable's register).
+    /// A loop over all elements, which goes on when the result is known: an error for one of them
+    /// must not depend on the order. `forall` and `exists` collect the results in a set. A jump
+    /// would count as a branch that no test covers if the result is always the same.
+    #[inline(never)]
+    fn compile_query(&mut self, q: &HirQuery, ty: &PType, span: Span) -> Result<Reg, ()> {
+        let dst = self.alloc_reg(span)?;
+        let [next, end, one, more, item, value] = {
+            let base = self.alloc_contig(6, span)?;
+            std::array::from_fn(|n| base + n as u16)
+        };
+        // The elements, and the map that has the values for them.
+        let mut elements = None;
+        match &q.over {
+            QueryOver::Collection(all) => {
+                let source = self.compile_expr(all)?;
+                let nested = match &all.ty {
+                    PType::Seq(t) | PType::Set(t) | PType::Map(t, _) => holds_unordered(t),
+                    _ => true,
+                };
+                let items = self.alloc_reg(span)?;
+                self.emit(Instr::Elements(items, source, nested), all.span);
+                let zero = self.builder.intern_const(CodeConst::Int(0));
+                self.emit(Instr::LoadConst(next, zero), span);
+                self.emit(Instr::Sizeof(end, items), span);
+                elements = Some((items, source));
+            }
+            QueryOver::Range(lo, hi) => {
+                let first = self.compile_expr(lo)?;
+                self.emit(Instr::Move(next, first), span);
+                let last = self.compile_expr(hi)?;
+                self.emit(Instr::Move(end, last), span);
+            }
+        }
+        let c1 = self.builder.intern_const(CodeConst::Int(1));
+        self.emit(Instr::LoadConst(one, c1), span);
+        let results = PType::Set(Box::new(PType::Bool));
+        let built = match q.op {
+            QueryOp::Build => ty,
+            QueryOp::All | QueryOp::Any => &results,
+        };
+        let empty = self.builder.intern_type(built);
+        self.emit(Instr::LoadDefault(dst, empty), span);
+
+        let round = self.current_pc();
+        self.emit(Instr::Lt(more, next, end), span);
+        let done = self.emit(Instr::JumpIfFalse(more, 0), span);
+        match elements {
+            Some((items, source)) => {
+                self.emit(Instr::ElementAt(item, items, next), span);
+                if q.value.is_some() {
+                    self.emit(Instr::IndexGet(value, source, item), span);
+                }
+            }
+            None => {
+                self.emit(Instr::Move(item, next), span);
+            }
+        }
+        self.var_regs.insert(q.item, item);
+        if let Some(var) = q.value {
+            self.var_regs.insert(var, value);
+        }
+        let saved = self.next_reg;
+        let skipped = match &q.cond {
+            Some(cond) => {
+                let cond = self.compile_expr(cond)?;
+                Some(self.emit(Instr::JumpIfFalse(cond, 0), span))
+            }
+            None => None,
+        };
+        let body = self.compile_expr(&q.body)?;
+        if matches!(built, PType::Seq(_)) {
+            let last = self.alloc_reg(span)?;
+            self.emit(Instr::Sizeof(last, dst), span);
+            self.emit(Instr::SeqInsert(dst, last, body), q.body.span);
+        } else {
+            self.emit(Instr::SetAdd(dst, body), q.body.span);
+        }
+        self.next_reg = saved;
+        let step = self.current_pc();
+        if let Some(jump) = skipped {
+            self.patch_jump(jump, step);
+        }
+        self.emit(Instr::Add(next, next, one), span);
+        self.emit(Instr::Jump(round), span);
+        let after = self.current_pc();
+        self.patch_jump(done, after);
+        if q.op != QueryOp::Build {
+            let decides = q.op == QueryOp::Any;
+            let decides = self.builder.intern_const(CodeConst::Bool(decides));
+            self.emit(Instr::LoadConst(more, decides), span);
+            self.emit(Instr::In(dst, more, dst), span);
+            if q.op == QueryOp::All {
+                self.emit(Instr::Not(dst, dst), span);
+            }
+        }
+        Ok(dst)
+    }
+
     fn compile_expr(&mut self, expr: &HirExpr) -> Result<Reg, ()> {
         let span = expr.span;
         match &expr.kind {
@@ -2308,6 +2408,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.emit(Instr::Choose(dst, arg_reg), span);
                 Ok(dst)
             }
+            HirExprKind::Query(q) => self.compile_query(q, &expr.ty, span),
             HirExprKind::SpecRef(_)
             | HirExprKind::MachineFieldAccess { .. }
             | HirExprKind::EventPayloadAccess { .. }
@@ -2337,6 +2438,17 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 Err(())
             }
         }
+    }
+}
+
+/// Whether a value of this type is or holds a set or a map.
+fn holds_unordered(ty: &PType) -> bool {
+    match ty {
+        PType::Set(_) | PType::Map(..) | PType::Any | PType::Data | PType::Foreign(_) => true,
+        PType::Seq(t) | PType::Option(t) => holds_unordered(t),
+        PType::Tuple(ts) => ts.iter().any(holds_unordered),
+        PType::NamedTuple(fs) => fs.iter().any(|(_, t)| holds_unordered(t)),
+        _ => false,
     }
 }
 

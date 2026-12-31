@@ -1977,42 +1977,7 @@ impl<'a> Formatter<'a> {
                 span,
             } => {
                 self.out.push_str("for (");
-                let mut prev = span.start + 3;
-                for (i, var) in vars.iter().enumerate() {
-                    if i > 0 {
-                        let comma = self
-                            .find_token_in_range(TokenKind::Comma, prev, var.span.start)
-                            .map_or(prev, |t| t.span.end);
-                        self.flush_inline_comments(comma, Some(prev), false, true);
-                        self.out.push_str(", ");
-                        prev = comma;
-                    }
-                    self.flush_inline_comments(var.span.start, Some(prev), true, false);
-                    self.out.push_str(var.as_str());
-                    prev = var.span.end;
-                }
-                self.format_loop_in(prev, over.span().start);
-                match over {
-                    ForOver::Collection(e) => self.format_expr(e, 0, true),
-                    ForOver::Range(lo, hi) => {
-                        self.format_expr(lo, 0, true);
-                        let dots = self
-                            .find_token_in_range(
-                                TokenKind::DotDotLt,
-                                lo.span().end,
-                                hi.span().start,
-                            )
-                            .map(|t| t.span);
-                        if let Some(d) = dots {
-                            self.flush_inline_comments(d.start, Some(lo.span().end), false, false);
-                        }
-                        self.push_space_unless_line_indent();
-                        self.out.push_str("..< ");
-                        let after = dots.map(|s| s.end);
-                        self.flush_inline_comments(hi.span().start, after, true, false);
-                        self.format_expr(hi, 0, true);
-                    }
-                }
+                self.format_in_binder(vars, over, span.start + 3);
                 self.format_loop_tail(over.span().end, invariants, body, next_start);
             }
             Stmt::If {
@@ -2948,7 +2913,7 @@ impl<'a> Formatter<'a> {
                     .map(|t| t.span);
                 let binders_end = binders
                     .last()
-                    .map_or(lparen.map_or(span.start, |s| s.end), |b| b.span.end);
+                    .map_or(lparen.map_or(span.start, |s| s.end), |b| b.span().end);
                 let rparen = self
                     .find_token_in_range(TokenKind::RParen, binders_end, body.span().start)
                     .map(|t| t.span);
@@ -2957,9 +2922,12 @@ impl<'a> Formatter<'a> {
                 }
                 self.push_space_unless_line_indent();
                 self.out.push('(');
-                self.format_param_list(binders, lparen.map(|s| s.end));
+                self.format_quant_binders(binders, lparen.map_or(span.start, |s| s.end));
                 if let Some(rp) = rparen {
-                    let last_b = binders.last().map(|b| b.span.end).or(lparen.map(|s| s.end));
+                    let last_b = binders
+                        .last()
+                        .map(|b| b.span().end)
+                        .or(lparen.map(|s| s.end));
                     self.flush_inline_comments(rp.start, last_b, false, true);
                 }
                 self.out.push(')');
@@ -2983,7 +2951,99 @@ impl<'a> Formatter<'a> {
                 );
                 self.format_expr(body, 0, true);
             }
+            Expr::Build {
+                is_seq,
+                element,
+                binder,
+                cond,
+                span,
+            } => {
+                let (open, close) = if *is_seq { ('[', ']') } else { ('{', '}') };
+                self.out.push(open);
+                let start = element.span().start;
+                self.flush_inline_comments(start, Some(span.start + 1), true, false);
+                self.format_expr(element, 0, true);
+                // `for` is an identifier to the lexer.
+                let before = binder.span.start;
+                let word = self
+                    .find_token_in_range(TokenKind::Ident, element.span().end, before)
+                    .map_or(before, |t| t.span.end);
+                self.flush_inline_comments(word, Some(element.span().end), false, false);
+                self.push_space_unless_line_indent();
+                self.out.push_str("for ");
+                self.format_in_binder(&binder.vars, &binder.over, word);
+                let mut end = binder.span.end;
+                if let Some(cond) = cond {
+                    let start = cond.span().start;
+                    let word = self
+                        .find_token_in_range(TokenKind::If, end, start)
+                        .map_or(end, |t| t.span.end);
+                    self.flush_inline_comments(word, Some(end), false, false);
+                    self.push_space_unless_line_indent();
+                    self.out.push_str("if ");
+                    self.flush_inline_comments(start, Some(word), true, false);
+                    self.format_expr(cond, 0, true);
+                    end = cond.span().end;
+                }
+                self.flush_inline_comments(span.end, Some(end), false, true);
+                self.out.push(close);
+            }
             Expr::Error(_) => {}
+        }
+    }
+
+    fn format_quant_binders(&mut self, binders: &[QuantBinder], mut prev: u32) {
+        for (i, b) in binders.iter().enumerate() {
+            if i > 0 {
+                let comma = (self.find_token_in_range(TokenKind::Comma, prev, b.span().start))
+                    .map_or(prev, |t| t.span.end);
+                self.flush_inline_comments(comma, Some(prev), false, false);
+                self.out.push_str(", ");
+                prev = comma;
+            }
+            match b {
+                QuantBinder::Typed(p) => {
+                    self.flush_inline_comments(p.span.start, Some(prev), true, false);
+                    self.format_param(p);
+                }
+                QuantBinder::In(b) => self.format_in_binder(&b.vars, &b.over, prev),
+            }
+            prev = b.span().end;
+        }
+    }
+
+    /// `x in s`, `k, v in m` or `i in 0 ..< n`. `prev` is where the token before it ends.
+    fn format_in_binder(&mut self, vars: &[Ident], over: &ForOver, mut prev: u32) {
+        for (i, var) in vars.iter().enumerate() {
+            if i > 0 {
+                let comma = self
+                    .find_token_in_range(TokenKind::Comma, prev, var.span.start)
+                    .map_or(prev, |t| t.span.end);
+                self.flush_inline_comments(comma, Some(prev), false, true);
+                self.out.push_str(", ");
+                prev = comma;
+            }
+            self.flush_inline_comments(var.span.start, Some(prev), true, false);
+            self.out.push_str(var.as_str());
+            prev = var.span.end;
+        }
+        self.format_loop_in(prev, over.span().start);
+        match over {
+            ForOver::Collection(e) => self.format_expr(e, 0, true),
+            ForOver::Range(lo, hi) => {
+                self.format_expr(lo, 0, true);
+                let dots = self
+                    .find_token_in_range(TokenKind::DotDotLt, lo.span().end, hi.span().start)
+                    .map(|t| t.span);
+                if let Some(d) = dots {
+                    self.flush_inline_comments(d.start, Some(lo.span().end), false, false);
+                }
+                self.push_space_unless_line_indent();
+                self.out.push_str("..< ");
+                let after = dots.map(|s| s.end);
+                self.flush_inline_comments(hi.span().start, after, true, false);
+                self.format_expr(hi, 0, true);
+            }
         }
     }
 

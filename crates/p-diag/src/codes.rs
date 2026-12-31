@@ -7,6 +7,7 @@
 pub const E_INVALID_CHAR: &str = "E0001";
 pub const E_UNTERMINATED_COMMENT: &str = "E0002";
 pub const E_UNTERMINATED_STRING: &str = "E0003";
+pub const E_STRING_VALUE: &str = "E0004";
 pub const E_SYNTAX: &str = "E0010";
 pub const E_MISSING_SEMICOLON: &str = "E0011";
 pub const E_UNBALANCED_BRACES: &str = "E0012";

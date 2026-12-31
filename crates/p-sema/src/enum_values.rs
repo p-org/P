@@ -36,6 +36,7 @@ impl BodyChecker<'_> {
         match e {
             Expr::Tuple(es, _) => es.iter().any(|e| self.needs_type(e)),
             Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| self.needs_type(e)),
+            Expr::If { then, other, .. } => self.needs_type(then) && self.needs_type(other),
             _ => has_literal(e) || self.is_shared_enum_value(e),
         }
     }

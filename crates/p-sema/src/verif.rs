@@ -819,6 +819,7 @@ fn expr_reads_ghost(expr: &HirExpr, prog: &Program) -> bool {
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => es.iter().any(|e| expr_reads_ghost(e, prog)),
@@ -922,6 +923,7 @@ fn forbid_side_effects_in_ghost_expr(
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::PureCall { args: es, .. } => {
             for e in es {
                 forbid_side_effects_in_ghost_expr(e, context, prog, diag)?;
@@ -1017,6 +1019,7 @@ fn forbid_ghost_reads(
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {

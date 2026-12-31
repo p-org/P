@@ -41,7 +41,9 @@ MACHINE_SYNTAX_HINTS = [
     "A handler can leave out the type of its parameter: `on eReq do (r) { ... }`.",
     "`+=`, `-=`, `*=`, `/=` and `%=` work on `int` and `float`, and `+=` on `string`: `i += 1;`. There is no `i++`.",
     "To check that a collection does not contain something, write `x !in collection` — NOT `!x in collection` or `x not in collection`.",
-    "Formatted strings: `format(\"text {0} {1}\", arg0, arg1)`",
+    "Text with values: `f\"id {req.id} of {names.size()}\"`. `{{` and `}}` are braces, and there is no `{x:5}`.",
+    "`if (c) a else b` is a value: `return if (n > 0) n else -n;`. There is no `c ? a : b`.",
+    "`req with (id = 2, tries = 0)` is a copy of the named tuple `req` with new values for these fields.",
 ]
 
 SPEC_SYNTAX_HINTS = [

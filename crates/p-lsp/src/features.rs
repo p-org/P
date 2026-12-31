@@ -1258,6 +1258,7 @@ fn collect_expr_quant_binders(expr: &HirExpr, out: &mut Vec<VarId>) {
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {
@@ -1592,6 +1593,7 @@ fn expr_references_sym(expr: &HirExpr, sym: SymbolRef) -> bool {
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => es.iter().any(|e| expr_references_sym(e, sym)),

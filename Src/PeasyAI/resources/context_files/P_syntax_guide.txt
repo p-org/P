@@ -172,6 +172,16 @@ pair = (val = x, str = y);
 nested = (h = "Hello", rest = (w = "World", a = "!"));
 </creating_named_tuple_with_multiple_fields_example>
 
+`with` makes a copy of a named tuple with new values for some fields:
+<copy_of_named_tuple_with_new_values_example>
+var first: (id: int, name: string, tries: int);
+var second: (id: int, name: string, tries: int);
+
+first = (id = 1, name = "a", tries = 0);
+second = first with (id = 2, tries = first.tries + 1);
+// first is still (id = 1, name = "a", tries = 0)
+</copy_of_named_tuple_with_new_values_example>
+
 Here is an incorrect example of creating a named tuple with multiple fields:
 <creating_named_tuple_with_multiple_fields_incorrect_example>
 var pair: (val: int, str: string);
@@ -280,7 +290,7 @@ for (name, age in ages) {
   sum += age;
 }
 for (i in 0 ..< sizeof(names)) {
-  print format("{0} {1}", i, names[i]);
+  print f"{i} {names[i]}";
 }
 </for_loop_example>
 
@@ -289,7 +299,7 @@ Here is an INCORRECT example of a for loop:
 var i: int;
 // 'i' is declared twice
 for (i in 0 ..< 3) {
-  print format("{0}", i);
+  print f"{i}";
 }
 </for_loop_incorrect_example>
 </about_for_loop>
@@ -909,9 +919,9 @@ database = new Database((server = this, initialBalance = initialBalance));
 
 <about_formatted_string>
 P allows creating formatted strings.
-Syntax:: format ( formatString (, rvalueList)? )
-formatString is the format string and rvalueList is a comma separated list of arguments for the formatted string.
-`formatString` should have numbers inside the curly braces `{}`, corresponding to the positions of the arguments in the `rvalueList`.
+Syntax:: f"text {expr} text"
+The value of each expression between `{` and `}` becomes part of the text. It can be any expression, also one with strings: `f"{names["a"]}"`. There is nothing like `{x:5}`. Write `{{` and `}}` for braces.
+The older form `format("{0} and {1}", x, y)` means the same as `f"{x} and {y}"`.
 
 Here is an example of a formatted string:
 <formatted_string_example>
@@ -920,10 +930,10 @@ var tup: (string, int);
 
 h = "Hello"; w = "World";
 tup = ("tup value", 100);
-hw = format("{0} {1}, and {2} is {3}!", h, w, tup.0, tup.1);
+hw = f"{h} {w}, and {tup.0} is {tup.1}!";
 // hw value is "Hello World, and tup value is 100!"
 
-print format("{0} {1}, and {2} is {3}!", h, w, tup.0, tup.1);
+print f"{h} {w}, and {tup.0} is {tup.1}!";
 // prints "Hello World, and tup value is 100!"
 </formatted_string_example>
 </about_formatted_string>
@@ -1063,7 +1073,7 @@ format ("requestId {0} is not in the requests set = {1}", requestId, allRequests
 <about_print_statement>
 Print statements can be used for writing or printing log messages into the error traces (especially for debugging purposes).
 Syntax:: print expr;
-expr must be a string. Use format to print other values.
+expr must be a string. Use an f-string to print other values: `print f"{x}";`.
 The print statement must have an expression of type string.
 
 Here is an example of print statement that prints "Hello World!" in the execution trace log:
@@ -1074,7 +1084,7 @@ print "Hello World!";
 Here is an example of print statement that prints formatted string message "Hello World to You!!" in the execution trace log:
 <print_formatted_string_example>
 x = "You";
-print format("Hello World to {0}!!", x);
+print f"Hello World to {x}!!";
 </print_formatted_string_example>
 </about_print_statement>
 
@@ -1097,7 +1107,7 @@ Here is an example of while loop iterating over collection:
 i = 0;
 while (i < sizeof(s))
 {
-    print format("{0}", s[i]);
+    print f"{s[i]}";
     i = i + 1;
 }
 </while_iterating_over_collection_example>
@@ -1124,6 +1134,14 @@ else
     x = x + 1;
 }
 </if_else_statement_example>
+
+`if` can also give a value. Then it always has an `else`, and there is no `c ? a : b`.
+Syntax:: if (expr) value else value
+<if_value_example>
+fun Larger(a: int, b: int): int {
+  return if (a > b) a else b;
+}
+</if_value_example>
 </about_if_then_else_statement>
 
 <about_switch_statement>
@@ -1221,8 +1239,8 @@ var b: seq[string];
 b += (0, "b");
 a = b; // copy value
 a += (1, "a");
-print format("{0}", a); // will print ["b", "a"]
-print format("{0}", b); // will print ["b"]
+print f"{a}"; // will print [b, a]
+print f"{b}"; // will print [b]
 </assignment_example>
 
 Here is another example of assignment:
@@ -1462,7 +1480,7 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
 12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
 13. The `ignore` statement must list the event names: `ignore eventList;`.
-14. Formatted strings use a specific syntax: `format("formatString {0} {1}", arg1, arg2)`.
+14. Text with values is written `f"id {req.id} of {names.size()}"`. `{{` is a brace.
 15. A named tuple with one field is written `(reqId = 10)`, and a tuple without names `(10,)`.
 16. User defined types are assigned values using named tuples as detailed in <create_named_tuple_value></create_named_tuple_value> tags.
 17. Do NOT access functions contained inside of other machines.

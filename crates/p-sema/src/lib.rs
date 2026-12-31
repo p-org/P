@@ -18,6 +18,7 @@ mod switch;
 mod test_block;
 mod test_system;
 pub mod ty;
+mod values;
 pub mod verif;
 
 use p_diag::{Diagnostic, DiagnosticBag};

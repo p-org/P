@@ -641,6 +641,21 @@ pub enum Expr {
     Format {
         template: String,
         args: Vec<Expr>,
+        /// Written as `f"a {x}"`.
+        is_fstring: bool,
+        span: Span,
+    },
+    /// `if (c) a else b`
+    If {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        other: Box<Expr>,
+        span: Span,
+    },
+    /// `r with (f = x)`
+    With {
+        base: Box<Expr>,
+        fields: Vec<(Ident, Expr)>,
         span: Span,
     },
     This(Span),
@@ -755,6 +770,8 @@ impl Expr {
             | Expr::Null(s)
             | Expr::String(_, s)
             | Expr::Format { span: s, .. }
+            | Expr::If { span: s, .. }
+            | Expr::With { span: s, .. }
             | Expr::This(s)
             | Expr::Halt(s)
             | Expr::Nondet(s)

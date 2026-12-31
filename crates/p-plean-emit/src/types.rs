@@ -368,6 +368,7 @@ impl TypeRegistry {
             HirExprKind::Tuple(es)
             | HirExprKind::Format { args: es, .. }
             | HirExprKind::Collection { args: es, .. }
+            | HirExprKind::If(es)
             | HirExprKind::New { args: es, .. }
             | HirExprKind::Call { args: es, .. }
             | HirExprKind::PureCall { args: es, .. } => {

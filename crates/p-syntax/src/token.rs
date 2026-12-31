@@ -160,6 +160,10 @@ pub enum TokenKind {
     Null,
     IntLit,
     StringLit,
+    FStringLit,    // f"a"
+    FStringOpen,   // f"a {
+    FStringMiddle, // } b {
+    FStringClose,  // } c"
 
     // Identifier
     Ident,
@@ -334,6 +338,10 @@ impl TokenKind {
             self,
             IntLit
                 | StringLit
+                | FStringLit
+                | FStringOpen
+                | FStringMiddle
+                | FStringClose
                 | Ident
                 | FairNondet
                 | Nondet
@@ -481,7 +489,8 @@ impl TokenKind {
             False => "'false'",
             Null => "'null'",
             IntLit => "integer literal",
-            StringLit => "string literal",
+            StringLit | FStringLit | FStringOpen => "string literal",
+            FStringMiddle | FStringClose => "'}'",
             Ident => "identifier",
             FairNondet => "'$$'",
             Nondet => "'$'",

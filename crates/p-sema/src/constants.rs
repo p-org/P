@@ -13,7 +13,9 @@ use smol_str::SmolStr;
 
 use crate::check::{BodyChecker, err_expr};
 use crate::env::{AstIndex, resolve_type_expr};
-use crate::hir::{ConstId, ConstVal, FunId, HirExpr, HirExprKind, MachineId, Program};
+use crate::hir::{
+    CollectionOp, ConstId, ConstVal, FunId, HirExpr, HirExprKind, MachineId, Program,
+};
 use crate::index::SymbolRef;
 use crate::literals::constant;
 use crate::ty::PType;
@@ -263,6 +265,10 @@ fn names_in<'e>(e: &'e Expr, out: &mut Vec<&'e ast::Ident>) {
             }
         }
         Expr::NamedTuple(fs, _) => fs.iter().for_each(|(_, e)| names_in(e, out)),
+        Expr::With { base, fields, .. } => {
+            names_in(base, out);
+            fields.iter().for_each(|(_, e)| names_in(e, out));
+        }
         Expr::FieldAccess { base, .. } => names_in(base, out),
         _ => {}
     }
@@ -298,6 +304,12 @@ fn is_constant_syntax(e: &Expr) -> bool {
             .iter()
             .all(|(k, v)| is_constant_syntax(k) && is_constant_syntax(v)),
         Expr::NamedTuple(fs, _) => fs.iter().all(|(_, e)| is_constant_syntax(e)),
+        Expr::With { base, fields, .. } => {
+            is_constant_syntax(base) && fields.iter().all(|(_, e)| is_constant_syntax(e))
+        }
+        Expr::Format {
+            args, is_fstring, ..
+        } => *is_fstring && args.is_empty(),
         _ => false,
     }
 }
@@ -340,6 +352,20 @@ fn constant_value(mut e: HirExpr) -> Result<HirExpr, NotConstant> {
             _ => return Err(NotConstant::at(span)),
         },
         HirExprKind::Tuple(es) => HirExprKind::Tuple(all(es)?),
+        HirExprKind::Collection {
+            op: CollectionOp::With(place),
+            args,
+        } => {
+            let mut args = all(args)?;
+            let (value, record) = (args.pop(), args.pop());
+            match (record.map(|r| r.kind), value) {
+                (Some(HirExprKind::NamedTuple(mut fields)), Some(value)) => {
+                    fields[place].1 = value;
+                    HirExprKind::NamedTuple(fields)
+                }
+                _ => HirExprKind::Error,
+            }
+        }
         HirExprKind::Collection { op, args } => HirExprKind::Collection {
             op,
             args: all(args)?,

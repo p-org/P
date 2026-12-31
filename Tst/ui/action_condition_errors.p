@@ -51,6 +51,9 @@ machine Main {
         action tells when Tell() {} //~ ERROR E0314: sends an event
         action makes when new Main() == other {} //~ ERROR E0314: creates a machine
         action waits when Wait() {} //~ ERROR E0314: waits for an event
+        action oneSide when if (n > 1) true else $ {} //~ ERROR E0314: makes a choice
+        action inText when f"{n} {$}" == "1 true" {} //~ ERROR E0314: makes a choice
+        action inField when (x = n, y = 1) with (y = choose(2)).y == 1 {} //~ ERROR E0314: makes a choice
 
         action good when Small(n) && other == this {}
     }

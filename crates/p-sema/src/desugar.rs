@@ -567,6 +567,7 @@ pub(crate) fn can_repeat(e: &HirExpr, calls: bool, prog: &Program) -> bool {
         | HirExprKind::Sizeof(_)
         | HirExprKind::Keys(_)
         | HirExprKind::Values(_)
+        | HirExprKind::If(_)
         | HirExprKind::Collection { .. }
         | HirExprKind::Cast { .. }
         | HirExprKind::Unary { .. }

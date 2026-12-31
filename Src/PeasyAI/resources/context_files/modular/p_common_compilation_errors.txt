@@ -12,7 +12,7 @@ This context file provides guidance for fixing common P language compilation err
 
 2. Event Payload Access:
    Use a parameter of the handler to receive the payload.
-   CORRECT: on eEvent do (payload: PayloadType) { print format("{0}", payload); }
+   CORRECT: on eEvent do (payload: PayloadType) { print f"{payload}"; }
    WRONG: payload = receive(eEvent);
    The error message says: "expected expression, found 'receive'"
    Fix: `receive` is a statement with cases, see <about_receive_statement></about_receive_statement>. A handler does not need it.

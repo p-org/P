@@ -492,6 +492,7 @@ impl Walker<'_> {
             }
             HirExprKind::Tuple(args)
             | HirExprKind::Format { args, .. }
+            | HirExprKind::If(args)
             | HirExprKind::Collection { args, .. } => self.exprs(args, call),
             HirExprKind::NamedTuple(fields) => {
                 self.exprs(fields.iter().map(|(_, e)| e), call);

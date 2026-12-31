@@ -839,6 +839,16 @@ impl<'a> Lowering<'a> {
             };
             return Ok(and(left, format!("({runs} → {right})")));
         }
+        if let HirExprKind::If(parts) = &e.kind {
+            let ok = self.no_failure(env, &parts[0])?;
+            let cond = self.cx(env).emit_prop(&parts[0]);
+            let then = self.no_failure(env, &parts[1])?;
+            let other = self.no_failure(env, &parts[2])?;
+            return Ok(and(
+                ok,
+                format!("(({cond} → {then}) ∧ (¬ ({cond}) → {other}))"),
+            ));
+        }
         let mut ok = "True".to_string();
         for c in children(e) {
             ok = and(ok, self.no_failure(env, c)?);

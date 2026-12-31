@@ -16,6 +16,7 @@ pub(crate) fn has_literal(e: &Expr) -> bool {
         Expr::Seq(..) | Expr::Set(..) | Expr::Map(..) => true,
         Expr::Tuple(es, _) => es.iter().any(has_literal),
         Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| has_literal(e)),
+        Expr::If { then, other, .. } => has_literal(then) && has_literal(other),
         _ => false,
     }
 }

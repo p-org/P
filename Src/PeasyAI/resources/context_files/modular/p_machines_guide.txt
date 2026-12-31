@@ -321,15 +321,14 @@ Examples:
 ```p
 // Event handler function that takes a task parameter
 fun HandleNewTask(task: Task) {
-  print format("Processing task with id: {0}", task.id);
+  print f"Processing task with id: {task.id}";
   tasks += (sizeof(tasks), task);
 }
 
 // Event handler function that takes a withdrawal request parameter
 fun ProcessWithdrawRequest(req: tWithDrawReq) {
   assert req.accountId in bankBalance,
-    format("Unknown accountId {0} in the withdraw request. Valid accountIds = {1}",
-      req.accountId, keys(bankBalance));
+    f"Unknown accountId {req.accountId} in the withdraw request. Valid accountIds = {keys(bankBalance)}";
   
   // Process the withdrawal
   if (bankBalance[req.accountId] >= req.amount) {

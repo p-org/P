@@ -565,6 +565,7 @@ impl HirExpr {
             HirExprKind::Tuple(es)
             | HirExprKind::Format { args: es, .. }
             | HirExprKind::Collection { args: es, .. }
+            | HirExprKind::If(es)
             | HirExprKind::New { args: es, .. }
             | HirExprKind::Call { args: es, .. }
             | HirExprKind::PureCall { args: es, .. } => es.iter().collect(),
@@ -633,6 +634,9 @@ pub enum HirExprKind {
     Keys(Box<HirExpr>),
     Values(Box<HirExpr>),
     Sizeof(Box<HirExpr>),
+    /// `if (c) a else b`: exactly the three parts `c`, `a` and `b`. Only one of the last two is
+    /// evaluated.
+    If(Vec<HirExpr>),
     /// Evaluates each of `args` once, from left to right.
     Collection {
         op: CollectionOp,
@@ -709,6 +713,9 @@ pub enum CollectionOp {
     /// `k, v, l, w`. All of them are evaluated before the map is built, which fails if two keys
     /// are equal.
     Literal,
+    /// `r with (f = x)`: a copy of `r` where the field at this place is `x`. Several fields are
+    /// several of these, one inside the other.
+    With(usize),
 }
 
 #[derive(Debug, Clone)]

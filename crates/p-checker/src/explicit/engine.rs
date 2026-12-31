@@ -673,7 +673,9 @@ fn reductions_without_effect(
     } else if config.enable_dpor && searched && stats.dpor_pruned_actions == 0 {
         add(
             "dpor",
-            if source_sets {
+            if source_sets && stats.scalarset_merged.is_some() {
+                "`--scalarset` leaves it nothing to skip".into()
+            } else if source_sets {
                 "the search found no step whose order does not matter".into()
             } else {
                 "this form of it helps only if every machine but the main one works alone: it \
@@ -702,6 +704,9 @@ fn reductions_without_effect(
                 "no two states differed only in which machine is which. A place in a `seq` or a \
                  number of its own is enough to tell a machine from the others",
             );
+            if config.enable_dpor && source_sets && !bag {
+                reason.push_str(". It also leaves `--dpor` hardly any step to skip");
+            }
         }
         add("scalarset", reason);
     }

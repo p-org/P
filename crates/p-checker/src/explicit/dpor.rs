@@ -1635,13 +1635,9 @@ fn run_source_set_dpor_inner(
                 let key_bytes = finished.state_key.approx_bytes();
                 let is_new_bucket = !visited_sleep.contains_key(&finished.state_key);
                 let bucket = visited_sleep.entry(finished.state_key).or_default();
-                let already_subsumed = bucket.iter().any(|old| {
-                    if keyer.is_scalarset() {
-                        old.sleep.is_empty()
-                    } else {
-                        sleep_is_subset(&old.sleep, &sleep_actions)
-                    }
-                });
+                let already_subsumed = bucket
+                    .iter()
+                    .any(|old| sleep_is_subset(&old.sleep, &sleep_actions));
                 if !already_subsumed {
                     let mut removed_bytes = 0usize;
                     bucket.retain(|old| {
@@ -1724,6 +1720,9 @@ fn run_source_set_dpor_inner(
                     update_backtrack_for_step(&mut stack, &path_metas, &path_hb, &dpor_meta, depth);
 
                 // 2. Propagate sleep set to child, record step in `done_metas` & `subtree_summary`.
+                //    A sleep set names machines, so it means nothing in a state that is equal only
+                //    after machines are exchanged. With the scalarset symmetry nothing sleeps:
+                //    otherwise few states could be reused, and the search would repeat itself.
                 let mut child_sleep: Vec<(StepAction, TransitionMeta)> = Vec::new();
                 {
                     let cur_frame = stack.last_mut().expect("DPOR stack non-empty");
@@ -1733,7 +1732,8 @@ fn run_source_set_dpor_inner(
                         }
                     }
                     for (da, d_meta) in &cur_frame.done_metas {
-                        if are_independent(d_meta, &dpor_meta)
+                        if !keyer.is_scalarset()
+                            && are_independent(d_meta, &dpor_meta)
                             && !child_sleep.iter().any(|(sa, _)| sa == da)
                         {
                             child_sleep.push((*da, d_meta.clone()));
@@ -1770,13 +1770,9 @@ fn run_source_set_dpor_inner(
                 let child_sleep_actions: Vec<StepAction> =
                     child_sleep.iter().map(|(a, _)| *a).collect();
                 if let Some(bucket) = visited_sleep.get(&child_key)
-                    && let Some(cached) = bucket.iter().find(|entry| {
-                        if keyer.is_scalarset() {
-                            entry.sleep.is_empty()
-                        } else {
-                            sleep_is_subset(&entry.sleep, &child_sleep_actions)
-                        }
-                    })
+                    && let Some(cached) = bucket
+                        .iter()
+                        .find(|entry| sleep_is_subset(&entry.sleep, &child_sleep_actions))
                 {
                     propagate_summary_races(
                         &mut stack,

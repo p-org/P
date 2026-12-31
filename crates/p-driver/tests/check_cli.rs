@@ -1067,7 +1067,8 @@ fn a_reduction_without_effect_is_named() {
         let report = only_report(&host.stdout);
         let list = report.reductions_without_effect.into_iter();
         let list: Vec<(String, String)> = list.map(|r| (r.reduction, r.reason)).collect();
-        (list, report.exploration.states)
+        let size = (report.exploration.states, report.exploration.transitions);
+        (list, size)
     };
 
     // The workers can be exchanged, although a number that came with a worker is compared.
@@ -1085,6 +1086,13 @@ fn a_reduction_without_effect_is_named() {
         assert!(states < all_states, "{bag:?}: {states:?} {all_states:?}");
     }
 
+    // Source sets must not make this search larger, and they say that they do not help.
+    let (_, exchanged) = unused(&pool, &["--mode", "pex", "--scalarset"]);
+    let (list, both) = unused(&pool, &["--scalarset", "--dpor", "--no-liveness"]);
+    assert!(both <= exchanged, "{both:?} {exchanged:?}");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].1, "`--scalarset` leaves it nothing to skip");
+
     // Here every worker has a number of its own.
     let numbered = pool
         .replace("new Worker(this);", "new Worker((this, i));")
@@ -1101,6 +1109,12 @@ fn a_reduction_without_effect_is_named() {
             .starts_with("no two states differed only in which machine")
     );
     assert_eq!(states, unused(&numbered, &["--mode", "pex"]).1);
+    let (list, _) = unused(&numbered, &["--scalarset", "--dpor", "--no-liveness"]);
+    let last = list.last().expect("the option is named");
+    assert!(
+        last.1
+            .ends_with("It also leaves `--dpor` hardly any step to skip")
+    );
 
     // Here the program can tell the workers apart.
     let text = pool.replace("last = m.round;", "text = format(\"{0}\", m.from);");

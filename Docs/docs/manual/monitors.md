@@ -57,7 +57,7 @@ it asserts that every request is always responded by a successful response.
 spec GuaranteedProgress observes eRequest, eResponse {
     // keep track of the pending requests
     var pendingReqs: set[int];
-    start state NopendingRequests {
+    start cold state NopendingRequests {
         on eRequest goto PendingReqs with (req: tRequest){
             pendingReqs += (req.rId);
         }
@@ -80,7 +80,18 @@ spec GuaranteedProgress observes eRequest, eResponse {
 }
 ```
 
-The above specification checks the global liveness property that every event `eRequest` is eventually followed by a corresponding successful `eResponse` event. The key idea is that the system satisfies a liveness specification if at the end of the execution the monitor is not in a **hot** state (line 13). The programmers can use `hot` annotation on states to mark them as intermediate or error states. Hence, properties like `eventually something holds` or `every event X is eventually followed by Y` or `eventually the system enters a convergence state`, all such properties can be specified by marking the intermediate state as `hot` states and the checker checks that all the executions of the system eventually end in a non-hot state. If there exists an execution that fails to come out of a hot state eventually then it is flagged as a potential liveness violation.
+The above specification checks the global liveness property that every event `eRequest` is eventually followed by a corresponding successful `eResponse` event. The `hot` and `cold` annotations say when the spec is waiting:
+
+- A **hot** state (line 13) means that something must still happen.
+- A **cold** state (line 8) means that everything that was asked for has happened.
+- A state without an annotation is neither.
+
+A run violates the specification if it ends in a hot state, or if it goes on forever and is in hot states again and again, but in cold states only finitely often. Two kinds of properties follow from this:
+
+- `every event X is eventually followed by Y`: the waiting state is `hot` and the state without open requests is `cold`. Without `cold`, a correct system that answers requests forever violates the specification, because it waits again and again.
+- `eventually the system converges and stays there`: the other states are `hot`, and the converged state has no annotation. If it were `cold`, a system that leaves it again and again would satisfy the specification.
+
+The specification above is cold only while no request is pending. If the requests of several clients overlap forever, it is violated although each request is answered.
 
 Details about the importance of liveness specifications is described [here](../advanced/importanceliveness.md). For several examples of liveness properties, please check the specifications in the tutorial examples.
 

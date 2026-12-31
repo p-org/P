@@ -44,10 +44,12 @@ spec ReqIdsAreMonotonicallyIncreasing observes eRequest {
 </safety_specification>
 
 <liveness_specification>
-1. hot annotation can be used on states to mark them as intermediate or error states.
-2. The key idea is that the system satisfies a liveness specification if, at the end of the execution, the monitor is not in a hot state.
-3. Properties like 'eventually something holds' or 'every event X is eventually followed by Y' or 'eventually the system enters a convergence state' can be specified by marking the intermediate state as hot states and the checker checks that all the executions of the system eventually end in a non-hot state.
-4. If there exists an execution that fails to come out of a hot state eventually, then it is flagged as a potential liveness violation.
+1. Mark a state hot while the spec waits for something that must still happen.
+2. Mark a state cold if everything that was asked for has happened there. A state without a mark is neither.
+3. A liveness specification is violated by a run that ends in a hot state, and by a run without end that is in hot states again and again but in cold states only finitely often.
+4. For 'every event X is eventually followed by Y', mark the waiting state hot and the state without open requests cold. Without the cold mark, a correct system that serves requests forever fails.
+5. For 'eventually the system enters a convergence state and stays there', mark the other states hot and leave the convergence state without a mark. With a cold mark, a system that leaves it again and again would pass.
+6. If requests overlap forever, a spec that is cold only when no request is open fails, although each request is answered.
 
 Here is a specification that checks the global liveness property that every event eRequest is eventually followed by a corresponding successful eResponse event:
 <liveness_specification_example>
@@ -58,7 +60,7 @@ it asserts that every request is always responded by a successful response.
 spec GuaranteedProgress observes eRequest, eResponse {
     // keep track of the pending requests
     var pendingReqs: set[int];
-    start state NopendingRequests {
+    start cold state NopendingRequests {
         on eRequest goto PendingReqs with AddPendingRequest;
     }
 

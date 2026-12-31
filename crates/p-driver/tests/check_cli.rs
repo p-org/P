@@ -1163,3 +1163,32 @@ fn a_reduction_without_effect_is_named() {
     let (_, host) = check_model(&numbered, &["--mode", "pex"]);
     assert!(!host.stdout.contains("had no effect"));
 }
+
+/// The liveness spec of the Client Server tutorial says that every request is answered. A correct
+/// bank that serves a client forever must satisfy it, and one that stops answering must not.
+#[test]
+fn the_client_server_tutorial_accepts_a_bank_that_serves_forever() {
+    let tutorial = include_str!("../../../Tutorial/1_ClientServer/PSpec/BankBalanceCorrect.p");
+    let start = tutorial.find("spec GuaranteedWithDrawProgress");
+    let spec = &tutorial[start.expect("the tutorial has this spec")..];
+    let model = |answers: &str| {
+        format!(
+            "type tWithDrawReq = (source: machine, rId: int);
+             type tWithDrawResp = (rId: int);
+             event eWithDrawReq: tWithDrawReq;
+             event eWithDrawResp: tWithDrawResp;
+             machine Bank {{ start state S {{ on eWithDrawReq do (r: tWithDrawReq) {{
+                if ({answers}) {{ send r.source, eWithDrawResp, (rId = r.rId,); }} }} }} }}
+             machine Main {{ var bank: machine; start state S {{
+                entry {{ bank = new Bank(); send bank, eWithDrawReq, (source = this, rId = 1); }}
+                on eWithDrawResp do (r: tWithDrawResp) {{
+                    send bank, eWithDrawReq, (source = this, rId = 1); }} }} }}
+             {spec}
+             test tc [main=Main]: assert GuaranteedWithDrawProgress in {{ Main, Bank }};"
+        )
+    };
+    let (code, host) = check_model(&model("true"), &["--mode", "pex"]);
+    assert_eq!(code, 0, "{}", host.stdout);
+    let (code, host) = check_model(&model("false"), &["--mode", "pex"]);
+    assert_eq!(code, 1, "{}", host.stdout);
+}

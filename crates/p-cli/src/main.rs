@@ -191,7 +191,7 @@ fn run_export(args: &[String], host: &mut NativeHost) -> i32 {
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         host.write_stdout(
-            "Usage:\n  p export --lean [--pproj <path>] [-pf <files...>] [-o <dir>] [--module <Name>] [--json]\n  p export --rust [--pproj <path>] [-pf <files...>] [-o <dir>] [--crate-name <name>] [--machines-only | --monitors-only] [--with-observe <path>] [--json]\n",
+            "Usage:\n  p export --lean [--pproj <path>] [-pf <files...>] [-o <dir>] [--module <Name>] [--json]\n  p export --rust [--pproj <path>] [-pf <files...>] [-o <dir>] [--crate-name <name>] [--machine <Name>]... [--machines-only | --monitors-only] [--with-observe <path>] [--json]\n",
         );
         return 0;
     }

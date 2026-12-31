@@ -10,8 +10,10 @@ use p_ir::p_sema::hir::{
     HirLValueKind, HirStmt, MachineId, PureId, StateId, VarId, VarRole,
 };
 use p_ir::p_sema::ty::PType;
+use p_span::Span;
 use smol_str::SmolStr;
 
+use crate::expr::EmitLog;
 use crate::writer::RustWriter;
 
 /// Normalized structural key for Rust types.
@@ -71,13 +73,31 @@ pub(crate) struct EventMeta {
     pub(crate) is_boxed: bool,
 }
 
+/// How `new I(...)` appears in the `NewMachine` enum.
+#[derive(Debug, Clone)]
+pub(crate) struct NewMachineMeta {
+    pub(crate) orig_name: SmolStr,
+    pub(crate) variant_name: String,
+    pub(crate) payload_ptype: PType,
+}
+
+impl NewMachineMeta {
+    pub(crate) fn is_unit(&self) -> bool {
+        matches!(self.payload_ptype, PType::Null)
+    }
+}
+
 const RESERVED_TYPE_NAMES: &[&str] = &[
     "MachineId",
     "Event",
     "Effect",
     "StepError",
+    "StepFailure",
+    "NewMachine",
+    "Outbox",
     "PFloat",
     "PAny",
+    "PEnum",
     "PDisplay",
     "Default",
     "From",
@@ -133,6 +153,8 @@ pub(crate) struct RustTypeRegistry {
     /// All positional tuple arities (`>= 1`) referenced in the program (minimum `1..=6`).
     pub(crate) tuple_arities: BTreeSet<usize>,
     pub(crate) machine_names: BTreeMap<MachineId, String>,
+    /// `NewMachine` variant and constructor argument of every interface, by `InterfaceId.0`.
+    pub(crate) new_machines: Vec<NewMachineMeta>,
     pub(crate) state_names: BTreeMap<(MachineId, StateId), String>,
     pub(crate) global_fun_names: BTreeMap<FunId, String>,
     pub(crate) pure_fun_names: BTreeMap<PureId, String>,
@@ -164,6 +186,7 @@ impl RustTypeRegistry {
             tuple_to_name: BTreeMap::new(),
             tuple_arities,
             machine_names: BTreeMap::new(),
+            new_machines: Vec::with_capacity(core.interfaces.len()),
             state_names: BTreeMap::new(),
             global_fun_names: BTreeMap::new(),
             pure_fun_names: BTreeMap::new(),
@@ -386,6 +409,16 @@ impl RustTypeRegistry {
             }
         }
 
+        let mut used_new_variants = BTreeSet::new();
+        for iface in &core.interfaces {
+            reg.collect_type(core, &iface.payload, None);
+            reg.new_machines.push(NewMachineMeta {
+                orig_name: iface.name.clone(),
+                variant_name: claim_unique(&mut used_new_variants, &to_upper_ident(&iface.name)),
+                payload_ptype: iface.payload.clone(),
+            });
+        }
+
         for &fid in &core.global_funs {
             reg.collect_fun(core, fid);
         }
@@ -447,7 +480,7 @@ impl RustTypeRegistry {
                     self.collect_stmt(core, s);
                 }
             }
-            HirStmt::Assert { cond, msg, .. } => {
+            HirStmt::Assert { cond, msg, .. } | HirStmt::Assume { cond, msg, .. } => {
                 if crate::expr::expr_uses_ghost_or_verif(core, cond) {
                     return;
                 }
@@ -458,7 +491,6 @@ impl RustTypeRegistry {
                     self.collect_expr(core, m);
                 }
             }
-            HirStmt::Assume { .. } => {}
             HirStmt::Print { msg, .. } => self.collect_expr(core, msg),
             HirStmt::Return { value: Some(v), .. } => self.collect_expr(core, v),
             HirStmt::Assign { lhs, rhs, .. } => {
@@ -836,9 +868,23 @@ impl RustTypeRegistry {
                 }
             }
             NormType::Option(_) => "std::option::Option::None".to_string(),
-            NormType::Seq(_) => "std::vec::Vec::new()".to_string(),
-            NormType::Set(_) => "std::collections::BTreeSet::new()".to_string(),
-            NormType::Map(_, _) => "std::collections::BTreeMap::new()".to_string(),
+            // With their element types, as `sizeof(default(seq[int]))` has nothing else to infer
+            // them from.
+            NormType::Seq(t) => {
+                format!(
+                    "std::vec::Vec::<{}>::new()",
+                    self.format_norm_type(t, qualify)
+                )
+            }
+            NormType::Set(t) => format!(
+                "std::collections::BTreeSet::<{}>::new()",
+                self.format_norm_type(t, qualify)
+            ),
+            NormType::Map(k, v) => format!(
+                "std::collections::BTreeMap::<{}, {}>::new()",
+                self.format_norm_type(k, qualify),
+                self.format_norm_type(v, qualify)
+            ),
             NormType::Tuple(ts) => {
                 if ts.is_empty() {
                     "()".to_string()
@@ -941,7 +987,7 @@ pub(crate) fn event_expr_is_ghost(core: &CoreProgram, expr: &HirExpr) -> bool {
 pub(crate) fn emit_types_rs(
     core: &CoreProgram,
     reg: &RustTypeRegistry,
-    warnings: &mut Vec<p_diag::Diagnostic>,
+    log: &mut EmitLog,
 ) -> String {
     let mut w = RustWriter::new();
     w.writeln(
@@ -953,7 +999,7 @@ pub(crate) fn emit_types_rs(
     w.blank();
 
     // MachineId
-    w.writeln("/// Deterministic machine / actor reference identifier.");
+    w.writeln("/// A machine reference. The host chooses the ids; 0 is `null`.");
     w.writeln("#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]");
     w.writeln("pub struct MachineId(pub u64);");
     w.blank();
@@ -961,7 +1007,7 @@ pub(crate) fn emit_types_rs(
         w.block(
             "fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result",
             |w| {
-                w.writeln("write!(f, \"Machine({})\", self.0)");
+                w.writeln("if self.0 == 0 { write!(f, \"null\") } else { write!(f, \"machine({})\", self.0) }");
             },
         );
     });
@@ -971,13 +1017,17 @@ pub(crate) fn emit_types_rs(
     emit_pfloat(&mut w);
 
     // PAny (full structural dynamic value with Eq + Ord + Hash)
-    emit_pany(&mut w);
+    emit_pany(&mut w, reg);
 
     // StepError
     w.writeln("/// Error returned by Sans-I/O machine steps and compiled native monitors.");
     w.writeln("#[derive(Debug, Clone, PartialEq, Eq)]");
     w.block("pub enum StepError", |w| {
         w.writeln("AssertionFailed(String),");
+        w.writeln("/// An `assume` was false: the environment did what the model rules out.");
+        w.writeln("AssumptionFailed(String),");
+        w.writeln("/// A message was sent to `null`.");
+        w.writeln("NullTarget,");
         w.writeln("UnhandledEvent {");
         w.indent();
         w.writeln("machine: &'static str,");
@@ -996,6 +1046,10 @@ pub(crate) fn emit_types_rs(
                     w.writeln(
                         "Self::AssertionFailed(msg) => write!(f, \"assertion failed: {msg}\"),",
                     );
+                    w.writeln(
+                        "Self::AssumptionFailed(msg) => write!(f, \"assumption failed: {msg}\"),",
+                    );
+                    w.writeln("Self::NullTarget => write!(f, \"send to a null target\"),");
                     w.writeln("Self::UnhandledEvent { machine, state, event } => {");
                     w.indent();
                     w.writeln("write!(f, \"unhandled event '{event}' in {machine}::{state}\")");
@@ -1088,7 +1142,16 @@ pub(crate) fn emit_types_rs(
             w.block(
                 "fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result",
                 |w| {
-                    w.writeln("write!(f, \"{self:?}\")");
+                    w.block("f.write_str(match self", |w| {
+                        for v in &en.variants {
+                            w.writeln(&format!(
+                                "Self::{} => {:?},",
+                                v.rust_name,
+                                v.orig_name.as_str()
+                            ));
+                        }
+                    });
+                    w.writeln(")");
                 },
             );
         });
@@ -1162,16 +1225,21 @@ pub(crate) fn emit_types_rs(
             });
         });
         w.blank();
+        w.writeln("/// Gives an event held in a variable its payload, which must have the declared type.");
+        w.writeln("/// `PAny::Null` stands for no payload. A null event stays null.");
         w.block(
             "pub fn with_payload(self, __p_tmp_payload: PAny) -> std::result::Result<Self, StepError>",
             |w| {
                 w.block("match self", |w| {
-                    w.writeln(
-                        "Self::Null => std::result::Result::Err(StepError::InvalidOperation(\"cannot attach payload to null event\".to_string())),",
-                    );
-                    w.writeln(
-                        "Self::Halt => std::result::Result::Err(StepError::InvalidOperation(\"event 'halt' does not accept a payload\".to_string())),",
-                    );
+                    w.writeln("Self::Null => std::result::Result::Ok(Self::Null),");
+                    w.block("Self::Halt =>", |w| {
+                        w.block("if matches!(__p_tmp_payload, PAny::Null)", |w| {
+                            w.writeln("std::result::Result::Ok(Self::Halt)");
+                        });
+                        w.block("else", |w| {
+                            w.writeln("std::result::Result::Err(StepError::InvalidOperation(\"event 'halt' does not accept a payload\".to_string()))");
+                        });
+                    });
                     let mut tmp_counter = 0usize;
                     for ev in reg.event_metas.iter().flatten() {
                         if ev.is_halt {
@@ -1193,7 +1261,7 @@ pub(crate) fn emit_types_rs(
                                 });
                             });
                         } else {
-                            let converted = crate::expr::emit_checked_from_any_payload(
+                            let converted = crate::expr::emit_checked_from_any(
                                 reg,
                                 false,
                                 "__p_tmp_payload".to_string(),
@@ -1231,17 +1299,7 @@ pub(crate) fn emit_types_rs(
     });
     w.blank();
 
-    // Effect enum
-    w.writeln("/// Sans-I/O effect emitted by deterministic state machine transitions.");
-    w.writeln("#[derive(Debug, Clone, PartialEq, Eq)]");
-    w.block("pub enum Effect", |w| {
-        w.writeln("Send { target: MachineId, event: Event },");
-        w.writeln("Announce { event: Event },");
-        w.writeln("Create { id: MachineId, machine_type: &'static str, payload: std::option::Option<String> },");
-        w.writeln("Print(String),");
-        w.writeln("Halt,");
-    });
-    w.blank();
+    emit_effects(&mut w, reg);
 
     // PDisplay + p_format
     w.writeln("/// Uniform string formatting helper for P `format(...)` expressions.");
@@ -1329,29 +1387,179 @@ pub(crate) fn emit_types_rs(
         w.blank();
     }
 
-    // Pure functions (skip ghost/verification-only pures)
-    for p in &core.pures {
-        if let Some(body) = &p.body
-            && crate::expr::expr_uses_ghost_or_verif(core, body)
-        {
-            continue;
-        }
-        crate::stmt::emit_pure_fun(&mut w, core, reg, p, warnings);
-        w.blank();
-    }
-
-    // Global helper functions
-    for &fid in &core.global_funs {
-        if let Some(f) = core.funs.get(fid.0 as usize) {
-            crate::stmt::emit_global_fun(&mut w, core, reg, f, warnings);
-            w.blank();
-        }
-    }
+    emit_called_functions(&mut w, core, reg, log);
 
     // Optional `#[cfg(feature = "p-observe")]` JSON decoding helpers for compiled monitors
     emit_p_observe_decoders(&mut w, reg);
 
     w.finish()
+}
+
+/// Emits the pure and global functions that the machines and monitors call, and the ones that those
+/// call in turn, in the order of their declaration.
+fn emit_called_functions(
+    w: &mut RustWriter,
+    core: &CoreProgram,
+    reg: &RustTypeRegistry,
+    log: &mut EmitLog,
+) {
+    let mut funs: BTreeMap<FunId, String> = BTreeMap::new();
+    let mut pures: BTreeMap<PureId, String> = BTreeMap::new();
+    // What each function calls, and where it has an `assume`.
+    let mut inside: BTreeMap<FunId, (BTreeSet<FunId>, Vec<Span>)> = BTreeMap::new();
+    loop {
+        let next_fun = log.called_funs.iter().find(|f| !funs.contains_key(f));
+        let next_pure = log.called_pures.iter().find(|p| !pures.contains_key(p));
+        let mut out = RustWriter::new();
+        if let Some(&fid) = next_fun {
+            let called_before = std::mem::take(&mut log.called_funs);
+            log.assumes.clear();
+            crate::stmt::emit_global_fun(&mut out, core, reg, &core.funs[fid.0 as usize], log);
+            funs.insert(fid, out.finish());
+            let calls = log.called_funs.clone();
+            log.called_funs.extend(called_before);
+            inside.insert(fid, (calls, std::mem::take(&mut log.assumes)));
+        } else if let Some(&pid) = next_pure {
+            crate::stmt::emit_pure_fun(&mut out, core, reg, &core.pures[pid.0 as usize], log);
+            pures.insert(pid, out.finish());
+        } else {
+            break;
+        }
+    }
+    let mut reached = BTreeSet::new();
+    let mut todo: Vec<FunId> = log.called_by_specs.iter().copied().collect();
+    while let Some(fid) = todo.pop() {
+        if reached.insert(fid) {
+            let (calls, assumes) = &inside[&fid];
+            todo.extend(calls);
+            for &span in assumes {
+                log.assume_in_spec(span);
+            }
+        }
+    }
+    for text in pures.values().chain(funs.values()) {
+        w.raw(text);
+        w.blank();
+    }
+}
+
+fn emit_effects(w: &mut RustWriter, reg: &RustTypeRegistry) {
+    w.writeln("/// A machine to create, with its constructor argument. Pass the argument to `start` of the");
+    w.writeln("/// machine that implements the interface.");
+    w.writeln("#[derive(Debug, Clone, PartialEq, Eq)]");
+    w.block("pub enum NewMachine", |w| {
+        for m in &reg.new_machines {
+            if m.is_unit() {
+                w.writeln(&format!("{},", m.variant_name));
+            } else {
+                w.writeln(&format!(
+                    "{}({}),",
+                    m.variant_name,
+                    reg.format_ptype(&m.payload_ptype, false)
+                ));
+            }
+        }
+    });
+    w.blank();
+    w.block("impl NewMachine", |w| {
+        w.writeln("/// The name of the interface, as in the P program.");
+        w.block("pub fn name(&self) -> &'static str", |w| {
+            w.block("match *self", |w| {
+                for m in &reg.new_machines {
+                    let args = if m.is_unit() { "" } else { "(..)" };
+                    w.writeln(&format!(
+                        "Self::{}{args} => {:?},",
+                        m.variant_name,
+                        m.orig_name.as_str()
+                    ));
+                }
+            });
+        });
+    });
+    w.blank();
+
+    w.writeln("/// Sans-I/O effect emitted by deterministic state machine transitions.");
+    w.writeln("#[derive(Debug, Clone, PartialEq, Eq)]");
+    w.block("pub enum Effect", |w| {
+        w.writeln("Send { target: MachineId, event: Event },");
+        w.writeln("Announce { event: Event },");
+        w.writeln("/// `id` is the one that the host gave out for this machine.");
+        w.writeln("Create { id: MachineId, machine: NewMachine },");
+        w.writeln("Print(String),");
+        w.writeln("Halt,");
+    });
+    w.blank();
+
+    w.writeln(
+        "/// A step that failed. `effects` are those from before the failure, in order: they have",
+    );
+    w.writeln("/// happened as far as the model is concerned.");
+    w.writeln("#[derive(Debug, Clone, PartialEq, Eq)]");
+    w.block("pub struct StepFailure", |w| {
+        w.writeln("pub error: StepError,");
+        w.writeln("pub effects: std::vec::Vec<Effect>,");
+    });
+    w.blank();
+    w.block("impl fmt::Display for StepFailure", |w| {
+        w.block(
+            "fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result",
+            |w| {
+                w.writeln("write!(f, \"{}\", self.error)");
+            },
+        );
+    });
+    w.blank();
+    w.writeln("impl std::error::Error for StepFailure {}");
+    w.blank();
+
+    w.writeln(
+        "/// Collects the effects of one step, and asks the host for the ids of new machines.",
+    );
+    w.block("pub struct Outbox<'a>", |w| {
+        w.writeln("effects: std::vec::Vec<Effect>,");
+        w.writeln("new_id: std::option::Option<&'a mut dyn FnMut() -> MachineId>,");
+    });
+    w.blank();
+    w.block("impl<'a> Outbox<'a>", |w| {
+        w.block("pub fn new() -> Self", |w| {
+            w.writeln("Self { effects: std::vec::Vec::new(), new_id: std::option::Option::None }");
+        });
+        w.blank();
+        w.block(
+            "pub fn with_ids(new_id: &'a mut dyn FnMut() -> MachineId) -> Self",
+            |w| {
+                w.writeln("Self { effects: std::vec::Vec::new(), new_id: std::option::Option::Some(new_id) }");
+            },
+        );
+        w.blank();
+        w.block("pub fn push(&mut self, effect: Effect)", |w| {
+            w.writeln("self.effects.push(effect);");
+        });
+        w.blank();
+        w.block(
+            "pub fn create(&mut self, machine: NewMachine) -> std::result::Result<MachineId, StepError>",
+            |w| {
+                w.writeln("let id = self.new_id.as_mut().map_or(MachineId(0), |new_id| new_id());");
+                w.block("if id.0 == 0", |w| {
+                    w.writeln("return std::result::Result::Err(StepError::InvalidOperation(\"the host gave no id, or 0, to a new machine\".to_string()));");
+                });
+                w.writeln("self.effects.push(Effect::Create { id, machine });");
+                w.writeln("std::result::Result::Ok(id)");
+            },
+        );
+        w.blank();
+        w.writeln("/// The result of the step: its effects, also when it failed.");
+        w.block(
+            "pub fn finish(self, result: std::result::Result<(), StepError>) -> std::result::Result<std::vec::Vec<Effect>, StepFailure>",
+            |w| {
+                w.block("match result", |w| {
+                    w.writeln("std::result::Result::Ok(()) => std::result::Result::Ok(self.effects),");
+                    w.writeln("std::result::Result::Err(error) => std::result::Result::Err(StepFailure { error, effects: self.effects }),");
+                });
+            },
+        );
+    });
+    w.blank();
 }
 
 fn emit_pfloat(w: &mut RustWriter) {
@@ -1441,8 +1649,33 @@ fn emit_pfloat(w: &mut RustWriter) {
     w.blank();
 }
 
-fn emit_pany(w: &mut RustWriter) {
-    w.writeln("/// Dynamic value representation for P `any` / `data` types.");
+fn emit_pany(w: &mut RustWriter, reg: &RustTypeRegistry) {
+    w.writeln("/// A value of one of the program's enums.");
+    w.writeln("#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]");
+    w.block("pub enum PEnum", |w| {
+        for en in reg.enum_metas.iter().filter(|e| !e.variants.is_empty()) {
+            w.writeln(&format!("{}({}),", en.rust_name, en.rust_name));
+        }
+    });
+    w.blank();
+    w.block("impl fmt::Display for PEnum", |w| {
+        w.block(
+            "fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result",
+            |w| {
+                w.block("match *self", |w| {
+                    for en in reg.enum_metas.iter().filter(|e| !e.variants.is_empty()) {
+                        w.writeln(&format!(
+                            "Self::{}(v) => write!(f, \"{{v}}\"),",
+                            en.rust_name
+                        ));
+                    }
+                });
+            },
+        );
+    });
+    w.blank();
+    w.writeln("/// Dynamic value representation for P `any` / `data` types. Values of different types are");
+    w.writeln("/// ordered by the order of the variants. A null machine or event is `Null`.");
     w.writeln("#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]");
     w.block("pub enum PAny", |w| {
         w.writeln("#[default]");
@@ -1451,15 +1684,16 @@ fn emit_pany(w: &mut RustWriter) {
         w.writeln("Int(i64),");
         w.writeln("Float(PFloat),");
         w.writeln("String(String),");
-        w.writeln("Machine(MachineId),");
-        w.writeln("Enum(&'static str, i64),");
         w.writeln("Event(Box<Event>),");
-        w.writeln("Foreign(&'static str, String),");
+        w.writeln("Enum(PEnum),");
+        w.writeln("Machine(MachineId),");
         w.writeln("Seq(std::vec::Vec<PAny>),");
         w.writeln("Set(BTreeSet<PAny>),");
         w.writeln("Map(BTreeMap<PAny, PAny>),");
         w.writeln("Tuple(std::vec::Vec<PAny>),");
-        w.writeln("NamedTuple(std::vec::Vec<(&'static str, PAny)>),");
+        w.writeln("Foreign(&'static str, String),");
+        w.writeln("/// Field names, then the values of these fields.");
+        w.writeln("NamedTuple(&'static [&'static str], std::vec::Vec<PAny>),");
     });
     w.blank();
     w.block("impl PAny", |w| {
@@ -1469,11 +1703,26 @@ fn emit_pany(w: &mut RustWriter) {
                 w.writeln("Self::Seq(xs) | Self::Tuple(xs) => xs.iter().any(Self::contains_machine),");
                 w.writeln("Self::Set(xs) => xs.iter().any(Self::contains_machine),");
                 w.writeln("Self::Map(m) => m.iter().any(|(k, v)| k.contains_machine() || v.contains_machine()),");
-                w.writeln("Self::NamedTuple(fs) => fs.iter().any(|(_, v)| v.contains_machine()),");
+                w.writeln("Self::NamedTuple(_, xs) => xs.iter().any(PAny::contains_machine),");
                 w.writeln("_ => false,");
             });
         });
+        w.blank();
+        w.block("pub fn from_machine(id: MachineId) -> Self", |w| {
+            w.writeln("if id.0 == 0 { Self::Null } else { Self::Machine(id) }");
+        });
+        w.blank();
+        w.block("pub fn from_event(event: Event) -> Self", |w| {
+            w.writeln("if matches!(event, Event::Null) { Self::Null } else { Self::Event(Box::new(event)) }");
+        });
     });
+    w.blank();
+    w.block(
+        "fn p_join<T>(items: impl Iterator<Item = T>, show: impl Fn(T) -> String) -> String",
+        |w| {
+            w.writeln("items.map(show).collect::<std::vec::Vec<_>>().join(\", \")");
+        },
+    );
     w.blank();
     w.block("impl fmt::Display for PAny", |w| {
         w.block(
@@ -1486,14 +1735,14 @@ fn emit_pany(w: &mut RustWriter) {
                     w.writeln("Self::Float(v) => write!(f, \"{v}\"),");
                     w.writeln("Self::String(s) => write!(f, \"{s}\"),");
                     w.writeln("Self::Machine(m) => write!(f, \"{m}\"),");
-                    w.writeln("Self::Enum(en, v) => write!(f, \"{en}({v})\"),");
+                    w.writeln("Self::Enum(v) => write!(f, \"{v}\"),");
                     w.writeln("Self::Event(ev) => write!(f, \"{ev}\"),");
                     w.writeln("Self::Foreign(_, s) => write!(f, \"{s}\"),");
-                    w.writeln("Self::Seq(xs) => write!(f, \"{xs:?}\"),");
-                    w.writeln("Self::Set(xs) => write!(f, \"{xs:?}\"),");
-                    w.writeln("Self::Map(m) => write!(f, \"{m:?}\"),");
-                    w.writeln("Self::Tuple(xs) => write!(f, \"{xs:?}\"),");
-                    w.writeln("Self::NamedTuple(fs) => write!(f, \"{fs:?}\"),");
+                    w.writeln("Self::Seq(xs) => write!(f, \"[{}]\", p_join(xs.iter(), PAny::to_string)),");
+                    w.writeln("Self::Set(xs) => write!(f, \"{{{}}}\", p_join(xs.iter(), PAny::to_string)),");
+                    w.writeln("Self::Map(m) => write!(f, \"{{{}}}\", p_join(m.iter(), |(k, v)| format!(\"{k}: {v}\"))),");
+                    w.writeln("Self::Tuple(xs) => write!(f, \"({})\", p_join(xs.iter(), PAny::to_string)),");
+                    w.writeln("Self::NamedTuple(ns, xs) => write!(f, \"({})\", p_join(ns.iter().zip(xs), |(n, v)| format!(\"{n} = {v}\"))),");
                 });
             },
         );

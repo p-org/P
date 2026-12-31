@@ -5,6 +5,7 @@
 //! emitted effects, halted status, and runtime errors) between `p-vm` and the compiled native
 //! Rust state machines and monitors.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -55,105 +56,315 @@ impl Drop for TempDirGuard {
 /// Typed payload value fed in lockstep to both `p-vm` and compiled `p-rust-emit` code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockstepVal {
+    /// No payload, or `null` inside another value.
     Unit,
     Bool(bool),
     Int(i64),
+    /// A float, as the bits of its `f64`.
+    Float(u64),
     String(String),
     Enum {
         enum_name: String,
         variant: String,
     },
-    /// Deterministic sink machine instance (`MachineId` synced between `p-vm` and Rust).
+    /// An event used as a value.
+    Event(String),
+    /// The machine under test itself.
+    MachineSelf,
+    /// A machine other than the one under test (`MachineId` synced between `p-vm` and Rust).
     MachineSink,
+    /// One of several further machines, told apart by number.
+    MachinePeer(usize),
+    Seq(Vec<LockstepVal>),
+    Set(Vec<LockstepVal>),
+    Map(Vec<(LockstepVal, LockstepVal)>),
+    Tuple(Vec<LockstepVal>),
     /// Named tuple payload (`(field1 = v1, field2 = v2)`).
     NamedTuple(Vec<(String, LockstepVal)>),
 }
 
-impl LockstepVal {
-    /// Formats this value as a P expression for the synthetic `p-vm` driver.
-    pub fn to_p_expr(&self, sink_var: &str) -> String {
-        match self {
-            LockstepVal::Unit => String::new(),
+/// The ids that the machine values of a case stand for.
+#[derive(Debug, Clone, Default)]
+struct LockstepMachines {
+    target: u64,
+    sink: u64,
+    peers: Vec<u64>,
+}
+
+/// P statements that build a value. P has no literals for collections.
+#[derive(Default)]
+struct PValueBuilder {
+    decls: String,
+    stmts: String,
+    next: usize,
+}
+
+impl PValueBuilder {
+    fn fresh(&mut self, ty: &str) -> String {
+        let name = format!("__v{}", self.next);
+        self.next += 1;
+        let _ = writeln!(self.decls, "        var {name}: {ty};");
+        name
+    }
+
+    /// Returns a P expression for `val`, after adding the statements that it needs.
+    fn build(
+        &mut self,
+        core: &CoreProgram,
+        val: &LockstepVal,
+        ty: &PType,
+    ) -> Result<String, String> {
+        Ok(match val {
+            LockstepVal::Unit => "null".to_string(),
             LockstepVal::Bool(b) => b.to_string(),
             LockstepVal::Int(i) => i.to_string(),
+            LockstepVal::Float(bits) => format!("{:?}", f64::from_bits(*bits)),
             LockstepVal::String(s) => format!("{s:?}"),
             LockstepVal::Enum { variant, .. } => variant.clone(),
-            LockstepVal::MachineSink => sink_var.to_string(),
+            LockstepVal::Event(name) => name.clone(),
+            LockstepVal::MachineSelf => "target".to_string(),
+            LockstepVal::MachineSink => "sink".to_string(),
+            LockstepVal::MachinePeer(i) => format!("peer{i}"),
+            LockstepVal::Seq(items) => {
+                let ety = match ty {
+                    PType::Seq(e) => e.as_ref(),
+                    _ => &PType::Any,
+                };
+                let v = self.fresh(&format!("seq[{}]", p_type_syntax(core, ety)?));
+                for (i, item) in items.iter().enumerate() {
+                    let e = self.build(core, item, ety)?;
+                    let _ = writeln!(self.stmts, "        {v} += ({i}, {e});");
+                }
+                v
+            }
+            LockstepVal::Set(items) => {
+                let ety = match ty {
+                    PType::Set(e) => e.as_ref(),
+                    _ => &PType::Any,
+                };
+                let v = self.fresh(&format!("set[{}]", p_type_syntax(core, ety)?));
+                for item in items {
+                    let e = self.build(core, item, ety)?;
+                    let _ = writeln!(self.stmts, "        {v} += ({e});");
+                }
+                v
+            }
+            LockstepVal::Map(items) => {
+                let (kty, vty) = match ty {
+                    PType::Map(k, v) => (k.as_ref(), v.as_ref()),
+                    _ => (&PType::Any, &PType::Any),
+                };
+                let v = self.fresh(&format!(
+                    "map[{}, {}]",
+                    p_type_syntax(core, kty)?,
+                    p_type_syntax(core, vty)?
+                ));
+                for (key, value) in items {
+                    let k = self.build(core, key, kty)?;
+                    let e = self.build(core, value, vty)?;
+                    let _ = writeln!(self.stmts, "        {v}[{k}] = {e};");
+                }
+                v
+            }
+            LockstepVal::Tuple(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    let ety = match ty {
+                        PType::Tuple(ts) => ts.get(i).unwrap_or(&PType::Any),
+                        _ => &PType::Any,
+                    };
+                    parts.push(self.build(core, item, ety)?);
+                }
+                p_tuple_syntax(&parts)
+            }
             LockstepVal::NamedTuple(fields) => {
                 let mut parts = Vec::with_capacity(fields.len());
-                for (k, v) in fields {
-                    parts.push(format!("{k} = {}", v.to_p_expr(sink_var)));
+                for (name, item) in fields {
+                    let fty = match ty {
+                        PType::NamedTuple(fs) => fs
+                            .iter()
+                            .find(|(n, _)| n == name)
+                            .map_or(&PType::Any, |(_, t)| t),
+                        _ => &PType::Any,
+                    };
+                    parts.push(format!("{name} = {}", self.build(core, item, fty)?));
                 }
-                if parts.len() == 1 {
-                    format!("({},)", parts[0])
-                } else {
-                    format!("({})", parts.join(", "))
-                }
+                p_tuple_syntax(&parts)
             }
+        })
+    }
+}
+
+fn p_tuple_syntax(parts: &[String]) -> String {
+    if parts.len() == 1 {
+        format!("({},)", parts[0])
+    } else {
+        format!("({})", parts.join(", "))
+    }
+}
+
+/// Writes a type in P syntax. Every machine reference becomes `machine`.
+fn p_type_syntax(core: &CoreProgram, ty: &PType) -> Result<String, String> {
+    Ok(match ty {
+        PType::Bool => "bool".to_string(),
+        PType::Int => "int".to_string(),
+        PType::Float => "float".to_string(),
+        PType::String => "string".to_string(),
+        PType::Any => "any".to_string(),
+        PType::Data => "data".to_string(),
+        PType::Event | PType::EventInstance(_) => "event".to_string(),
+        PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
+            "machine".to_string()
+        }
+        PType::Enum(eid) => core
+            .enums
+            .get(eid.0 as usize)
+            .map(|e| e.name.to_string())
+            .ok_or_else(|| format!("enum {eid:?} missing"))?,
+        PType::Seq(t) => format!("seq[{}]", p_type_syntax(core, t)?),
+        PType::Set(t) => format!("set[{}]", p_type_syntax(core, t)?),
+        PType::Map(k, v) => format!(
+            "map[{}, {}]",
+            p_type_syntax(core, k)?,
+            p_type_syntax(core, v)?
+        ),
+        PType::Tuple(ts) => {
+            let parts: Result<Vec<_>, _> = ts.iter().map(|t| p_type_syntax(core, t)).collect();
+            p_tuple_syntax(&parts?)
+        }
+        PType::NamedTuple(fs) => {
+            let parts: Result<Vec<_>, String> = fs
+                .iter()
+                .map(|(n, t)| Ok(format!("{n}: {}", p_type_syntax(core, t)?)))
+                .collect();
+            p_tuple_syntax(&parts?)
+        }
+        other => {
+            return Err(format!(
+                "no P syntax for type {other:?} in a lockstep driver"
+            ));
+        }
+    })
+}
+
+impl LockstepVal {
+    /// The largest `MachinePeer` number in this value, plus one.
+    fn peer_count(&self) -> usize {
+        match self {
+            LockstepVal::MachinePeer(i) => i + 1,
+            LockstepVal::Seq(xs) | LockstepVal::Set(xs) | LockstepVal::Tuple(xs) => {
+                xs.iter().map(Self::peer_count).max().unwrap_or(0)
+            }
+            LockstepVal::Map(kvs) => kvs
+                .iter()
+                .map(|(k, v)| k.peer_count().max(v.peer_count()))
+                .max()
+                .unwrap_or(0),
+            LockstepVal::NamedTuple(fs) => {
+                fs.iter().map(|(_, v)| v.peer_count()).max().unwrap_or(0)
+            }
+            _ => 0,
         }
     }
 
-    /// Formats this value as a Rust expression matching `p-rust-emit` generated types.
-    pub fn to_rust_expr(
+    /// Formats this value as an expression of the generated crate's `PAny` type.
+    fn to_pany_expr(
         &self,
+        core: &CoreProgram,
         crate_name: &str,
-        expected_ty: &PType,
-        payload_struct_hint: Option<&str>,
-        sink_id: u64,
-    ) -> String {
-        match self {
-            LockstepVal::Unit => "()".to_string(),
-            LockstepVal::Bool(b) => b.to_string(),
-            LockstepVal::Int(i) => format!("{i}i64"),
-            LockstepVal::String(s) => format!("String::from({s:?})"),
+        ids: &LockstepMachines,
+    ) -> Result<String, String> {
+        let list = |xs: &[LockstepVal]| -> Result<String, String> {
+            let parts: Result<Vec<_>, _> = xs
+                .iter()
+                .map(|x| x.to_pany_expr(core, crate_name, ids))
+                .collect();
+            Ok(parts?.join(", "))
+        };
+        Ok(match self {
+            LockstepVal::Unit => "PAny::Null".to_string(),
+            LockstepVal::Bool(b) => format!("PAny::Bool({b})"),
+            LockstepVal::Int(i) => format!("PAny::Int({i}i64)"),
+            LockstepVal::Float(bits) => {
+                format!("PAny::Float(PFloat::new(f64::from_bits({bits}u64)))")
+            }
+            LockstepVal::String(s) => format!("PAny::String(String::from({s:?}))"),
             LockstepVal::Enum { enum_name, variant } => {
+                let en = core
+                    .enums
+                    .iter()
+                    .find(|e| e.name == enum_name.as_str())
+                    .ok_or_else(|| format!("enum '{enum_name}' not found"))?;
+                let ty = to_upper_ident(&en.name);
                 format!(
-                    "{crate_name}::types::{}::{}",
-                    to_upper_ident(enum_name),
+                    "PAny::Enum(PEnum::{ty}({crate_name}::types::{ty}::{}))",
                     to_upper_ident(variant)
                 )
             }
-            LockstepVal::MachineSink => {
-                format!("{crate_name}::types::MachineId({sink_id}u64)")
+            LockstepVal::Event(name) => {
+                format!("PAny::Event(Box::new({}))", bare_event_expr(core, name)?)
             }
-            LockstepVal::NamedTuple(fields) => {
-                let struct_name = payload_struct_hint
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "Record".to_string());
-                let field_tys: Vec<(&str, &PType)> = match expected_ty {
-                    PType::NamedTuple(fs) => fs.iter().map(|(n, t)| (n.as_str(), t)).collect(),
-                    _ => Vec::new(),
-                };
-                let mut parts = Vec::with_capacity(fields.len());
-                for (k, v) in fields {
-                    let fty = field_tys
-                        .iter()
-                        .find(|(n, _)| *n == k.as_str())
-                        .map(|(_, t)| *t)
-                        .unwrap_or(&PType::Null);
-                    let rfield = sanitize_ident(k);
-                    parts.push(format!(
-                        "{rfield}: {}",
-                        v.to_rust_expr(crate_name, fty, None, sink_id)
-                    ));
-                }
+            LockstepVal::MachineSelf => format!("PAny::Machine(MachineId({}u64))", ids.target),
+            LockstepVal::MachineSink => format!("PAny::Machine(MachineId({}u64))", ids.sink),
+            LockstepVal::MachinePeer(i) => {
+                format!("PAny::Machine(MachineId({}u64))", ids.peers[*i])
+            }
+            LockstepVal::Seq(xs) => format!("PAny::Seq(vec![{}])", list(xs)?),
+            LockstepVal::Tuple(xs) => format!("PAny::Tuple(vec![{}])", list(xs)?),
+            LockstepVal::Set(xs) => {
+                format!("PAny::Set([{}].into_iter().collect())", list(xs)?)
+            }
+            LockstepVal::Map(kvs) => {
+                let parts: Result<Vec<_>, String> = kvs
+                    .iter()
+                    .map(|(k, v)| {
+                        Ok(format!(
+                            "({}, {})",
+                            k.to_pany_expr(core, crate_name, ids)?,
+                            v.to_pany_expr(core, crate_name, ids)?
+                        ))
+                    })
+                    .collect();
+                format!("PAny::Map([{}].into_iter().collect())", parts?.join(", "))
+            }
+            LockstepVal::NamedTuple(fs) => {
+                let names: Vec<String> = fs.iter().map(|(n, _)| format!("{n:?}")).collect();
+                let values: Result<Vec<_>, String> = fs
+                    .iter()
+                    .map(|(_, v)| v.to_pany_expr(core, crate_name, ids))
+                    .collect();
                 format!(
-                    "{crate_name}::types::{struct_name} {{ {} }}",
-                    parts.join(", ")
+                    "PAny::NamedTuple(&[{}], vec![{}])",
+                    names.join(", "),
+                    values?.join(", ")
                 )
             }
-        }
+        })
     }
 
     /// Converts this value into a JSON payload matching `p-observe-core::EventRecord`.
     pub fn to_json_payload(&self, sink_id: u64) -> serde_json::Value {
+        let list = |xs: &[LockstepVal]| {
+            serde_json::Value::Array(xs.iter().map(|x| x.to_json_payload(sink_id)).collect())
+        };
         match self {
             LockstepVal::Unit => serde_json::Value::Null,
             LockstepVal::Bool(b) => serde_json::Value::Bool(*b),
             LockstepVal::Int(i) => serde_json::json!(*i),
+            LockstepVal::Float(bits) => serde_json::json!(f64::from_bits(*bits)),
             LockstepVal::String(s) => serde_json::Value::String(s.clone()),
             LockstepVal::Enum { variant, .. } => serde_json::Value::String(variant.clone()),
-            LockstepVal::MachineSink => serde_json::json!(sink_id),
+            LockstepVal::Event(name) => serde_json::Value::String(name.clone()),
+            LockstepVal::MachineSelf | LockstepVal::MachineSink => serde_json::json!(sink_id),
+            LockstepVal::MachinePeer(i) => serde_json::json!(sink_id + 1 + *i as u64),
+            LockstepVal::Seq(xs) | LockstepVal::Set(xs) | LockstepVal::Tuple(xs) => list(xs),
+            LockstepVal::Map(kvs) => serde_json::Value::Array(
+                kvs.iter()
+                    .map(|(k, v)| {
+                        serde_json::json!([k.to_json_payload(sink_id), v.to_json_payload(sink_id)])
+                    })
+                    .collect(),
+            ),
             LockstepVal::NamedTuple(fields) => {
                 let mut map = serde_json::Map::new();
                 for (k, v) in fields {
@@ -163,6 +374,24 @@ impl LockstepVal {
             }
         }
     }
+}
+
+/// An `Event` of the generated crate whose payload, if it has one, is the default value.
+fn bare_event_expr(core: &CoreProgram, name: &str) -> Result<String, String> {
+    if name == "halt" {
+        return Ok("Event::Halt".to_string());
+    }
+    let ev = core
+        .events
+        .iter()
+        .find(|e| e.name == name && !e.is_ghost)
+        .ok_or_else(|| format!("event '{name}' not found in CoreProgram"))?;
+    let variant = to_upper_ident(&ev.name);
+    Ok(if matches!(ev.payload, PType::Null) {
+        format!("Event::{variant}")
+    } else {
+        format!("Event::{variant}(Default::default())")
+    })
 }
 
 /// One event fed into a machine or monitor during lockstep comparison.
@@ -202,6 +431,26 @@ impl LockstepEvent {
     }
 }
 
+/// One machine to run in lockstep: its constructor argument, which cannot mention the machine
+/// itself, and the events it gets, one by one.
+#[derive(Debug, Clone)]
+pub struct LockstepCase {
+    pub machine: String,
+    pub arg: LockstepVal,
+    pub events: Vec<LockstepEvent>,
+}
+
+impl LockstepCase {
+    fn other_machine_count(&self) -> usize {
+        self.events
+            .iter()
+            .map(|e| e.payload.peer_count())
+            .chain([self.arg.peer_count()])
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 /// Per-step observable snapshot for a deterministic P state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineStepSnapshot {
@@ -236,19 +485,12 @@ pub struct LockstepReport {
 /// `rustc --edition 2024 --crate-type lib -D warnings` inside `dir`.
 pub fn emit_and_compile_rust_lib(
     core: &CoreProgram,
-    crate_name: &str,
+    opts: &RustEmitOptions,
     dir: &Path,
 ) -> Result<(EmittedRust, PathBuf), String> {
-    let emitted = emit_rust(
-        core,
-        &RustEmitOptions {
-            crate_name: Some(crate_name.to_string()),
-            emit_machines: true,
-            emit_monitors: true,
-            p_observe_core_path: None,
-        },
-    )
-    .map_err(|diags| format!("p_rust_emit failed for '{crate_name}': {diags:?}"))?;
+    let crate_name = opts.crate_name.as_deref().unwrap_or_default();
+    let emitted = emit_rust(core, opts)
+        .map_err(|diags| format!("p_rust_emit failed for '{crate_name}': {diags:?}"))?;
 
     let src_dir = dir.join("src");
     std::fs::create_dir_all(&src_dir)
@@ -352,48 +594,77 @@ pub fn verify_machine_lockstep(
     machine_name: &str,
     events: &[LockstepEvent],
 ) -> Result<LockstepReport, String> {
-    let base_core = compile_p_to_core(tag, p_src)?;
-    let target_ir = base_core
-        .machines
-        .iter()
-        .find(|m| m.kind == MachineKind::Machine && m.name == machine_name)
-        .ok_or_else(|| format!("machine '{machine_name}' not found in '{tag}'"))?;
+    let case = LockstepCase {
+        machine: machine_name.to_string(),
+        arg: LockstepVal::Unit,
+        events: events.to_vec(),
+    };
+    let mut reports = verify_machine_lockstep_cases(tag, p_src, &[case])?;
+    Ok(reports.remove(0))
+}
 
-    // 1. Run `p-vm` with a deterministic synthetic driver feeding the exact event sequence.
-    let (vm_steps, target_id, sink_id) =
-        run_machine_in_vm(tag, p_src, &base_core, machine_name, events)?;
+/// Runs every case in `p-vm` and in the Rust code generated for `p_src`, which is compiled once,
+/// and requires the same state, fields, effects (with their targets, ids and arguments, and also
+/// those before a failure) and error after every event. A machine's messages to itself are
+/// delivered back to it. All other machines only receive.
+pub fn verify_machine_lockstep_cases(
+    tag: &str,
+    p_src: &str,
+    cases: &[LockstepCase],
+) -> Result<Vec<LockstepReport>, String> {
+    let base_core = compile_p_to_core(tag, p_src)?;
+
+    // 1. Run `p-vm` with a deterministic synthetic driver feeding the exact event sequences.
+    let runs: Vec<VmMachineRun> = cases
+        .iter()
+        .map(|case| run_machine_in_vm(tag, p_src, &base_core, case))
+        .collect::<Result<_, _>>()?;
 
     // 2. Emit Sans-I/O Rust crate, compile with `rustc --edition 2024 -D warnings`, run harness.
     let tmp = TempDirGuard::new(&format!("mach_{tag}"))?;
     let crate_name = sanitize_crate_name(&format!("lockstep_{tag}"));
-    let (emitted, rlib_path) = emit_and_compile_rust_lib(&base_core, &crate_name, &tmp.path)?;
-    let harness_src = build_machine_rust_harness(
-        &base_core,
-        target_ir,
-        &emitted.crate_name,
-        target_id.0 as u64,
-        sink_id.0 as u64,
-        events,
-    )?;
+    let machines: BTreeSet<&str> = cases.iter().map(|c| c.machine.as_str()).collect();
+    let opts = RustEmitOptions {
+        crate_name: Some(crate_name),
+        machines: Some(machines.into_iter().map(str::to_string).collect()),
+        emit_monitors: false,
+        ..RustEmitOptions::default()
+    };
+    let (emitted, rlib_path) = emit_and_compile_rust_lib(&base_core, &opts, &tmp.path)?;
+    let harness_src = build_machine_rust_harness(&base_core, &emitted.crate_name, cases, &runs)?;
     let stdout = compile_and_run_harness(&tmp.path, &emitted.crate_name, &rlib_path, &harness_src)?;
-    let rust_steps = parse_machine_stdout(&stdout)?;
+    let mut rust_steps = parse_machine_stdout(&stdout)?;
 
-    if vm_steps != rust_steps {
-        return Err(format!(
-            "p-vm <-> p-rust-emit LOCKSTEP MISMATCH for machine '{machine_name}' in '{tag}':\n--- p-vm ({} steps) ---\n{:#?}\n--- p-rust-emit ({} steps) ---\n{:#?}",
-            vm_steps.len(),
-            vm_steps,
-            rust_steps.len(),
-            rust_steps
-        ));
+    let mut reports = Vec::with_capacity(cases.len());
+    for (idx, (case, run)) in cases.iter().zip(&runs).enumerate() {
+        let rust = rust_steps.remove(&idx).unwrap_or_default();
+        if run.steps != rust {
+            let step = run
+                .steps
+                .iter()
+                .zip(&rust)
+                .position(|(v, r)| v != r)
+                .unwrap_or(run.steps.len().min(rust.len()));
+            let event = step
+                .checked_sub(1)
+                .and_then(|i| case.events.get(i))
+                .map_or("start".to_string(), |e| format!("{e:?}"));
+            return Err(format!(
+                "p-vm <-> p-rust-emit LOCKSTEP MISMATCH for machine '{}' in '{tag}' (case {idx}) at step {step} ({event}):\n--- p-vm ({} steps) ---\n{:#?}\n--- p-rust-emit ({} steps) ---\n{:#?}",
+                case.machine,
+                run.steps.len(),
+                run.steps.get(step),
+                rust.len(),
+                rust.get(step)
+            ));
+        }
+        reports.push(LockstepReport {
+            target_name: case.machine.clone(),
+            steps_compared: run.steps.len(),
+            ended_with_error: run.steps.last().and_then(|s| s.error.clone()),
+        });
     }
-
-    let ended_with_error = vm_steps.last().and_then(|s| s.error.clone());
-    Ok(LockstepReport {
-        target_name: machine_name.to_string(),
-        steps_compared: vm_steps.len(),
-        ended_with_error,
-    })
+    Ok(reports)
 }
 
 /// Verifies 3-way step-by-step lockstep equality for a `spec` or `scenario` monitor across:
@@ -406,6 +677,27 @@ pub fn verify_monitor_lockstep(
     monitor_name: &str,
     events: &[LockstepEvent],
 ) -> Result<LockstepReport, String> {
+    compare_monitor(tag, p_src, monitor_name, events, true)
+}
+
+/// Like [`verify_monitor_lockstep`], but without `VmMonitor`. That one reads its events from JSON,
+/// which does not say what type a value inside `any` has.
+pub fn verify_monitor_vm_and_rust(
+    tag: &str,
+    p_src: &str,
+    monitor_name: &str,
+    events: &[LockstepEvent],
+) -> Result<LockstepReport, String> {
+    compare_monitor(tag, p_src, monitor_name, events, false)
+}
+
+fn compare_monitor(
+    tag: &str,
+    p_src: &str,
+    monitor_name: &str,
+    events: &[LockstepEvent],
+    with_vm_monitor: bool,
+) -> Result<LockstepReport, String> {
     let base_core = compile_p_to_core(tag, p_src)?;
     let mon_ir = base_core
         .machines
@@ -416,24 +708,33 @@ pub fn verify_monitor_lockstep(
         .ok_or_else(|| format!("spec/scenario monitor '{monitor_name}' not found in '{tag}'"))?;
 
     // 1. Run in `p-vm` `Runtime` via synthetic `announce` driver.
-    let (vm_steps, sink_id) = run_monitor_in_vm(tag, p_src, monitor_name, events)?;
+    let (vm_steps, ids) = run_monitor_in_vm(tag, p_src, &base_core, monitor_name, events)?;
 
     // 2. Run in `p-observe-core::VmMonitor`.
-    let base_code = compile_program(&base_core)
-        .map_err(|diags| format!("p-vm compile failed for '{tag}': {diags:?}"))?;
-    let obs_steps = run_monitor_in_vm_observe(base_code, monitor_name, events, sink_id.0 as u64)?;
+    let obs_steps = if with_vm_monitor {
+        let base_code = compile_program(&base_core)
+            .map_err(|diags| format!("p-vm compile failed for '{tag}': {diags:?}"))?;
+        Some(run_monitor_in_vm_observe(
+            base_code,
+            monitor_name,
+            events,
+            ids.sink,
+        )?)
+    } else {
+        None
+    };
 
     // 3. Emit + compile + execute native Rust monitor with `rustc --edition 2024 -D warnings`.
     let tmp = TempDirGuard::new(&format!("mon_{tag}"))?;
     let crate_name = sanitize_crate_name(&format!("lockstep_mon_{tag}"));
-    let (emitted, rlib_path) = emit_and_compile_rust_lib(&base_core, &crate_name, &tmp.path)?;
-    let harness_src = build_monitor_rust_harness(
-        &base_core,
-        mon_ir,
-        &emitted.crate_name,
-        sink_id.0 as u64,
-        events,
-    )?;
+    let opts = RustEmitOptions {
+        crate_name: Some(crate_name),
+        emit_machines: false,
+        ..RustEmitOptions::default()
+    };
+    let (emitted, rlib_path) = emit_and_compile_rust_lib(&base_core, &opts, &tmp.path)?;
+    let harness_src =
+        build_monitor_rust_harness(&base_core, mon_ir, &emitted.crate_name, &ids, events)?;
     let stdout = compile_and_run_harness(&tmp.path, &emitted.crate_name, &rlib_path, &harness_src)?;
     let rust_steps = parse_monitor_stdout(&stdout)?;
 
@@ -452,7 +753,9 @@ pub fn verify_monitor_lockstep(
         .iter()
         .map(|s| (s.step_index, s.state.clone(), s.error.clone()))
         .collect();
-    if vm_obs_proj != obs_steps {
+    if let Some(obs_steps) = obs_steps
+        && vm_obs_proj != obs_steps
+    {
         return Err(format!(
             "p-vm <-> p-observe-core VmMonitor MISMATCH for '{monitor_name}' in '{tag}':\n--- p-vm ---\n{:#?}\n--- VmMonitor ---\n{:#?}",
             vm_obs_proj, obs_steps
@@ -491,59 +794,133 @@ pub(crate) fn compile_p_to_core(name: &str, src: &str) -> Result<CoreProgram, St
     Ok(core)
 }
 
+/// What one [`LockstepCase`] did in `p-vm`.
+struct VmMachineRun {
+    steps: Vec<MachineStepSnapshot>,
+    ids: LockstepMachines,
+    /// The ids of the machines that the target created, in order.
+    created: Vec<u64>,
+}
+
+/// Declares a sink machine and the fields of a driver that hold it and `n` peers.
+fn push_sink_and_peer_fields(wrapper: &mut String, driver: &str, n: usize) {
+    wrapper.push_str("machine __LockstepSink { start state Sink {} }\n");
+    let _ = writeln!(wrapper, "machine {driver} {{");
+    wrapper.push_str("    var stepIdx: int;\n    var sink: machine;\n");
+    for i in 0..n {
+        let _ = writeln!(wrapper, "    var peer{i}: machine;");
+    }
+}
+
+/// Creates the sink and the peers, in that order.
+fn push_sink_and_peer_creation(wrapper: &mut String, n: usize) {
+    wrapper.push_str("        sink = new __LockstepSink();\n");
+    for i in 0..n {
+        let _ = writeln!(wrapper, "        peer{i} = new __LockstepSink();");
+    }
+}
+
+/// Adds one function per event, and the handler that calls them one after the other.
+fn push_event_functions(
+    wrapper: &mut String,
+    core: &CoreProgram,
+    events: &[LockstepEvent],
+    stmt: &str,
+    next_event: &str,
+) -> Result<(), String> {
+    let _ = writeln!(wrapper, "        on {next_event} do {{");
+    for i in 0..events.len() {
+        let _ = writeln!(
+            wrapper,
+            "            {} (stepIdx == {i}) {{ stepIdx = {}; __step{i}(); }}",
+            if i == 0 { "if" } else { "else if" },
+            i + 1
+        );
+    }
+    wrapper.push_str("        }\n    }\n");
+    for (i, ev) in events.iter().enumerate() {
+        let payload_ty = core
+            .events
+            .iter()
+            .find(|e| e.name == ev.event_name.as_str())
+            .map_or(PType::Null, |e| e.payload.clone());
+        let mut b = PValueBuilder::default();
+        let payload = if matches!(payload_ty, PType::Null) {
+            String::new()
+        } else {
+            format!(", {}", b.build(core, &ev.payload, &payload_ty)?)
+        };
+        let _ = writeln!(
+            wrapper,
+            "    fun __step{i}() {{\n{}{}        {stmt}{}{payload};",
+            b.decls, b.stmts, ev.event_name
+        );
+        if i + 1 < events.len() {
+            let _ = writeln!(wrapper, "        send this, {next_event};");
+        }
+        wrapper.push_str("    }\n");
+    }
+    Ok(())
+}
+
+fn machine_arg_type(core: &CoreProgram, machine_name: &str) -> PType {
+    core.machines
+        .iter()
+        .find(|m| m.name == machine_name)
+        .map_or(PType::Null, |m| m.payload.clone())
+}
+
 fn run_machine_in_vm(
     tag: &str,
     p_src: &str,
     base_core: &CoreProgram,
-    machine_name: &str,
-    events: &[LockstepEvent],
-) -> Result<
-    (
-        Vec<MachineStepSnapshot>,
-        MachineInstanceId,
-        MachineInstanceId,
-    ),
-    String,
-> {
+    case: &LockstepCase,
+) -> Result<VmMachineRun, String> {
+    let machine_name = case.machine.as_str();
+    let events = &case.events;
+    base_core
+        .machines
+        .iter()
+        .find(|m| m.kind == MachineKind::Machine && m.name == machine_name)
+        .ok_or_else(|| format!("machine '{machine_name}' not found in '{tag}'"))?;
+
+    let n_peers = case.other_machine_count();
     let mut wrapper = String::from(p_src);
     wrapper.push_str("\n\n// --- Synthetic lockstep driver ---\n");
     wrapper.push_str("event __eLockstepNext;\n");
-    wrapper.push_str("machine __LockstepSink { start state Sink {} }\n");
-    wrapper.push_str("machine __LockstepDriver {\n");
-    let _ = writeln!(wrapper, "    var target: {machine_name};");
-    wrapper.push_str("    var sink: __LockstepSink;\n");
-    wrapper.push_str("    var stepIdx: int;\n");
+    push_sink_and_peer_fields(&mut wrapper, "__LockstepDriver", n_peers);
+    wrapper.push_str("    var target: machine;\n");
     wrapper.push_str("    start state Drive {\n");
-    wrapper.push_str("        entry {\n");
-    wrapper.push_str("            sink = new __LockstepSink();\n");
-    let _ = writeln!(wrapper, "            target = new {machine_name}();");
+    wrapper.push_str("        entry { __begin(); }\n");
+    if events.is_empty() {
+        wrapper.push_str("    }\n");
+    } else {
+        push_event_functions(
+            &mut wrapper,
+            base_core,
+            events,
+            "send target, ",
+            "__eLockstepNext",
+        )?;
+    }
+    let arg_ty = machine_arg_type(base_core, machine_name);
+    let mut b = PValueBuilder::default();
+    let arg = if matches!(arg_ty, PType::Null) {
+        String::new()
+    } else {
+        b.build(base_core, &case.arg, &arg_ty)?
+    };
+    let _ = writeln!(wrapper, "    fun __begin() {{\n{}", b.decls);
+    push_sink_and_peer_creation(&mut wrapper, n_peers);
+    let _ = writeln!(
+        wrapper,
+        "{}        target = new {machine_name}({arg});",
+        b.stmts
+    );
     if !events.is_empty() {
-        wrapper.push_str("            send this, __eLockstepNext;\n");
+        wrapper.push_str("        send this, __eLockstepNext;\n");
     }
-    wrapper.push_str("        }\n");
-    wrapper.push_str("        on __eLockstepNext do {\n");
-    for (i, ev) in events.iter().enumerate() {
-        let kw = if i == 0 { "if" } else { "else if" };
-        let _ = writeln!(wrapper, "            {kw} (stepIdx == {i}) {{");
-        let _ = writeln!(wrapper, "                stepIdx = {};", i + 1);
-        let p_payload = ev.payload.to_p_expr("sink");
-        if p_payload.is_empty() {
-            let _ = writeln!(wrapper, "                send target, {};", ev.event_name);
-        } else {
-            let _ = writeln!(
-                wrapper,
-                "                send target, {}, {p_payload};",
-                ev.event_name
-            );
-        }
-        if i + 1 < events.len() {
-            wrapper.push_str("                send this, __eLockstepNext;\n");
-        }
-        wrapper.push_str("            }");
-    }
-    wrapper.push_str("\n        }\n");
-    wrapper.push_str("    }\n");
-    wrapper.push_str("}\n");
+    wrapper.push_str("    }\n}\n");
 
     let mut module_machines: Vec<String> = base_core
         .machines
@@ -576,86 +953,88 @@ fn run_machine_in_vm(
     )
     .map_err(|e| format!("failed to init lockstep VM runtime: {e:?}"))?;
 
-    // Step 0a: run __LockstepDriver's start entry to instantiate sink & target.
+    // Step 0a: run __LockstepDriver's start entry to instantiate the other machines & target.
     let driver_id = find_instance_by_name(&rt, "__LockstepDriver")?;
     rt.run_handler(StepAction::RunActor(driver_id))
         .map_err(|e| format!("lockstep driver init failed: {e:?}"))?;
-    let sink_id = find_instance_by_name(&rt, "__LockstepSink")?;
     let target_id = find_instance_by_name(&rt, machine_name)?;
 
     // Step 0b: execute target's start entry (`start()`).
+    let mut created = Vec::new();
     let mut snapshots = Vec::with_capacity(events.len() + 1);
     let trace_start = rt.trace().map_or(0, |t| t.events().len());
-    let start_err = drain_actor(&mut rt, target_id);
-    let start_effects = collect_actor_effects(&rt, target_id, sink_id, trace_start);
+    let start_err = drain_actor(&mut rt, target_id)?;
+    let start_effects = collect_actor_effects(&rt, target_id, trace_start, &mut created);
     let snap0 = snapshot_machine(&rt, &code, target_id, 0, start_effects, start_err);
-    let had_err = snap0.error.is_some();
+    let mut failed = snap0.error.is_some();
     snapshots.push(snap0);
-    if had_err {
-        return Ok((snapshots, target_id, sink_id));
-    }
 
     // Steps 1..=N: send each event via driver, then drain target actor.
     for k in 0..events.len() {
-        rt.run_handler(StepAction::RunActor(driver_id))
-            .map_err(|e| format!("lockstep driver step {k} failed: {e:?}"))?;
-        let trace_mark = rt.trace().map_or(0, |t| t.events().len());
-        let step_err = drain_actor(&mut rt, target_id);
-        let effects = collect_actor_effects(&rt, target_id, sink_id, trace_mark);
-        let snap = snapshot_machine(&rt, &code, target_id, k + 1, effects, step_err);
-        let failed = snap.error.is_some();
-        snapshots.push(snap);
         if failed {
             break;
         }
+        rt.run_handler(StepAction::RunActor(driver_id))
+            .map_err(|e| format!("lockstep driver step {k} failed: {e:?}"))?;
+        let trace_mark = rt.trace().map_or(0, |t| t.events().len());
+        let step_err = drain_actor(&mut rt, target_id)?;
+        let effects = collect_actor_effects(&rt, target_id, trace_mark, &mut created);
+        let snap = snapshot_machine(&rt, &code, target_id, k + 1, effects, step_err);
+        failed = snap.error.is_some();
+        snapshots.push(snap);
     }
 
-    Ok((snapshots, target_id, sink_id))
+    Ok(VmMachineRun {
+        steps: snapshots,
+        ids: machine_ids(&rt, target_id.0 as u64),
+        created,
+    })
+}
+
+/// The ids of the target and of the synthetic sink and peers, which the driver creates in that
+/// order.
+fn machine_ids(rt: &Runtime, target: u64) -> LockstepMachines {
+    let mut ids = rt
+        .machines()
+        .iter()
+        .filter(|m| rt.code().machines[m.machine_id as usize].name == "__LockstepSink")
+        .map(|m| m.id.0 as u64);
+    LockstepMachines {
+        target,
+        sink: ids.next().unwrap_or(0),
+        peers: ids.collect(),
+    }
 }
 
 fn run_monitor_in_vm(
     tag: &str,
     p_src: &str,
+    base_core: &CoreProgram,
     monitor_name: &str,
     events: &[LockstepEvent],
-) -> Result<(Vec<MonitorStepSnapshot>, MachineInstanceId), String> {
+) -> Result<(Vec<MonitorStepSnapshot>, LockstepMachines), String> {
+    let n_peers = events
+        .iter()
+        .map(|e| e.payload.peer_count())
+        .max()
+        .unwrap_or(0);
     let mut wrapper = String::from(p_src);
     wrapper.push_str("\n\n// --- Synthetic monitor lockstep driver ---\n");
     wrapper.push_str("event __eMonStep;\n");
-    wrapper.push_str("machine __LockstepSink { start state Sink {} }\n");
-    wrapper.push_str("machine __LockstepMonDriver {\n");
-    wrapper.push_str("    var sink: __LockstepSink;\n");
-    wrapper.push_str("    var stepIdx: int;\n");
+    push_sink_and_peer_fields(&mut wrapper, "__LockstepMonDriver", n_peers);
     wrapper.push_str("    start state Drive {\n");
-    wrapper.push_str("        entry {\n");
-    wrapper.push_str("            sink = new __LockstepSink();\n");
+    wrapper.push_str("        entry { __begin(); }\n");
+    if events.is_empty() {
+        wrapper.push_str("    }\n");
+    } else {
+        push_event_functions(&mut wrapper, base_core, events, "announce ", "__eMonStep")?;
+    }
+    wrapper.push_str("    fun __begin() {\n");
+    push_sink_and_peer_creation(&mut wrapper, n_peers);
     if !events.is_empty() {
-        wrapper.push_str("            send this, __eMonStep;\n");
+        wrapper.push_str("        send this, __eMonStep;\n");
     }
-    wrapper.push_str("        }\n");
-    wrapper.push_str("        on __eMonStep do {\n");
-    for (i, ev) in events.iter().enumerate() {
-        let kw = if i == 0 { "if" } else { "else if" };
-        let _ = writeln!(wrapper, "            {kw} (stepIdx == {i}) {{");
-        let _ = writeln!(wrapper, "                stepIdx = {};", i + 1);
-        let p_payload = ev.payload.to_p_expr("sink");
-        if p_payload.is_empty() {
-            let _ = writeln!(wrapper, "                announce {};", ev.event_name);
-        } else {
-            let _ = writeln!(
-                wrapper,
-                "                announce {}, {p_payload};",
-                ev.event_name
-            );
-        }
-        if i + 1 < events.len() {
-            wrapper.push_str("                send this, __eMonStep;\n");
-        }
-        wrapper.push_str("            }");
-    }
-    wrapper.push_str("\n        }\n");
-    wrapper.push_str("    }\n");
-    wrapper.push_str("}\n");
+    wrapper.push_str("    }\n}\n");
     let _ = writeln!(
         wrapper,
         "test __LockstepMonTest [main=__LockstepMonDriver]: assert {monitor_name} in {{ __LockstepMonDriver, __LockstepSink }};"
@@ -675,7 +1054,7 @@ fn run_monitor_in_vm(
     let driver_id = find_instance_by_name(&rt, "__LockstepMonDriver")?;
     rt.run_handler(StepAction::RunActor(driver_id))
         .map_err(|e| format!("monitor driver init failed: {e:?}"))?;
-    let sink_id = find_instance_by_name(&rt, "__LockstepSink")?;
+    let ids = machine_ids(&rt, 0);
 
     let mut snapshots = Vec::with_capacity(events.len() + 1);
     snapshots.push(snapshot_monitor(&rt, &code, monitor_name, 0, None)?);
@@ -690,7 +1069,7 @@ fn run_monitor_in_vm(
         }
     }
 
-    Ok((snapshots, sink_id))
+    Ok((snapshots, ids))
 }
 
 fn run_monitor_in_vm_observe(
@@ -740,37 +1119,26 @@ fn find_instance_by_name(rt: &Runtime, name: &str) -> Result<MachineInstanceId, 
         .ok_or_else(|| format!("instance of machine '{name}' not found in Runtime"))
 }
 
-fn drain_actor(rt: &mut Runtime, actor: MachineInstanceId) -> Option<VmError> {
-    let mut guard = 0usize;
-    while rt.enabled_actions().contains(&StepAction::RunActor(actor)) {
-        guard += 1;
-        if guard > 256 {
-            return Some(VmError::InvalidOperation(
-                "actor drain loop exceeded 256 consecutive steps".to_string(),
-            ));
+/// Runs `actor` until it has nothing to do or fails.
+fn drain_actor(rt: &mut Runtime, actor: MachineInstanceId) -> Result<Option<VmError>, String> {
+    for _ in 0..256 {
+        if !rt.enabled_actions().contains(&StepAction::RunActor(actor)) {
+            return Ok(None);
         }
         if let Err(err) = rt.step(StepAction::RunActor(actor)) {
-            return Some(err);
+            return Ok(Some(err));
         }
     }
-    None
+    Err("the machine under test keeps itself busy for more than 256 steps".to_string())
 }
 
-fn normalize_target_id(id: u64, target_id: u64, sink_id: u64) -> String {
-    if id == target_id {
-        "self".to_string()
-    } else if id == sink_id {
-        "sink".to_string()
-    } else {
-        format!("machine({id})")
-    }
-}
-
+/// Lists what `actor` did since trace entry `from_idx`, and adds the ids of the machines that it
+/// created to `created`.
 fn collect_actor_effects(
     rt: &Runtime,
     actor: MachineInstanceId,
-    sink_id: MachineInstanceId,
     from_idx: usize,
+    created: &mut Vec<u64>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let Some(trace) = rt.trace() else {
@@ -785,8 +1153,10 @@ fn collect_actor_effects(
                 payload,
                 ..
             } if *sender == actor => {
-                let tgt = normalize_target_id(target.0 as u64, actor.0 as u64, sink_id.0 as u64);
-                out.push(format!("Send({tgt}, {event_name}, {payload})"));
+                out.push(format!(
+                    "Send(machine({}), {event_name}, {payload})",
+                    target.0
+                ));
             }
             TraceEventKind::Announce {
                 sender,
@@ -799,9 +1169,14 @@ fn collect_actor_effects(
             TraceEventKind::CreateMachine {
                 creator: Some(c),
                 machine_name,
-                ..
+                machine_id,
+                payload,
             } if *c == actor => {
-                out.push(format!("Create({machine_name})"));
+                created.push(machine_id.0 as u64);
+                out.push(format!(
+                    "Create(machine({}), {machine_name}, {payload})",
+                    machine_id.0
+                ));
             }
             TraceEventKind::Print {
                 machine_id,
@@ -849,9 +1224,10 @@ fn snapshot_machine(
         }
     }
 
-    let error = err.as_ref().map(vm_error_tag);
-    // On error, clear partial effects since Rust `step()` returns `Err` without partial effects.
-    let effects = if error.is_some() { Vec::new() } else { effects };
+    let error = err.as_ref().map(|e| match e {
+        VmError::AssertionFailed { message, .. } => format!("AssertionFailed: {message}"),
+        e => vm_error_tag(e),
+    });
 
     MachineStepSnapshot {
         step_index,
@@ -907,6 +1283,10 @@ fn is_comparable_field_type(ty: &PType) -> bool {
         | PType::Int
         | PType::Float
         | PType::String
+        | PType::Any
+        | PType::Data
+        | PType::Event
+        | PType::EventInstance(_)
         | PType::Enum(_)
         | PType::Machine
         | PType::NamedMachine(_)
@@ -929,6 +1309,9 @@ fn vm_error_tag(err: &VmError) -> String {
         VmError::NullTarget { .. } => "NullTarget".to_string(),
         VmError::Deadlock => "Deadlock".to_string(),
         VmError::QueueOverflow { .. } => "QueueOverflow".to_string(),
+        VmError::InvalidOperation(_) if Runtime::is_assumption_failure(err) => {
+            "AssumptionFailed".to_string()
+        }
         VmError::InvalidOperation(_) => "InvalidOperation".to_string(),
     }
 }
@@ -937,6 +1320,8 @@ fn classify_monitor_error_msg(msg: &str) -> String {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("unhandled event") {
         "UnhandledEvent".to_string()
+    } else if lower.contains("assumption failed") {
+        "AssumptionFailed".to_string()
     } else if lower.contains("invalid")
         || lower.contains("out of bounds")
         || lower.contains("division")
@@ -989,150 +1374,262 @@ fn json_kv_array(items: &[(String, String)]) -> String {
     );
 }
 
-fn build_machine_rust_harness(
+/// The fields of `m` that the lockstep comparison looks at, as a Rust function `fn_name`.
+fn write_field_collector(
+    h: &mut String,
     core: &CoreProgram,
-    target_ir: &p_ir::IrMachine,
+    m: &p_ir::IrMachine,
     crate_name: &str,
-    target_id: u64,
-    sink_id: u64,
-    events: &[LockstepEvent],
-) -> Result<String, String> {
-    let m_struct = to_upper_ident(&target_ir.name);
-    let mut h = String::new();
-    let _ = writeln!(h, "#![forbid(unsafe_code)]");
-    let _ = writeln!(h, "use {crate_name}::machines::{m_struct};");
+    fn_name: &str,
+    rust_type: &str,
+) {
     let _ = writeln!(
         h,
-        "use {crate_name}::types::{{Effect, Event, MachineId, StepError}};"
+        "fn {fn_name}(m: &{rust_type}) -> Vec<(String, String)> {{"
+    );
+    h.push_str("    let mut parts: Vec<(String, String)> = Vec::new();\n");
+    for &vid in &m.fields {
+        if let Some(v) = core.vars.get(vid.0 as usize)
+            && !v.is_ghost
+            && is_comparable_field_type(&v.ty)
+        {
+            let place = format!("m.{}", sanitize_ident(&v.name));
+            let val_expr = format_rust_val_expr(&place, &v.ty, core, crate_name);
+            let _ = writeln!(
+                h,
+                "    parts.push(({:?}.to_string(), {val_expr}));",
+                v.name.as_str()
+            );
+        }
+    }
+    h.push_str("    parts\n}\n\n");
+}
+
+fn build_machine_rust_harness(
+    core: &CoreProgram,
+    crate_name: &str,
+    cases: &[LockstepCase],
+    runs: &[VmMachineRun],
+) -> Result<String, String> {
+    let mut h = String::new();
+    let _ = writeln!(h, "#![forbid(unsafe_code)]");
+    let _ = writeln!(h, "#![allow(unused, non_snake_case)]");
+    let _ = writeln!(h, "use std::collections::VecDeque;");
+    let _ = writeln!(
+        h,
+        "use {crate_name}::types::{{Effect, Event, MachineId, NewMachine, PAny, PEnum, PFloat, StepError}};"
     );
     h.push('\n');
 
     write_json_escape_helper(&mut h);
     write_event_payload_formatter(&mut h, core, crate_name);
+    write_new_machine_formatter(&mut h, core, crate_name);
     write_error_tag_helper(&mut h);
 
-    // Field collector for ALL comparable non-ghost fields (FA6-16).
-    let mut comp_fields: Vec<(String, String, PType)> = Vec::new();
-    for &vid in &target_ir.fields {
-        if let Some(v) = core.vars.get(vid.0 as usize)
-            && !v.is_ghost
-            && is_comparable_field_type(&v.ty)
-        {
-            comp_fields.push((v.name.to_string(), sanitize_ident(&v.name), v.ty.clone()));
-        }
+    let machine_names: BTreeSet<&str> = cases.iter().map(|c| c.machine.as_str()).collect();
+    for name in machine_names {
+        let m = core
+            .machines
+            .iter()
+            .find(|m| m.kind == MachineKind::Machine && m.name == name)
+            .ok_or_else(|| format!("machine '{name}' not found"))?;
+        let rust_type = to_upper_ident(name);
+        write_field_collector(
+            &mut h,
+            core,
+            m,
+            crate_name,
+            &format!("fields_of_{rust_type}"),
+            &format!("{crate_name}::machines::{rust_type}"),
+        );
     }
-
-    let _ = writeln!(
-        h,
-        "fn collect_fields(m: &{m_struct}) -> Vec<(String, String)> {{"
-    );
-    h.push_str("    let mut parts: Vec<(String, String)> = Vec::new();\n");
-    for (orig, rname, fty) in &comp_fields {
-        let val_expr = format_rust_val_expr(&format!("m.{rname}"), fty, core, crate_name);
-        let _ = writeln!(h, "    parts.push(({orig:?}.to_string(), {val_expr}));");
-    }
-    h.push_str("    parts\n}\n\n");
-
-    let _ = writeln!(
-        h,
-        "fn normalize_target(id: u64) -> String {{\n\
-         \x20   if id == {target_id}u64 {{ \"self\".to_string() }}\n\
-         \x20   else if id == {sink_id}u64 {{ \"sink\".to_string() }}\n\
-         \x20   else {{ format!(\"machine({{id}})\") }}\n\
-         }}\n"
-    );
 
     h.push_str("fn collect_effects(fx: &[Effect]) -> Vec<String> {\n");
     h.push_str("    let mut parts = Vec::new();\n");
     h.push_str("    for e in fx {\n");
     h.push_str("        match e {\n");
-    h.push_str("            Effect::Send { target, event } => parts.push(format!(\"Send({}, {}, {})\", normalize_target(target.0), event.event_name(), format_event_payload(event))),\n");
+    h.push_str("            Effect::Send { target, event } => parts.push(format!(\"Send(machine({}), {}, {})\", target.0, event.event_name(), format_event_payload(event))),\n");
     h.push_str("            Effect::Announce { event } => parts.push(format!(\"Announce({}, {})\", event.event_name(), format_event_payload(event))),\n");
-    h.push_str("            Effect::Create { machine_type, .. } => parts.push(format!(\"Create({machine_type})\")),\n");
+    h.push_str("            Effect::Create { id, machine } => parts.push(format!(\"Create(machine({}), {}, {})\", id.0, machine.name(), format_new_machine(machine))),\n");
     h.push_str("            Effect::Print(msg) => parts.push(format!(\"Print({msg})\")),\n");
     h.push_str("            Effect::Halt => parts.push(\"Halt\".to_string()),\n");
     h.push_str("        }\n");
     h.push_str("    }\n");
     h.push_str("    parts\n}\n\n");
 
-    h.push_str("fn emit_step(step: usize, state: &str, halted: bool, effects: &[String], fields: &[(String, String)], err: Option<&str>) {\n");
+    h.push_str("fn emit_step(case: usize, step: usize, state: &str, halted: bool, effects: &[String], fields: &[(String, String)], err: Option<&StepError>) {\n");
     h.push_str(
-        "    let err_json = match err { Some(e) => json_str(e), None => \"null\".to_string() };\n",
+        "    let err = err.map(|e| match e { StepError::AssertionFailed(m) => format!(\"AssertionFailed: {m}\"), e => err_tag(e).to_string() });\n",
     );
-    h.push_str("    println!(\"{{\\\"kind\\\":\\\"step\\\",\\\"step\\\":{step},\\\"state\\\":{},\\\"halted\\\":{halted},\\\"effects\\\":{},\\\"fields\\\":{},\\\"error\\\":{err_json}}}\", json_str(state), json_str_array(effects), json_kv_array(fields));\n");
+    h.push_str(
+        "    let err_json = match &err { Some(e) => json_str(e), None => \"null\".to_string() };\n",
+    );
+    h.push_str("    println!(\"{{\\\"kind\\\":\\\"step\\\",\\\"case\\\":{case},\\\"step\\\":{step},\\\"state\\\":{},\\\"halted\\\":{halted},\\\"effects\\\":{},\\\"fields\\\":{},\\\"error\\\":{err_json}}}\", json_str(state), json_str_array(effects), json_kv_array(fields));\n");
     h.push_str("}\n\n");
 
-    h.push_str("fn main() {\n");
-    let _ = writeln!(
-        h,
-        "    let mut m = {m_struct}::new(MachineId({target_id}u64));"
-    );
-    h.push_str("    match m.start(None) {\n");
-    h.push_str("        Ok(fx) => emit_step(0, m.state.name(), m.halted, &collect_effects(&fx), &collect_fields(&m), None),\n");
-    h.push_str("        Err(err) => {\n");
-    h.push_str("            emit_step(0, m.state.name(), m.halted, &[], &collect_fields(&m), Some(err_tag(&err)));\n");
-    h.push_str("            return;\n");
-    h.push_str("        }\n");
-    h.push_str("    }\n");
-
-    let event_exprs = build_event_expr_list(core, crate_name, sink_id, events)?;
-    let _ = writeln!(h, "    let events: Vec<Event> = vec![");
-    for expr in event_exprs {
-        let _ = writeln!(h, "        {expr},");
+    for (idx, (case, run)) in cases.iter().zip(runs).enumerate() {
+        let rust_type = to_upper_ident(&case.machine);
+        let arg_ty = machine_arg_type(core, &case.machine);
+        let arg = if matches!(arg_ty, PType::Null) {
+            "None".to_string()
+        } else {
+            let hint = format!("{crate_name}::types::{rust_type}InitPayload");
+            format!(
+                "Some({})",
+                typed_rust_expr(core, crate_name, &case.arg, &arg_ty, &hint, &run.ids)?
+            )
+        };
+        let _ = writeln!(h, "fn case_{idx}() {{");
+        let _ = writeln!(
+            h,
+            "    let mut m = {crate_name}::machines::{rust_type}::new(MachineId({}u64));",
+            run.ids.target
+        );
+        h.push_str("    let events: Vec<Event> = vec![\n");
+        for expr in build_event_expr_list(core, crate_name, &run.ids, &case.events)? {
+            let _ = writeln!(h, "        {expr},");
+        }
+        h.push_str("    ];\n");
+        let creates = core
+            .machines
+            .iter()
+            .any(|m| m.name == case.machine.as_str() && !m.creates.is_empty());
+        let ids = if creates { ", &mut new_id" } else { "" };
+        let _ = writeln!(h, "    let mut ids = {:?}.into_iter();", run.created);
+        h.push_str("    let mut new_id = || MachineId(ids.next().unwrap_or(0u64));\n");
+        let _ = writeln!(h, "    let mut result = m.start({arg}{ids});");
+        h.push_str("    let mut events = events.into_iter();\n");
+        h.push_str("    for step in 0.. {\n");
+        h.push_str("        let mut effects = Vec::new();\n");
+        h.push_str("        let mut to_self = VecDeque::new();\n");
+        h.push_str("        let mut error = None;\n");
+        h.push_str("        loop {\n");
+        h.push_str("            let fx = match result {\n");
+        h.push_str("                Ok(fx) => fx,\n");
+        h.push_str(
+            "                Err(failure) => { error = Some(failure.error); failure.effects }\n",
+        );
+        h.push_str("            };\n");
+        h.push_str("            effects.extend(collect_effects(&fx));\n");
+        h.push_str("            if error.is_some() { break; }\n");
+        h.push_str("            for e in fx {\n");
+        h.push_str("                if let Effect::Send { target, event } = e && target == m.id { to_self.push_back(event); }\n");
+        h.push_str("            }\n");
+        h.push_str("            let Some(ev) = to_self.pop_front() else { break };\n");
+        let _ = writeln!(h, "            result = m.step(ev{ids});");
+        h.push_str("        }\n");
+        let _ = writeln!(
+            h,
+            "        emit_step({idx}, step, m.state.name(), m.halted, &effects, &fields_of_{rust_type}(&m), error.as_ref());"
+        );
+        h.push_str("        if error.is_some() { break; }\n");
+        h.push_str("        let Some(ev) = events.next() else { break };\n");
+        let _ = writeln!(h, "        result = m.step(ev{ids});");
+        h.push_str("    }\n");
+        h.push_str("}\n\n");
     }
-    h.push_str("    ];\n");
-    h.push_str("    for (idx, ev) in events.into_iter().enumerate() {\n");
-    h.push_str("        let step_no = idx + 1;\n");
-    h.push_str("        match m.step(ev) {\n");
-    h.push_str("            Ok(fx) => emit_step(step_no, m.state.name(), m.halted, &collect_effects(&fx), &collect_fields(&m), None),\n");
-    h.push_str("            Err(err) => {\n");
-    h.push_str("                emit_step(step_no, m.state.name(), m.halted, &[], &collect_fields(&m), Some(err_tag(&err)));\n");
-    h.push_str("                break;\n");
-    h.push_str("            }\n");
-    h.push_str("        }\n");
-    h.push_str("    }\n");
-    h.push_str("}\n");
 
+    h.push_str("fn main() {\n");
+    for idx in 0..cases.len() {
+        let _ = writeln!(h, "    case_{idx}();");
+    }
+    h.push_str("}\n");
     Ok(h)
+}
+
+/// A constructor argument as a typed Rust expression. `hint` is the struct of a named tuple.
+fn typed_rust_expr(
+    core: &CoreProgram,
+    crate_name: &str,
+    val: &LockstepVal,
+    ty: &PType,
+    hint: &str,
+    ids: &LockstepMachines,
+) -> Result<String, String> {
+    let inner = |v: &LockstepVal, t: &PType| typed_rust_expr(core, crate_name, v, t, "", ids);
+    Ok(match (val, ty) {
+        (_, PType::Any | PType::Data) => val.to_pany_expr(core, crate_name, ids)?,
+        (LockstepVal::Bool(b), PType::Bool) => b.to_string(),
+        (LockstepVal::Int(i), PType::Int) => format!("{i}i64"),
+        (LockstepVal::Float(bits), PType::Float) => {
+            format!("PFloat::new(f64::from_bits({bits}u64))")
+        }
+        (LockstepVal::String(s), PType::String) => format!("String::from({s:?})"),
+        (LockstepVal::Enum { enum_name, variant }, PType::Enum(_)) => format!(
+            "{crate_name}::types::{}::{}",
+            to_upper_ident(enum_name),
+            to_upper_ident(variant)
+        ),
+        (LockstepVal::Event(name), PType::Event) => bare_event_expr(core, name)?,
+        (LockstepVal::MachineSelf, _) => format!("MachineId({}u64)", ids.target),
+        (LockstepVal::MachineSink, _) => format!("MachineId({}u64)", ids.sink),
+        (LockstepVal::MachinePeer(i), _) => format!("MachineId({}u64)", ids.peers[*i]),
+        (LockstepVal::Seq(xs), PType::Seq(t)) => {
+            let parts: Result<Vec<_>, _> = xs.iter().map(|x| inner(x, t)).collect();
+            format!("vec![{}]", parts?.join(", "))
+        }
+        (LockstepVal::Set(xs), PType::Set(t)) => {
+            let parts: Result<Vec<_>, _> = xs.iter().map(|x| inner(x, t)).collect();
+            format!("[{}].into_iter().collect()", parts?.join(", "))
+        }
+        (LockstepVal::Map(kvs), PType::Map(k, v)) => {
+            let parts: Result<Vec<_>, String> = kvs
+                .iter()
+                .map(|(a, b)| Ok(format!("({}, {})", inner(a, k)?, inner(b, v)?)))
+                .collect();
+            format!("[{}].into_iter().collect()", parts?.join(", "))
+        }
+        (LockstepVal::Tuple(xs), PType::Tuple(ts)) if xs.len() == ts.len() => {
+            let parts: Result<Vec<_>, _> = xs.iter().zip(ts).map(|(x, t)| inner(x, t)).collect();
+            p_tuple_syntax(&parts?)
+        }
+        (LockstepVal::NamedTuple(fs), PType::NamedTuple(ts)) if !hint.is_empty() => {
+            let mut parts = Vec::with_capacity(fs.len());
+            for (name, v) in fs {
+                let (_, t) = ts
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .ok_or_else(|| format!("no field '{name}' in constructor argument"))?;
+                parts.push(format!("{}: {}", sanitize_ident(name), inner(v, t)?));
+            }
+            format!("{hint} {{ {} }}", parts.join(", "))
+        }
+        _ => {
+            return Err(format!(
+                "constructor argument {val:?} of type {ty:?} is not supported by the harness"
+            ));
+        }
+    })
 }
 
 fn build_monitor_rust_harness(
     core: &CoreProgram,
     mon_ir: &p_ir::IrMachine,
     crate_name: &str,
-    sink_id: u64,
+    ids: &LockstepMachines,
     events: &[LockstepEvent],
 ) -> Result<String, String> {
     let mon_struct = format!("{}Monitor", to_upper_ident(&mon_ir.name));
     let mut h = String::new();
     let _ = writeln!(h, "#![forbid(unsafe_code)]");
+    let _ = writeln!(h, "#![allow(unused, non_snake_case)]");
     let _ = writeln!(h, "use {crate_name}::monitors::{mon_struct};");
-    let _ = writeln!(h, "use {crate_name}::types::{{Event, StepError}};");
+    let _ = writeln!(
+        h,
+        "use {crate_name}::types::{{Event, MachineId, PAny, PEnum, PFloat, StepError}};"
+    );
     h.push('\n');
 
     write_json_escape_helper(&mut h);
     write_error_tag_helper(&mut h);
-
-    let mut comp_fields: Vec<(String, String, PType)> = Vec::new();
-    for &vid in &mon_ir.fields {
-        if let Some(v) = core.vars.get(vid.0 as usize)
-            && !v.is_ghost
-            && is_comparable_field_type(&v.ty)
-        {
-            comp_fields.push((v.name.to_string(), sanitize_ident(&v.name), v.ty.clone()));
-        }
-    }
-
-    let _ = writeln!(
-        h,
-        "fn collect_fields(m: &{mon_struct}) -> Vec<(String, String)> {{"
+    write_field_collector(
+        &mut h,
+        core,
+        mon_ir,
+        crate_name,
+        "collect_fields",
+        &mon_struct,
     );
-    h.push_str("    let mut parts: Vec<(String, String)> = Vec::new();\n");
-    for (orig, rname, fty) in &comp_fields {
-        let val_expr = format_rust_val_expr(&format!("m.{rname}"), fty, core, crate_name);
-        let _ = writeln!(h, "    parts.push(({orig:?}.to_string(), {val_expr}));");
-    }
-    h.push_str("    parts\n}\n\n");
 
     h.push_str("fn emit_mstep(step: usize, state: &str, is_hot: bool, is_cold: bool, fields: &[(String, String)], err: Option<&str>) {\n");
     h.push_str(
@@ -1149,7 +1646,7 @@ fn build_monitor_rust_harness(
     h.push_str("    }\n");
     h.push_str("    emit_mstep(0, mon.current_state_name(), mon.is_hot(), mon.is_cold(), &collect_fields(&mon), None);\n");
 
-    let event_exprs = build_event_expr_list(core, crate_name, sink_id, events)?;
+    let event_exprs = build_event_expr_list(core, crate_name, ids, events)?;
     h.push_str("    let events: Vec<Event> = vec![\n");
     for expr in event_exprs {
         let _ = writeln!(h, "        {expr},");
@@ -1176,6 +1673,8 @@ fn write_error_tag_helper(h: &mut String) {
     h.push_str("        StepError::AssertionFailed(_) => \"AssertionFailed\",\n");
     h.push_str("        StepError::UnhandledEvent { .. } => \"UnhandledEvent\",\n");
     h.push_str("        StepError::InvalidOperation(_) => \"InvalidOperation\",\n");
+    h.push_str("        StepError::AssumptionFailed(_) => \"AssumptionFailed\",\n");
+    h.push_str("        StepError::NullTarget => \"NullTarget\",\n");
     h.push_str("    }\n");
     h.push_str("}\n\n");
 }
@@ -1201,10 +1700,33 @@ fn write_event_payload_formatter(h: &mut String, core: &CoreProgram, crate_name:
     h.push_str("}\n\n");
 }
 
+fn write_new_machine_formatter(h: &mut String, core: &CoreProgram, crate_name: &str) {
+    h.push_str("fn format_new_machine(m: &NewMachine) -> String {\n");
+    h.push_str("    match m {\n");
+    for iface in &core.interfaces {
+        let variant = to_upper_ident(&iface.name);
+        if matches!(iface.payload, PType::Null) {
+            let _ = writeln!(h, "        NewMachine::{variant} => \"null\".to_string(),");
+        } else {
+            let expr = format_rust_val_expr("p", &iface.payload, core, crate_name);
+            let _ = writeln!(h, "        NewMachine::{variant}(p) => {expr},");
+        }
+    }
+    h.push_str("    }\n");
+    h.push_str("}\n\n");
+}
+
 fn format_rust_val_expr(binding: &str, ty: &PType, core: &CoreProgram, crate_name: &str) -> String {
     match ty {
         PType::Null => "\"null\".to_string()".to_string(),
-        PType::Bool | PType::Int | PType::Float | PType::String => {
+        PType::Bool
+        | PType::Int
+        | PType::Float
+        | PType::String
+        | PType::Any
+        | PType::Data
+        | PType::Event
+        | PType::EventInstance(_) => {
             format!("format!(\"{{}}\", {binding})")
         }
         PType::Enum(eid) => {
@@ -1230,7 +1752,9 @@ fn format_rust_val_expr(binding: &str, ty: &PType, core: &CoreProgram, crate_nam
             }
         }
         PType::Machine | PType::NamedMachine(_) | PType::Interface(_) | PType::EventSet(_) => {
-            format!("{{ let __m = &{binding}; format!(\"machine({{}})\", __m.0) }}")
+            format!(
+                "{{ let __m = &{binding}; if __m.0 == 0 {{ \"null\".to_string() }} else {{ format!(\"machine({{}})\", __m.0) }} }}"
+            )
         }
         PType::Option(inner) => {
             let inner_expr = format_rust_val_expr("__ov", inner, core, crate_name);
@@ -1295,35 +1819,25 @@ fn format_rust_val_expr(binding: &str, ty: &PType, core: &CoreProgram, crate_nam
     }
 }
 
-pub(crate) fn build_event_expr_list(
+fn build_event_expr_list(
     core: &CoreProgram,
     crate_name: &str,
-    sink_id: u64,
+    ids: &LockstepMachines,
     events: &[LockstepEvent],
 ) -> Result<Vec<String>, String> {
-    let mut out = Vec::with_capacity(events.len());
-    for ev in events {
-        if ev.event_name == "halt" {
-            out.push("Event::Halt".to_string());
-            continue;
-        }
-        let ir_ev = core
-            .events
-            .iter()
-            .find(|e| e.name == ev.event_name && !e.is_ghost)
-            .ok_or_else(|| format!("event '{}' not found in CoreProgram", ev.event_name))?;
-        let variant = to_upper_ident(&ir_ev.name);
-        if matches!(ir_ev.payload, PType::Null) {
-            out.push(format!("Event::{variant}"));
-        } else {
-            let hint = format!("{variant}Payload");
-            let val_expr =
-                ev.payload
-                    .to_rust_expr(crate_name, &ir_ev.payload, Some(&hint), sink_id);
-            out.push(format!("Event::{variant}({val_expr})"));
-        }
-    }
-    Ok(out)
+    events
+        .iter()
+        .map(|ev| {
+            let bare = bare_event_expr(core, &ev.event_name)?;
+            if !bare.contains('(') {
+                return Ok(bare);
+            }
+            let payload = ev.payload.to_pany_expr(core, crate_name, ids)?;
+            Ok(format!(
+                "{bare}.with_payload({payload}).expect(\"event payload\")"
+            ))
+        })
+        .collect()
 }
 
 fn parse_json_kv_fields(val: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
@@ -1347,8 +1861,9 @@ fn parse_json_kv_fields(val: &serde_json::Value) -> Result<Vec<(String, String)>
     Ok(out)
 }
 
-fn parse_machine_stdout(stdout: &str) -> Result<Vec<MachineStepSnapshot>, String> {
-    let mut out = Vec::new();
+/// Reads the harness output back, by case.
+fn parse_machine_stdout(stdout: &str) -> Result<BTreeMap<usize, Vec<MachineStepSnapshot>>, String> {
+    let mut out: BTreeMap<usize, Vec<MachineStepSnapshot>> = BTreeMap::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
@@ -1382,7 +1897,10 @@ fn parse_machine_stdout(stdout: &str) -> Result<Vec<MachineStepSnapshot>, String
             .collect::<Result<Vec<_>, _>>()?;
         let fields = parse_json_kv_fields(&v["fields"])?;
         let error = v["error"].as_str().map(str::to_string);
-        out.push(MachineStepSnapshot {
+        let case = v["case"]
+            .as_u64()
+            .ok_or_else(|| format!("missing case in '{trimmed}'"))? as usize;
+        out.entry(case).or_default().push(MachineStepSnapshot {
             step_index,
             state,
             halted,

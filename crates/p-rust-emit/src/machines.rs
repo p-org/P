@@ -2,52 +2,43 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_diag::Diagnostic;
-use p_ir::p_sema::MachineKind;
 use p_ir::p_sema::hir::{EVENT_HALT, EVENT_NULL, EventId, FunId, HirStateAction, VarId};
 use p_ir::{CoreProgram, IrMachine};
 
-use crate::expr::{EmitCtx, adapt_event_payload, fun_uses_flow};
-use crate::stmt::{build_local_names, emit_fun_body, state_entry_param_type};
+use crate::expr::{EmitCtx, EmitLog, adapt_event_payload, fun_uses_flow};
+use crate::stmt::{HELP_BODY, build_local_names, emit_fun_body, state_entry_param_type};
 use crate::types::{RustTypeRegistry, claim_unique, sanitize_ident};
 use crate::writer::RustWriter;
 
 pub(crate) fn emit_machines_rs(
     core: &CoreProgram,
     reg: &RustTypeRegistry,
-    emit_machines: bool,
-    warnings: &mut Vec<Diagnostic>,
+    machines: Option<&[&IrMachine]>,
+    log: &mut EmitLog,
 ) -> String {
     let mut w = RustWriter::new();
     w.writeln(
         "//! Runtime-free Sans-I/O Rust state machines generated from P `machine` declarations.",
     );
     w.blank();
-    if !emit_machines {
+    let Some(machines) = machines else {
         w.writeln("// Machine emission disabled via `RustEmitOptions::emit_machines = false`.");
         return w.finish();
-    }
-
-    let normal_machines: Vec<&IrMachine> = core
-        .machines
-        .iter()
-        .filter(|m| m.kind == MachineKind::Machine)
-        .collect();
-
-    if normal_machines.is_empty() {
+    };
+    if machines.is_empty() {
         w.writeln("// No `machine` declarations in program.");
         return w.finish();
     }
 
-    let any_defer = normal_machines.iter().any(|m| machine_uses_defer(core, m));
+    let any_defer = machines.iter().any(|m| machine_uses_defer(core, m));
     if any_defer {
         w.writeln("use std::collections::VecDeque;");
     }
-    w.writeln("use crate::types::{Effect, Event, MachineId, StepError};");
+    w.writeln("use crate::types::{Effect, Event, MachineId, Outbox, StepError, StepFailure};");
     w.blank();
 
-    for m in normal_machines {
-        emit_machine(&mut w, core, reg, m, warnings);
+    for m in machines {
+        emit_machine(&mut w, core, reg, m, log);
         w.blank();
     }
 
@@ -81,7 +72,6 @@ fn build_field_names(core: &CoreProgram, m: &IrMachine) -> BTreeMap<VarId, Strin
         "started",
         "halted",
         "deferred",
-        "next_child_seq",
         "observed_any",
     ] {
         used.insert(reserved.to_string());
@@ -104,7 +94,8 @@ fn build_method_names(core: &CoreProgram, m: &IrMachine) -> (BTreeMap<FunId, Str
         "new",
         "start",
         "step",
-        "alloc_child_id",
+        "start_into",
+        "step_into",
         "run_loop",
         "run_entry",
         "run_exit",
@@ -169,7 +160,7 @@ fn emit_machine(
     core: &CoreProgram,
     reg: &RustTypeRegistry,
     m: &IrMachine,
-    warnings: &mut Vec<Diagnostic>,
+    log: &mut EmitLog,
 ) {
     let mname = reg.machine_names[&m.id].clone();
     let state_enum = format!("{mname}State");
@@ -251,7 +242,6 @@ fn emit_machine(
         w.writeln(&format!("pub state: {state_enum},"));
         w.writeln("pub started: bool,");
         w.writeln("pub halted: bool,");
-        w.writeln("next_child_seq: u64,");
         if uses_defer {
             w.writeln("deferred: VecDeque<Event>,");
         }
@@ -275,7 +265,6 @@ fn emit_machine(
                 w.writeln(&format!("state: {state_enum}::{start_state_rust},"));
                 w.writeln("started: false,");
                 w.writeln("halted: false,");
-                w.writeln("next_child_seq: 1,");
                 if uses_defer {
                     w.writeln("deferred: VecDeque::new(),");
                 }
@@ -291,22 +280,32 @@ fn emit_machine(
         });
         w.blank();
 
-        // `alloc_child_id` (deterministic non-zero child MachineId allocation)
-        w.block("fn alloc_child_id(&mut self) -> MachineId", |w| {
-            w.writeln("let __p_tmp_seq = self.next_child_seq;");
-            w.writeln("self.next_child_seq = self.next_child_seq.wrapping_add(1);");
-            w.block("if self.next_child_seq == 0", |w| {
-                w.writeln("self.next_child_seq = 1;");
-            });
-            w.writeln("let __p_tmp_raw = self.id.0.wrapping_shl(32) ^ __p_tmp_seq;");
-            w.writeln("MachineId(if __p_tmp_raw == 0 { 1 } else { __p_tmp_raw })");
-        });
-        w.blank();
+        // A machine that creates others needs their ids from the host.
+        let (ids_param, new_outbox) = if !m.creates.is_empty() {
+            (
+                ", new_id: &mut dyn FnMut() -> MachineId",
+                "Outbox::with_ids(new_id)",
+            )
+        } else {
+            ("", "Outbox::new()")
+        };
 
         // `start`
+        w.writeln("/// Runs the entry of the start state. Fails with the effects from before the failure.");
         w.block(
             &format!(
-                "pub fn start(&mut self, payload: std::option::Option<{start_payload_rust}>) -> std::result::Result<std::vec::Vec<Effect>, StepError>"
+                "pub fn start(&mut self, payload: std::option::Option<{start_payload_rust}>{ids_param}) -> std::result::Result<std::vec::Vec<Effect>, StepFailure>"
+            ),
+            |w| {
+                w.writeln(&format!("let mut effects = {new_outbox};"));
+                w.writeln("let result = self.start_into(payload, &mut effects);");
+                w.writeln("effects.finish(result)");
+            },
+        );
+        w.blank();
+        w.block(
+            &format!(
+                "fn start_into(&mut self, payload: std::option::Option<{start_payload_rust}>, effects: &mut Outbox<'_>) -> std::result::Result<(), StepError>"
             ),
             |w| {
                 w.block("if self.started", |w| {
@@ -314,43 +313,51 @@ fn emit_machine(
                         "return std::result::Result::Err(StepError::InvalidOperation(\"machine has already been started\".to_string()));",
                     );
                 });
-                w.writeln("self.started = true;");
-                w.writeln("let mut effects = std::vec::Vec::new();");
-                if let Some(pty) = &start_payload_ptype {
-                    let def = reg.default_expr(pty, true);
+                if start_payload_ptype.is_some() {
+                    w.block("let std::option::Option::Some(payload) = payload else", |w| {
+                        w.writeln(
+                            "return std::result::Result::Err(StepError::InvalidOperation(\"machine requires start(Some(payload))\".to_string()));",
+                        );
+                    });
+                    w.writeln(";");
+                    w.writeln("self.started = true;");
                     w.writeln(&format!(
-                        "let __p_tmp_payload = payload.unwrap_or_else(|| {def});"
-                    ));
-                    w.writeln(&format!(
-                        "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}(__p_tmp_payload)), &mut effects)?;"
+                        "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}(payload)), effects)"
                     ));
                 } else {
-                    w.writeln("let _ = payload;");
+                    w.writeln("self.started = true;");
                     w.writeln(&format!(
-                        "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}), &mut effects)?;"
+                        "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}), effects)"
                     ));
                 }
-                w.writeln("std::result::Result::Ok(effects)");
             },
         );
         w.blank();
 
         // `step`
+        w.writeln("/// Handles one event. Fails with the effects from before the failure.");
         w.block(
-            "pub fn step(&mut self, event: Event) -> std::result::Result<std::vec::Vec<Effect>, StepError>",
+            &format!(
+                "pub fn step(&mut self, event: Event{ids_param}) -> std::result::Result<std::vec::Vec<Effect>, StepFailure>"
+            ),
+            |w| {
+                w.writeln(&format!("let mut effects = {new_outbox};"));
+                w.writeln("let result = self.step_into(event, &mut effects);");
+                w.writeln("effects.finish(result)");
+            },
+        );
+        w.blank();
+        w.block(
+            "fn step_into(&mut self, event: Event, effects: &mut Outbox<'_>) -> std::result::Result<(), StepError>",
             |w| {
                 w.block("if self.halted", |w| {
-                    w.writeln("return std::result::Result::Ok(std::vec::Vec::new());");
+                    w.writeln("return std::result::Result::Ok(());");
                 });
-                w.writeln("let mut effects = std::vec::Vec::new();");
                 w.block("if !self.started", |w| {
                     if start_payload_ptype.is_none() {
-                        w.writeln("self.started = true;");
-                        w.writeln(&format!(
-                            "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}), &mut effects)?;"
-                        ));
+                        w.writeln("self.start_into(std::option::Option::None, effects)?;");
                         w.block("if self.halted", |w| {
-                            w.writeln("return std::result::Result::Ok(effects);");
+                            w.writeln("return std::result::Result::Ok(());");
                         });
                     } else {
                         w.writeln(
@@ -358,10 +365,7 @@ fn emit_machine(
                         );
                     }
                 });
-                w.writeln(&format!(
-                    "self.run_loop({flow_enum}::Dispatch(event), &mut effects)?;"
-                ));
-                w.writeln("std::result::Result::Ok(effects)");
+                w.writeln(&format!("self.run_loop({flow_enum}::Dispatch(event), effects)"));
             },
         );
         w.blank();
@@ -369,7 +373,7 @@ fn emit_machine(
         // `run_loop` (iterative outer loop: O(1) stack depth for deferred draining + bounded `on null`)
         w.block(
             &format!(
-                "fn run_loop(&mut self, initial: {flow_enum}<()>, effects: &mut std::vec::Vec<Effect>) -> std::result::Result<(), StepError>"
+                "fn run_loop(&mut self, initial: {flow_enum}<()>, effects: &mut Outbox<'_>) -> std::result::Result<(), StepError>"
             ),
             |w| {
                 w.writeln("let mut __p_tmp_pending = std::option::Option::Some(initial);");
@@ -475,7 +479,7 @@ fn emit_machine(
         // `run_entry`
         w.block(
             &format!(
-                "fn run_entry(&mut self, target: {goto_enum}, effects: &mut std::vec::Vec<Effect>) -> std::result::Result<{flow_enum}<()>, StepError>"
+                "fn run_entry(&mut self, target: {goto_enum}, effects: &mut Outbox<'_>) -> std::result::Result<{flow_enum}<()>, StepError>"
             ),
             |w| {
                 w.block("match target", |w| {
@@ -544,7 +548,7 @@ fn emit_machine(
 
         // `run_exit` (rejects `goto`/`raise` inside `exit` handlers)
         w.block(
-            "fn run_exit(&mut self, effects: &mut std::vec::Vec<Effect>) -> std::result::Result<(), StepError>",
+            "fn run_exit(&mut self, effects: &mut Outbox<'_>) -> std::result::Result<(), StepError>",
             |w| {
                 w.block("match self.state", |w| {
                     for st in &m.states {
@@ -581,7 +585,7 @@ fn emit_machine(
         // `dispatch_single`
         w.block(
             &format!(
-                "fn dispatch_single(&mut self, event: Event, from_raise: bool, effects: &mut std::vec::Vec<Effect>) -> std::result::Result<{flow_enum}<()>, StepError>"
+                "fn dispatch_single(&mut self, event: Event, from_raise: bool, effects: &mut Outbox<'_>) -> std::result::Result<{flow_enum}<()>, StepError>"
             ),
             |w| {
                 w.writeln("let _ = from_raise;");
@@ -693,7 +697,7 @@ fn emit_machine(
             w.blank();
             w.block(
                 &format!(
-                    "fn dispatch_null(&mut self, effects: &mut std::vec::Vec<Effect>) -> std::result::Result<{flow_enum}<()>, StepError>"
+                    "fn dispatch_null(&mut self, effects: &mut Outbox<'_>) -> std::result::Result<{flow_enum}<()>, StepError>"
                 ),
                 |w| {
                     w.block("match self.state", |w| {
@@ -794,7 +798,7 @@ fn emit_machine(
                     params_sig.push(format!("mut {pname}: {}", reg.format_ptype(&pv.ty, true)));
                 }
             }
-            params_sig.push("effects: &mut std::vec::Vec<Effect>".to_string());
+            params_sig.push("effects: &mut Outbox<'_>".to_string());
             let ret_ty_str = reg.format_ptype(&f.ret, true);
             let uses_flow = fun_uses_flow(f);
             let full_ret = if uses_flow {
@@ -807,13 +811,11 @@ fn emit_machine(
                 &format!("fn {rmname}({}) -> {full_ret}", params_sig.join(", ")),
                 |w| {
                     if f.is_foreign {
-                        warnings.push(Diagnostic::warning(
+                        log.unsupported(
                             f.span,
-                            format!(
-                                "foreign machine method '{}::{}' emitted as default stub",
-                                m.name, f.name
-                            ),
-                        ));
+                            format_args!("the foreign function '{}::{}'", m.name, f.name),
+                            HELP_BODY,
+                        );
                         let def = reg.default_expr(&f.ret, true);
                         if uses_flow {
                             w.writeln(&format!(
@@ -839,7 +841,7 @@ fn emit_machine(
                         ret_var: f.ret_var,
                         ret_ty: f.ret.clone(),
                         tmp_counter: 0,
-                        warnings,
+                        log,
                     };
                     emit_fun_body(w, &mut ctx, f);
                 },

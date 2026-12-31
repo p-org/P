@@ -2,12 +2,12 @@
 
 event eGo: int;
 
-machine Empty() { //~ ERROR E0010: a machine without parameters has no parentheses after its name
+machine Empty() { //~ ERROR E0010: without parameters, there are no parentheses after the name
     start state S {}
 }
 
-spec Watches(n: int) observes eGo { //~ ERROR E0010: only a machine can have parameters
-    ignore eGo;
+scenario Watches(n: int) observes eGo { //~ ERROR E0010: a scenario cannot have parameters
+    start state S { ignore eGo; }
 }
 
 machine Untyped(n) { //~ ERROR E0010: expected ':', found ')'

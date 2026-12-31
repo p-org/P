@@ -127,6 +127,92 @@ fn list_tests_via_memhost_text_and_json() {
 }
 
 #[test]
+fn a_test_block_runs_once_for_each_combination_of_its_parameters() {
+    let names = |header: &str| -> Vec<String> {
+        let src = format!(
+            "machine Driver {{ entry {{}} }}
+             test tcA{header} {{ system {{ Driver }}; main Driver; }}"
+        );
+        let mut host = MemHost::new();
+        host.add_file("/work/Tests.p", &src);
+        let rc = run_cli(
+            args(&["check", "--list-tests", "-pf", "/work/Tests.p"]),
+            &mut host,
+        );
+        assert_eq!(rc, 0, "stderr: {}", host.stderr);
+        host.stdout.lines().map(str::to_string).collect()
+    };
+    assert_eq!(names(""), ["tcA"]);
+    assert_eq!(names("(n: int in [3, -1])"), ["tcA_n_3", "tcA_n_-1"]);
+    let mut all = names("(n: int in [1, 2], b: bool in [true, false]) where b || n == 2");
+    all.sort();
+    assert_eq!(all, ["tcA_n_1_b_true", "tcA_n_2_b_false", "tcA_n_2_b_true"]);
+
+    // `cover 2`: every pair of values is in some test, with fewer tests than combinations.
+    let some =
+        names("(x: int in [0, 1], y: int in [0, 1], z: int in [0, 1], w: int in [0, 1]) cover 2");
+    assert!(some.len() < 16, "{some:?}");
+    let params = ["x", "y", "z", "w"];
+    for (i, a) in params.iter().enumerate() {
+        for b in &params[i + 1..] {
+            for (va, vb) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let has = |name: &str| {
+                    let name = format!("{name}_");
+                    name.contains(&format!("_{a}_{va}_")) && name.contains(&format!("_{b}_{vb}_"))
+                };
+                assert!(some.iter().any(|n| has(n)), "{a}={va} {b}={vb}: {some:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_spec_without_events_is_named_once_however_often_the_test_checks_it() {
+    let src = "event eGo: int;
+        spec AtMost(most: int) observes eGo { on eGo do (n: int) { assert n <= most; } }
+        spec Other observes eGo { on eGo do (n: int) {} }
+        machine Driver { entry { if (choose(0) == 1) { announce eGo, 1; } } }
+        test tcA {
+            system { Driver };
+            main Driver;
+            check AtMost(9), Other, AtMost(5);
+        }";
+    let (rc, host) = check_model(src, &["--json", "-s", "5"]);
+    assert_eq!(rc, 0, "{}", host.stdout);
+    let report = only_report(&host.stdout);
+    assert_eq!(report.specs_without_events, ["AtMost", "Other"]);
+}
+
+#[test]
+fn a_trace_shows_the_arguments_of_specs_and_of_the_driver() {
+    let src = "event eGo: int;
+        spec AtMost(most: int) observes eGo { on eGo do (n: int) { assert n <= most; } }
+        machine Driver(n: int) { entry { announce eGo, n; } }
+        test tcA {
+            system { Driver };
+            main Driver(7);
+            check AtMost(9), AtMost(5);
+        }";
+    let (rc, host) = check_model(src, &["--json", "-s", "1"]);
+    assert_eq!(rc, 1, "{}", host.stdout);
+    let report = only_report(&host.stdout);
+    let bug = report.bug.unwrap();
+    assert_eq!(bug.failing_machine.as_deref(), Some("AtMost(1)"));
+    let created: Vec<(&str, &str)> = (bug.shrunk_trace_summary.iter())
+        .filter(|s| s.kind.starts_with("create"))
+        .map(|s| (s.machine.as_str(), s.payload.as_deref().unwrap_or("")))
+        .collect();
+    assert_eq!(
+        created,
+        [
+            ("AtMost(0)", "(most = 9)"),
+            ("AtMost(1)", "(most = 5)"),
+            ("Driver(2)", "(n = 7)")
+        ]
+    );
+}
+
+#[test]
 fn all_four_report_views_on_buggy_program_via_memhost() {
     let src = r#"
         event eCancel;

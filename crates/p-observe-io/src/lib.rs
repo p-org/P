@@ -20,6 +20,7 @@ use p_observe_core::{
     VmMonitorFactory, WireFormat, parse_line,
 };
 use p_vm::ForeignRegistry;
+use p_vm::code::Code;
 
 pub use p_observe_core::ObserveVerdict;
 
@@ -76,6 +77,8 @@ pub struct ObserveIoConfig {
     pub format: InputFormat,
     /// Optional subset of monitor names to run (empty = all `spec`/`scenario` monitors).
     pub monitor_names: Vec<String>,
+    /// Runs the specs of this test, with the arguments that they have there.
+    pub test: Option<String>,
     /// Maximum allowed byte length per input line across file, stdin, and TCP readers.
     pub max_line_bytes: usize,
 }
@@ -91,6 +94,7 @@ impl Default for ObserveIoConfig {
             fail_fast: false,
             format: InputFormat::Auto,
             monitor_names: Vec::new(),
+            test: None,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
         }
     }
@@ -166,6 +170,24 @@ pub fn compile_p_project_to_factory(
     monitor_names: &[String],
     registry: Arc<ForeignRegistry>,
 ) -> Result<VmMonitorFactory, String> {
+    VmMonitorFactory::from_code(compile_p_project(pproj, pfiles)?, monitor_names, registry)
+}
+
+/// Compiles as [`compile_p_project_to_factory`] does, for the specs that `config` names.
+fn factory_for(
+    pproj: Option<&Path>,
+    pfiles: &[PathBuf],
+    config: &ObserveIoConfig,
+) -> Result<VmMonitorFactory, String> {
+    let code = compile_p_project(pproj, pfiles)?;
+    let (names, registry) = (&config.monitor_names, Arc::new(ForeignRegistry::new()));
+    match &config.test {
+        Some(test) => VmMonitorFactory::from_test(code, test, names, registry),
+        None => VmMonitorFactory::from_code(code, names, registry),
+    }
+}
+
+fn compile_p_project(pproj: Option<&Path>, pfiles: &[PathBuf]) -> Result<Arc<Code>, String> {
     let opts = CompileOptions {
         pproj: pproj.map(|p| p.to_string_lossy().into_owned()),
         pfiles: pfiles
@@ -185,14 +207,13 @@ pub fn compile_p_project_to_factory(
     let core = out
         .core_ir
         .ok_or_else(|| "P compilation produced no CoreProgram IR".to_string())?;
-    let code = p_vm::compile::compile_program(&core).map_err(|diags| {
+    p_vm::compile::compile_program(&core).map_err(|diags| {
         diags
             .into_iter()
             .map(|d| d.message)
             .collect::<Vec<_>>()
             .join("; ")
-    })?;
-    VmMonitorFactory::from_code(code, monitor_names, registry)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -784,12 +805,7 @@ pub fn observe_p_project(
     log_files: &[PathBuf],
     config: &ObserveIoConfig,
 ) -> Result<ObserveReport, String> {
-    let factory = compile_p_project_to_factory(
-        pproj,
-        pfiles,
-        &config.monitor_names,
-        Arc::new(ForeignRegistry::new()),
-    )?;
+    let factory = factory_for(pproj, pfiles, config)?;
     observe_jsonl_files(log_files, move || factory.instantiate(), config)
 }
 
@@ -800,12 +816,7 @@ pub fn observe_p_project_reader<R: BufRead>(
     reader: R,
     config: &ObserveIoConfig,
 ) -> Result<ObserveReport, String> {
-    let factory = compile_p_project_to_factory(
-        pproj,
-        pfiles,
-        &config.monitor_names,
-        Arc::new(ForeignRegistry::new()),
-    )?;
+    let factory = factory_for(pproj, pfiles, config)?;
     observe_reader(reader, move || factory.instantiate(), config)
 }
 
@@ -817,12 +828,7 @@ pub fn observe_p_project_tcp(
     max_connections: Option<usize>,
     config: &ObserveIoConfig,
 ) -> Result<ObserveReport, String> {
-    let factory = compile_p_project_to_factory(
-        pproj,
-        pfiles,
-        &config.monitor_names,
-        Arc::new(ForeignRegistry::new()),
-    )?;
+    let factory = factory_for(pproj, pfiles, config)?;
     observe_tcp_listener(
         bind_addr,
         max_connections,

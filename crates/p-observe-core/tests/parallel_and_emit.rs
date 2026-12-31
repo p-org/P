@@ -834,3 +834,104 @@ fn vm_monitor_clones_init_error_across_repeated_direct_on_event_calls() {
     let e2 = mon.on_event(&rec, 1).expect_err("second call also fails");
     assert!(e2.message.contains("init exploded"));
 }
+
+const SPECS_WITH_PARAMETERS: &str = r#"
+event eNumber: int;
+spec AtMost(most: int, name: string) observes eNumber {
+    on eNumber do (n: int) { assert n <= most, format("{0}: {1}", name, n); }
+}
+spec Positive observes eNumber {
+    on eNumber do (n: int) { assert n > 0, "not positive"; }
+}
+spec Unused observes eNumber {
+    on eNumber do (n: int) { assert false, "never checked"; }
+}
+machine Driver { entry { announce eNumber, 1; } }
+test tcOne {
+    system { Driver };
+    main Driver;
+    check AtMost(5, "low"), AtMost(name = "high", most = 7), Positive;
+}
+test tcMany(most: int in [1, 2]) {
+    system { Driver };
+    main Driver;
+    check AtMost(10 / (most - 1), "divided");
+}
+test tcNothing { system { Driver }; main Driver; }
+"#;
+
+#[test]
+fn a_test_gives_the_specs_of_a_log_their_arguments() {
+    let code = compile_inline_p(SPECS_WITH_PARAMETERS);
+    let run = |test: &str, only: &[&str], numbers: &[i64]| {
+        let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
+        let registry = Arc::new(ForeignRegistry::new());
+        let factory = VmMonitorFactory::from_test(Arc::clone(&code), test, &only, registry)?;
+        let records: Vec<EventRecord> = (numbers.iter().enumerate())
+            .map(|(i, n)| {
+                let line = json!({"timestamp_ns": i + 1, "event": "eNumber", "payload": n});
+                parse_jsonl_line(&line.to_string()).unwrap()
+            })
+            .collect();
+        let config = ObserveEngineConfig::default();
+        let report =
+            ParallelObserveEngine::new(|| factory.instantiate(), config).observe_slice(&records);
+        let mut errors: Vec<(String, String)> = (report.errors.iter())
+            .map(|e| (e.monitor.clone(), e.message.clone()))
+            .collect();
+        errors.sort();
+        Ok::<_, String>((report.verdict, errors))
+    };
+    let ok = |found: Result<(ObserveVerdict, Vec<(String, String)>), String>| found.unwrap();
+
+    assert_eq!(
+        ok(run("tcOne", &[], &[1, 5])),
+        (ObserveVerdict::Pass, vec![])
+    );
+    // Each use of a spec is a monitor of its own.
+    let (verdict, errors) = ok(run("tcOne", &[], &[1, 6]));
+    assert_eq!(verdict, ObserveVerdict::Violation);
+    let low = "AtMost(most = 5, name = low)".to_string();
+    let high = "AtMost(most = 7, name = high)".to_string();
+    assert_eq!(errors, [(low.clone(), "low: 6".to_string())]);
+    let (_, errors) = ok(run("tcOne", &["AtMost"], &[8]));
+    assert_eq!(
+        errors,
+        [(low, "low: 8".to_string()), (high, "high: 8".to_string())]
+    );
+    let (_, errors) = ok(run("tcOne", &["Positive"], &[0, 9]));
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "Positive");
+    assert_eq!(ok(run("tcMany_most_2", &[], &[10])).0, ObserveVerdict::Pass);
+
+    let error = |test: &str, only: &[&str]| run(test, only, &[]).unwrap_err();
+    assert_eq!(error("tcTwo", &[]), "there is no test 'tcTwo'");
+    assert_eq!(
+        error("tcMany", &[]),
+        "test 'tcMany' has parameters: name one of 'tcMany_most_1', 'tcMany_most_2'"
+    );
+    assert_eq!(
+        error("tcMany_most_1", &[]),
+        "the test cannot compute the arguments of 'AtMost': integer division by zero"
+    );
+    assert_eq!(error("tcNothing", &[]), "test 'tcNothing' checks no spec");
+    assert_eq!(
+        error("tcOne", &["Unused"]),
+        "test 'tcOne' does not check 'Unused'"
+    );
+
+    // Without a test there are no arguments.
+    let without_test = |only: &[&str]| {
+        let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
+        let registry = Arc::new(ForeignRegistry::new());
+        VmMonitorFactory::from_code(Arc::clone(&code), &only, registry).map(|_| ())
+    };
+    assert_eq!(without_test(&["Positive"]), Ok(()));
+    for only in [&["AtMost"][..], &[]] {
+        assert_eq!(
+            without_test(only).unwrap_err(),
+            "'AtMost' has parameters: name a test that checks it with '-tc <test>', so that it \
+             gets the arguments from there"
+        );
+    }
+}

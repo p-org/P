@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
-use p_syntax::ast::{ModExpr, ProgramFile, TopDecl};
+use p_syntax::ast::{BindExpr, Ident, ModExpr, ProgramFile, TestBlock, TopDecl};
 
 use crate::env::{AstIndex, resolve_event_ref_flags};
-use crate::hir::{EVENT_HALT, EventId, InterfaceId, ModuleId, ModuleInfo, Program};
+use crate::hir::{EVENT_HALT, EventId, InterfaceId, MachineId, ModuleId, ModuleInfo, Program};
 use crate::index::SymbolRef;
 use crate::ty::{PType, allowed_permissions, is_assignable_from, is_same_type};
 
@@ -77,7 +77,7 @@ pub fn check_modules_and_tests(
             }
         }
         if let Some(main_ident) = &imp_ast.main {
-            let main_mid = check_main_machine(main_ident, &info, prog, diag)?;
+            let main_mid = check_main_machine(main_ident, false, &info, prog, diag)?;
             prog.impls[idx].main = main_mid;
         }
         prog.impls[idx].info = Some(info);
@@ -92,11 +92,46 @@ pub fn check_modules_and_tests(
         let TopDecl::Test(test_ast) = &files[file_idx].decls[decl_idx] else {
             continue;
         };
-        let Some(info) =
+        let Some(mut info) =
             eval_mod_expr(&test_ast.expr, files, ast_index, prog, &mut mod_state, diag)?
         else {
             continue;
         };
+        if let Some(block) = &test_ast.block {
+            if !info.monitor_map.is_empty() {
+                let message = "`system` only names machines, but this module also attaches specs with `assert`";
+                diag.report(
+                    Diagnostic::error(test_ast.expr.span(), message)
+                        .with_code(codes::E_MODULE_ERROR)
+                        .with_help("name the specs of a test with `check S, T;`"),
+                )?;
+                continue;
+            }
+            // `main` already names the driver, so `system` need not do it.
+            let driver = &test_ast.main;
+            if let Some(&mid) = prog.machine_by_name.get(&driver.name)
+                && !prog.machines[mid.0 as usize].is_monitor()
+                && !info.interface_def.values().any(|&m| m == mid)
+            {
+                let bind = BindExpr {
+                    machine: driver.clone(),
+                    interface: None,
+                    span: driver.span,
+                };
+                let parts = vec![
+                    test_ast.expr.clone(),
+                    ModExpr::Primitive(vec![bind], driver.span),
+                ];
+                let all = ModExpr::Union(parts, test_ast.expr.span());
+                let Some(with_driver) =
+                    eval_mod_expr(&all, files, ast_index, prog, &mut mod_state, diag)?
+                else {
+                    continue;
+                };
+                info = with_driver;
+            }
+            attach_specs(idx, block, &info, prog, diag)?;
+        }
 
         // Test module must be closed with respect to created interfaces.
         for &cid in &info.creates {
@@ -115,7 +150,8 @@ pub fn check_modules_and_tests(
             }
         }
 
-        let main_mid = check_main_machine(&test_ast.main, &info, prog, diag)?;
+        let has_args = prog.tests[idx].main_args.is_some();
+        let main_mid = check_main_machine(&test_ast.main, has_args, &info, prog, diag)?;
         prog.tests[idx].main = main_mid;
         prog.tests[idx].info = Some(info);
     }
@@ -125,6 +161,7 @@ pub fn check_modules_and_tests(
 
 fn check_main_machine(
     main_ident: &p_syntax::ast::Ident,
+    has_args: bool,
     info: &ModuleInfo,
     prog: &mut Program,
     diag: &mut DiagnosticBag,
@@ -173,19 +210,131 @@ fn check_main_machine(
         )?;
         return Ok(None);
     }
-    if !is_same_type(&prog.machines[mid.0 as usize].payload, &PType::Null, prog) {
+    let needs_args = !is_same_type(&prog.machines[mid.0 as usize].payload, &PType::Null, prog);
+    if needs_args && !has_args {
         let name = main_ident.as_str();
         let message = if prog.machines[mid.0 as usize].params.is_empty() {
             format!(
                 "main machine '{name}' cannot take a constructor parameter in its start state entry"
             )
         } else {
-            format!("main machine '{name}' has parameters, but a test cannot give them a value yet")
+            format!(
+                "main machine '{name}' has parameters, so the test needs the form `test T {{ system M; main {name}(...); }}`"
+            )
         };
         diag.report(Diagnostic::error(main_ident.span, message).with_code(codes::E_INVALID_MAIN))?;
         return Ok(None);
     }
     Ok(Some(mid))
+}
+
+/// Attaches the specs of the `check` clauses to all machines of the test.
+fn attach_specs(
+    idx: usize,
+    block: &TestBlock,
+    info: &ModuleInfo,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let interfaces: Vec<InterfaceId> = info.interface_def.keys().copied().collect();
+    let mut plain: BTreeMap<MachineId, Span> = BTreeMap::new();
+    for used in block.checks.iter().flat_map(|clause| &clause.specs) {
+        let Some((mid, _)) = resolve_spec(&used.machine, info, prog, diag)? else {
+            continue;
+        };
+        if used.args.is_empty()
+            && let Some(first) = plain.insert(mid, used.span)
+        {
+            let message = format!("the test already checks '{}'", used.machine.as_str());
+            diag.report(
+                Diagnostic::error(used.span, message)
+                    .with_code(codes::E_MODULE_ERROR)
+                    .with_secondary(first, "here"),
+            )?;
+        }
+    }
+    for used in &mut prog.tests[idx].checks {
+        used.interfaces.clone_from(&interfaces);
+    }
+    if block.checks.is_empty()
+        && (prog.machines.iter()).any(|m| m.kind == p_syntax::ast::MachineKind::Spec)
+    {
+        let name = &prog.tests[idx].name;
+        diag.warn(
+            Diagnostic::warning(
+                prog.tests[idx].span,
+                format!("test '{name}' checks no spec"),
+            )
+            .with_help("name the specs that it should check: `check S, T;`"),
+        );
+    }
+    Ok(())
+}
+
+/// The spec or scenario called `mon`, and whether the machines of `info` can send all that it
+/// observes. Reports what is wrong.
+fn resolve_spec(
+    mon: &Ident,
+    info: &ModuleInfo,
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<Option<(MachineId, bool)>, StrictAbort> {
+    let Some(&mid) = prog.machine_by_name.get(&mon.name) else {
+        diag.report(crate::with_did_you_mean(
+            Diagnostic::error(
+                mon.span,
+                format!("undefined spec/scenario monitor '{}'", mon.as_str()),
+            )
+            .with_code(codes::E_UNDEF_MACHINE),
+            mon.as_str(),
+            prog.machines
+                .iter()
+                .filter(|m| m.is_monitor())
+                .map(|m| m.name.as_str()),
+        ))?;
+        return Ok(None);
+    };
+    prog.index.record_ref(SymbolRef::Machine(mid), mon.span);
+    if !prog.machines[mid.0 as usize].is_monitor() {
+        diag.report(
+            Diagnostic::error(
+                mon.span,
+                format!("'{}' is not a spec or scenario monitor", mon.as_str()),
+            )
+            .with_code(codes::E_MODULE_ERROR),
+        )?;
+        return Ok(None);
+    }
+    // `halt` is in no send set, because every machine may send it.
+    let unsent: Vec<EventId> = prog.machines[mid.0 as usize]
+        .observes
+        .difference(&info.can_send)
+        .copied()
+        .filter(|&eid| eid != EVENT_HALT)
+        .collect();
+    if !unsent.is_empty() {
+        let names: Vec<String> = unsent
+            .iter()
+            .map(|eid| format!("'{}'", prog.events[eid.0 as usize].name))
+            .collect();
+        let noun = if names.len() == 1 { "event" } else { "events" };
+        diag.report(
+            Diagnostic::error(
+                mon.span,
+                format!(
+                    "monitor '{}' observes {noun} {}, which no machine in the monitored module can send or announce",
+                    mon.as_str(),
+                    names.join(", ")
+                ),
+            )
+            .with_code(codes::E_MODULE_ERROR)
+            .with_help(
+                "attach the monitor to the module that sends what it observes, or remove the event from its observes list",
+            ),
+        )?;
+        return Ok(Some((mid, false)));
+    }
+    Ok(Some((mid, true)))
 }
 
 fn eval_named_module(
@@ -539,60 +688,19 @@ fn eval_mod_expr(
             let monitored: Vec<InterfaceId> = inner_info.interface_def.keys().copied().collect();
             let mut all_sent = true;
             for mon in monitors {
-                let Some(&mid) = prog.machine_by_name.get(&mon.name) else {
-                    diag.report(crate::with_did_you_mean(
-                        Diagnostic::error(
-                            mon.span,
-                            format!("undefined spec/scenario monitor '{}'", mon.as_str()),
-                        )
-                        .with_code(codes::E_UNDEF_MACHINE),
-                        mon.as_str(),
-                        prog.machines
-                            .iter()
-                            .filter(|m| m.is_monitor())
-                            .map(|m| m.name.as_str()),
-                    ))?;
+                let Some((mid, sent)) = resolve_spec(mon, &inner_info, prog, diag)? else {
                     return Ok(None);
                 };
-                prog.index.record_ref(SymbolRef::Machine(mid), mon.span);
-                if !prog.machines[mid.0 as usize].is_monitor() {
+                all_sent &= sent;
+                if !prog.machines[mid.0 as usize].params.is_empty() {
+                    let message = format!("spec '{}' has parameters", mon.as_str());
+                    let help = "give their values in a test: `test T { system M; main Driver; check S(1); }`";
                     diag.report(
-                        Diagnostic::error(
-                            mon.span,
-                            format!("'{}' is not a spec or scenario monitor", mon.as_str()),
-                        )
-                        .with_code(codes::E_MODULE_ERROR),
+                        Diagnostic::error(mon.span, message)
+                            .with_code(codes::E_MODULE_ERROR)
+                            .with_help(help),
                     )?;
                     return Ok(None);
-                }
-                // `halt` is in no send set, because every machine may send it.
-                let unsent: Vec<EventId> = prog.machines[mid.0 as usize]
-                    .observes
-                    .difference(&inner_info.can_send)
-                    .copied()
-                    .filter(|&eid| eid != EVENT_HALT)
-                    .collect();
-                if !unsent.is_empty() {
-                    let names: Vec<String> = unsent
-                        .iter()
-                        .map(|eid| format!("'{}'", prog.events[eid.0 as usize].name))
-                        .collect();
-                    let noun = if names.len() == 1 { "event" } else { "events" };
-                    diag.report(
-                        Diagnostic::error(
-                            mon.span,
-                            format!(
-                                "monitor '{}' observes {noun} {}, which no machine in the monitored module can send or announce",
-                                mon.as_str(),
-                                names.join(", ")
-                            ),
-                        )
-                        .with_code(codes::E_MODULE_ERROR)
-                        .with_help(
-                            "attach the monitor to the module that sends what it observes, or remove the event from its observes list",
-                        ),
-                    )?;
-                    all_sent = false;
                 }
                 if inner_info.monitor_map.contains_key(&mid) {
                     diag.report(
@@ -750,7 +858,7 @@ fn eval_mod_expr(
             let Some(info) = eval_mod_expr(inner, files, ast_index, prog, mod_state, diag)? else {
                 return Ok(None);
             };
-            let _ = check_main_machine(main, &info, prog, diag)?;
+            let _ = check_main_machine(main, false, &info, prog, diag)?;
             Ok(Some(info))
         }
         ModExpr::Error(_) => Ok(None),

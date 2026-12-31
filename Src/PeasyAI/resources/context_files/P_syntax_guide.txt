@@ -1529,7 +1529,7 @@ machine Main {
 2. The entry function of the start state takes no argument then, because the parameters already hold everything.
 3. Give each argument on its own: `new Client(server, 1, 3)`, NOT `new Client((server = server, id = 1, retries = 3))`. Name all of them or none.
 4. A machine without parameters is written without parentheses after its name: `machine Server { ... }`. It is created with `new Server()`.
-5. A `spec` and the main machine of a test cannot have parameters.
+5. A `spec` can have parameters too. Both a spec and the main machine of a test get their arguments in a `test` block: `main Driver(3);` and `check AtMost(5);`.
 </machine_parameters>
 
 <about_state_body_in_machine>
@@ -1710,13 +1710,13 @@ P specification monitors or spec machines are used to write the safety and liven
 Syntactically, machines and spec machines in P are very similar in terms of the state machine structure. But, they have some key differences:
 1. spec machines in P are observer machines (imagine runtime monitors); they observe a set of events in the execution of the system and, based on these observed events (may keep track of local states), assert the desired global safety and liveness specifications.
 2. Since spec machines are observer machines, they cannot have any side effects on the system behavior and hence, spec machines cannot perform send, receive, new, and announce.
-3. spec machines are global machines; in other words, there is only a single instance of each monitor created at the start of the execution of the system.
+3. spec machines are global machines: a test starts one instance for each spec it lists, before the system runs.
 4. Since dynamic creation of monitors is not supported, spec machines cannot use this expression described in <about_this_expression></about_this_expression> tags.
 5. spec machines are synchronously composed with the system that is monitored. The way this is achieved is: each time there is a send or announce of an event during the execution of a system, all the monitors or specifications that are observing that event are executed synchronously at that point.
 6. Another way to imagine this is: just before send or announce of an event, we deliver this event to all the monitors that are observing the event and synchronously execute the monitors at that point.
 7. spec machines can have hot and cold annotations on their states to model liveness specifications.
 8. $, $$, this, new, send, announce, receive, and pop are NOT allowed in monitors.
-9. Entry functions in spec machines CANNOT take any parameter.
+9. Entry functions in spec machines CANNOT take any parameter. Give the spec itself parameters instead: `spec AtMost(most: int) observes eNumber { ... }`, and pass them in the test with `check AtMost(5);`.
 
 Syntax: spec iden observes eventsList statemachineBody;
 iden is the name of the spec machine, 
@@ -1892,6 +1892,57 @@ Here is the P test cases guide:
 3. Here is the syntax for test case declaration:
 Syntax:: test tName [main=mName] : module_under_test ;
 tName is the name of the test case, mName is the name of the main machine where the execution of the system starts, and module_under_test is the module to be tested.
+
+<test_blocks>
+A test with a block names its machines, starts the driver with arguments, and lists the specs to check. Prefer it to the form `test tName [main=mName]: ...`:
+
+```p
+spec AnsweredWithin(limit: int) observes eRequest, eResponse {
+  var waiting: int;
+
+  on eRequest do {
+    waiting = waiting + 1;
+    assert waiting <= limit;
+  }
+  on eResponse do {
+    waiting = waiting - 1;
+  }
+}
+
+machine Driver(clients: int) {
+  entry {
+    var i: int;
+    var server: Server;
+    server = new Server();
+    while (i < clients) {
+      new Client(server = server, id = i);
+      i = i + 1;
+    }
+  }
+}
+
+test tcOneClient {
+  system { Server, Client, Driver };
+  main Driver(1);
+  check AnsweredWithin(1), Progress;
+}
+
+// Runs for every pair of values that `where` allows.
+test tcClients(n: int in [2, 3], limit: int in [3, 4]) where n <= limit {
+  system { Server, Client, Driver };
+  main Driver(clients = n);
+  check AnsweredWithin(limit), Progress;
+}
+```
+
+1. `system` takes any module expression, such as `system union Servers, { Client };`. Do not write `assert ... in` there: use `check`.
+2. `main` names one machine. Its arguments are its parameters, all by position or all by name.
+3. `check` lists the specs. A test checks no other specs, so a test without `check` checks only assertions, unhandled events and deadlocks.
+4. The same spec can be checked twice with different arguments: `check AnsweredWithin(1), AnsweredWithin(3);`.
+5. A test's parameters can stand in the arguments of `main` and `check`. Code cannot stand in a test: it belongs in the driver, which is an ordinary machine.
+6. Arguments may call functions that only compute a value. They cannot use `choose`, `$`, `new`, `send` or `assert`.
+7. For many parameters, `cover 2` after `where` runs fewer tests: every pair of values is still in one of them.
+</test_blocks>
 
 <properties_checked_for_test_case>
 For each testcase, the P checker by default asserts that for each execution of the system (i.e., module_under_test):

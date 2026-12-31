@@ -683,7 +683,18 @@ pub fn verify_monitor_lockstep(
     monitor_name: &str,
     events: &[LockstepEvent],
 ) -> Result<LockstepReport, String> {
-    compare_monitor(tag, p_src, monitor_name, events, true)
+    compare_monitor(tag, p_src, monitor_name, &[], events, true)
+}
+
+/// Like [`verify_monitor_lockstep`], for a spec with parameters. `args` are their values.
+pub fn verify_monitor_lockstep_with_args(
+    tag: &str,
+    p_src: &str,
+    monitor_name: &str,
+    args: &[LockstepVal],
+    events: &[LockstepEvent],
+) -> Result<LockstepReport, String> {
+    compare_monitor(tag, p_src, monitor_name, args, events, true)
 }
 
 /// Like [`verify_monitor_lockstep`], but without `VmMonitor`. That one reads its events from JSON,
@@ -694,13 +705,14 @@ pub fn verify_monitor_vm_and_rust(
     monitor_name: &str,
     events: &[LockstepEvent],
 ) -> Result<LockstepReport, String> {
-    compare_monitor(tag, p_src, monitor_name, events, false)
+    compare_monitor(tag, p_src, monitor_name, &[], events, false)
 }
 
 fn compare_monitor(
     tag: &str,
     p_src: &str,
     monitor_name: &str,
+    args: &[LockstepVal],
     events: &[LockstepEvent],
     with_vm_monitor: bool,
 ) -> Result<LockstepReport, String> {
@@ -714,18 +726,20 @@ fn compare_monitor(
         .ok_or_else(|| format!("spec/scenario monitor '{monitor_name}' not found in '{tag}'"))?;
 
     // 1. Run in `p-vm` `Runtime` via synthetic `announce` driver.
-    let (vm_steps, ids) = run_monitor_in_vm(tag, p_src, &base_core, monitor_name, events)?;
+    let (vm_steps, ids, driver_code) =
+        run_monitor_in_vm(tag, p_src, &base_core, mon_ir, args, events)?;
 
     // 2. Run in `p-observe-core::VmMonitor`.
     let obs_steps = if with_vm_monitor {
-        let base_code = compile_program(&base_core)
-            .map_err(|diags| format!("p-vm compile failed for '{tag}': {diags:?}"))?;
-        Some(run_monitor_in_vm_observe(
-            base_code,
-            monitor_name,
-            events,
-            ids.sink,
-        )?)
+        let registry = Arc::new(ForeignRegistry::new());
+        let factory = if args.is_empty() {
+            let base_code = compile_program(&base_core)
+                .map_err(|diags| format!("p-vm compile failed for '{tag}': {diags:?}"))?;
+            VmMonitorFactory::from_code(base_code, &[monitor_name.to_string()], registry)?
+        } else {
+            VmMonitorFactory::from_test(driver_code, "__LockstepMonTest", &[], registry)?
+        };
+        Some(run_monitor_in_vm_observe(&factory, events, ids.sink)?)
     } else {
         None
     };
@@ -740,7 +754,7 @@ fn compare_monitor(
     };
     let (emitted, rlib_path) = emit_and_compile_rust_lib(&base_core, &opts, &tmp.path)?;
     let harness_src =
-        build_monitor_rust_harness(&base_core, mon_ir, &emitted.crate_name, &ids, events)?;
+        build_monitor_rust_harness(&base_core, mon_ir, args, &emitted.crate_name, &ids, events)?;
     let stdout = compile_and_run_harness(&tmp.path, &emitted.crate_name, &rlib_path, &harness_src)?;
     let rust_steps = parse_monitor_stdout(&stdout)?;
 
@@ -1059,9 +1073,11 @@ fn run_monitor_in_vm(
     tag: &str,
     p_src: &str,
     base_core: &CoreProgram,
-    monitor_name: &str,
+    mon_ir: &p_ir::IrMachine,
+    args: &[LockstepVal],
     events: &[LockstepEvent],
-) -> Result<(Vec<MonitorStepSnapshot>, LockstepMachines), String> {
+) -> Result<(Vec<MonitorStepSnapshot>, LockstepMachines, Arc<Code>), String> {
+    let monitor_name = mon_ir.name.as_str();
     let n_peers = events
         .iter()
         .map(|e| e.payload.peer_count())
@@ -1087,8 +1103,7 @@ fn run_monitor_in_vm(
     // A monitor may only observe what the system can send, so the driver has an announcement of
     // each observed event, also of those not in `events`. It never runs.
     wrapper.push_str("    fun __announceAll() {\n");
-    let monitors = base_core.machines.iter().filter(|m| m.name == monitor_name);
-    for id in monitors.flat_map(|m| &m.observes) {
+    for id in &mon_ir.observes {
         let event = &base_core.events[id.0 as usize];
         let payload = match &event.payload {
             PType::Null => String::new(),
@@ -1097,10 +1112,31 @@ fn run_monitor_in_vm(
         let _ = writeln!(wrapper, "        announce {}{payload};", event.name);
     }
     wrapper.push_str("    }\n}\n");
-    let _ = writeln!(
-        wrapper,
-        "test __LockstepMonTest [main=__LockstepMonDriver]: assert {monitor_name} in {{ __LockstepMonDriver, __LockstepSink }};"
-    );
+    if args.is_empty() {
+        let _ = writeln!(
+            wrapper,
+            "test __LockstepMonTest [main=__LockstepMonDriver]: assert {monitor_name} in {{ __LockstepMonDriver, __LockstepSink }};"
+        );
+    } else {
+        let mut calls = Vec::with_capacity(args.len());
+        for (i, (val, ty)) in args.iter().zip(param_types(base_core, mon_ir)).enumerate() {
+            let mut b = PValueBuilder::default();
+            let value = b.build(base_core, val, ty)?;
+            let _ = writeln!(
+                wrapper,
+                "fun __monArg{i}(): {} {{\n{}{}        return {value};\n}}",
+                p_type_syntax(base_core, ty)?,
+                b.decls,
+                b.stmts,
+            );
+            calls.push(format!("__monArg{i}()"));
+        }
+        let _ = writeln!(
+            wrapper,
+            "test __LockstepMonTest {{\n    system {{ __LockstepSink }};\n    main __LockstepMonDriver;\n    check {monitor_name}({});\n}}",
+            calls.join(", ")
+        );
+    }
 
     let full_core = compile_p_to_core(&format!("{tag}_mon_vm_driver"), &wrapper)?;
     let code = compile_program(&full_core)
@@ -1131,24 +1167,18 @@ fn run_monitor_in_vm(
         }
     }
 
-    Ok((snapshots, ids))
+    Ok((snapshots, ids, code))
 }
 
 fn run_monitor_in_vm_observe(
-    code: Arc<Code>,
-    monitor_name: &str,
+    factory: &VmMonitorFactory,
     events: &[LockstepEvent],
     sink_id: u64,
 ) -> Result<Vec<(usize, String, Option<String>)>, String> {
-    let factory = VmMonitorFactory::from_code(
-        code,
-        &[monitor_name.to_string()],
-        Arc::new(ForeignRegistry::new()),
-    )?;
     let mut mons = factory.instantiate();
     let mon = mons
         .first_mut()
-        .ok_or_else(|| format!("VmMonitorFactory did not instantiate '{monitor_name}'"))?;
+        .ok_or("VmMonitorFactory did not instantiate the monitor")?;
 
     let mut out = Vec::with_capacity(events.len() + 1);
     out.push((0, mon.current_state().to_string(), None));
@@ -1698,9 +1728,42 @@ fn typed_rust_expr(
     })
 }
 
+/// The types of the parameters of a machine or spec, which are its first fields.
+pub(crate) fn param_types<'a>(
+    core: &'a CoreProgram,
+    machine: &'a p_ir::IrMachine,
+) -> impl Iterator<Item = &'a PType> {
+    (machine.fields[..machine.param_count].iter()).map(|vid| &core.vars[vid.0 as usize].ty)
+}
+
+/// The arguments for `new` of a compiled monitor.
+fn monitor_args_in_rust(
+    core: &CoreProgram,
+    mon_ir: &p_ir::IrMachine,
+    args: &[LockstepVal],
+    crate_name: &str,
+    ids: &LockstepMachines,
+) -> Result<String, String> {
+    let args: Result<Vec<String>, String> = (args.iter().zip(param_types(core, mon_ir)))
+        .map(|(val, ty)| typed_rust_expr(core, crate_name, val, ty, "", ids))
+        .collect();
+    Ok(args?.join(", "))
+}
+
+/// Like [`monitor_args_in_rust`], for arguments without machines.
+pub(crate) fn spec_args_in_rust(
+    core: &CoreProgram,
+    mon_ir: &p_ir::IrMachine,
+    args: &[LockstepVal],
+    crate_name: &str,
+) -> Result<String, String> {
+    monitor_args_in_rust(core, mon_ir, args, crate_name, &LockstepMachines::default())
+}
+
 fn build_monitor_rust_harness(
     core: &CoreProgram,
     mon_ir: &p_ir::IrMachine,
+    args: &[LockstepVal],
     crate_name: &str,
     ids: &LockstepMachines,
     events: &[LockstepEvent],
@@ -1735,7 +1798,8 @@ fn build_monitor_rust_harness(
     h.push_str("}\n\n");
 
     h.push_str("fn main() {\n");
-    let _ = writeln!(h, "    let mut mon = {mon_struct}::new();");
+    let args = monitor_args_in_rust(core, mon_ir, args, crate_name, ids)?;
+    let _ = writeln!(h, "    let mut mon = {mon_struct}::new({args});");
     h.push_str("    if let Some(ref err) = mon.init_error {\n");
     h.push_str("        emit_mstep(0, mon.current_state_name(), mon.is_hot(), mon.is_cold(), &collect_fields(&mon), Some(err_tag(err)));\n");
     h.push_str("        return;\n");

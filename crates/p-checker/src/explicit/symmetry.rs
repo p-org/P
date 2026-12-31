@@ -581,7 +581,7 @@ impl ChooseSymmetryReduction {
             if let Some(plan) = code.plans.get(plan_idx) {
                 let main_actor = plan
                     .main
-                    .map(|_| MachineInstanceId(plan.monitor_map.len() as u32));
+                    .map(|_| MachineInstanceId(plan.monitors.len() as u32));
                 let main_funs = plan
                     .main
                     .map(|mid| collect_machine_reachable_funs(&code, mid))

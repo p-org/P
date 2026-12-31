@@ -4,11 +4,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use p_ir::p_sema::hir::FunRole;
 use p_span::Span;
 use rustc_hash::FxHashSet;
 
 use crate::VmStepper;
-use crate::code::{Code, FuncId, Instr, Pc};
+use crate::code::{Code, CodeFun, FuncId, Instr, Pc};
 use crate::foreign::ForeignRegistry;
 use crate::meta::{MachineInstanceId, StepAction, VmError};
 use crate::runtime::{Runtime, RuntimeConfig};
@@ -19,6 +20,8 @@ pub enum TraceEventKind {
     CreateMonitor {
         monitor_name: String,
         monitor_id: MachineInstanceId,
+        /// Its arguments, as one named tuple.
+        payload: String,
     },
     CreateMachine {
         creator: Option<MachineInstanceId>,
@@ -255,6 +258,15 @@ pub struct CoverageSnapshot {
     pub branches: BTreeSet<(FuncId, Pc, bool)>,
 }
 
+/// The arguments in a test are not part of the model.
+fn is_counted(f: &CodeFun) -> bool {
+    !f.is_foreign && f.role != FunRole::TestArguments
+}
+
+fn counted_funs(code: &Code) -> impl Iterator<Item = &CodeFun> {
+    code.funs.iter().filter(|f| is_counted(f))
+}
+
 impl CoverageSnapshot {
     pub fn merge(&mut self, other: &Self) {
         self.states.extend(other.states.iter().copied());
@@ -300,24 +312,17 @@ impl CoverageSnapshot {
 
     /// Percentage of compiled bytecode instructions executed (`0.0..=100.0`).
     pub fn statements_pct(&self, code: &Code) -> f64 {
-        let total: usize = code
-            .funs
-            .iter()
-            .filter(|f| !f.is_foreign)
-            .map(|f| f.instructions.len())
-            .sum();
+        let total: usize = counted_funs(code).map(|f| f.instructions.len()).sum();
         if total == 0 {
             return 100.0;
         }
-        (self.instructions.len() as f64 * 100.0) / (total as f64)
+        let run = (self.instructions.iter()).filter(|(f, _)| is_counted(&code.funs[*f as usize]));
+        (run.count() as f64 * 100.0) / (total as f64)
     }
 
     /// Percentage of conditional branch edges (`true`/`false`) executed (`0.0..=100.0`).
     pub fn branches_pct(&self, code: &Code) -> f64 {
-        let total_edges: usize = code
-            .funs
-            .iter()
-            .filter(|f| !f.is_foreign)
+        let total_edges: usize = counted_funs(code)
             .flat_map(|f| f.instructions.iter())
             .filter(|i| matches!(i, Instr::JumpIfFalse(_, _) | Instr::JumpIfTrue(_, _)))
             .count()
@@ -325,7 +330,8 @@ impl CoverageSnapshot {
         if total_edges == 0 {
             return 100.0;
         }
-        (self.branches.len() as f64 * 100.0) / (total_edges as f64)
+        let run = (self.branches.iter()).filter(|(f, ..)| is_counted(&code.funs[*f as usize]));
+        (run.count() as f64 * 100.0) / (total_edges as f64)
     }
 }
 

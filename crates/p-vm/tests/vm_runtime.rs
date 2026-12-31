@@ -1903,6 +1903,92 @@ machine Main {
 }
 
 #[test]
+fn a_test_gives_its_driver_and_specs_their_arguments() {
+    let src = r#"
+event eGo: int;
+spec Late(most: int, name: string) observes eGo {
+    var n: int;
+    start state S { entry { n = most + 1; } ignore eGo; }
+}
+spec Early(all: seq[int]) observes eGo { ignore eGo; }
+fun Up(n: int): seq[int] {
+    var all: seq[int];
+    while (sizeof(all) < n) { all += (sizeof(all), n); }
+    return all;
+}
+machine Driver(count: int, strict: bool) { entry { announce eGo, count; } }
+test tcGo(n: int in [1, 2], s: bool in [true]) {
+    system { Driver };
+    main Driver(strict = s, count = 10 * n);
+    check Early(Up(n));
+    check Late(name = format("limit {0}", n), most = n), Late(-1, "x");
+}
+"#;
+    let code = compile_p_sources(&[("test_block.p", src)]);
+    let registry = || Arc::new(ForeignRegistry::new());
+    let (plan, _) = code.plan_by_name("tcGo_n_2_s_true").unwrap();
+    let mut rt = Runtime::new(Arc::clone(&code), plan, registry()).unwrap();
+
+    // The specs run in the order in which the program declares them.
+    let shown = |rt: &Runtime, fields: &[Value]| -> Vec<String> {
+        let show = |v: &Value| v.format_display(rt.strings(), &code);
+        fields.iter().map(show).collect()
+    };
+    let specs: Vec<Vec<String>> = (rt.monitors().iter())
+        .map(|m| shown(&rt, &m.fields))
+        .collect();
+    assert_eq!(
+        specs,
+        [
+            vec!["2", "limit 2", "3"],
+            vec!["-1", "x", "0"],
+            vec!["[2, 2]"]
+        ]
+    );
+    assert_eq!(rt.machines().len(), 1);
+    assert_eq!(shown(&rt, &rt.machines()[0].fields), ["20", "true"]);
+    assert_eq!(hash_full(&rt), incremental_state_hash(&mut rt));
+
+    // A log monitor asks for the arguments alone.
+    let (args, strings) = Runtime::spec_arguments(Arc::clone(&code), plan, registry()).unwrap();
+    let args: Vec<String> = (args.iter())
+        .map(|args| args.format_display(&strings, &code))
+        .collect();
+    assert_eq!(
+        args,
+        [
+            "(most = 2, name = limit 2)",
+            "(most = -1, name = x)",
+            "(all = [2, 2])"
+        ]
+    );
+}
+
+#[test]
+fn the_arguments_of_a_test_do_not_count_as_covered_code() {
+    let src = |arg: &str| {
+        format!(
+            "machine Driver(count: int, loud: bool) {{
+                 entry {{ if (count > 1) {{ print \"many\"; }} }}
+             }}
+             test tcA {{ system {{ Driver }}; main Driver({arg}); }}"
+        )
+    };
+    let coverage = |arg: &str| {
+        let code = compile_p_sources(&[("coverage.p", &src(arg))]);
+        let main = [StepAction::RunActor(MachineInstanceId(0))];
+        let registry = Arc::new(ForeignRegistry::new());
+        let (_, coverage, outcome) = ReplayDriver::replay(Arc::clone(&code), 0, registry, &main);
+        outcome.unwrap();
+        (coverage.statements_pct(&code), coverage.branches_pct(&code))
+    };
+    let short = coverage("2, true");
+    assert_eq!(short, (100.0, 50.0));
+    // `||` skips its right side, but that is no branch of the model.
+    assert_eq!(coverage("1 + 1, true || 2 == 3"), short);
+}
+
+#[test]
 fn a_machine_has_its_parameters_before_its_entry_code_runs() {
     let src = r#"
 machine Worker(id: int, parent: machine, tags: seq[int]) {

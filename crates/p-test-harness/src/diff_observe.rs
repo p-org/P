@@ -11,7 +11,7 @@
 //! failing `(partition, event_index, monitor, state, event)` tuples, and end-of-stream
 //! `HotAtEnd` / `ScenarioSatisfied` / `ScenarioUnsatisfied` verdicts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -29,8 +29,9 @@ use p_vm::compile::compile_program;
 
 use crate::diff_rust::{
     TempDirGuard, compile_and_run_harness, compile_p_to_core, emit_and_compile_rust_lib,
-    sanitize_crate_name, sanitize_ident, to_upper_ident,
+    sanitize_crate_name, sanitize_ident, spec_args_in_rust, to_upper_ident,
 };
+use crate::runner::{SpecWithArgs, specs_with_args};
 
 /// Normalized violation entry compared across `PObserve(1w)`, `PObserve(4w)`, and compiled Rust.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,6 +112,18 @@ pub fn verify_observe_records_differential(
     monitor_filter: &[String],
     input_records: &[EventRecord],
 ) -> Result<ObserveDiffReport, String> {
+    compare_observe(tag, p_src, None, monitor_filter, input_records)
+}
+
+/// Like [`verify_observe_records_differential`], but if there is a `test`, for the specs that it
+/// checks, with the arguments that it gives them.
+pub fn compare_observe(
+    tag: &str,
+    p_src: &str,
+    test: Option<&str>,
+    monitor_filter: &[String],
+    input_records: &[EventRecord],
+) -> Result<ObserveDiffReport, String> {
     // Round-trip through JSONL so wire parsing is part of the oracle.
     let jsonl = records_to_jsonl(input_records)?;
     let records = parse_jsonl_stream(&jsonl)?;
@@ -121,11 +134,13 @@ pub fn verify_observe_records_differential(
 
     // 1. Run `p-vm`-backed `VmMonitorFactory` with `workers: 1`. The compiled harness below has
     //    one instance of each monitor per key and nothing else, so this has too.
-    let factory = VmMonitorFactory::from_code(
-        Arc::clone(&code),
-        monitor_filter,
-        Arc::new(ForeignRegistry::new()),
-    )?;
+    let registry = Arc::new(ForeignRegistry::new());
+    let factory = match test {
+        Some(test) => {
+            VmMonitorFactory::from_test(Arc::clone(&code), test, monitor_filter, registry)?
+        }
+        None => VmMonitorFactory::from_code(Arc::clone(&code), monitor_filter, registry)?,
+    };
     let engine_w1 = ParallelObserveEngine::new(
         || factory.instantiate(),
         ObserveEngineConfig::default()
@@ -152,7 +167,19 @@ pub fn verify_observe_records_differential(
     }
 
     // 3. Emit + compile + execute compiled native Rust monitors (`rustc --edition 2024 -D warnings`).
-    let selected_monitors = select_monitors(&core, monitor_filter)?;
+    let selected_monitors: Vec<SpecWithArgs> = match test.and_then(|test| code.plan_by_name(test)) {
+        Some((plan_idx, _)) => (specs_with_args(&core, &code, plan_idx)?.into_iter())
+            .filter(|s| {
+                monitor_filter.is_empty() || monitor_filter.iter().any(|f| s.machine.name == f)
+            })
+            .collect(),
+        None => (select_monitors(&core, monitor_filter)?.into_iter())
+            .map(|machine| SpecWithArgs {
+                machine,
+                args: Vec::new(),
+            })
+            .collect(),
+    };
     let tmp = TempDirGuard::new(&format!("obs_{tag}"))?;
     let crate_name = sanitize_crate_name(&format!("obs_{tag}"));
     let opts = RustEmitOptions {
@@ -167,6 +194,7 @@ pub fn verify_observe_records_differential(
         &emitted.types_rs,
         &emitted.crate_name,
         &selected_monitors,
+        &factory.monitor_names(),
         &records,
     )?;
     let stdout = compile_and_run_harness(&tmp.path, &emitted.crate_name, &rlib_path, &harness_src)?;
@@ -340,17 +368,19 @@ fn build_observe_rust_harness(
     core: &CoreProgram,
     types_rs: &str,
     crate_name: &str,
-    monitors: &[&p_ir::IrMachine],
+    specs: &[SpecWithArgs<'_>],
+    names: &[String],
     records: &[EventRecord],
 ) -> Result<String, String> {
     let variant_types = parse_event_variant_types(types_rs);
+    let monitors: Vec<&p_ir::IrMachine> = specs.iter().map(|s| s.machine).collect();
     let mut h = String::new();
     let _ = writeln!(h, "#![forbid(unsafe_code)]");
     let _ = writeln!(h, "use std::collections::BTreeMap;");
     let _ = writeln!(h, "use {crate_name}::types::Event;");
-    for m in monitors {
-        let m_struct = format!("{}Monitor", to_upper_ident(&m.name));
-        let _ = writeln!(h, "use {crate_name}::monitors::{m_struct};");
+    let used: BTreeSet<_> = monitors.iter().map(|m| to_upper_ident(&m.name)).collect();
+    for name in used {
+        let _ = writeln!(h, "use {crate_name}::monitors::{name}Monitor;");
     }
     h.push('\n');
 
@@ -364,8 +394,8 @@ fn build_observe_rust_harness(
 
     h.push_str("impl AnyMon {\n");
     h.push_str("    fn name(&self) -> &'static str {\n        match self {\n");
-    for (idx, m) in monitors.iter().enumerate() {
-        let _ = writeln!(h, "            Self::M{idx}(_) => {:?},", m.name.as_str());
+    for (idx, name) in names.iter().enumerate() {
+        let _ = writeln!(h, "            Self::M{idx}(_) => {name:?},");
     }
     h.push_str("        }\n    }\n");
 
@@ -434,11 +464,12 @@ fn build_observe_rust_harness(
 
     h.push_str("struct Slot {\n    mon: AnyMon,\n    faulted: bool,\n}\n\n");
     h.push_str("fn make_slots() -> Vec<Slot> {\n    vec![\n");
-    for (idx, m) in monitors.iter().enumerate() {
-        let m_struct = format!("{}Monitor", to_upper_ident(&m.name));
+    for (idx, spec) in specs.iter().enumerate() {
+        let m_struct = format!("{}Monitor", to_upper_ident(&spec.machine.name));
+        let args = spec_args_in_rust(core, spec.machine, &spec.args, crate_name)?;
         let _ = writeln!(
             h,
-            "        Slot {{ mon: AnyMon::M{idx}({m_struct}::new()), faulted: false }},"
+            "        Slot {{ mon: AnyMon::M{idx}({m_struct}::new({args})), faulted: false }},"
         );
     }
     h.push_str("    ]\n}\n\n");

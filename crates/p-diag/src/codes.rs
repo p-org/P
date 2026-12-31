@@ -68,6 +68,7 @@ pub const E_UNBOUND_INTERFACE: &str = "E0405";
 pub const E_INVALID_MAIN: &str = "E0406";
 pub const E_PARAM_ERROR: &str = "E0410";
 pub const E_TWISE_ERROR: &str = "E0411";
+pub const E_TEST_ARGUMENT: &str = "E0412";
 
 // ---- E0450–E0499: p-sema (Verification & ghost isolation) ----
 pub const E_VERIF_TYPE: &str = "E0451";

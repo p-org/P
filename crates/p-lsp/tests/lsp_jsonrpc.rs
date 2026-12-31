@@ -1254,6 +1254,146 @@ machine Main {
     }
 }
 
+#[test]
+fn test_blocks_have_hover_completion_definition_and_rename() {
+    let dir = "file:///virtual/p_lsp_tests";
+    let uri = format!("{dir}/sample.p");
+    let text = "\
+event eSum: int;
+machine Driver(count: int, fast: bool) {
+    entry { announce eSum, count; }
+}
+spec AtMost(most: int) observes eSum {
+    on eSum do (n: int) { assert n <= most; }
+}
+spec Quiet observes eSum { ignore eSum; }
+test tcSum(n: int in [1, 2], f: bool in [true]) where n > 0 {
+    system { Driver };
+    main Driver(fast = f, count = n);
+    check AtMost(n + 1), Quiet, AtMost(most = 3);
+}
+test tcPlain { system { Driver }; main Driver(1, true); }
+";
+    let driver: &[(&str, &str)] = &[("count =", "Driver: int"), ("fast =", "Driver: bool")];
+    let at_most: &[(&str, &str)] = &[("most =", "AtMost: int")];
+    // Each `|` is a cursor, with the argument names that can start there.
+    let typed = [
+        ("main Driver(|);", driver),
+        ("main Driver(count = 1, |);", driver),
+        ("main Driver(count = Max(1, 2), fa|);", driver),
+        ("check AtMost(|);", at_most),
+        ("check Quiet, AtMost(|);", at_most),
+        ("check AtMost(Max(1, 2)), Quiet, AtMost(mo|);", at_most),
+        ("check AtMost(most = |);", &[]),
+        ("check Quiet(|);", &[]),
+        ("check AtMost(Max(|", &[]),
+        ("main Max(|", &[]),
+        ("main Driver(1, true); Driver(|", &[]),
+        ("check Quiet; AtMost(|", &[]),
+    ];
+    let open = |uri: &str, text: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument":
+                { "uri": uri, "languageId": "p", "version": 1, "text": text } }
+        })
+    };
+    let ask = |id: i64, method: &str, uri: &str, (line, character): (u32, u32)| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": format!("textDocument/{method}"),
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "newName": "size"
+            }
+        })
+    };
+    let mut session = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": dir, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        open(&uri, text),
+        ask(2, "hover", &uri, pos_of(text, "tcSum")),
+        ask(3, "hover", &uri, pos_of(text, "tcPlain")),
+        ask(4, "hover", &uri, pos_of(text, "n + 1")),
+        ask(5, "hover", &uri, pos_of(text, "most = 3")),
+        ask(6, "definition", &uri, pos_of(text, "Quiet, AtMost")),
+        ask(7, "definition", &uri, pos_of(text, "Driver(fast")),
+        ask(8, "rename", &uri, pos_of(text, "n: int in")),
+        ask(9, "hover", &uri, pos_of(text, "AtMost(most: int)")),
+    ];
+    for (i, (line, _)) in typed.iter().enumerate() {
+        let uri = format!("{dir}{i}/typed.p");
+        let text = format!("{text}test tcTyped {{\n    {line}\n");
+        let cursor = pos_of(&text, "|");
+        session.push(open(&uri, &text.replace('|', "")));
+        session.push(ask(20 + i as i64, "completion", &uri, cursor));
+    }
+    session.push(json!({ "jsonrpc": "2.0", "id": 10, "method": "shutdown", "params": null }));
+    session.push(json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
+    let responses = run_session(&session);
+    let result = |id| &find_response(&responses, id)["result"];
+
+    let hover = |id| result(id)["contents"]["value"].as_str().unwrap();
+    assert_eq!(
+        hover(2),
+        "```p\ntest tcSum(n: int, f: bool)\n```\n\nstarts with `Driver` · checks `AtMost`, `Quiet`"
+    );
+    assert_eq!(hover(3), "```p\ntest tcPlain\n```\n\nstarts with `Driver`");
+    assert_eq!(hover(4), "```p\nn: int\n```\n\nparameter of test `tcSum`");
+    assert_eq!(
+        hover(5),
+        "```p\nmost: int\n```\n\nparameter of spec `AtMost`"
+    );
+    assert!(
+        hover(9).contains("spec AtMost(most: int) observes eSum"),
+        "{}",
+        hover(9)
+    );
+    for (id, declared) in [(6, "Quiet observes"), (7, "Driver(count: int")] {
+        let (line, character) = pos_of(text, declared);
+        assert_eq!(
+            result(id)["range"]["start"],
+            json!({ "line": line, "character": character })
+        );
+    }
+    let mut places: Vec<(u64, u64)> = (result(8)["changes"][&uri].as_array().unwrap().iter())
+        .map(|e| {
+            let start = &e["range"]["start"];
+            (
+                start["line"].as_u64().unwrap(),
+                start["character"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    places.sort_unstable();
+    let expected = ["n: int in", "n > 0", "n);", "n + 1"]
+        .map(|needle| pos_of(text, needle))
+        .map(|(line, character)| (u64::from(line), u64::from(character)));
+    assert_eq!(places, expected);
+
+    for (i, (line, expected)) in typed.iter().enumerate() {
+        let items = result(20 + i as i64).as_array().unwrap();
+        let named: Vec<(&str, &str)> = (items.iter())
+            .filter(|item| item["label"].as_str().unwrap().ends_with(" ="))
+            .map(|item| {
+                (
+                    item["label"].as_str().unwrap(),
+                    item["detail"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(&named, expected, "{line}");
+    }
+}
+
 fn escape_ptr(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")
 }

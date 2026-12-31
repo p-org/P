@@ -397,6 +397,14 @@ pub struct CodeFun {
     pub span: Span,
 }
 
+/// See [`p_ir::PlanMonitor`].
+#[derive(Clone, Debug)]
+pub struct CodePlanMonitor {
+    pub machine_id: u32,
+    pub args: Option<FuncId>,
+    pub interfaces: Vec<u32>,
+}
+
 /// Concrete module-flattened execution plan for a single P test case (or parametric instance).
 #[derive(Clone, Debug)]
 pub struct CodePlan {
@@ -410,8 +418,9 @@ pub struct CodePlan {
     pub interface_def: BTreeMap<u32, u32>,
     /// Creator InterfaceId -> (Target InterfaceId -> Bound Target InterfaceId)
     pub link_map: BTreeMap<u32, BTreeMap<u32, u32>>,
-    /// Spec/Scenario Monitor MachineId -> Monitored InterfaceIds
-    pub monitor_map: BTreeMap<u32, Vec<u32>>,
+    /// Computes the arguments of `main`, if it has parameters.
+    pub main_args: Option<FuncId>,
+    pub monitors: Vec<CodePlanMonitor>,
     /// Dense non-ghost hidden event IDs
     pub private_events: BTreeSet<u32>,
     pub private_interfaces: BTreeSet<u32>,

@@ -230,6 +230,12 @@ pub fn check_parametric_tests(
             continue;
         };
         let errors_before = diag.error_count();
+        let is_block = test_ast.block.is_some();
+        let wording = |message: String| match is_block {
+            true => (message.replace("assume expression", "`where` condition"))
+                .replace("test assume clause", "`where` condition"),
+            false => message,
+        };
 
         let mut seen_params: BTreeSet<SmolStr> = BTreeSet::new();
         let mut param_domains: Vec<(SmolStr, Vec<ConstVal>)> = Vec::new();
@@ -246,7 +252,18 @@ pub fn check_parametric_tests(
                 )?;
                 continue;
             }
-            let Some(&vid) = prog.global_param_by_name.get(&binding.name.name) else {
+            let known = if binding.ty.is_some() {
+                // Without a variable, `test_block.rs` has reported something about it.
+                let mut own = prog.tests[idx].params.iter();
+                let Some(&vid) = own.find(|v| prog.vars[v.0 as usize].name == binding.name.name)
+                else {
+                    continue;
+                };
+                Some(vid)
+            } else {
+                prog.global_param_by_name.get(&binding.name.name).copied()
+            };
+            let Some(vid) = known else {
                 diag.report(crate::with_did_you_mean(
                     Diagnostic::error(
                         binding.name.span,
@@ -258,8 +275,10 @@ pub fn check_parametric_tests(
                 ))?;
                 continue;
             };
-            prog.index
-                .record_ref(SymbolRef::Var(vid), binding.name.span);
+            if binding.ty.is_none() {
+                prog.index
+                    .record_ref(SymbolRef::Var(vid), binding.name.span);
+            }
             param_var_ids.insert(binding.name.name.clone(), vid);
 
             let expected_ty = prog.vars[vid.0 as usize].ty.clone();
@@ -348,9 +367,18 @@ pub fn check_parametric_tests(
                     diag.report(
                         Diagnostic::error(
                             test_ast.span,
-                            format!(
-                                "invalid twise value {k} for {effective_param_count} parameter(s)"
-                            ),
+                            if is_block && test_ast.params.is_empty() {
+                                "`cover` is for tests with parameters".to_string()
+                            } else if is_block {
+                                format!(
+                                    "`cover {k}` needs a number from 1 to {effective_param_count}, \
+                                     the number of parameters"
+                                )
+                            } else {
+                                format!(
+                                    "invalid twise value {k} for {effective_param_count} parameter(s)"
+                                )
+                            },
                         )
                         .with_code(codes::E_TWISE_ERROR),
                     )?;
@@ -378,8 +406,10 @@ pub fn check_parametric_tests(
                     prog.tests[idx].param_assignments = mapped;
                 }
                 Err(msg) => {
+                    let cond = test_ast.assume.as_ref().filter(|_| is_block);
+                    let span = cond.map_or(test_ast.span, |cond| cond.span());
                     diag.report(
-                        Diagnostic::error(test_ast.span, msg).with_code(codes::E_PARAM_ERROR),
+                        Diagnostic::error(span, wording(msg)).with_code(codes::E_PARAM_ERROR),
                     )?;
                 }
             }
@@ -398,7 +428,8 @@ pub fn check_parametric_tests(
                 }
                 Err(msg) => {
                     diag.report(
-                        Diagnostic::error(assume_expr.span(), msg).with_code(codes::E_PARAM_ERROR),
+                        Diagnostic::error(assume_expr.span(), wording(msg))
+                            .with_code(codes::E_PARAM_ERROR),
                     )?;
                 }
             }
@@ -415,14 +446,15 @@ pub fn check_parametric_tests(
                 Diagnostic::error(
                     assume_expr.span(),
                     format!(
-                        "test '{}' never runs: its assume excludes every combination of values",
-                        test_ast.name.as_str()
+                        "test '{}' never runs: its {} excludes every combination of values",
+                        test_ast.name.as_str(),
+                        if is_block { "condition" } else { "assume" }
                     ),
                 )
                 .with_code(codes::E_PARAM_ERROR),
             )?;
         }
-        check_params_have_values(TestId(idx as u32), &param_var_ids, prog, diag)?;
+        check_params_have_values(TestId(idx as u32), &param_var_ids, is_block, prog, diag)?;
     }
     Ok(())
 }
@@ -432,6 +464,7 @@ pub fn check_parametric_tests(
 fn check_params_have_values(
     tid: TestId,
     given: &BTreeMap<SmolStr, VarId>,
+    is_block: bool,
     prog: &Program,
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
@@ -439,22 +472,28 @@ fn check_params_have_values(
     let Some(info) = &test.info else {
         return Ok(());
     };
-    for (vid, (mid, span)) in params_read(prog, test.main, info) {
+    for (vid, (mid, span)) in params_read(prog, test.main, info, &test.checks) {
         let name = &prog.vars[vid.0 as usize].name;
-        if given.contains_key(name) {
+        let reader = &prog.machines[mid.0 as usize].name;
+        // The own parameter of a test with a block is another one, even with the same name.
+        if !is_block && given.contains_key(name) {
             continue;
         }
         diag.report(
             Diagnostic::error(
                 test.span,
                 format!(
-                    "test '{}' gives no value to global param '{name}', which '{}' reads",
-                    test.name, prog.machines[mid.0 as usize].name
+                    "test '{}' gives no value to global param '{name}', which '{reader}' reads",
+                    test.name
                 ),
             )
             .with_code(codes::E_PARAM_ERROR)
             .with_secondary(span, "read here")
-            .with_help(format!("list its values: `test param ({name} in [...])`")),
+            .with_help(if is_block {
+                format!("declare '{name}' as a parameter of '{reader}' instead")
+            } else {
+                format!("list its values: `test param ({name} in [...])`")
+            }),
         )?;
     }
     Ok(())

@@ -275,20 +275,30 @@ fn emit_monitor(
     w.blank();
 
     // 4. `Default` impl
-    w.block(
-        &format!("impl std::default::Default for {struct_name}"),
-        |w| {
-            w.block("fn default() -> Self", |w| {
-                w.writeln("Self::new()");
-            });
-        },
-    );
-    w.blank();
+    let param_ids = &m.fields[..m.param_count];
+    if param_ids.is_empty() {
+        w.block(
+            &format!("impl std::default::Default for {struct_name}"),
+            |w| {
+                w.block("fn default() -> Self", |w| {
+                    w.writeln("Self::new()");
+                });
+            },
+        );
+        w.blank();
+    }
+    let params: Vec<String> = (param_ids.iter())
+        .map(|vid| {
+            let ty = &core.vars[vid.0 as usize].ty;
+            format!("{}: {}", field_names[vid], reg.format_ptype(ty, true))
+        })
+        .collect();
+    let args: Vec<&str> = param_ids.iter().map(|v| field_names[v].as_str()).collect();
 
     // 5. Standalone pure monitor API
     w.block(&format!("impl {struct_name}"), |w| {
         // `new`
-        w.block("pub fn new() -> Self", |w| {
+        w.block(&format!("pub fn new({}) -> Self", params.join(", ")), |w| {
             w.writeln(&format!(
                 "{}__p_tmp_mon = Self {{",
                 if start_has_entry { "let mut " } else { "let " }
@@ -302,7 +312,11 @@ fn emit_monitor(
                     && !v.is_ghost
                     && let Some(fname) = field_names.get(&vid)
                 {
-                    w.writeln(&format!("{fname}: {},", reg.default_expr(&v.ty, true)));
+                    if param_ids.contains(&vid) {
+                        w.writeln(&format!("{fname},"));
+                    } else {
+                        w.writeln(&format!("{fname}: {},", reg.default_expr(&v.ty, true)));
+                    }
                 }
             }
             w.dedent();
@@ -328,9 +342,12 @@ fn emit_monitor(
 
         // `try_new`
         w.block(
-            "pub fn try_new() -> std::result::Result<Self, StepError>",
+            &format!(
+                "pub fn try_new({}) -> std::result::Result<Self, StepError>",
+                params.join(", ")
+            ),
             |w| {
-                w.writeln("let __p_tmp_mon = Self::new();");
+                w.writeln(&format!("let __p_tmp_mon = Self::new({});", args.join(", ")));
                 w.block(
                     "if let std::option::Option::Some(__p_tmp_err) = __p_tmp_mon.init_error",
                     |w| {

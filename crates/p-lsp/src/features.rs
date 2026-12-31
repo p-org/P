@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use p_diag::{Diagnostic, LabelStyle, Severity, codes};
 use p_sema::hir::{
     EVENT_HALT, EVENT_NULL, FunId, FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind,
-    HirStmt, MachineId, Program, PureId, VarId, VarRole,
+    HirStmt, HirTestDecl, MachineId, Program, PureId, VarId, VarRole,
 };
 use p_sema::ty::{PType, format_type};
 use p_sema::{BufferKind, InvariantGroupKind, MachineKind, SymbolRef, Temperature};
@@ -289,6 +289,7 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
             let machine_of_param = owner.filter(|m| m.params.contains(&vid));
             let word = match (v.is_ghost, machine_of_param) {
                 (_, Some(_)) => "",
+                _ if v.role == VarRole::TestParam => "",
                 (true, None) => "ghost var ",
                 (false, None) => "var ",
             };
@@ -308,6 +309,10 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
                 VarRole::Param => "parameter".to_string(),
                 VarRole::Local => "local variable".to_string(),
                 VarRole::GlobalParam => "global parameter".to_string(),
+                VarRole::TestParam => match test_of_param(prog, vid) {
+                    Some(test) => format!("parameter of test `{}`", test.name),
+                    None => "test parameter".to_string(),
+                },
                 VarRole::QuantBinder => "quantifier binder".to_string(),
             };
             format_md_block(&header, &[role_desc])
@@ -363,7 +368,25 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
                 .main
                 .map(|mid| format!(" [main={}]", prog.machines[mid.0 as usize].name))
                 .unwrap_or_default();
-            format_md_block(&format!("test {}{main_str}", t.name), &[])
+            if t.main_args.is_none() && t.checks.is_empty() && t.params.is_empty() {
+                return format_md_block(&format!("test {}{main_str}", t.name), &[]);
+            }
+            let mut header = format!("test {}", t.name);
+            if !t.params.is_empty() {
+                header.push_str(&format!("({})", format_params(prog, &t.params)));
+            }
+            let name = |mid: MachineId| prog.machines[mid.0 as usize].name.as_str();
+            let mut extra: Vec<String> = Vec::new();
+            extra.extend(t.main.map(|mid| format!("starts with `{}`", name(mid))));
+            if !t.checks.is_empty() {
+                let mut seen = BTreeSet::new();
+                let specs: Vec<&str> = (t.checks.iter())
+                    .filter(|used| seen.insert(used.spec))
+                    .map(|used| name(used.spec))
+                    .collect();
+                extra.push(format!("checks `{}`", specs.join("`, `")));
+            }
+            format_md_block(&header, &extra)
         }
         SymbolRef::Impl(iid) => {
             let imp = &prog.impls[iid.0 as usize];
@@ -414,6 +437,10 @@ fn format_fun_signature(prog: &Program, fid: FunId) -> String {
         f.name,
         format_params(prog, &f.params)
     )
+}
+
+fn test_of_param(prog: &Program, param: VarId) -> Option<&HirTestDecl> {
+    prog.tests.iter().find(|t| t.params.contains(&param))
 }
 
 fn format_params(prog: &Program, params: &[VarId]) -> String {
@@ -671,6 +698,18 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
                 VarRole::GlobalParam => {
                     check_global_value_ns_conflict(prog, new_name, sym)?;
                     check_global_value_capture_in_inner_scopes(prog, sym, new_name)?;
+                }
+                VarRole::TestParam => {
+                    check_global_value_ns_conflict(prog, new_name, sym)?;
+                    if let Some(test) = test_of_param(prog, vid)
+                        && (test.params.iter())
+                            .any(|&p| p != vid && prog.vars[p.0 as usize].name == new_name)
+                    {
+                        return Err(format!(
+                            "test '{}' already has a parameter '{new_name}'",
+                            test.name
+                        ));
+                    }
                 }
                 VarRole::Field => {
                     if let Some(mid) = v.owner_machine {
@@ -2906,9 +2945,11 @@ const P_KEYWORDS: &[&str] = &[
     "bool",
     "break",
     "case",
+    "check",
     "choose",
     "cold",
     "continue",
+    "cover",
     "creates",
     "data",
     "default",
@@ -2941,6 +2982,7 @@ const P_KEYWORDS: &[&str] = &[
     "invariant",
     "keys",
     "machine",
+    "main",
     "map",
     "module",
     "new",
@@ -2965,6 +3007,7 @@ const P_KEYWORDS: &[&str] = &[
     "start",
     "state",
     "string",
+    "system",
     "test",
     "this",
     "true",
@@ -2972,6 +3015,7 @@ const P_KEYWORDS: &[&str] = &[
     "values",
     "var",
     "when",
+    "where",
     "while",
 ];
 
@@ -2997,8 +3041,9 @@ fn buffer_annotation_words(sf: &SourceFile, offset: u32) -> Option<Vec<&'static 
     }
 }
 
-/// The name `M` if an argument of `new M(...)` can start at `offset`.
-fn machine_to_create(sf: &SourceFile, offset: u32) -> Option<&str> {
+/// The name `M` if an argument of `new M(...)`, `main M(...)` or `check M(...)` can start at
+/// `offset`.
+fn machine_with_arguments(sf: &SourceFile, offset: u32) -> Option<&str> {
     let mut before: Vec<_> = (lex(sf.id, &sf.text).tokens.into_iter())
         .take_while(|t| t.span.end <= offset)
         .filter(|t| t.kind != TokenKind::Eof)
@@ -3007,7 +3052,10 @@ fn machine_to_create(sf: &SourceFile, offset: u32) -> Option<&str> {
     if (before.last()).is_some_and(|t| t.kind == TokenKind::Ident && t.span.end == offset) {
         before.pop();
     }
-    use TokenKind::{Comma, Ident, LBrace, LBrack, LParen, New, RBrace, RBrack, RParen};
+    use TokenKind::{
+        Comma, Ident, LBrace, LBrack, LParen, Main, New, RBrace, RBrack, RParen, Semi,
+    };
+    let text = |span: Span| sf.text.get(span.start as usize..span.end as usize);
     if !matches!(before.last()?.kind, LParen | Comma) {
         return None;
     }
@@ -3024,12 +3072,32 @@ fn machine_to_create(sf: &SourceFile, offset: u32) -> Option<&str> {
         LParen | LBrack | LBrace => true,
         _ => false,
     })?;
-    match &before[..=open] {
-        [.., new, name, paren] if (new.kind, name.kind, paren.kind) == (New, Ident, LParen) => sf
-            .text
-            .get(name.span.start as usize..name.span.end as usize),
-        _ => None,
+    let [before_name @ .., name, paren] = &before[..=open] else {
+        return None;
+    };
+    if (name.kind, paren.kind) != (Ident, LParen) {
+        return None;
     }
+    // `check A(1), B(2), ...`: any of its specs.
+    let in_check = || {
+        let mut depth = 0usize;
+        let mut tokens = before_name.iter().rev();
+        let start = tokens.find(|t| {
+            match t.kind {
+                RParen | RBrack | RBrace => depth += 1,
+                LParen | LBrack | LBrace if depth > 0 => depth -= 1,
+                Comma | Semi | LParen | LBrack | LBrace | New | Main => {
+                    return depth == 0 && t.kind != Comma;
+                }
+                Ident => return depth == 0 && text(t.span) == Some("check"),
+                _ => {}
+            }
+            false
+        });
+        start.is_some_and(|t| t.kind == Ident)
+    };
+    let named = matches!(before_name.last()?.kind, New | Main) || in_check();
+    named.then(|| text(name.span)).flatten()
 }
 
 pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<CompletionItem> {
@@ -3058,7 +3126,8 @@ pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<Com
         }
     };
 
-    if let Some(name) = file.and_then(|sf| machine_to_create(sf, position_to_offset(sf, pos))) {
+    if let Some(name) = file.and_then(|sf| machine_with_arguments(sf, position_to_offset(sf, pos)))
+    {
         // There is no program after `new M(a = 1, `, which does not parse yet.
         for sf in snap.source_map.files() {
             for decl in parse(sf.id, &sf.text).file.decls {

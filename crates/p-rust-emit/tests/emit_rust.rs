@@ -2174,3 +2174,69 @@ fn main() {
     assert!(!plain.contains("fn enabled_actions") && !plain.contains("fn act("));
     assert!(!emitted.machines_rs.contains("PlainAction"));
 }
+
+#[test]
+fn a_monitor_takes_the_parameters_of_its_spec() {
+    let core = compile_source(
+        "spec_parameters.p",
+        r#"
+event eNumber: int;
+spec AtMost(most: int, name: string, bad: set[int]) observes eNumber {
+    var seen: int;
+    start state S {
+        entry { assert most > 0, "nothing can be allowed"; seen = most; }
+        on eNumber do (n: int) {
+            seen = seen + 1;
+            assert n <= most && !(n in bad), format("{0}: {1} after {2}", name, n, seen);
+        }
+    }
+}
+spec Positive observes eNumber { on eNumber do (n: int) { assert n > 0; } }
+machine Driver { entry { announce eNumber, 1; } }
+test tc { system { Driver }; main Driver; check AtMost(5, "low", default(set[int])), Positive; }
+"#,
+    );
+    let options = RustEmitOptions {
+        crate_name: Some("spec_parameters".to_string()),
+        emit_machines: false,
+        emit_monitors: true,
+        ..RustEmitOptions::default()
+    };
+    let emitted = emit_rust(&core, &options).unwrap();
+    // A spec without parameters needs no arguments, and only it has a default.
+    assert!(
+        !emitted
+            .monitors_rs
+            .contains("impl std::default::Default for AtMostMonitor")
+    );
+    assert!(
+        emitted
+            .monitors_rs
+            .contains("impl std::default::Default for PositiveMonitor")
+    );
+    let harness = r##"
+use std::collections::BTreeSet;
+use spec_parameters::monitors::{AtMostMonitor, PositiveMonitor};
+use spec_parameters::types::Event;
+
+fn main() {
+    let bad = BTreeSet::from([3]);
+    let mut low = AtMostMonitor::new(5, "low".to_string(), bad.clone());
+    let mut high = AtMostMonitor::new(9, "high".to_string(), BTreeSet::new());
+    low.on_event(&Event::ENumber(5)).unwrap();
+    for n in [3, 5, 7] {
+        high.on_event(&Event::ENumber(n)).unwrap();
+    }
+    // The start state's entry code has run, with the arguments.
+    let error = |r: Result<_, _>| format!("{:?}", r.map(|_: ()| ()).unwrap_err());
+    let found = error(low.on_event(&Event::ENumber(3)).map(|_| ()));
+    assert!(found.contains("low: 3 after 7"), "{found}");
+    let found = error(high.on_event(&Event::ENumber(10)).map(|_| ()));
+    assert!(found.contains("high: 10 after 13"), "{found}");
+    let found = format!("{:?}", AtMostMonitor::try_new(0, String::new(), bad).err().unwrap());
+    assert!(found.contains("nothing can be allowed"), "{found}");
+    PositiveMonitor::default().on_event(&Event::ENumber(1)).unwrap();
+}
+"##;
+    compile_and_run_generated("spec_parameters", &emitted, Some(harness));
+}

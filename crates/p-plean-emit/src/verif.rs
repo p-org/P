@@ -20,6 +20,7 @@ use crate::checks::children;
 use crate::expr::{
     PureMeta, SpecExprCtx, can_check_at_call, collect_spec_refs_transitive, state_names,
 };
+use crate::specs::spec_params;
 use crate::types::{TypeRegistry, sanitize_ident};
 use crate::writer::LeanWriter;
 
@@ -58,6 +59,16 @@ pub(crate) fn emit_functions(
         w.span_marker(format!("param:{vname}"), v.span);
         w.writeln(&format!("function {vname} : {vty}"));
         emitted = true;
+    }
+
+    // So are the parameters of specs.
+    for &mid in pures.specs.lowered.keys() {
+        for (v, constant) in spec_params(core, &core.machines[mid.0 as usize]) {
+            let vty = types.format_ptype(core, &v.ty, false);
+            w.span_marker(format!("param:{constant}"), v.span);
+            w.writeln(&format!("function {constant} : {vty}"));
+            emitted = true;
+        }
     }
 
     // `pure` declarations in deterministic declaration order.
@@ -237,7 +248,8 @@ pub(crate) fn has_usable_ensures(core: &CoreProgram, f: &IrFun) -> bool {
 /// Emits `init-holds (...)` declarations from `core.verif.inits` in deterministic order.
 ///
 /// A variable of a machine that no `init-condition` mentions starts with the default of its type,
-/// as in P. PLean would leave it arbitrary.
+/// as in P. PLean would leave it arbitrary. For a variable that holds a machine, the proof covers
+/// more than the default, `null`: it can also be any machine that exists.
 ///
 /// A parameter can have any value that its type allows: the proof begins when the driver has created
 /// the machines, and then they have their arguments.
@@ -275,6 +287,8 @@ pub(crate) fn emit_inits(
                 } else if is_default_init_field_type(&v.ty) && !given.contains(&vid) {
                     let dflt = types.default_expr(core, &v.ty);
                     clauses.push(format!("(m.{v_name} = {dflt})"));
+                } else if !given.contains(&vid) {
+                    clauses.extend(existing_machine(core, &v.ty, &format!("m.{v_name}")));
                 }
             }
             if !clauses.is_empty() {

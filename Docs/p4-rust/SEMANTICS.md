@@ -15,7 +15,8 @@
 ## 2. Steps
 
 - **2.1 Segments.** A machine takes input only when it starts a handler, starts its first entry code, fires an action, runs `on idle`, or resumes a `receive`. From one such point to the next is a *segment*. Nothing another machine does can change what a segment computes, except through an assertion or `assume` that reads a spec's state. **[D]**
-- **2.1a Start of a test.** The test creates its main machine, with the argument the test gives, and does nothing else. The main machine is an ordinary machine: others may run while its entry code creates the system. **[D]**
+- **2.1a Start of a test.** The test starts the specs it checks (5.1), then creates its main machine, with the arguments the test gives, and does nothing else. The main machine is an ordinary machine: others may run while its entry code creates the system. **[D]**
+- **2.1b Arguments in a test** are computed once, before anything runs. Their code has no effects: it cannot send, create, choose, print or assert. If an argument has no value, for example because it divides by zero, every run of the test fails at its start. **[D]**
 - **2.2 Interleaving.** `send`, `announce` and `new` are the *visible operations*. Other machines may run before any of them. **[D]** They may also run before an `assume`, and before an assertion that reads shared state. `choose` and `$` are not such points.
 - **2.2a `send all ts, e, x`** evaluates `ts` and `x` once, then does one `send` per machine: in order for a `seq`, in any order for a `set`. **[D]** A checker may use one order for a set if nobody observes `e` and no target needs the switch in 2.4.
 - **2.3 Specs at a send.** A `send` or `announce` runs every attached spec that observes the event, one after another, to completion, before anything else in the system happens. **[D] [P3]**
@@ -62,6 +63,7 @@ If a segment fails, a checker that skips switches may report that failure instea
 ## 5. Specs
 
 - **5.1** Specs have no buffer and cannot send or create. They run only at 2.3 and at the start of a test, before its main machine is created.
+- **5.1a** `check S(1), S(2);` runs two instances of `S`. Each has its own state, and its own parameters, which never change. A test runs only the specs that it checks, and the compiler warns about a test without any. **[D]**
 - **5.2** A spec's own `goto` and `raise` finish at once, entry code included.
 - **5.3** A spec with no handler for an event it observes is an error, unless its state ignores the event. **[P3]** A spec sees only `send` and `announce` from the modules it is attached to. It never sees `raise` or deliveries. `check S in M` requires that M can send everything S observes. **[D]**
 - **5.4 `hot` and `cold`** are judged after every 2.3, not only at the end of a handler.
@@ -124,6 +126,7 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 - Not covered, and reported so: specs with loops, `announce` in a loop, sends of events held in variables, and spec assertions that quantify over machines or messages.
 - A proof starts without messages. So an event that no machine sends never occurs in it, and neither does what follows from that event. The report names the handled events that can never occur. To cover them, add a machine that sends the first message.
 - A proof starts with any number of machines, each in its start state, with the default value in its fields. A field that an `init-condition` mentions can start with any value that the condition allows. A parameter can start with any value of its type, because the proof does not know who created the machine: state what you need about it in an `init-condition`.
+- A spec's parameters are constants without a known value, `S.p` in an invariant. The proof covers every value that the `init-condition` declarations allow, whatever arguments a test gives. Repeat in an invariant what a step needs to know about them. A `check` line has no meaning in a proof.
 - Not covered, and reported so: a machine with parameters that is created in a loop.
 - Not possible to say in an invariant: which machine sent an event. If two events of one handler wait and a spec needs them in order, the proof may need that.
 
@@ -157,6 +160,7 @@ The project owner has not confirmed this section yet, and `FORMAL_SEMANTICS.md` 
 - **14.1 What a log says.** Timestamps order the events. Where they are equal or missing, the `seq` numbers order the events of one host, or else the order of its lines does. For events of different hosts, the order is then open. A log stands for every order of its events that fits.
 - **14.2 Verdicts.** One instance of a spec sees the whole log, as in a model. The log **passes** if it is complete for the events that the spec observes and the spec holds in every such order. It is a **violation** if the spec fails in every such order, whatever may be missing. Otherwise it is **inconclusive**. So is a log that ends with a hot spec, because what the spec waits for may come later, and a log without any event that a spec observes.
 - **14.3 The tool is stricter than 14.2.** It does not try the orders. If it cannot tell the order of two neighbouring observed events, it says `inconclusive`, even if the spec gives the same result either way. It also says so if there is any line that it does not understand, because it cannot know what that line hides. Only a violation before those places still counts.
+- **14.3a Specs with parameters** get their arguments from a test: `p observe -tc <test>` runs the specs that this test checks. The rest of the test plays no role.
 - **14.4 Timestamps of different hosts are trusted.** If their clocks differ, the tool may see the events in a wrong order, and then a pass or a violation can be wrong.
 - **14.5 Keys.** The key of an event, such as an account or a lock, says that the event does not concern events with other keys. The tool checks this: it also runs one instance of each spec per key, and if the results differ, it says `inconclusive`. `--per-key` states that every spec is meant to have one instance per key. The tool then leaves out the run over the whole log, so a violation that takes events of two keys does not show.
 

@@ -128,13 +128,11 @@ There are two ways of compiling a P program:
             <PFile>./PSpec/</PFile>
             <PFile>./PTst/</PFile>
         </InputFiles>
-        <OutputDir>./PGenerated/</OutputDir>
         </Project>
         ```
         The `<InputFiles>` block provides all the P files that must be compiled together for this project.
         In `<PFile>` one can either specify the path to a P file or to a folder and the P compiler includes all the `*.p` files in the folder during compilation.
-        The `<ProjectName>` block provides the name for the project which is used as the output file name for the generated code.
-        The `<OutputDir>` block provides the output directory for the generated code.
+        The `<ProjectName>` block provides the name of the project.
         Finally, the `<IncludeProject>` block provides a path to other P projects that must be included as dependencies during compilation.
         The P compiler simply recursively copies all the P files in the dependency projects (transitively including all P files in dependent projects) and compiles them together.
         This feature provides a way to split the P models for a large system into sub projects that can share models.

@@ -37,7 +37,6 @@ class ErrorCategory(Enum):
     FOREACH_ITERATOR = "foreach_iterator"
     TYPE_MISMATCH = "type_mismatch"
     DUPLICATE_DECLARATION = "duplicate_declaration"
-    UNHANDLED_EVENT = "unhandled_event"
     NULL_TARGET = "null_target"
     INVALID_CHARACTER = "invalid_character"
     UNBALANCED_BRACES = "unbalanced_braces"
@@ -64,7 +63,6 @@ CODE_CLASSIFICATION: Dict[str, Tuple[ErrorType, ErrorCategory]] = {
     "E0203": (ErrorType.TYPE, ErrorCategory.TYPE_MISMATCH),
     "E0210": (ErrorType.TYPE, ErrorCategory.FOREACH_ITERATOR),
     "E0220": (ErrorType.TYPE, ErrorCategory.NULL_TARGET),
-    "E0301": (ErrorType.SEMANTIC, ErrorCategory.UNHANDLED_EVENT),
     "E0304": (ErrorType.SEMANTIC, ErrorCategory.DUPLICATE_DECLARATION),
     "E0402": (ErrorType.SEMANTIC, ErrorCategory.DUPLICATE_DECLARATION),
     "E0405": (ErrorType.SEMANTIC, ErrorCategory.MISSING_DECLARATION),
@@ -145,7 +143,6 @@ class PCompilerErrorParser:
         ErrorCategory.UNDEFINED_VARIABLE: "Declare the variable before using it with 'var varName: Type;'",
         ErrorCategory.MISSING_DECLARATION: "Ensure the referenced function, state, machine, interface, or module is declared.",
         ErrorCategory.DUPLICATE_DECLARATION: "Remove the duplicate declaration or rename one of them.",
-        ErrorCategory.UNHANDLED_EVENT: "Add a handler for the event with 'on eEvent do Handler;' or 'ignore eEvent;'",
         ErrorCategory.NULL_TARGET: "Ensure the target machine is initialized before sending.",
         ErrorCategory.INVALID_CHARACTER: "Remove invalid characters (like markdown code fences ```) from the file.",
         ErrorCategory.MISSING_SEMICOLON: "Add a semicolon at the end of the statement.",

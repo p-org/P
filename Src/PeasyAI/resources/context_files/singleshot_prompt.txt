@@ -12,7 +12,6 @@ Include PSrc/, PSpec/, and PTst/ directories
 Create a .pproj file in the project root directory with proper XML configuration:
 - ProjectName: {project_name}
 - InputFiles: References to PSrc, PSpec, and PTst directories
-- OutputDir: Directory for generated code (PGenerated)
 </pproj_config>
 
 <enums_and_types>

@@ -811,12 +811,10 @@ fn run_check_or_conformance_mode(
                         }
                     }
                     EngineKind::BugFinding => {
-                        let strategy = Strategy::Random;
                         let bf_cfg = CheckConfig {
                             schedules: dirs.schedules.max(20),
                             max_steps: dirs.max_steps,
                             seed: 0x5034_5445_5354,
-                            strategy: strategy.clone(),
                             workers: 1,
                             transport,
                             run_lints: false,
@@ -840,8 +838,10 @@ fn run_check_or_conformance_mode(
                             dirs,
                             &outcome,
                         )?;
-                        if let Some(seed) = outcome.winning_seed {
-                            winning_bf_seed = Some((strategy, seed));
+                        if let (Some(seed), Some(found_by)) =
+                            (outcome.winning_seed, &outcome.report.replay)
+                        {
+                            winning_bf_seed = Some((Strategy::parse(found_by)?, seed));
                         }
                         report.engines_run.push("bugfinding".to_string());
                     }

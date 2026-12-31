@@ -25,6 +25,7 @@ use crate::explicit::engine::{
 };
 use crate::explicit::{ExplicitConfig, ExplicitMode, ExplicitOutcome, NoReduction, Reduction};
 use crate::limits::LimitKind;
+use crate::properties::add_reports;
 use crate::quality::coverage::CoverageAggregator;
 use crate::report::{CheckReport, Exploration, Verdict};
 
@@ -193,6 +194,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
     cov_agg.merge_snapshot(&explicit_out.check.coverage_snapshot);
 
     let mut specs_without_events = explicit_out.check.report.specs_without_events.clone();
+    let mut properties = explicit_out.check.report.properties.clone();
     let mut cut_at_step_bound = 0usize;
     let mut winning_arm: Option<CheckOutcome> = None;
     let mut timed_out = explicit_out.check.timed_out;
@@ -252,6 +254,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
             shrink_bug_trace: config.shrink_bug_trace,
             collect_coverage: true,
             stop_on_first_bug: true,
+            invariants: config.invariants,
         };
 
         let arm_out = BugFindingEngine::check_with_context(
@@ -266,6 +269,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
 
         total_schedules += arm_out.report.schedules_explored;
         total_pruned += arm_out.pruned_schedules;
+        add_reports(&mut properties, &arm_out.report.properties);
         specs_without_events.retain(|s| arm_out.report.specs_without_events.contains(s));
         cut_at_step_bound += arm_out.report.exploration.schedules_cut_at_step_bound;
         cov_agg.merge_snapshot(&arm_out.coverage_snapshot);
@@ -313,6 +317,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
         },
         liveness: phase1.liveness,
         specs_without_events,
+        properties,
         bugs_found,
         lints,
         bug,

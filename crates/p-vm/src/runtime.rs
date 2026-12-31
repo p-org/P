@@ -22,6 +22,7 @@ use crate::meta::{
     ActionKind, FairStep, MachineInstanceId, SendTarget, StepAction, TemperatureSummary,
     TransitionMeta, VmError,
 };
+use crate::property::{PropertyWatch, Record};
 use crate::replay::{CoverageTracker, TraceEventKind, TraceRecorder};
 use crate::value::{StringInterner, Value};
 
@@ -76,6 +77,9 @@ pub struct RuntimeConfig {
     pub spec_events: Option<SpecEventLog>,
     /// A `send all` over a set always goes in the order of the set, as in generated Rust.
     pub send_all_in_order: bool,
+    /// The invariants to evaluate after each step, if any. The history that they need is then
+    /// part of the state.
+    pub properties: Option<Arc<PropertyWatch>>,
 }
 
 impl Default for RuntimeConfig {
@@ -86,6 +90,7 @@ impl Default for RuntimeConfig {
             default_buffer: BufferKind::Queue,
             spec_events: None,
             send_all_in_order: false,
+            properties: None,
         }
     }
 }
@@ -366,6 +371,9 @@ pub struct Runtime {
     pub(crate) step_count: u64,
     /// The setup is not over (see [`Runtime`], "The setup").
     pub(crate) in_setup: bool,
+    pub(crate) record: Record,
+    /// For each property, see [`crate::property::PropertyWatch::sampling`]. No part of the state.
+    pub(crate) credit: Vec<i64>,
     pub(crate) trace: Option<TraceRecorder>,
     pub(crate) coverage: Option<CoverageTracker>,
     /// What the last step did if it failed (see [`Runtime::take_failed_meta`]).
@@ -493,6 +501,8 @@ impl Runtime {
             dirty_machines: Vec::new(),
             step_count: 0,
             in_setup: false,
+            record: Record::default(),
+            credit: Vec::new(),
             trace,
             coverage,
             failed_meta: None,
@@ -511,6 +521,7 @@ impl Runtime {
         next_instance_id: u32,
         step_count: u64,
         in_setup: bool,
+        record: Record,
     ) -> Self {
         let dirty_monitors = (0..monitors.len()).collect();
         let dirty_machines = (0..machines.len()).collect();
@@ -529,6 +540,8 @@ impl Runtime {
             dirty_machines,
             step_count,
             in_setup,
+            record,
+            credit: Vec::new(),
             trace: None,
             coverage: None,
             failed_meta: None,
@@ -751,7 +764,7 @@ impl Runtime {
     // ---- Internal instance & dirty management ----
 
     #[inline]
-    fn actor_index(&self, id: MachineInstanceId) -> Option<usize> {
+    pub(crate) fn actor_index(&self, id: MachineInstanceId) -> Option<usize> {
         let raw = id.0 as usize;
         if raw < self.monitors.len() {
             return None;
@@ -782,7 +795,7 @@ impl Runtime {
         }
     }
 
-    fn default_value_for_type(&self, ty: &PType) -> Value {
+    pub(crate) fn default_value_for_type(&self, ty: &PType) -> Value {
         match ty {
             PType::Foreign(fid) => self
                 .code
@@ -1117,6 +1130,12 @@ impl Runtime {
             .any(|mon| self.monitor_observes(mon, sender_iface, event_id))
     }
 
+    /// Whether a spec or an invariant can tell when a machine behind `sender_iface` sends
+    /// `event_id`.
+    fn is_send_seen(&self, sender_iface: Option<u32>, event_id: u32) -> bool {
+        self.is_observed(sender_iface, event_id) || self.remembers_order(event_id)
+    }
+
     /// The first of `targets` to which a handler sends `event` without a pause, that is, where it
     /// makes no difference when the message arrives. A `send all` sends to those first, which is
     /// no choice: for every run in which such a message comes later, there is one with the same
@@ -1127,7 +1146,7 @@ impl Runtime {
         event: &Value,
         targets: &[Value],
     ) -> Option<usize> {
-        if matches!(event, Value::Event(id) if self.is_observed(sender_iface, *id)) {
+        if matches!(event, Value::Event(id) if self.is_send_seen(sender_iface, *id)) {
             return None;
         }
         targets.iter().position(|target| match target {
@@ -1187,7 +1206,7 @@ impl Runtime {
     fn takeable_messages(&self, m: &MachineInstance) -> Vec<usize> {
         let state_def = &self.code.machines[m.machine_id as usize].states[m.state as usize];
         let kind = self.buffer_kind(m.machine_id);
-        buffer::takeable(kind, &m.queue, &self.strings, |qe| match &m.stage {
+        let skipped = |qe: &QueuedEvent| match &m.stage {
             MachineStage::WaitingReceive { cases, .. } => {
                 qe.event_id != CODE_EVENT_HALT
                     && !cases.iter().any(|c| c.events.contains(&qe.event_id))
@@ -1196,6 +1215,9 @@ impl Runtime {
                 state_def.handlers.get(&qe.event_id),
                 Some(StateActionCode::Defer)
             ),
+        };
+        buffer::takeable(kind, &m.queue, &self.strings, skipped, |event| {
+            self.remembers_order(event)
         })
     }
 
@@ -1619,7 +1641,7 @@ impl Runtime {
         let actor_id = self.machines[actor_idx].id;
         let machine_id = self.machines[actor_idx].machine_id;
         self.machines[actor_idx].halted = true;
-        self.machines[actor_idx].queue.clear();
+        self.discard_messages(actor_idx);
         self.machines[actor_idx].stage = MachineStage::Idle;
         self.machines[actor_idx].ready_actions.clear();
         self.mark_machine_dirty(actor_idx);
@@ -1736,6 +1758,12 @@ impl Runtime {
             VmError::InvalidOperation(format!("invalid target machine id {}", target.0))
         })?;
         if self.machines[target_idx].halted {
+            let message = QueuedEvent {
+                event_id,
+                payload,
+                sender: Some(sender),
+            };
+            self.note_dropped(target, &message);
             return Ok(());
         }
         if let Some(limit) = self.config.max_queue_size
@@ -1842,6 +1870,7 @@ impl Runtime {
                         match owner {
                             ExecOwner::Actor(i) => {
                                 self.machines[i].fields[slot as usize] = v;
+                                self.note_assigned(i, slot);
                                 self.mark_machine_dirty(i);
                             }
                             ExecOwner::Monitor(i) => {
@@ -2266,7 +2295,7 @@ impl Runtime {
                                 "monitor cannot send events".into(),
                             ));
                         };
-                        self.in_setup = false;
+                        self.end_setup()?;
                         let sender_id = self.machines[actor_idx].id;
                         let sender_iface = self.machines[actor_idx].interface_id;
                         let target_val = frame.regs[target_reg as usize].clone();
@@ -2314,7 +2343,7 @@ impl Runtime {
                         // Decided by the event and the kind of the target only: looking at
                         // whether the target has halted would make the pause itself depend on
                         // what other machines did.
-                        let observed = self.is_observed(sender_iface, ev_id);
+                        let observed = self.is_send_seen(sender_iface, ev_id);
                         let ordered =
                             self.arrival_order_matters(self.machines[target_idx].machine_id);
                         if ctx.visible && (observed || ordered) {
@@ -2354,6 +2383,7 @@ impl Runtime {
                         // Synchronous monitor notification (matching P semantics: `send` notifies
                         // observing monitors attached to sender's interface before enqueuing).
                         self.notify_monitors(sender_iface, ev_id, &payload, ctx)?;
+                        self.note_sent(sender_id, target_id, ev_id, &payload);
                         if observed && ordered {
                             return Ok(StepOutcome::SuspendSend {
                                 target: target_id,
@@ -2371,7 +2401,7 @@ impl Runtime {
                                 "monitor cannot execute 'announce'".into(),
                             ));
                         };
-                        self.in_setup = false;
+                        self.end_setup()?;
                         let ev_val = frame.regs[ev_reg as usize].clone();
                         let payload = opt_payload
                             .map(|r| frame.regs[r as usize].clone())
@@ -2905,7 +2935,7 @@ impl Runtime {
         }
     }
 
-    fn value_matches_type(&self, val: &Value, ty: &PType) -> bool {
+    pub(crate) fn value_matches_type(&self, val: &Value, ty: &PType) -> bool {
         match ty {
             PType::Any | PType::Error => true,
             PType::Data => !value_contains_machine_or_foreign(val),
@@ -3011,7 +3041,7 @@ impl Runtime {
             || required.is_subset(&self.code.machines[inst.machine_id as usize].receives)
     }
 
-    fn coerce_value(&self, val: Value, target_ty: &PType) -> Result<Value, VmError> {
+    pub(crate) fn coerce_value(&self, val: Value, target_ty: &PType) -> Result<Value, VmError> {
         match target_ty {
             PType::Int => match val {
                 Value::Int(i) => Ok(Value::Int(i)),
@@ -3069,7 +3099,10 @@ impl Runtime {
 
     fn record_error_if_tracing(&mut self, err: &VmError) {
         if let Some(ref mut trace) = self.trace {
-            let (machine, span) = trace.take_fault().unzip();
+            let (machine, span) = match err {
+                VmError::PropertyViolated(violation) => (None, Some(violation.span)),
+                _ => trace.take_fault().unzip(),
+            };
             let kind = TraceEventKind::Error {
                 error: err.clone(),
                 machine,
@@ -3082,7 +3115,8 @@ impl Runtime {
         self.failed_meta = None;
         let mut ctx = StepCtx::new(self.config.max_instructions_per_step);
         let mut started = None;
-        let result = self.run_step(action, &mut ctx, &mut started);
+        let result =
+            (self.run_step(action, &mut ctx, &mut started)).and_then(|()| self.check_invariants());
         let meta = started.map(|(actor, kind)| ctx.into_meta(actor, kind));
         match (result, meta) {
             (Ok(()), Some(meta)) => Ok(meta),
@@ -3293,7 +3327,7 @@ impl Runtime {
                             .or_else(|| self.find_next_dequeue_index(&self.machines[actor_idx]));
 
                         if let Some(q_idx) = resolved_idx {
-                            let qe = self.machines[actor_idx].queue.remove(q_idx).unwrap();
+                            let qe = self.take_message(actor_idx, q_idx);
                             if let Some(ref mut trace) = self.trace {
                                 let mid = self.machines[actor_idx].machine_id;
                                 let mdef = &self.code.machines[mid as usize];
@@ -3383,7 +3417,7 @@ impl Runtime {
                         };
 
                         if let Some((q_idx, opt_c_idx)) = resolved_match {
-                            let qe = self.machines[actor_idx].queue.remove(q_idx).unwrap();
+                            let qe = self.take_message(actor_idx, q_idx);
                             match opt_c_idx {
                                 None => {
                                     // A machine in `receive` also takes `halt`. The rest of the
@@ -3612,7 +3646,9 @@ impl Runtime {
             }
             self.mark_machine_dirty(actor_idx);
         }
-        self.in_setup = setup_goes_on;
+        if !setup_goes_on {
+            self.end_setup()?;
+        }
 
         self.update_ready_actions(actor_idx, ctx)
     }
@@ -3727,7 +3763,7 @@ fn value_contains_machine_or_foreign(val: &Value) -> bool {
 }
 
 /// Evaluates P's `format(template, arg0, arg1, ...)` interpolation (`{0}`, `{{`, `}}`).
-fn format_p_string(
+pub(crate) fn format_p_string(
     template: &str,
     args: &[Value],
     strings: &StringInterner,

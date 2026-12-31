@@ -19,6 +19,7 @@ use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::codec::{decode_canonical, encode_canonical, encode_state_key};
 use p_vm::hash::hash_full_with_unhashed;
+use p_vm::property::PropertyWatch;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
 use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
 use p_vm::{BufferKind, ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
@@ -36,6 +37,9 @@ use crate::explicit::{
     StateKeyMode,
 };
 use crate::limits::{LimitKind, LimitLog};
+use crate::properties::{
+    config_for_replay, drop_unsafe_reductions, properties_for, property_reports,
+};
 use crate::quality::coverage::CoverageAggregator;
 use crate::quality::lint::run_lints;
 use crate::quality::shrink::{DEFAULT_MAX_SHRINK_REPLAYS, shrink_bug_trace};
@@ -282,9 +286,11 @@ impl ExplicitEngine {
         sm: Option<&SourceMap>,
         config: &ExplicitConfig,
     ) -> ExplicitOutcome {
-        let mut out = Self::run_configured(core, Arc::clone(&code), plan_idx, registry, sm, config);
-        out.check.report.reductions_without_effect =
-            reductions_without_effect(&code, plan_idx, config, &out);
+        let (config, mut dropped) = drop_unsafe_reductions(core, &code, plan_idx, config);
+        let mut out =
+            Self::run_configured(core, Arc::clone(&code), plan_idx, registry, sm, &config);
+        dropped.extend(reductions_without_effect(&code, plan_idx, &config, &out));
+        out.check.report.reductions_without_effect = dropped;
         out
     }
 
@@ -365,7 +371,7 @@ impl ExplicitEngine {
             let deadline = config
                 .timeout_ms
                 .map(|ms| start_time + Duration::from_millis(ms));
-            let runtime_config = runtime_config_for(&code, config);
+            let runtime_config = runtime_config_for(core, &code, plan_idx, config);
             let mut run_res = match config.mode {
                 ExplicitMode::Bfs => run_parallel_bfs(
                     Arc::clone(&code),
@@ -459,7 +465,7 @@ impl ExplicitEngine {
         let deadline = config
             .timeout_ms
             .map(|ms| start_time + Duration::from_millis(ms));
-        let runtime_config = runtime_config_for(&code, config);
+        let runtime_config = runtime_config_for(core, &code, plan_idx, config);
         let keyer = StateKeyer::for_config(&code, plan_idx, config);
 
         let mut run_res = match config.mode {
@@ -620,8 +626,15 @@ pub fn dpor_obstacle(code: &Code, plan_idx: usize, default_buffer: BufferKind) -
     })
 }
 
-pub(crate) fn runtime_config_for(code: &Code, config: &ExplicitConfig) -> RuntimeConfig {
+pub(crate) fn runtime_config_for(
+    core: &CoreProgram,
+    code: &Code,
+    plan_idx: usize,
+    config: &ExplicitConfig,
+) -> RuntimeConfig {
     RuntimeConfig {
+        properties: properties_for(Some(core), code, plan_idx, config.invariants)
+            .map(PropertyWatch::new),
         spec_events: Some(SpecEventLog::new(code)),
         max_queue_size: config.max_queue_size,
         default_buffer: config.default_buffer,
@@ -1588,7 +1601,9 @@ fn run_parallel_bfs(
                             local.limits.hit(LimitKind::StateRestore);
                             continue;
                         };
-                        let rt = rt.with_spec_events(runtime_config.spec_events.clone());
+                        let rt = rt
+                            .with_spec_events(runtime_config.spec_events.clone())
+                            .with_properties(runtime_config.properties.clone());
                         let enabled = rt.enabled_actions();
                         for (act_idx, action) in enabled.into_iter().enumerate() {
                             if stop_ref.load(Ordering::Relaxed) {
@@ -1915,7 +1930,9 @@ fn run_parallel_split_dfs(
                         local.limits.hit(LimitKind::StateRestore);
                         continue;
                     };
-                    let start_rt = start_rt.with_spec_events(runtime_config.spec_events.clone());
+                    let start_rt = start_rt
+                        .with_spec_events(runtime_config.spec_events.clone())
+                        .with_properties(runtime_config.properties.clone());
                     let start_enabled = start_rt.enabled_actions();
                     if start_enabled.is_empty() {
                         continue;
@@ -2341,10 +2358,12 @@ pub(crate) fn finalize_outcome(
     });
 
     let specs_without_events = specs_without_events(&code, plan_idx, &runtime_config);
+    let properties = property_reports(&runtime_config, true, sm);
 
     let (bugs_found, bug_summary, exec_trace): (usize, Option<BugSummary>, Option<ExecutionTrace>) =
         if let Some(found) = run_res.found_bug {
             let original_steps = found.actions.len();
+            let runtime_config = config_for_replay(&runtime_config, found.category, &found.message);
             let final_actions =
                 if config.shrink_bug_trace && !found.is_liveness_cycle && original_steps > 1 {
                     let shrunk = shrink_bug_trace(
@@ -2400,6 +2419,7 @@ pub(crate) fn finalize_outcome(
         },
         liveness,
         specs_without_events,
+        properties,
         lints: lint_json,
         bug: bug_summary,
         coverage: Some(cov_agg.to_summary(&code)),

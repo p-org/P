@@ -1063,6 +1063,12 @@ impl StringInterner {
         id
     }
 
+    /// The id of `s`, if it is already interned.
+    #[inline]
+    pub fn find(&self, s: &str) -> Option<StrId> {
+        self.index.get(s).copied()
+    }
+
     /// Resolves `id` to its string slice, or `None` if out of range.
     #[inline]
     pub fn resolve(&self, id: StrId) -> Option<&str> {

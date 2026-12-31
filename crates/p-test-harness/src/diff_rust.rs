@@ -1452,6 +1452,7 @@ fn vm_error_tag(err: &VmError) -> String {
             "AssumptionFailed".to_string()
         }
         VmError::InvalidOperation(_) => "InvalidOperation".to_string(),
+        VmError::PropertyViolated(_) => "PropertyViolated".to_string(),
     }
 }
 

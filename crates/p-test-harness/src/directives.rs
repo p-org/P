@@ -120,8 +120,11 @@ impl ExpectedBug {
             "NullTarget" | "null_target" => Ok(Self(BugCategory::NullTarget)),
             "Deadlock" | "deadlock" => Ok(Self(BugCategory::Deadlock)),
             "LivenessViolation" | "liveness_violation" => Ok(Self(BugCategory::LivenessViolation)),
+            "InvariantViolation" => Ok(Self(BugCategory::InvariantViolation)),
+            "InitConditionViolation" => Ok(Self(BugCategory::InitConditionViolation)),
+            "AxiomViolation" => Ok(Self(BugCategory::AxiomViolation)),
             other => Err(format!(
-                "unknown BugCategory '{other}' (expected AssertionFailure | UnhandledEvent | NullTarget | Deadlock | LivenessViolation)"
+                "unknown BugCategory '{other}' (expected AssertionFailure | UnhandledEvent | NullTarget | Deadlock | LivenessViolation | InvariantViolation | InitConditionViolation | AxiomViolation)"
             )),
         }
     }
@@ -144,6 +147,8 @@ pub enum ExpectVerdict {
     Incomplete(LimitKind),
     /// Every run was discarded by a false `assume`.
     Discarded,
+    /// No bug, but some invariant was not checked.
+    InvariantsNotChecked,
 }
 
 impl ExpectVerdict {
@@ -158,6 +163,9 @@ impl ExpectVerdict {
         if s.eq_ignore_ascii_case("discarded") {
             return Ok(Self::Discarded);
         }
+        if s.eq_ignore_ascii_case("invariants-not-checked") {
+            return Ok(Self::InvariantsNotChecked);
+        }
         if let Some(rest) = s
             .strip_prefix("incomplete(")
             .and_then(|r| r.strip_suffix(')'))
@@ -167,7 +175,7 @@ impl ExpectVerdict {
                 .ok_or_else(|| format!("unknown limit '{rest}' in `incomplete(..)`"));
         }
         Err(format!(
-            "invalid expectation '{s}' (expected `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)` or `discarded`)"
+            "invalid expectation '{s}' (expected `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)`, `discarded` or `invariants-not-checked`)"
         ))
     }
 }
@@ -201,6 +209,8 @@ pub struct TestDirectives {
     pub strict_errors: bool,
     pub collecting: bool,
     pub ignore_foreign_files: bool,
+    /// Evaluate invariants (`--invariants`).
+    pub invariants: bool,
     pub engines: Vec<EngineKind>,
     /// Verdicts by default buffer kind, from `//@ buffer: queue=..., bag=...`.
     pub buffers: Vec<(BufferKind, ExpectVerdict)>,
@@ -210,6 +220,8 @@ pub struct TestDirectives {
     pub expect_message: Option<String>,
     /// Substring that one of the report's notes must contain.
     pub expect_note: Option<String>,
+    /// Substrings of lines of the report on invariants (repeatable).
+    pub expect_properties: Vec<String>,
     pub schedules: usize,
     pub max_steps: usize,
     /// Depth bound of the explicit engines (default: `max-steps`, at most 1000).
@@ -234,6 +246,7 @@ impl Default for TestDirectives {
             strict_errors: false,
             collecting: false,
             ignore_foreign_files: false,
+            invariants: false,
             engines: Vec::new(),
             buffers: Vec::new(),
             expect: None,
@@ -241,6 +254,7 @@ impl Default for TestDirectives {
             expect_state: None,
             expect_message: None,
             expect_note: None,
+            expect_properties: Vec::new(),
             schedules: 40,
             max_steps: 1500,
             max_depth: None,
@@ -333,9 +347,10 @@ fn parse_header_directive(
                     "--strict-errors" => dirs.strict_errors = true,
                     "--collecting" => dirs.collecting = true,
                     "--ignore-foreign-files" => dirs.ignore_foreign_files = true,
+                    "--invariants" => dirs.invariants = true,
                     other => {
                         return Err(format!(
-                            "line {line_no}: unknown flag '{other}' in //@ flags (expected --strict-errors | --collecting | --ignore-foreign-files)"
+                            "line {line_no}: unknown flag '{other}' in //@ flags (expected --strict-errors | --collecting | --ignore-foreign-files | --invariants)"
                         ));
                     }
                 }
@@ -395,6 +410,12 @@ fn parse_header_directive(
                 return Err(format!("line {line_no}: empty //@ expect-note"));
             }
             dirs.expect_note = Some(val.to_string());
+        }
+        "expect-property" => {
+            if val.is_empty() {
+                return Err(format!("line {line_no}: empty //@ expect-property"));
+            }
+            dirs.expect_properties.push(val.to_string());
         }
         "max-depth" => dirs.max_depth = Some(parse_count(val, line_no, "max-depth")?),
         "max-states" => dirs.max_states = parse_count(val, line_no, "max-states")?,

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use p_ir::p_sema::Temperature;
 use p_span::Span;
 use p_vm::code::Code;
+use p_vm::property::PropertyKind;
 use p_vm::replay::TraceRecorder;
 use p_vm::runtime::{Runtime, RuntimeConfig};
 use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, TransitionMeta, VmError, VmStepper};
@@ -64,6 +65,11 @@ pub fn classify_vm_error(err: &VmError) -> RunEnd {
             RunEnd::Limit(LimitKind::Instructions)
         }
         VmError::InvalidOperation(_) => RunEnd::Bug(BugCategory::AssertionFailure),
+        VmError::PropertyViolated(violation) => RunEnd::Bug(match violation.kind {
+            PropertyKind::Invariant => BugCategory::InvariantViolation,
+            PropertyKind::InitCondition => BugCategory::InitConditionViolation,
+            PropertyKind::Axiom => BugCategory::AxiomViolation,
+        }),
     }
 }
 
@@ -284,6 +290,7 @@ fn replay_signature(
     liveness_threshold: usize,
     candidate: &[StepAction],
 ) -> Option<(BugSignature, usize)> {
+    let runtime_config = runtime_config.for_replay(candidate.len());
     let mut rt =
         match Runtime::new_with_config(Arc::clone(&code), plan_idx, registry, runtime_config) {
             Ok(rt) => rt,
@@ -329,7 +336,18 @@ fn replay_signature(
                     .and_then(|t| t.into_trace().events.last().and_then(|e| e.span));
                 let sig = BugSignature {
                     category,
-                    message: format_vm_error(&code, Some(&rt), &err),
+                    message: match &err {
+                        // A shorter run may show it with other values.
+                        VmError::PropertyViolated(v) => {
+                            format!(
+                                "{} {}, failed: {}",
+                                v.kind.keyword(),
+                                v.name,
+                                v.failure.is_some()
+                            )
+                        }
+                        _ => format_vm_error(&code, Some(&rt), &err),
+                    },
                     state: failing_machine(&err)
                         .and_then(|id| instance_state_and_span(&code, &rt, id).0),
                     span,

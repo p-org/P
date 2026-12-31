@@ -5,6 +5,7 @@ pub mod bugfinding;
 pub mod explicit;
 pub mod fest;
 pub mod limits;
+pub mod properties;
 pub mod quality;
 pub mod report;
 
@@ -20,6 +21,7 @@ pub use crate::fest::{
     TimelineRepr,
 };
 pub use crate::limits::{LimitHit, LimitKind, LimitLog};
+pub use crate::properties::{NamedValue, PropertyReport, PropertyStatus, ViolatedProperty};
 pub use crate::quality::{CoverageAggregator, LintOutcome, ShrinkResult};
 pub use crate::report::{
     BugCategory, BugSummary, CHECK_SCHEMA_VERSION, CheckReport, CheckRunReport, CoverageSummary,

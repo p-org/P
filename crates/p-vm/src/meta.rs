@@ -1,5 +1,7 @@
 //! Transition metadata emitted by every VM step for Receiver-FIFO Actor DPOR (Contract 4).
 
+use crate::property::Violation;
+
 /// Dense runtime machine instance identifier.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct MachineInstanceId(pub u32);
@@ -140,4 +142,7 @@ pub enum VmError {
         machine: MachineInstanceId,
     },
     InvalidOperation(String),
+    /// An `invariant`, `init-condition` or `axiom` is false or cannot be evaluated. Only with
+    /// [`RuntimeConfig::properties`](crate::runtime::RuntimeConfig::properties).
+    PropertyViolated(Box<Violation>),
 }

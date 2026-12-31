@@ -42,12 +42,13 @@ machine M {
 }
 ```
 
-Supported header directives: `mode` (`compile-pass | compile-fail | lint | check | conformance`), `flags` (`--strict-errors | --collecting | --ignore-foreign-files`), `engines` (`bugfinding, pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact, rust-emit, observe`), `buffer` (`queue=<verdict>, perSender=<verdict>, bag=<verdict>`: the verdict for each default buffer to try), `expect` (`<verdict>`), `expect-machine`, `expect-state`, `expect-message`, `expect-note`, `schedules`, `max-steps`, `max-depth`, `max-states`, `max-queue-size`, `liveness`, `verify-fmt`, `verify-lsp`, `verify-replay`, `verify-shrink`.
+Supported header directives: `mode` (`compile-pass | compile-fail | lint | check | conformance`), `flags` (`--strict-errors | --collecting | --ignore-foreign-files | --invariants`), `engines` (`bugfinding, pex, pex+dpor, pex+ample, pex+symmetry, pex+scalarset, pex+bfs, pex+iddfs, pex+exact, rust-emit, observe`), `buffer` (`queue=<verdict>, perSender=<verdict>, bag=<verdict>`: the verdict for each default buffer to try), `expect` (`<verdict>`), `expect-machine`, `expect-state`, `expect-message`, `expect-note`, `expect-property`, `schedules`, `max-steps`, `max-depth`, `max-states`, `max-queue-size`, `liveness`, `verify-fmt`, `verify-lsp`, `verify-replay`, `verify-shrink`.
 
-- A `<verdict>` is `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)` (the check stopped at this limit: `depth`, `states`, `memory`, `time`, `queue`, `instructions` or `state_restore`) or `discarded` (a false `assume` ended every run). An explicit engine that stops at a limit is never a `pass`: give the test a larger limit, or expect `incomplete`.
+- A `<verdict>` is `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)` (the check stopped at this limit: `depth`, `states`, `memory`, `time`, `queue`, `instructions` or `state_restore`) `discarded` (a false `assume` ended every run) or `invariants-not-checked`. An explicit engine that stops at a limit is never a `pass`: give the test a larger limit, or expect `incomplete`.
 - `max-depth` (default: `max-steps`, at most 1000), `max-states` (default 100000) and `max-queue-size` bound the explicit engines. `liveness: false` is `--no-liveness`.
 - `//~ BUG` marks the line where `p check` has to report the bug, in every engine. If a file with several tests marks several lines, each has to be found.
 - `expect-note` is a part of one of the sentences that the text report prints below the verdict.
+- `expect-property` is a part of one line of the report on invariants, such as `invariant Agree: held`. It can be repeated.
 - `pex+ample` is `--dpor`. `pex+dpor` is `--dpor --no-liveness` (source sets), except for models with hot states, where it needs the cycle check and is `--dpor` too.
 
 ---
@@ -60,6 +61,7 @@ Supported header directives: `mode` (`compile-pass | compile-fail | lint | check
    `buffer_kinds_oracle.rs` adds a second implementation of the buffer rules: random programs with a `queue`, `perSender` buffer or bag on each machine must have exactly the message orders that it lists, in the VM and in every search mode. It also runs random programs with actions, and compares where they can get stuck. `structured_differential.rs` starts the same actions in the VM and in generated Rust. `Docs/p4-rust/semantics-tests/scripts/reference_vs_check.py` compares `p check` with the reference interpreter of the rules; it is run by hand.
 4. **Oracle D (`p-vm` ↔ `PLean.step`)**: Executes shared protocols on both Rust `p-vm` and Lean 4 `PLean.step` (`NetSem.fifo`), kernel-checked by `lake env leanchecker` with zero `sorry`.
 5. **Oracle E (Frontend ↔ Formatter ↔ LSP)**: Enforces `fmt(fmt(x)) == fmt(x)`, lossless 1:1 `TriviaMap` comment preservation, span-agnostic AST equivalence, and exact `(line, severity, code)` parity between `p-lsp` and `p compile` + `p-lint`.
+6. **Oracle F (invariants ↔ a simple evaluator)**: `invariants_vs_simple_evaluator` makes random models with random invariants. The models have all kinds of buffers, actions, parameters and several instances of each spec, and the invariants use methods, literals, constants, `if`, `with` and f-strings, too. A second evaluator, which shares no code with `p-vm`, tries all values of a window for each number and reads the messages off the trace. Both must give the same result in every state of random runs. For small models, the exhaustive searches must find exactly the invariants that are false in some run. `check_invariants` in `p-driver` runs `p check --invariants` on `Tst/verify/`: no invariant that is proved may be false.
 
 ---
 

@@ -22,6 +22,7 @@ const SEED_HI: u64 = 0x1319_8a2e_0370_7344;
 const DOMAIN_PLAN: u64 = 0x9e37_79b9_7f4a_7c15;
 const DOMAIN_MONITOR: u64 = 0xbf58_476d_1ce4_e5b9;
 const DOMAIN_SETUP: u64 = 0x2545_f491_4f6c_dd1d;
+const DOMAIN_HISTORY: u64 = 0xd6e8_feb8_6659_fd93;
 const DOMAIN_MACHINE: u64 = 0x94d0_49bb_1331_11eb;
 
 #[inline]
@@ -420,11 +421,19 @@ fn plan_contrib(plan_idx: usize) -> u128 {
 /// [`incremental_state_hash`] computes it anew each time.
 #[inline]
 pub(crate) fn shared_contrib(rt: &Runtime) -> u128 {
+    let mut acc = 0;
     if rt.in_setup {
-        mix128_tag(DOMAIN_SETUP, 0, 1)
-    } else {
-        0
+        acc ^= mix128_tag(DOMAIN_SETUP, 0, 1);
     }
+    if !rt.record.is_empty() {
+        let bytes = rt.history_bytes(&|m| m.0, &|out, v| {
+            out.extend_from_slice(&hash_value(v, &rt.strings).to_le_bytes());
+        });
+        let mut h = Hasher128::new(DOMAIN_HISTORY);
+        h.write_bytes_len_prefixed(&bytes);
+        acc ^= mix128_tag(DOMAIN_HISTORY, 0, h.finish128());
+    }
+    acc
 }
 
 /// Recomputes the complete `u128` state hash from scratch with zero cached state,

@@ -2519,6 +2519,23 @@ fn find_coupled_tied_ids(
         }
     }
 
+    // The machines that the history names, without looking at how.
+    let named = std::cell::RefCell::new(&mut coupled);
+    rt.history_bytes(
+        &|m| {
+            let id = m.0 as usize;
+            if tied_ids.contains(&id) {
+                named.borrow_mut().insert(id);
+            }
+            0
+        },
+        &|_, v| {
+            let mut found = Vec::new();
+            collect_tied_in_value(v, tied_ids, &mut found);
+            named.borrow_mut().extend(found);
+        },
+    );
+
     // 2. Check monitors for composite values coupling >= 2 distinct tied IDs.
     for mon in rt.monitors() {
         for (slot, val) in mon.fields.iter().enumerate() {
@@ -2915,6 +2932,11 @@ fn encode_permuted_state(
             }
         }
     }
+
+    let history = rt.history_bytes(&|m| remap_id(m, perm), &|out, v| {
+        encode_permuted_value(out, v, strings, perm);
+    });
+    write_bytes_lp(&mut buf, &history);
 
     buf
 }

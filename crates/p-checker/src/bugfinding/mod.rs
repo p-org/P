@@ -12,6 +12,7 @@ use p_ir::CoreProgram;
 use p_ir::p_sema::{MachineKind, Temperature};
 use p_span::SourceMap;
 use p_vm::code::Code;
+use p_vm::property::PropertyWatch;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
 use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
 use p_vm::{BufferKind, ForeignRegistry, StepAction, VmStepper};
@@ -21,6 +22,9 @@ use crate::bugfinding::prng::mix64;
 pub use crate::bugfinding::scheduler::Strategy;
 use crate::bugfinding::scheduler::{Scheduler, action_actor};
 use crate::limits::{LimitKind, LimitLog};
+use crate::properties::{
+    config_for_replay, finish_paused_handlers, properties_for, property_reports,
+};
 use crate::quality::coverage::CoverageAggregator;
 use crate::quality::lint::run_lints;
 use crate::quality::shrink::{
@@ -58,6 +62,9 @@ pub struct CheckConfig {
     pub shrink_bug_trace: bool,
     pub collect_coverage: bool,
     pub stop_on_first_bug: bool,
+    /// Evaluate the `invariant`, `init-condition` and `axiom` declarations. Needs the
+    /// `CoreProgram`.
+    pub invariants: bool,
 }
 
 impl Default for CheckConfig {
@@ -78,6 +85,7 @@ impl Default for CheckConfig {
             shrink_bug_trace: true,
             collect_coverage: true,
             stop_on_first_bug: true,
+            invariants: false,
         }
     }
 }
@@ -339,6 +347,8 @@ impl BugFindingEngine {
             .map(|ms| start_time + Duration::from_millis(ms));
         let runtime_config = RuntimeConfig {
             spec_events: Some(SpecEventLog::new(&code)),
+            properties: properties_for(core, &code, plan_idx, config.invariants)
+                .map(PropertyWatch::sampling),
             ..config.runtime_config()
         };
 
@@ -373,6 +383,7 @@ impl BugFindingEngine {
         };
 
         let specs_without_events = specs_without_events(&code, plan_idx, &runtime_config);
+        let properties = property_reports(&runtime_config, false, sm);
 
         // 3. Post-bug shrinking + single traced replay to build canonical `ExecutionTrace` & `BugSummary`.
         let mut replay = None;
@@ -386,6 +397,7 @@ impl BugFindingEngine {
             strategy_name = found.strategy.name();
             let liveness_threshold = config.enforced_liveness_threshold(&found.strategy);
             let original_steps = found.actions.len();
+            let runtime_config = config_for_replay(&runtime_config, found.category, &found.message);
             let final_actions = if config.shrink_bug_trace && original_steps > 1 {
                 let shrunk = shrink_bug_trace(
                     Arc::clone(&code),
@@ -448,6 +460,7 @@ impl BugFindingEngine {
             },
             liveness: config.liveness_summary(&code, plan_idx),
             specs_without_events,
+            properties,
             lints: lint_json,
             bug: bug_summary,
             replay,
@@ -936,6 +949,22 @@ fn execute_one_schedule(
                             estimated_depth,
                         },
                         coverage: cov,
+                    };
+                }
+                let seed = mix64(schedule_seed, step as u64);
+                if let Some(late) = finish_paused_handlers(&mut rt, meta.actor, seed) {
+                    actions.extend(late.steps);
+                    return SingleScheduleResult::Bug {
+                        bug: FoundBug {
+                            schedule_index,
+                            schedule_seed,
+                            category: late.category,
+                            message: format_vm_error(&code, Some(&late.rt), &late.error),
+                            actions,
+                            strategy: strategy.clone(),
+                            estimated_depth,
+                        },
+                        coverage: rt.take_coverage().map(|c| c.snapshot()),
                     };
                 }
             }

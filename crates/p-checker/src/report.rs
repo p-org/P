@@ -8,13 +8,15 @@ use p_vm::BufferKind;
 use serde::{Deserialize, Serialize};
 
 use crate::limits::LimitHit;
+use crate::properties::{PropertyReport, ViolatedProperty};
 
 /// Version of the `CheckReport` JSON shape.
 ///
 /// Version 3 put the reports of all selected tests into one [`CheckRunReport`]. The report of one
 /// test, which is also what an NDJSON result line holds, got the verdict `no_tests` and the
 /// optional fields `not_evaluated`, `specs_without_events` and `reductions_without_effect`. Later
-/// it got `default_buffer`, and `mode` no longer ends in `-bag`.
+/// it got `default_buffer`, and `mode` no longer ends in `-bag`. Later still it got `properties`,
+/// `bug.property`, the verdict `invariants_not_checked` and the bug categories for `--invariants`.
 ///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
@@ -29,6 +31,10 @@ pub enum BugCategory {
     AssertionFailure,
     Deadlock,
     LivenessViolation,
+    /// Only with `--invariants`, as the two that follow.
+    InvariantViolation,
+    InitConditionViolation,
+    AxiomViolation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +80,8 @@ pub struct BugSummary {
     pub shrunk_trace_summary: Vec<TraceStep>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub full_trace_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub property: Option<ViolatedProperty>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -100,6 +108,9 @@ pub enum Verdict {
     Incomplete,
     /// No bug, but every run was discarded by a false `assume`, so nothing was checked.
     AllRunsDiscarded,
+    /// No bug, but `--invariants` was given and some invariant was not checked;
+    /// [`CheckReport::properties`] says which and why.
+    InvariantsNotChecked,
     /// `--expect-bug` was given and the check finished without finding one.
     ExpectedBugNotFound,
     /// The check did not run: compile error, unknown test, or blocking lints (see `lints`).
@@ -154,8 +165,8 @@ pub struct LivenessSummary {
     pub reason: Option<String>,
 }
 
-/// Declarations about the reachable states that `p check` does not look at, whatever its verdict
-/// says. `p verify` uses them.
+/// Declarations about the reachable states that `p check` does not look at without `--invariants`,
+/// whatever its verdict says.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotEvaluated {
     pub invariants: usize,
@@ -188,7 +199,8 @@ impl NotEvaluated {
             .map(|(n, what)| format!("{n} {what}"))
             .collect();
         format!(
-            "Not evaluated: {} declaration(s). `p check` ignores them; `p verify` does not.",
+            "Not evaluated: {} declaration(s). `p check --invariants` evaluates them; `p verify` \
+             uses them in proofs.",
             counts.join(", ")
         )
     }
@@ -222,6 +234,13 @@ impl CheckReport {
             Verdict::AllRunsDiscarded => notes.push(
                 "Every run was discarded by a false `assume`, so nothing was checked.".to_string(),
             ),
+            Verdict::InvariantsNotChecked => {
+                let missing = self.properties.iter().filter(|p| p.is_missing_invariant());
+                notes.push(format!(
+                    "{} invariant(s) were not checked, so this is not a pass.",
+                    missing.count()
+                ));
+            }
             Verdict::ExpectedBugNotFound => {
                 notes.push("A bug was expected (--expect-bug), but none was found.".to_string());
             }
@@ -363,9 +382,12 @@ pub struct CheckReport {
     pub specs_without_events: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub reductions_without_effect: Vec<ReductionWithoutEffect>,
-    /// Left out if the model has no such declarations.
+    /// Left out if the model has no such declarations, and with `--invariants`.
     #[serde(skip_serializing_if = "NotEvaluated::is_empty", default)]
     pub not_evaluated: NotEvaluated,
+    /// With `--invariants`: the result for each `invariant`, `init-condition` and `axiom`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub properties: Vec<PropertyReport>,
     pub bugs_found: usize,
     pub lints: Vec<JsonDiagnostic>,
     pub bug: Option<BugSummary>,
@@ -401,6 +423,7 @@ impl CheckReport {
             specs_without_events: Vec::new(),
             reductions_without_effect: Vec::new(),
             not_evaluated: NotEvaluated::default(),
+            properties: Vec::new(),
             bugs_found: 0,
             lints: Vec::new(),
             bug: None,
@@ -450,6 +473,12 @@ impl CheckReport {
             Verdict::Incomplete
         } else if all_runs_discarded {
             Verdict::AllRunsDiscarded
+        } else if self
+            .properties
+            .iter()
+            .any(PropertyReport::is_missing_invariant)
+        {
+            Verdict::InvariantsNotChecked
         } else {
             Verdict::Pass
         };
@@ -474,6 +503,7 @@ impl CheckReport {
             }
             Verdict::Incomplete
             | Verdict::AllRunsDiscarded
+            | Verdict::InvariantsNotChecked
             | Verdict::ExpectedBugNotFound
             | Verdict::NotRun
             | Verdict::NoTests => {}
@@ -503,8 +533,8 @@ impl CheckRunReport {
 /// Exit code of `p check` for a finished set of reports.
 ///
 /// `0`: every report is ok. `1`: a bug, an expected bug that is missing, or a check that did not
-/// run. `3`: none of these, but at least one check did not finish or checked nothing, or the model
-/// has no tests.
+/// run. `3`: none of these, but at least one check did not finish, checked nothing or left out an
+/// invariant, or the model has no tests.
 pub fn exit_code_for<'a>(reports: impl IntoIterator<Item = &'a CheckReport>) -> i32 {
     let mut code = 0;
     for report in reports {
@@ -512,7 +542,10 @@ pub fn exit_code_for<'a>(reports: impl IntoIterator<Item = &'a CheckReport>) -> 
             continue;
         }
         match report.verdict {
-            Verdict::Incomplete | Verdict::AllRunsDiscarded | Verdict::NoTests => {
+            Verdict::Incomplete
+            | Verdict::AllRunsDiscarded
+            | Verdict::InvariantsNotChecked
+            | Verdict::NoTests => {
                 code = EXIT_INCONCLUSIVE;
             }
             _ => return 1,

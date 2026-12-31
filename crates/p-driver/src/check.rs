@@ -309,6 +309,11 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 opts.feedback_pct.timeline_repr = parse_timeline_repr(val)?;
                 i += 2;
             }
+            "--invariants" => {
+                opts.config.invariants = true;
+                opts.explicit.invariants = true;
+                i += 1;
+            }
             "--mutation" => {
                 opts.mutation = true;
                 i += 1;
@@ -408,6 +413,13 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
     if opts.json && opts.ndjson {
         return Err("--json and --ndjson are mutually exclusive".to_string());
     }
+    if opts.config.invariants && opts.mode == "feedbackpct" {
+        return Err(
+            "--invariants does not work with --mode feedbackpct; use bugfinding, pex, bfs, iddfs \
+             or auto"
+                .to_string(),
+        );
+    }
 
     Ok(Some(opts))
 }
@@ -490,6 +502,9 @@ Options:
   --expect-bug                   Succeed only if a bug is found
   --sch-feedbackpct [d]          Run Fest feedback-guided PCT scenario coverage
   --timeline <repr>              pairwise | kgram[:k] | causal | hybrid (default: hybrid)
+  --invariants                   Also evaluate each `invariant` in every state in which no handler is running, and each
+                                 `init-condition` and `axiom` when the main machine has created the system; the report
+                                 says how often, and names those that cannot be checked (switches --dpor off)
   --mutation                     Run bytecode mutation testing on the selected plan
   --timeout <secs>               Maximum checking duration in seconds
   --max-queue-size <N>           Bound per-machine inbox queue length; runs that need more are cut (incomplete)
@@ -511,10 +526,11 @@ Exit codes:
   1  bug found, expected bug not found, or compile error
   2  command-line usage error
   3  no bug, but no pass either: the check stopped at a limit (INCOMPLETE), every run was
-     discarded by a false `assume`, or the model declares no test (NOTHING CHECKED)
+     discarded by a false `assume`, the model declares no test (NOTHING CHECKED), or some
+     invariant was not checked (INVARIANTS NOT CHECKED, only with --invariants)
 
-`p check` does not evaluate `invariant`, `init-condition` and `axiom`, and says so if the model has
-any. `p verify` uses them.
+Without --invariants, `p check` does not evaluate `invariant`, `init-condition` and `axiom`, and
+says so if the model has any. `p verify` uses them in proofs.
 
 A model without a `test` is checked only if it has a machine `Main` without a parameter. That
 check starts with this machine, includes every machine and spec, and is called `Default`.
@@ -746,7 +762,9 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             }
         };
 
-        outcome.report.not_evaluated = NotEvaluated::of(core);
+        if !opts.config.invariants {
+            outcome.report.not_evaluated = NotEvaluated::of(core);
+        }
 
         // 6. Optional `--legacy-output` artifact emission via `host.write_file`.
         if opts.legacy_output {
@@ -939,6 +957,7 @@ fn mermaid_note(report: &CheckReport) -> String {
     let result = match report.verdict {
         Verdict::Pass => "passed",
         Verdict::Incomplete => "did not finish",
+        Verdict::InvariantsNotChecked => "did not check every invariant",
         Verdict::AllRunsDiscarded | Verdict::NoTests => "checked nothing",
         Verdict::Bug | Verdict::ExpectedBugNotFound | Verdict::NotRun => "failed",
     };

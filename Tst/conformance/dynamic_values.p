@@ -42,6 +42,7 @@ machine Boxer {
             var x: any;
             var back: map[int, seq[(k: Color, w: float)]];
             var v: any;
+            var wide: (any, seq[any]);
             x = m;
             back = x as map[int, seq[(k: Color, w: float)]];
             assert back == m;
@@ -52,6 +53,16 @@ machine Boxer {
             all += (back);
             all += (m[1]);
             all += (keys(m));
+            // Named tuples go by their field names first.
+            all += ((left = 1, right = 2));
+            all += ((from = 9, right = 0));
+            all += ((from = 0, till = 7));
+            all += ((from = 8, right = 0));
+            // A tuple whose parts become 'any', and an empty collection without a variable.
+            wide = (5, keys(m));
+            assert wide.0 == 5 && wide.1[1] == 1;
+            wide = (null, default(seq[int]));
+            assert wide.0 == null && sizeof(default(seq[int])) == sizeof(wide.1);
             foreach (v in all) { print format("- {0}", v); }
         }
     }

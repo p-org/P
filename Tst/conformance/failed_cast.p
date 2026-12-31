@@ -4,16 +4,18 @@
 
 // A cast from 'any' to the wrong type is an error, also inside a collection.
 
-event ePut: any;
+event ePut: seq[any];
 event eSum: int;
 
 machine Summer {
     var total: int;
 
     start state Ready {
-        on ePut do (v: any) {
+        on ePut do (items: seq[any]) {
+            var v: any;
             var xs: seq[int];
             var x: int;
+            v = items;
             xs = v as seq[int];
             foreach (x in xs) { total = total + x; }
             send this, eSum, total;

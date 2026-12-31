@@ -759,7 +759,34 @@ impl<'a> CodeBuilder<'a> {
         }
     }
 
-    fn finish(self) -> Code {
+    /// Numbers the named tuple types by their field names. Values of different types inside `any`
+    /// are ordered by these numbers, so they must not depend on where a type is first used.
+    fn sort_named_tuple_schemas(&mut self) {
+        let mut order: Vec<u32> = (0..self.named_tuple_schemas.len() as u32).collect();
+        order.sort_by_key(|&old| {
+            let schema = &self.named_tuple_schemas[old as usize];
+            schema
+                .iter()
+                .map(|&name| self.strings.get(name))
+                .collect::<Vec<_>>()
+        });
+        let mut new_ids = vec![0u32; order.len()];
+        for (new, &old) in order.iter().enumerate() {
+            new_ids[old as usize] = new as u32;
+        }
+        for instr in self.funs.iter_mut().flat_map(|f| &mut f.instructions) {
+            if let Instr::MakeNamedTuple { schema, .. } = instr {
+                *schema = new_ids[*schema as usize];
+            }
+        }
+        self.named_tuple_schemas = order
+            .iter()
+            .map(|&old| std::mem::take(&mut self.named_tuple_schemas[old as usize]))
+            .collect();
+    }
+
+    fn finish(mut self) -> Code {
+        self.sort_named_tuple_schemas();
         Code {
             strings: self.strings.into_vec(),
             consts: self.consts,

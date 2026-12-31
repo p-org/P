@@ -1899,6 +1899,12 @@ fn parse_display_by_type(
                     return parse_display_by_type(core, &PType::Enum(en.id), raw, names);
                 }
             }
+            // The trace does not say which type a collection or a tuple has.
+            if trimmed.starts_with(['(', '[', '{']) {
+                return Err(format!(
+                    "cannot send '{trimmed}' inside 'any' again: build it in the machine under test"
+                ));
+            }
             Ok(LockstepVal::String(raw.to_string()))
         }
         PType::Seq(t) => items('[', ']')?

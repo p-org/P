@@ -463,15 +463,17 @@ pub(crate) fn emit_box_norm_to_any(
                 return format!("{{ let _ = {code}; {pfx}PAny::Null }}");
             };
             let rec = alloc_tmp(tmp_counter, "rec");
-            let mut entries = Vec::with_capacity(def.fields.len());
+            let mut names = Vec::with_capacity(def.fields.len());
+            let mut values = Vec::with_capacity(def.fields.len());
             for (orig, rname, fty) in &def.fields {
-                let b =
-                    emit_box_norm_to_any(reg, qualify, format!("{rec}.{rname}"), fty, tmp_counter);
-                entries.push(format!("({:?}, {b})", orig.as_str()));
+                let field = format!("{rec}.{rname}");
+                names.push(format!("{:?}", orig.as_str()));
+                values.push(emit_box_norm_to_any(reg, qualify, field, fty, tmp_counter));
             }
             format!(
-                "{{ let {rec} = {code}; {pfx}PAny::NamedTuple(vec![{}]) }}",
-                entries.join(", ")
+                "{{ let {rec} = {code}; {pfx}PAny::NamedTuple(&[{}], vec![{}]) }}",
+                names.join(", "),
+                values.join(", ")
             )
         }
     }
@@ -665,29 +667,22 @@ pub(crate) fn emit_checked_from_any(
                     "match {code} {{ {pfx}PAny::Null => (), _ => return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast to named tuple\".to_string())) }}"
                 );
             };
-            let n = fs.len();
-            let fxs = alloc_tmp(tmp_counter, "fs");
-            let fit = alloc_tmp(tmp_counter, "fit");
-            let mut stmts = Vec::new();
-            let mut inits = Vec::with_capacity(n);
-            if n > 0 {
-                stmts.push(format!("let mut {fit} = {fxs}.into_iter();"));
-            }
+            let xs = alloc_tmp(tmp_counter, "fs");
+            let it = alloc_tmp(tmp_counter, "fit");
+            let mut names = Vec::with_capacity(fs.len());
+            let mut stmts = Vec::with_capacity(fs.len());
+            let mut inits = Vec::with_capacity(fs.len());
             for ((orig, fty), (_, rname, _)) in fs.iter().zip(def.fields.iter()) {
-                let kn = alloc_tmp(tmp_counter, "fk");
-                let vn = alloc_tmp(tmp_counter, "fv");
-                let fn_var = alloc_tmp(tmp_counter, "fval");
-                let conv = emit_checked_from_any(reg, qualify, vn.clone(), fty, tmp_counter);
-                stmts.push(format!("let ({kn}, {vn}) = {fit}.next().unwrap();"));
-                stmts.push(format!(
-                    "if {kn} != {:?} {{ return std::result::Result::Err({err}::InvalidOperation(\"invalid 'as' cast: named tuple field mismatch\".to_string())); }}",
-                    orig.as_str()
-                ));
-                stmts.push(format!("let {fn_var} = {conv};"));
-                inits.push(format!("{rname}: {fn_var}"));
+                let val = alloc_tmp(tmp_counter, "fval");
+                let next = format!("{it}.next().unwrap()");
+                let conv = emit_checked_from_any(reg, qualify, next, fty, tmp_counter);
+                names.push(format!("{:?}", orig.as_str()));
+                stmts.push(format!("let {val} = {conv};"));
+                inits.push(format!("{rname}: {val}"));
             }
             let named_arm = format!(
-                "{pfx}PAny::NamedTuple({fxs}) if {fxs}.len() == {n} => {{ {} {pfx}{} {{ {} }} }}",
+                "{pfx}PAny::NamedTuple(&[{}], {xs}) => {{ let mut {it} = {xs}.into_iter(); {} {pfx}{} {{ {} }} }}",
+                names.join(", "),
                 stmts.join(" "),
                 def.name,
                 inits.join(", ")
@@ -971,21 +966,11 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
             "false".to_string()
         }
         HirExprKind::Tuple(es) => {
-            let exp_elems = match expected_ty {
-                Some(PType::Tuple(ts)) => Some(ts.as_slice()),
-                _ => None,
-            };
-            if es.is_empty() {
-                "()".to_string()
-            } else if es.len() == 1 {
-                let e0 = emit_expr(ctx, &es[0], exp_elems.and_then(|t| t.first()));
-                format!("({e0},)")
+            // The parts keep their own types. The caller coerces the whole tuple.
+            let parts: Vec<String> = es.iter().map(|e| emit_expr(ctx, e, None)).collect();
+            if let [part] = parts.as_slice() {
+                format!("({part},)")
             } else {
-                let parts: Vec<String> = es
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| emit_expr(ctx, e, exp_elems.and_then(|t| t.get(i))))
-                    .collect();
                 format!("({})", parts.join(", "))
             }
         }

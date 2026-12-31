@@ -867,9 +867,23 @@ impl RustTypeRegistry {
                 }
             }
             NormType::Option(_) => "std::option::Option::None".to_string(),
-            NormType::Seq(_) => "std::vec::Vec::new()".to_string(),
-            NormType::Set(_) => "std::collections::BTreeSet::new()".to_string(),
-            NormType::Map(_, _) => "std::collections::BTreeMap::new()".to_string(),
+            // With their element types, as `sizeof(default(seq[int]))` has nothing else to infer
+            // them from.
+            NormType::Seq(t) => {
+                format!(
+                    "std::vec::Vec::<{}>::new()",
+                    self.format_norm_type(t, qualify)
+                )
+            }
+            NormType::Set(t) => format!(
+                "std::collections::BTreeSet::<{}>::new()",
+                self.format_norm_type(t, qualify)
+            ),
+            NormType::Map(k, v) => format!(
+                "std::collections::BTreeMap::<{}, {}>::new()",
+                self.format_norm_type(k, qualify),
+                self.format_norm_type(v, qualify)
+            ),
             NormType::Tuple(ts) => {
                 if ts.is_empty() {
                     "()".to_string()
@@ -1659,7 +1673,8 @@ fn emit_pany(w: &mut RustWriter, reg: &RustTypeRegistry) {
         w.writeln("Map(BTreeMap<PAny, PAny>),");
         w.writeln("Tuple(std::vec::Vec<PAny>),");
         w.writeln("Foreign(&'static str, String),");
-        w.writeln("NamedTuple(std::vec::Vec<(&'static str, PAny)>),");
+        w.writeln("/// Field names, then the values of these fields.");
+        w.writeln("NamedTuple(&'static [&'static str], std::vec::Vec<PAny>),");
     });
     w.blank();
     w.block("impl PAny", |w| {
@@ -1669,7 +1684,7 @@ fn emit_pany(w: &mut RustWriter, reg: &RustTypeRegistry) {
                 w.writeln("Self::Seq(xs) | Self::Tuple(xs) => xs.iter().any(Self::contains_machine),");
                 w.writeln("Self::Set(xs) => xs.iter().any(Self::contains_machine),");
                 w.writeln("Self::Map(m) => m.iter().any(|(k, v)| k.contains_machine() || v.contains_machine()),");
-                w.writeln("Self::NamedTuple(fs) => fs.iter().any(|(_, v)| v.contains_machine()),");
+                w.writeln("Self::NamedTuple(_, xs) => xs.iter().any(PAny::contains_machine),");
                 w.writeln("_ => false,");
             });
         });
@@ -1708,7 +1723,7 @@ fn emit_pany(w: &mut RustWriter, reg: &RustTypeRegistry) {
                     w.writeln("Self::Set(xs) => write!(f, \"{{{}}}\", p_join(xs.iter(), PAny::to_string)),");
                     w.writeln("Self::Map(m) => write!(f, \"{{{}}}\", p_join(m.iter(), |(k, v)| format!(\"{k}: {v}\"))),");
                     w.writeln("Self::Tuple(xs) => write!(f, \"({})\", p_join(xs.iter(), PAny::to_string)),");
-                    w.writeln("Self::NamedTuple(fs) => write!(f, \"({})\", p_join(fs.iter(), |(n, v)| format!(\"{n} = {v}\"))),");
+                    w.writeln("Self::NamedTuple(ns, xs) => write!(f, \"({})\", p_join(ns.iter().zip(xs), |(n, v)| format!(\"{n} = {v}\"))),");
                 });
             },
         );

@@ -328,16 +328,16 @@ impl LockstepVal {
                 format!("PAny::Map([{}].into_iter().collect())", parts?.join(", "))
             }
             LockstepVal::NamedTuple(fs) => {
-                let parts: Result<Vec<_>, String> = fs
+                let names: Vec<String> = fs.iter().map(|(n, _)| format!("{n:?}")).collect();
+                let values: Result<Vec<_>, String> = fs
                     .iter()
-                    .map(|(n, v)| {
-                        Ok(format!(
-                            "({n:?}, {})",
-                            v.to_pany_expr(core, crate_name, ids)?
-                        ))
-                    })
+                    .map(|(_, v)| v.to_pany_expr(core, crate_name, ids))
                     .collect();
-                format!("PAny::NamedTuple(vec![{}])", parts?.join(", "))
+                format!(
+                    "PAny::NamedTuple(&[{}], vec![{}])",
+                    names.join(", "),
+                    values?.join(", ")
+                )
             }
         })
     }
@@ -431,7 +431,8 @@ impl LockstepEvent {
     }
 }
 
-/// One machine to run in lockstep: its constructor argument and the events it gets, one by one.
+/// One machine to run in lockstep: its constructor argument, which cannot mention the machine
+/// itself, and the events it gets, one by one.
 #[derive(Debug, Clone)]
 pub struct LockstepCase {
     pub machine: String,
@@ -676,6 +677,27 @@ pub fn verify_monitor_lockstep(
     monitor_name: &str,
     events: &[LockstepEvent],
 ) -> Result<LockstepReport, String> {
+    compare_monitor(tag, p_src, monitor_name, events, true)
+}
+
+/// Like [`verify_monitor_lockstep`], but without `VmMonitor`. That one reads its events from JSON,
+/// which does not say what type a value inside `any` has.
+pub fn verify_monitor_vm_and_rust(
+    tag: &str,
+    p_src: &str,
+    monitor_name: &str,
+    events: &[LockstepEvent],
+) -> Result<LockstepReport, String> {
+    compare_monitor(tag, p_src, monitor_name, events, false)
+}
+
+fn compare_monitor(
+    tag: &str,
+    p_src: &str,
+    monitor_name: &str,
+    events: &[LockstepEvent],
+    with_vm_monitor: bool,
+) -> Result<LockstepReport, String> {
     let base_core = compile_p_to_core(tag, p_src)?;
     let mon_ir = base_core
         .machines
@@ -689,9 +711,18 @@ pub fn verify_monitor_lockstep(
     let (vm_steps, ids) = run_monitor_in_vm(tag, p_src, &base_core, monitor_name, events)?;
 
     // 2. Run in `p-observe-core::VmMonitor`.
-    let base_code = compile_program(&base_core)
-        .map_err(|diags| format!("p-vm compile failed for '{tag}': {diags:?}"))?;
-    let obs_steps = run_monitor_in_vm_observe(base_code, monitor_name, events, ids.sink)?;
+    let obs_steps = if with_vm_monitor {
+        let base_code = compile_program(&base_core)
+            .map_err(|diags| format!("p-vm compile failed for '{tag}': {diags:?}"))?;
+        Some(run_monitor_in_vm_observe(
+            base_code,
+            monitor_name,
+            events,
+            ids.sink,
+        )?)
+    } else {
+        None
+    };
 
     // 3. Emit + compile + execute native Rust monitor with `rustc --edition 2024 -D warnings`.
     let tmp = TempDirGuard::new(&format!("mon_{tag}"))?;
@@ -722,7 +753,9 @@ pub fn verify_monitor_lockstep(
         .iter()
         .map(|s| (s.step_index, s.state.clone(), s.error.clone()))
         .collect();
-    if vm_obs_proj != obs_steps {
+    if let Some(obs_steps) = obs_steps
+        && vm_obs_proj != obs_steps
+    {
         return Err(format!(
             "p-vm <-> p-observe-core VmMonitor MISMATCH for '{monitor_name}' in '{tag}':\n--- p-vm ---\n{:#?}\n--- VmMonitor ---\n{:#?}",
             vm_obs_proj, obs_steps
@@ -930,7 +963,7 @@ fn run_machine_in_vm(
     let mut created = Vec::new();
     let mut snapshots = Vec::with_capacity(events.len() + 1);
     let trace_start = rt.trace().map_or(0, |t| t.events().len());
-    let start_err = drain_actor(&mut rt, target_id);
+    let start_err = drain_actor(&mut rt, target_id)?;
     let start_effects = collect_actor_effects(&rt, target_id, trace_start, &mut created);
     let snap0 = snapshot_machine(&rt, &code, target_id, 0, start_effects, start_err);
     let mut failed = snap0.error.is_some();
@@ -944,7 +977,7 @@ fn run_machine_in_vm(
         rt.run_handler(StepAction::RunActor(driver_id))
             .map_err(|e| format!("lockstep driver step {k} failed: {e:?}"))?;
         let trace_mark = rt.trace().map_or(0, |t| t.events().len());
-        let step_err = drain_actor(&mut rt, target_id);
+        let step_err = drain_actor(&mut rt, target_id)?;
         let effects = collect_actor_effects(&rt, target_id, trace_mark, &mut created);
         let snap = snapshot_machine(&rt, &code, target_id, k + 1, effects, step_err);
         failed = snap.error.is_some();
@@ -1086,20 +1119,17 @@ fn find_instance_by_name(rt: &Runtime, name: &str) -> Result<MachineInstanceId, 
         .ok_or_else(|| format!("instance of machine '{name}' not found in Runtime"))
 }
 
-fn drain_actor(rt: &mut Runtime, actor: MachineInstanceId) -> Option<VmError> {
-    let mut guard = 0usize;
-    while rt.enabled_actions().contains(&StepAction::RunActor(actor)) {
-        guard += 1;
-        if guard > 256 {
-            return Some(VmError::InvalidOperation(
-                "actor drain loop exceeded 256 consecutive steps".to_string(),
-            ));
+/// Runs `actor` until it has nothing to do or fails.
+fn drain_actor(rt: &mut Runtime, actor: MachineInstanceId) -> Result<Option<VmError>, String> {
+    for _ in 0..256 {
+        if !rt.enabled_actions().contains(&StepAction::RunActor(actor)) {
+            return Ok(None);
         }
         if let Err(err) = rt.step(StepAction::RunActor(actor)) {
-            return Some(err);
+            return Ok(Some(err));
         }
     }
-    None
+    Err("the machine under test keeps itself busy for more than 256 steps".to_string())
 }
 
 /// Lists what `actor` did since trace entry `from_idx`, and adds the ids of the machines that it
@@ -1194,7 +1224,10 @@ fn snapshot_machine(
         }
     }
 
-    let error = err.as_ref().map(vm_error_tag);
+    let error = err.as_ref().map(|e| match e {
+        VmError::AssertionFailed { message, .. } => format!("AssertionFailed: {message}"),
+        e => vm_error_tag(e),
+    });
 
     MachineStepSnapshot {
         step_index,
@@ -1424,9 +1457,12 @@ fn build_machine_rust_harness(
     h.push_str("    }\n");
     h.push_str("    parts\n}\n\n");
 
-    h.push_str("fn emit_step(case: usize, step: usize, state: &str, halted: bool, effects: &[String], fields: &[(String, String)], err: Option<&str>) {\n");
+    h.push_str("fn emit_step(case: usize, step: usize, state: &str, halted: bool, effects: &[String], fields: &[(String, String)], err: Option<&StepError>) {\n");
     h.push_str(
-        "    let err_json = match err { Some(e) => json_str(e), None => \"null\".to_string() };\n",
+        "    let err = err.map(|e| match e { StepError::AssertionFailed(m) => format!(\"AssertionFailed: {m}\"), e => err_tag(e).to_string() });\n",
+    );
+    h.push_str(
+        "    let err_json = match &err { Some(e) => json_str(e), None => \"null\".to_string() };\n",
     );
     h.push_str("    println!(\"{{\\\"kind\\\":\\\"step\\\",\\\"case\\\":{case},\\\"step\\\":{step},\\\"state\\\":{},\\\"halted\\\":{halted},\\\"effects\\\":{},\\\"fields\\\":{},\\\"error\\\":{err_json}}}\", json_str(state), json_str_array(effects), json_kv_array(fields));\n");
     h.push_str("}\n\n");
@@ -1470,7 +1506,9 @@ fn build_machine_rust_harness(
         h.push_str("        loop {\n");
         h.push_str("            let fx = match result {\n");
         h.push_str("                Ok(fx) => fx,\n");
-        h.push_str("                Err(failure) => { error = Some(err_tag(&failure.error)); failure.effects }\n");
+        h.push_str(
+            "                Err(failure) => { error = Some(failure.error); failure.effects }\n",
+        );
         h.push_str("            };\n");
         h.push_str("            effects.extend(collect_effects(&fx));\n");
         h.push_str("            if error.is_some() { break; }\n");
@@ -1482,7 +1520,7 @@ fn build_machine_rust_harness(
         h.push_str("        }\n");
         let _ = writeln!(
             h,
-            "        emit_step({idx}, step, m.state.name(), m.halted, &effects, &fields_of_{rust_type}(&m), error);"
+            "        emit_step({idx}, step, m.state.name(), m.halted, &effects, &fields_of_{rust_type}(&m), error.as_ref());"
         );
         h.push_str("        if error.is_some() { break; }\n");
         h.push_str("        let Some(ev) = events.next() else { break };\n");

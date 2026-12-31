@@ -1060,7 +1060,7 @@ pub fn resolve_event_ref_flags(
     }
 }
 
-pub(crate) fn check_global_param_collision(
+pub(crate) fn check_constant_collision(
     ident: &Ident,
     kind: &str,
     prog: &Program,
@@ -1077,6 +1077,18 @@ pub(crate) fn check_global_param_collision(
                 .with_code(codes::E_DUP_DECL)
                 .with_secondary(declared, "constant declared here"),
         )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn check_global_param_collision(
+    ident: &Ident,
+    kind: &str,
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<bool, StrictAbort> {
+    if check_constant_collision(ident, kind, prog, diag)? {
         return Ok(true);
     }
     if let Some(&vid) = prog.global_param_by_name.get(&ident.name) {

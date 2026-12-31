@@ -1332,8 +1332,8 @@ Here is the P state machine guide:
 A P program is a collection of concurrently executing state machines that communicate with each other by sending events (or messages) asynchronously.
 
 Here is a summary of the important semantic details of P State Machine:
-1. Each P state machine has an unbounded FIFO buffer associated with it.
-2. Sends are asynchronous, i.e., executing a send operation send t,e,v; adds event e with payload value v into the FIFO buffer of the target machine t.
+1. Each P state machine has an unbounded buffer for the messages sent to it. By default it is a FIFO queue; see <message_buffers> for the other kinds.
+2. Sends are asynchronous, i.e., executing a send operation send t,e,v; adds event e with payload value v to the buffer of the target machine t.
 3. Variables and functions declared within a machine are local, i.e., they are accessible ONLY from within that machine.
 4. Each state in a machine has an entry and an exit function associated with it. The entry function gets executed when the machine enters that state, and similarly, the exit function gets executed when the machine exits that state on an outgoing transition.
 5. After executing the entry function, a machine tries to dequeue an event from its input buffer or blocks if the buffer is empty. Upon dequeuing an event from its input queue, a machine executes the attached event handler which might transition the machine to a different state.
@@ -1415,10 +1415,85 @@ machine CoffeeMakerControlPanel {
 A state can be declared in a machine with a name and a stateBody.
 Syntax:: start? (hot | cold)? state name { stateBody* }
 1. A single state in each machine should be marked as the start state to identify this state as the starting state on machine creation.
-2. A machine should contain at least the start state.
+2. A machine should contain at least the start state, or have its handlers directly in its body (see <machine_without_states>).
 3. Each state in the machine SHOULD have a UNIQUE name.
 4. ONLY a state declared inside a P Monitor can be marked as hot or cold.
 </about_state_in_machine>
+
+<message_buffers>
+Each machine declares after its name which waiting message it can take next:
+
+```p
+machine Disk   [buffer = queue]     { ... }  // the oldest message (this is the default)
+machine Server [buffer = perSender] { ... }  // the oldest message of any one sender, like TCP connections
+machine Gossip [buffer = bag]       { ... }  // any message: the network can reorder all of them
+```
+
+Choose the weakest order that the real network gives. A protocol that is meant to work over an unreliable network should use `bag`.
+A `spec` has no buffer: it sees each message as it is sent.
+</message_buffers>
+
+<actions>
+An action is a step that a machine takes on its own, not because of a message. It belongs to a state and may happen whenever the machine is in that state, is not running a handler, and the `when` condition holds.
+
+```p
+machine Client {
+  var server: machine;
+  var tries: int;
+
+  start state Asking {
+    entry (s: machine) {
+      server = s;
+      send server, eRequest, this;
+    }
+
+    // Must happen, if it stays possible: for timeouts and retries.
+    fair action retry when tries < 3 {
+      tries = tries + 1;
+      send server, eRequest, this;
+    }
+
+    // May happen at any moment, or never: for users and faults.
+    action giveUp {
+      goto Done;
+    }
+
+    on eResponse goto Done;
+  }
+
+  state Done {
+    ignore eResponse;
+  }
+}
+```
+
+1. Use a `fair action` for a timeout. A separate timer machine is not needed.
+2. `when` is optional. It can only read the machine's own fields: no `$`, `choose`, `send`, `new` or assignment, also not in a function that it calls.
+3. An action has a name and no parameters. A machine cannot have actions outside a state, and a `spec` has none.
+4. If a machine waits in `receive` for something that only a plain action sends, `p check` reports a deadlock.
+</actions>
+
+<machine_without_states>
+A machine or spec with only one state does not need a `state` block. Its handlers stand directly in the body:
+
+```p
+machine Server {
+  var store: map[int, int];
+
+  entry {
+    store[0] = 7;
+  }
+  on eRead do (r: (from: machine, key: int)) {
+    send r.from, eValue, store[r.key];
+  }
+  ignore eStop;
+}
+```
+
+1. `entry`, `exit`, `on`, `defer` and `ignore` can be used like this, but not `action`.
+2. Do NOT mix this with `state` blocks in the same machine.
+3. A spec with `hot` or `cold` states needs its `state` blocks.
+</machine_without_states>
 
 <about_state_body_in_machine>
 1. The state body for a state defines its entry/exit functions and attached event handlers supported by that state. 
@@ -1549,8 +1624,8 @@ fun DoGlobalAbort(respStatus: tTransStatus) {
 <about_defer_statement>
 1. An event can be deferred in a state. 
 2. Defer basically defers the dequeue of the event E in state S until the machine transitions to a state that does not defer the event E.
-3. The position of the event E that is deferred in state S does not change the FIFO buffer of the machine.
-4. NOTE that whenever a machine encounters a dequeue event, the machine goes over its unbounded FIFO buffer from the front and removes the first event that is not deferred in its current state, keeping rest of the buffer unchanged.
+3. The position of the event E that is deferred in state S does not change the buffer of the machine.
+4. NOTE that whenever a machine encounters a dequeue event, the machine goes over its unbounded buffer (a FIFO queue by default) from the front and removes the first event that is not deferred in its current state, keeping rest of the buffer unchanged.
 5. Defer statement should be written in a state. Do not write it in a function.
 
 Here is the syntax of defer statement:

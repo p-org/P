@@ -760,6 +760,21 @@ Lemma L { invariant b: forall (m: M) :: m.n < 5; }
 ";
 
 #[test]
+fn a_state_without_a_name_gets_one_that_lean_accepts() {
+    let emitted = emit_with_diagnostics(
+        "event eA;
+        machine Main { var n: int; entry { n = 1; } on eA do { n = 2; } }
+        test tc [main=Main]: { Main };",
+    );
+    let errors = error_messages(&emitted);
+    assert!(errors.is_empty(), "{errors:?}");
+    // `start` is a keyword of PLean.
+    let lean = &emitted.protocol_lean;
+    assert!(lean.contains("start state start_ {"), "{lean}");
+    assert!(!lean.contains("state start {"), "{lean}");
+}
+
+#[test]
 fn every_invariant_is_a_claim_and_is_proved_by_default() {
     let plain = emit_with_diagnostics(TWO_INVARIANTS);
     let claims: Vec<_> = (plain.claims.iter())

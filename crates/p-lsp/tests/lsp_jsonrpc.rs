@@ -1018,6 +1018,83 @@ machine Main { start state S {} }
     assert!(titles.iter().any(|t| t.contains("'id'")), "{titles:?}");
 }
 
+#[test]
+fn a_machine_without_states_shows_no_state() {
+    let uri = "file:///virtual/p_lsp_direct/sample.p";
+    let text = "\
+event eReq: int;
+machine Server {
+    var total: int;
+    on eReq do (n: int) { total = total + n; }
+    fun Total(): int { return total; }
+}
+machine Main { start state S {} }
+";
+    let doc = json!({ "uri": uri });
+    let ask = |id: i64, method: &str, needle: &str| {
+        let (line, character) = pos_of(text, needle);
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": format!("textDocument/{method}"),
+            "params": {
+                "textDocument": doc,
+                "position": { "line": line, "character": character }
+            }
+        })
+    };
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_direct", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument":
+                { "uri": uri, "languageId": "p", "version": 1, "text": text } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentSymbol",
+            "params": { "textDocument": doc }
+        }),
+        ask(3, "hover", "Server"),
+        ask(4, "hover", "Main"),
+        ask(5, "hover", "total + n"),
+        ask(6, "completion", "total + n"),
+        json!({ "jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+    let result = |id| &find_response(&responses, id)["result"];
+    let server = (result(2).as_array().unwrap().iter())
+        .find(|s| s["name"] == "Server")
+        .unwrap();
+    let names: Vec<&str> = (server["children"].as_array().unwrap().iter())
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["total", "Total"]);
+
+    // The name is the machine's, not that of its only state.
+    let hover = |id| result(id).to_string();
+    assert!(hover(3).contains("machine Server"), "{}", hover(3));
+    assert!(!hover(3).contains("state"), "{}", hover(3));
+    assert!(hover(4).contains("states: `S`"), "{}", hover(4));
+    assert!(hover(5).contains("var total: int"), "{}", hover(5));
+    let state_names: Vec<&Value> = (result(6).as_array().unwrap().iter())
+        .filter(|item| {
+            item["detail"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("state of"))
+        })
+        .collect();
+    assert!(state_names.is_empty(), "{state_names:?}");
+}
+
 /// Escapes `/` and `~` for JSON Pointer lookups (RFC 6901).
 fn escape_ptr(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")

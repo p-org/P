@@ -811,6 +811,7 @@ impl<'a> Formatter<'a> {
             Var(&'b VarDecl),
             Fun(&'b FunDecl),
             State(&'b StateDecl),
+            Handler(&'b StateItem),
         }
         impl MachineItem<'_> {
             fn span(&self) -> Span {
@@ -818,14 +819,21 @@ impl<'a> Formatter<'a> {
                     MachineItem::Var(v) => v.span,
                     MachineItem::Fun(f) => f.span,
                     MachineItem::State(s) => s.span,
+                    MachineItem::Handler(h) => h.span(),
                 }
             }
-            fn is_block(&self) -> bool {
-                match self {
+            /// Whether a blank line belongs between this and the `next` item.
+            fn is_apart_from(&self, next: &Self) -> bool {
+                let is_block = |item: &Self| match item {
                     MachineItem::Var(_) => false,
                     MachineItem::Fun(f) => f.body.is_some(),
-                    MachineItem::State(_) => true,
-                }
+                    MachineItem::State(_) | MachineItem::Handler(_) => true,
+                };
+                let handlers = matches!(
+                    (self, next),
+                    (MachineItem::Handler(_), MachineItem::Handler(_))
+                );
+                !handlers && (is_block(self) || is_block(next))
             }
         }
 
@@ -837,7 +845,11 @@ impl<'a> Formatter<'a> {
             items.push(MachineItem::Fun(f));
         }
         for s in &d.states {
-            items.push(MachineItem::State(s));
+            if s.is_unnamed {
+                items.extend(s.items.iter().map(MachineItem::Handler));
+            } else {
+                items.push(MachineItem::State(s));
+            }
         }
         items.sort_by_key(|it| it.span().start);
 
@@ -854,24 +866,22 @@ impl<'a> Formatter<'a> {
 
         self.indent += 1;
         let mut prev_end = trail;
-        let mut prev_is_block = false;
         for (i, item) in items.iter().enumerate() {
             let sp = item.span();
             let next_start = items.get(i + 1).map_or(rbrace_start, |n| n.span().start);
-            let cur_is_block = item.is_block();
-            let force_blank = i > 0 && (prev_is_block || cur_is_block);
+            let force_blank = i > 0 && items[i - 1].is_apart_from(item);
 
             self.prepare_item(sp.start, prev_end, force_blank, i > 0);
             match item {
                 MachineItem::Var(v) => self.format_var_decl(v),
                 MachineItem::Fun(f) => self.format_fun_decl(f),
                 MachineItem::State(s) => self.format_state_decl(s),
+                MachineItem::Handler(h) => self.format_state_item(h),
             }
             let itrail = self.flush_trailing_same_line_comments(sp.end, next_start, false);
             self.out.push('\n');
 
             prev_end = Some(itrail.unwrap_or(sp.end));
-            prev_is_block = cur_is_block;
         }
 
         self.flush_leading_comments(rbrace_start, prev_end, false, prev_end.is_some());
@@ -1242,11 +1252,11 @@ impl<'a> Formatter<'a> {
         self.indent += 1;
         let mut prev_end = trail;
         for (i, item) in s.items.iter().enumerate() {
-            let sp = state_item_span(item);
+            let sp = item.span();
             let next_start = s
                 .items
                 .get(i + 1)
-                .map_or(rbrace_start, |ni| state_item_span(ni).start);
+                .map_or(rbrace_start, |ni| ni.span().start);
             self.prepare_item(sp.start, prev_end, false, i > 0);
             self.format_state_item(item);
             let itrail = self.flush_trailing_same_line_comments(sp.end, next_start, false);
@@ -3495,18 +3505,6 @@ fn top_decl_is_block(decl: &TopDecl) -> bool {
                 || !f.ensures.is_empty()
         }
         _ => false,
-    }
-}
-
-fn state_item_span(item: &StateItem) -> Span {
-    match item {
-        StateItem::Entry(_, sp)
-        | StateItem::Exit(_, sp)
-        | StateItem::Defer(_, sp)
-        | StateItem::Ignore(_, sp)
-        | StateItem::OnDo { span: sp, .. }
-        | StateItem::OnGoto { span: sp, .. } => *sp,
-        StateItem::Action(action) => action.span,
     }
 }
 

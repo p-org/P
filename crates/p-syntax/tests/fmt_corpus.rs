@@ -347,6 +347,47 @@ Proof MainProof {
 }
 
 #[test]
+fn formats_handlers_directly_in_a_machine() {
+    let src = r#"event eA; event eB;
+machine M { var x: int; entry { x = 1; }
+on eA do { x = 2; }  // first
+defer eB; fun F() { x = 3; }
+
+ignore eB;
+
+
+exit { x = 4; } }
+"#;
+    let expected = r#"event eA;
+event eB;
+
+machine M {
+    var x: int;
+
+    entry {
+        x = 1;
+    }
+    on eA do {
+        x = 2;
+    } // first
+    defer eB;
+
+    fun F() {
+        x = 3;
+    }
+
+    ignore eB;
+
+    exit {
+        x = 4;
+    }
+}
+"#;
+    let formatted = assert_format_invariants("handlers_in_machine", src, &FormatOptions::default());
+    assert_eq!(formatted, expected);
+}
+
+#[test]
 fn formats_module_algebra_strings_and_floats() {
     let src = r#"
 event eA;

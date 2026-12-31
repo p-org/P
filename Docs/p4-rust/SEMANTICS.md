@@ -7,6 +7,7 @@
 ## 1. State
 
 - **A machine** has a kind, a name, a current state, fields, a buffer, and a status: starting, ready, running, waiting in `receive`, or halted.
+- **A machine or spec without `state` blocks**, with its handlers directly in its body, has one state, which is its start state. It has no name in the program; traces call it `start`.
 - **A message** has a sender, target, event and payload, a position in the global send order, and a mark that says whether its target has taken it.
 - **A machine's name** is its creator plus how many machines that creator had made before. It is not a global counter, because a counter would reveal the schedule.
 - **Also part of the state:** each attached spec, and the history of sends and announcements.

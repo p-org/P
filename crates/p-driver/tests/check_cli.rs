@@ -1424,3 +1424,66 @@ fn buffer_flags_that_do_not_exist_are_usage_errors() {
         assert_eq!(rc, 0, "{kind}: {}", host.stderr);
     }
 }
+
+/// The specs start before the first step of a run.
+#[test]
+fn a_report_says_which_spec_failed_when_it_started() {
+    let report = |entry: &str, mode: &str| {
+        let src = format!(
+            "event eGo;
+            machine Driver {{ start state Init {{ entry {{ announce eGo; }} }} }}
+            spec Fine observes eGo {{ start state Init {{ ignore eGo; }} }}
+            spec S(limit: int) observes eGo {{
+                var m: map[int, int];
+                start state Init {{ entry {{ goto Next; }} ignore eGo; }}
+                state Next {{
+                    entry {{ var n = 4; {entry} }}
+                    ignore eGo;
+                }}
+            }}
+            test tc {{ system {{ Driver }}; main Driver; check Fine, S(3); }}"
+        );
+        let (rc, host) = check_model(&src, &["--mode", mode, "--json"]);
+        let mut run: CheckRunReport = serde_json::from_str(&host.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {} {}", host.stdout, host.stderr));
+        (rc, run.reports.remove(0))
+    };
+    for mode in ["bugfinding", "pex", "bfs", "iddfs", "auto", "feedbackpct"] {
+        for (entry, message) in [
+            ("assert n < limit, f\"{n}\";", "Assertion failed in S(1): 4"),
+            ("m[3] = m[n];", "key not found in map"),
+        ] {
+            let (rc, report) = report(entry, mode);
+            assert_eq!((rc, report.verdict), (1, Verdict::Bug), "{mode}");
+            let bug = report.bug.unwrap();
+            assert_eq!(bug.message, message, "{mode}");
+            assert_eq!(bug.failing_machine.as_deref(), Some("S(1)"), "{mode}");
+            assert_eq!(bug.state.as_deref(), Some("Next"), "{mode}");
+            assert_eq!(bug.span.unwrap().line, 8, "{mode}");
+            let steps = bug.shrunk_trace_summary.iter();
+            let steps: Vec<_> = steps
+                .map(|s| (s.kind.as_str(), s.machine.as_str(), s.state.as_deref()))
+                .collect();
+            let expected = [
+                ("create_monitor", "Fine(0)", None),
+                ("state_entry", "Fine(0)", Some("Init")),
+                ("create_monitor", "S(1)", None),
+                ("state_entry", "S(1)", Some("Init")),
+                ("goto", "S(1)", Some("Next")),
+                ("state_exit", "S(1)", Some("Init")),
+                ("state_entry", "S(1)", Some("Next")),
+                ("error", "S(1)", Some("Next")),
+            ];
+            assert_eq!(steps, expected, "{mode}");
+        }
+
+        // Neither of these is a bug.
+        let (rc, endless) = report("while (true) { n = n + 1; }", mode);
+        assert_eq!((rc, endless.verdict), (3, Verdict::Incomplete), "{mode}");
+        let detail = endless.limits[0].detail.as_deref();
+        let expected = "S(1) was running in state 'Next'";
+        assert!(detail.unwrap().contains(expected), "{mode}: {detail:?}");
+        let (rc, none) = report("assume n < limit;", mode);
+        assert_eq!((rc, none.verdict), (3, Verdict::AllRunsDiscarded), "{mode}");
+    }
+}

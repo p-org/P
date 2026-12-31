@@ -21,7 +21,9 @@ use p_vm::codec::{decode_canonical, encode_canonical, encode_state_key};
 use p_vm::hash::hash_full_with_unhashed;
 use p_vm::property::PropertyWatch;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
-use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
+use p_vm::runtime::{
+    DEFAULT_MAX_INSTRUCTIONS_PER_STEP, FailedStart, Runtime, RuntimeConfig, SpecEventLog,
+};
 use p_vm::{BufferKind, ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -891,32 +893,38 @@ pub(crate) fn init_root_runtime(
     runtime_config: &RuntimeConfig,
 ) -> Result<(Runtime, ExplicitStats), Box<SearchRunResult>> {
     let mut stats = ExplicitStats::default();
-    match Runtime::new_with_observers(
+    let begun = Runtime::begin(
         Arc::clone(code),
         plan_idx,
         Arc::clone(registry),
         runtime_config.clone(),
         None,
         Some(CoverageTracker::new()),
-    ) {
+    );
+    let FailedStart { error, mut run } = match begun {
         Ok(mut rt) => {
             stats.coverage = rt.take_coverage().unwrap_or_default();
-            Ok((rt, stats))
+            return Ok((rt, stats));
         }
-        Err(err) => Err(Box::new(match stats.end_run(code, None, None, &err) {
-            None => SearchRunResult::without_bug(stats),
-            Some(category) => SearchRunResult {
-                found_bug: Some(FoundExplicitBug {
-                    category,
-                    message: format_vm_error(code, None, &err),
-                    actions: Vec::new(),
-                    is_liveness_cycle: false,
-                    liveness_ce: None,
-                }),
-                stats,
-            },
-        })),
-    }
+        Err(failed) => *failed,
+    };
+    stats.coverage = (run.as_mut())
+        .and_then(Runtime::take_coverage)
+        .unwrap_or_default();
+    let run = run.as_ref();
+    Err(Box::new(match stats.end_run(code, run, None, &error) {
+        None => SearchRunResult::without_bug(stats),
+        Some(category) => SearchRunResult {
+            found_bug: Some(FoundExplicitBug {
+                category,
+                message: format_vm_error(code, run, &error),
+                actions: Vec::new(),
+                is_liveness_cycle: false,
+                liveness_ce: None,
+            }),
+            stats,
+        },
+    }))
 }
 
 /// Searches for a run that goes on forever, ignoring reductions. Used only when an exhaustive

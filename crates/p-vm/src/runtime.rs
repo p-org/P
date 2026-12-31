@@ -382,6 +382,14 @@ pub struct Runtime {
     failed_meta: Option<TransitionMeta>,
 }
 
+/// A run that failed before its first step.
+#[derive(Debug)]
+pub struct FailedStart {
+    pub error: VmError,
+    /// The run until then. `None` if the test could not begin at all.
+    pub run: Option<Runtime>,
+}
+
 /// What the driver defined for an open function.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Definition {
@@ -422,7 +430,34 @@ impl Runtime {
         trace: Option<TraceRecorder>,
         coverage: Option<CoverageTracker>,
     ) -> Result<Self, VmError> {
-        let mut rt = Self::without_machines(code, plan_idx, registry, config, trace, coverage)?;
+        Self::begin(code, plan_idx, registry, config, trace, coverage).map_err(|f| f.error)
+    }
+
+    /// Like [`Self::new_with_observers`], but keeps a run that fails while its specs start, so that
+    /// a report can say where.
+    pub fn begin(
+        code: Arc<Code>,
+        plan_idx: usize,
+        registry: Arc<ForeignRegistry>,
+        config: RuntimeConfig,
+        trace: Option<TraceRecorder>,
+        coverage: Option<CoverageTracker>,
+    ) -> Result<Self, Box<FailedStart>> {
+        let mut rt = Self::without_machines(code, plan_idx, registry, config, trace, coverage)
+            .map_err(|error| FailedStart { error, run: None })?;
+        match rt.create_specs_and_driver() {
+            Ok(()) => Ok(rt),
+            Err(error) => {
+                rt.record_error_if_tracing(&error);
+                let run = Some(rt);
+                Err(Box::new(FailedStart { error, run }))
+            }
+        }
+    }
+
+    fn create_specs_and_driver(&mut self) -> Result<(), VmError> {
+        let rt = self;
+        let plan_idx = rt.plan_idx;
 
         // 1. Instantiate all spec/scenario monitors in the order of the plan.
         let main_args = rt.code.plans[plan_idx].main_args;
@@ -463,7 +498,7 @@ impl Runtime {
             rt.in_setup = true;
         }
 
-        Ok(rt)
+        Ok(())
     }
 
     /// The arguments that a test gives each of its specs, in the order of the plan, and the strings

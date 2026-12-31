@@ -14,7 +14,9 @@ use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::property::PropertyWatch;
 use p_vm::replay::{CoverageSnapshot, CoverageTracker};
-use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig, SpecEventLog};
+use p_vm::runtime::{
+    DEFAULT_MAX_INSTRUCTIONS_PER_STEP, FailedStart, Runtime, RuntimeConfig, SpecEventLog,
+};
 use p_vm::{BufferKind, ForeignRegistry, StepAction, VmStepper};
 use serde::{Deserialize, Serialize};
 
@@ -819,7 +821,7 @@ fn execute_one_schedule(
     let sample_cov = config.collect_coverage && schedule_index < COVERAGE_SAMPLE_LIMIT;
     let cov_tracker = sample_cov.then(CoverageTracker::new);
 
-    let mut rt = match Runtime::new_with_observers(
+    let mut rt = match Runtime::begin(
         Arc::clone(&code),
         plan_idx,
         registry,
@@ -828,25 +830,29 @@ fn execute_one_schedule(
         cov_tracker,
     ) {
         Ok(rt) => rt,
-        Err(err) => {
-            return match classify_vm_error(&err) {
-                RunEnd::Discarded => SingleScheduleResult::Pruned { coverage: None },
+        Err(failed) => {
+            let FailedStart { error, mut run } = *failed;
+            let coverage = (run.as_mut())
+                .and_then(Runtime::take_coverage)
+                .map(|c| c.snapshot());
+            return match classify_vm_error(&error) {
+                RunEnd::Discarded => SingleScheduleResult::Pruned { coverage },
                 RunEnd::Limit(kind) => SingleScheduleResult::Limit {
                     kind,
-                    detail: Some(limit_detail(&code, None, None, &err)),
-                    coverage: None,
+                    detail: Some(limit_detail(&code, run.as_ref(), None, &error)),
+                    coverage,
                 },
                 RunEnd::Bug(category) => SingleScheduleResult::Bug {
                     bug: FoundBug {
                         schedule_index,
                         schedule_seed,
                         category,
-                        message: format_vm_error(&code, None, &err),
+                        message: format_vm_error(&code, run.as_ref(), &error),
                         actions: Vec::new(),
                         strategy: strategy.clone(),
                         estimated_depth,
                     },
-                    coverage: None,
+                    coverage,
                 },
             };
         }

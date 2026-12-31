@@ -122,6 +122,9 @@ pub struct IrMachine {
     pub creates: BTreeSet<InterfaceId>,
     /// Machine fields in deterministic declaration order (retains `is_ghost` via `vars[vid]`).
     pub fields: Vec<VarId>,
+    /// How many of the first `fields` are parameters: read-only, and set by `new` from the fields
+    /// of its one argument, a named tuple.
+    pub param_count: usize,
     pub funs: Vec<FunId>,
     pub states: Vec<IrState>,
     pub start_state: Option<StateId>,
@@ -317,6 +320,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
                 observes: m.observes.clone(),
                 creates: m.creates.clone(),
                 fields: m.vars.clone(),
+                param_count: m.params.len(),
                 funs: m.funs.clone(),
                 states: m
                     .states

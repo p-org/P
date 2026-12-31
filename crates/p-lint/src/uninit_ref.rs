@@ -15,7 +15,9 @@ use crate::util::{is_machine_ref_type, lvalue_root_var, send_target_var};
 /// `while`, `foreach`, and inline `receive` handlers); machine fields use whole-machine non-null
 /// initialization tracking plus intra-procedural null-kill tracking.
 pub(crate) fn check(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
-    let mut assigned_fields: FxHashSet<VarId> = FxHashSet::default();
+    // `new` sets the parameters of a machine.
+    let params = (core.machines.iter()).flat_map(|m| &m.fields[..m.param_count]);
+    let mut assigned_fields: FxHashSet<VarId> = params.copied().collect();
     for fun in &core.funs {
         for stmt in &fun.body {
             collect_assigned_fields(stmt, core, &mut assigned_fields);

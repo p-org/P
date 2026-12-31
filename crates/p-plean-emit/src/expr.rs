@@ -4,12 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_ir::CoreProgram;
 use p_ir::p_sema::hir::{HirExpr, HirExprKind, IsTarget};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{
     BinOp, EnumId, EventId, FunId, InterfaceId, MachineId, PureId, QuantKind, UnaryOp, VarId,
 };
+use p_ir::{CoreProgram, IrMachine};
 
 use crate::checks::children;
 use crate::specs::{Specs, compares_containers};
@@ -460,24 +460,23 @@ fn collect_spec_refs_expr(e: &HirExpr, out: &mut BTreeSet<MachineId>) {
     }
 }
 
-/// Resolves an `InterfaceId` to its implementing machine name for `pnew M` / `H.new`.
+/// The machine that `new` creates for this interface.
+pub(crate) fn resolve_interface_machine(
+    core: &CoreProgram,
+    iid: InterfaceId,
+) -> Option<&IrMachine> {
+    let bound = || (core.plans.iter()).find_map(|p| p.interface_def.get(&iid).copied());
+    let mid = (core.interfaces.get(iid.0 as usize)?.implicit_machine).or_else(bound)?;
+    core.machines.get(mid.0 as usize)
+}
+
+/// Its name for `pnew M` / `H.new`.
 pub(crate) fn resolve_interface_machine_name(core: &CoreProgram, iid: InterfaceId) -> String {
-    if let Some(iface) = core.interfaces.get(iid.0 as usize) {
-        if let Some(mid) = iface.implicit_machine
-            && let Some(m) = core.machines.get(mid.0 as usize)
-        {
-            return sanitize_ident(&m.name);
-        }
-        for plan in &core.plans {
-            if let Some(&mid) = plan.interface_def.get(&iid)
-                && let Some(m) = core.machines.get(mid.0 as usize)
-            {
-                return sanitize_ident(&m.name);
-            }
-        }
-        return sanitize_ident(&iface.name);
+    match resolve_interface_machine(core, iid) {
+        Some(m) => sanitize_ident(&m.name),
+        None => (core.interfaces.get(iid.0 as usize))
+            .map_or_else(|| "UnknownMachine".to_string(), |i| sanitize_ident(&i.name)),
     }
-    "UnknownMachine".to_string()
 }
 
 /// Resolves the payload `PType` expected by an `InterfaceId` constructor (`new I(arg)`).
@@ -2029,7 +2028,10 @@ impl<'a> HandlerExprCtx<'a> {
                 // `checks` refuses this inside a loop, where PLean only expects `pnew`.
                 let m_name = resolve_interface_machine_name(self.core, *interface);
                 let tmp = self.fresh_tmp("new");
-                if args.is_empty() {
+                if let Some(machine) = self.emit_machine_with_params(*interface, args) {
+                    self.hoisted
+                        .push(format!("let {tmp} ← PLean.H.new ({machine})"));
+                } else if args.is_empty() {
                     // `pnew` does not return the reference.
                     let module = &self.pures.module_name;
                     self.hoisted.push(format!(
@@ -2250,6 +2252,58 @@ impl<'a> HandlerExprCtx<'a> {
             "({})",
             [vec![fname], arg_strs, vec![call]].concat().join(" ")
         )
+    }
+
+    /// The state of a new machine with parameters, or `None` if it has none. `pnew` can only pass
+    /// an argument to the entry code, but parameters have their value before that code runs.
+    pub(crate) fn emit_machine_with_params(
+        &mut self,
+        interface: InterfaceId,
+        args: &[HirExpr],
+    ) -> Option<String> {
+        let machine = resolve_interface_machine(self.core, interface)?;
+        let params = &machine.fields[..machine.param_count];
+        if params.is_empty() {
+            return None;
+        }
+        let values: Vec<String> = match args {
+            [
+                HirExpr {
+                    kind: HirExprKind::NamedTuple(fields),
+                    ..
+                },
+            ] => (fields.iter().zip(params))
+                .map(|((_, value), v)| {
+                    let ty = self.core.vars[v.0 as usize].ty.clone();
+                    self.emit_val_expected(value, Some(&ty))
+                })
+                .collect(),
+            _ => {
+                let all = self.emit_payload_arg_expected(args, Some(&machine.payload));
+                let tmp = self.fresh_tmp("args");
+                self.hoisted.push(format!("let {tmp} := {all}"));
+                let name = |v: &VarId| sanitize_ident(&self.core.vars[v.0 as usize].name);
+                params
+                    .iter()
+                    .map(|v| format!("{tmp}.{}", name(v)))
+                    .collect()
+            }
+        };
+        let name = sanitize_ident(&machine.name);
+        let module = &self.pures.module_name;
+        let fields: Vec<String> = (params.iter().zip(values))
+            .map(|(v, value)| {
+                let field = sanitize_ident(&self.core.vars[v.0 as usize].name);
+                format!("{name}_{field} := {value}")
+            })
+            .collect();
+        let types = ["S", "E", "F", "G", "W"].map(|t| format!("{module}.{t}"));
+        Some(format!(
+            "{{ (PLean.MachineState.fresh {name}.start_st {module}.G.none : PLean.MachineState {}) \
+             with fields := {{ (default : {module}.F) with {} }} }}",
+            types.join(" "),
+            fields.join(", ")
+        ))
     }
 
     /// Formats a payload argument list for `send`, `announce`, `goto`, `raise`, `pnew`, `H.new`.

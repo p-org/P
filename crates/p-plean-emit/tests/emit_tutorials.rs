@@ -775,6 +775,43 @@ fn a_state_without_a_name_gets_one_that_lean_accepts() {
 }
 
 #[test]
+fn parameters_are_set_when_the_machine_is_created_and_start_with_any_value() {
+    let src = |create: &str| {
+        format!(
+            "event e;
+            machine Node(id: int, next: Node, all: set[machine]) {{
+                var n: int;
+                start state S {{ ignore e; }}
+            }}
+            machine Main {{
+                var other: Node; var all: set[machine];
+                start state S {{ entry {{ var i: int; {create} }} ignore e; }}
+            }}
+            invariant z: forall (m: Node) :: m.n == 0;
+            test tc [main=Main]: {{ Main, Node }};"
+        )
+    };
+    let emitted = emit_with_diagnostics(&src("new Node(all = all, id = 3, next = other);"));
+    let errors = error_messages(&emitted);
+    assert!(errors.is_empty(), "{errors:?}");
+    let lean = &emitted.protocol_lean;
+    let fields = "with fields := { (default : Protocol.F) with Node_id := 3, Node_next := other, \
+                  Node_all := all }";
+    assert!(lean.contains("PLean.H.spawn ("), "{lean}");
+    assert!(lean.contains(fields), "{lean}");
+    // The parameters are machines that exist; only the field has its default.
+    let init = "init-holds (∀ (m : Node), (m.next ≠ PLean.MachineRef.null → is_Node m.next s) ∧ \
+                (∀ r, r ∈ m.all → stateOf r s ≠ none) ∧ (m.n = (0 : Int)))";
+    assert!(lean.contains(init), "{lean}");
+
+    let in_loop = src("while (i < 3) { new Node(i, other, all); i = i + 1; }");
+    assert_eq!(
+        error_messages(&emit_with_diagnostics(&in_loop)),
+        ["PLean cannot follow a machine with parameters created inside a loop"]
+    );
+}
+
+#[test]
 fn every_invariant_is_a_claim_and_is_proved_by_default() {
     let plain = emit_with_diagnostics(TWO_INVARIANTS);
     let claims: Vec<_> = (plain.claims.iter())

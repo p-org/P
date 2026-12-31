@@ -269,6 +269,43 @@ machine Server {
 3. A spec with `hot` or `cold` states needs its `state` blocks.
 </machine_without_states>
 
+<machine_parameters>
+A machine can have parameters. They are fields that `new` sets and that never change:
+
+```p
+machine Client(server: machine, id: int, retries: int) {
+  var tries: int;
+
+  start state Asking {
+    entry {
+      send server, eRequest, (from = this, id = id);
+    }
+    on eBusy do {
+      tries = tries + 1;
+      assert tries <= retries;
+    }
+  }
+}
+
+machine Main {
+  start state Init {
+    entry {
+      var server: machine;
+      server = new Server();
+      new Client(server, 1, 3);                            // in the order of the parameters
+      new Client(server = server, id = 2, retries = 3);    // or with all their names
+    }
+  }
+}
+```
+
+1. All code of the machine can read a parameter, but not assign to it. Use a `var` for a value that changes.
+2. The entry function of the start state takes no argument then, because the parameters already hold everything.
+3. Give each argument on its own: `new Client(server, 1, 3)`, NOT `new Client((server = server, id = 1, retries = 3))`. Name all of them or none.
+4. A machine without parameters is written without parentheses after its name: `machine Server { ... }`. It is created with `new Server()`.
+5. A `spec` and the main machine of a test cannot have parameters.
+</machine_parameters>
+
 <about_named_functions_with_parameters>
 Functions in P state machines can take parameters, which is especially useful for event handlers that need to access payload data from events. These functions are defined using the standard function declaration syntax.
 

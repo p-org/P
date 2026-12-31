@@ -74,8 +74,28 @@ fn validate_single_machine(
 
     // 2. Initialize machine & implicit interface payload type from start state's entry handler.
     if let Some(sid) = start_sid {
-        let entry_fid = prog.machines[mid.0 as usize].states[sid.0 as usize].entry;
-        let payload = if let Some(fid) = entry_fid {
+        let m = &prog.machines[mid.0 as usize];
+        let entry_fid = m.states[sid.0 as usize].entry;
+        let payload = if !m.params.is_empty() {
+            if let Some(&param) = entry_fid.and_then(|f| prog.funs[f.0 as usize].params.first()) {
+                diag.report(
+                    Diagnostic::error(
+                        prog.vars[param.0 as usize].span,
+                        format!(
+                            "machine '{m_name}' has parameters, so the entry code of its start \
+                             state takes none"
+                        ),
+                    )
+                    .with_code(codes::E_INVALID_HANDLER_SIG)
+                    .with_help(
+                        "add this to the parameters of the machine; all its code can read them",
+                    ),
+                )?;
+            }
+            let var = |&v: &VarId| &prog.vars[v.0 as usize];
+            let fields = m.params.iter().map(var);
+            PType::NamedTuple(fields.map(|v| (v.name.clone(), v.ty.clone())).collect())
+        } else if let Some(fid) = entry_fid {
             let params = &prog.funs[fid.0 as usize].params;
             if is_monitor && !params.is_empty() {
                 let st_span = prog.machines[mid.0 as usize].states[sid.0 as usize].span;
@@ -657,6 +677,157 @@ impl<'a> BodyChecker<'a> {
         Ok(())
     }
 
+    /// Reports a change to a parameter of a machine.
+    fn check_not_a_parameter(&mut self, var: VarId, ident: &Ident) -> Result<(), StrictAbort> {
+        let owner = self.prog.vars[var.0 as usize].owner_machine;
+        let Some(m) = owner.map(|m| &self.prog.machines[m.0 as usize]) else {
+            return Ok(());
+        };
+        if !m.params.contains(&var) {
+            return Ok(());
+        }
+        let message = format!(
+            "'{}' is a parameter of machine '{}', and a parameter never changes",
+            ident.as_str(),
+            m.name
+        );
+        self.diag.report(
+            Diagnostic::error(ident.span, message)
+                .with_code(codes::E_INVALID_LVALUE)
+                .with_help("use a `var` for a value that changes"),
+        )
+    }
+
+    /// Checks the arguments of `new`. For a machine with parameters, they become one named tuple in
+    /// the order of the parameters.
+    fn check_new_args(
+        &mut self,
+        iid: InterfaceId,
+        names: &[Ident],
+        args: Vec<HirExpr>,
+        span: Span,
+    ) -> Result<Vec<HirExpr>, StrictAbort> {
+        let interface = &self.prog.interfaces[iid.0 as usize];
+        let callee = interface.name.clone();
+        let payload = interface.payload.clone();
+        let params: Vec<VarId> = (interface.implicit_machine)
+            .map(|mid| self.prog.machines[mid.0 as usize].params.clone())
+            .unwrap_or_default();
+        if params.is_empty() {
+            if let Some(first) = names.first() {
+                let message = format!("'{callee}' has no parameters, so its argument has no name");
+                self.diag.report(
+                    Diagnostic::error(first.span, message)
+                        .with_code(codes::E_ARITY_MISMATCH)
+                        .with_help(format!(
+                            "declare the parameters after the name: `machine {callee}({}: ...)`",
+                            first.as_str()
+                        )),
+                )?;
+            } else {
+                self.validate_payload_types(&payload, &args, span)?;
+            }
+            return Ok(args);
+        }
+        let param = |i: usize| &self.prog.vars[params[i].0 as usize];
+        let signature = || {
+            let one = |i| {
+                format!(
+                    "{}: {}",
+                    param(i).name,
+                    format_type(&param(i).ty, self.prog)
+                )
+            };
+            let all: Vec<String> = (0..params.len()).map(one).collect();
+            format!("machine {callee}({})", all.join(", "))
+        };
+
+        // The place of each argument among the parameters.
+        let mut places = Vec::with_capacity(args.len());
+        let mut errors = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let place = (0..params.len()).find(|&p| param(p).name == name.name);
+            let Some(place) = place else {
+                let message = format!("machine '{callee}' has no parameter '{}'", name.as_str());
+                let candidates = (0..params.len()).map(|p| param(p).name.as_str());
+                errors.push(crate::with_did_you_mean(
+                    Diagnostic::error(name.span, message)
+                        .with_code(codes::E_UNDEF_VAR)
+                        .with_help(signature()),
+                    name.as_str(),
+                    candidates,
+                ));
+                continue;
+            };
+            if places.contains(&place) {
+                let message = format!("'{}' is given twice", name.as_str());
+                errors.push(Diagnostic::error(name.span, message).with_code(codes::E_DUP_DECL));
+            }
+            if places.last().is_some_and(|&last| last > place)
+                && args.iter().any(|arg| !only_reads(arg))
+            {
+                let message = "these arguments are not in the order of the parameters, and one of \
+                               them calls a function, creates a machine or makes a choice";
+                errors.push(
+                    Diagnostic::error(args[i].span, message)
+                        .with_code(codes::E_ARGUMENT_ORDER)
+                        .with_help(signature()),
+                );
+                break;
+            }
+            places.push(place);
+        }
+        if errors.is_empty() {
+            if names.is_empty() {
+                places = (0..args.len()).collect();
+            }
+            let missing: Vec<String> = (0..params.len())
+                .filter(|p| !places.contains(p))
+                .map(|p| format!("'{}'", param(p).name))
+                .collect();
+            if !missing.is_empty() || args.len() > params.len() {
+                let message = if missing.is_empty() {
+                    format!(
+                        "incorrect argument count: expected {}, found {}",
+                        params.len(),
+                        args.len()
+                    )
+                } else {
+                    format!("no value for {} of machine '{callee}'", missing.join(", "))
+                };
+                errors.push(
+                    Diagnostic::error(span, message)
+                        .with_code(codes::E_ARITY_MISMATCH)
+                        .with_help(signature()),
+                );
+            }
+        }
+        for (name, &place) in names.iter().zip(&places) {
+            let symbol = SymbolRef::Var(params[place]);
+            self.prog.index.record_ref(symbol, name.span);
+        }
+        if !errors.is_empty() {
+            for error in errors {
+                self.diag.report(error)?;
+            }
+            return Ok(vec![err_expr(span)]);
+        }
+
+        let mut fields: Vec<(usize, HirExpr)> = places.into_iter().zip(args).collect();
+        fields.sort_by_key(|(place, _)| *place);
+        for (place, arg) in &fields {
+            let ty = self.prog.vars[params[*place].0 as usize].ty.clone();
+            self.check_assignable(&ty, &arg.ty, arg.span)?;
+        }
+        let name = |place: usize| self.prog.vars[params[place].0 as usize].name.clone();
+        let fields = fields.into_iter().map(|(p, arg)| (name(p), arg)).collect();
+        Ok(vec![HirExpr {
+            kind: HirExprKind::NamedTuple(fields),
+            ty: payload,
+            span,
+        }])
+    }
+
     /// Checks a constant event that the machine's own code sends or announces against its `sends`
     /// list. `effects.rs` does the same for events sent by helpers.
     fn check_sends_list(&mut self, eid: EventId, span: Span) -> Result<(), StrictAbort> {
@@ -1018,6 +1189,7 @@ impl<'a> BodyChecker<'a> {
                                 .with_code(codes::E_FOREACH_ITERATOR),
                             )?;
                         }
+                        self.check_not_a_parameter(vid, item)?;
                         Some(vid)
                     }
                     None => {
@@ -1122,6 +1294,7 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::Ctor {
                 interface,
+                names,
                 args,
                 span,
             } => {
@@ -1154,8 +1327,7 @@ impl<'a> BodyChecker<'a> {
                 self.prog
                     .index
                     .record_ref(SymbolRef::Interface(iid), interface.span);
-                let payload = self.prog.interfaces[iid.0 as usize].payload.clone();
-                self.validate_payload_types(&payload, &hargs, *span)?;
+                let hargs = self.check_new_args(iid, names, hargs, *span)?;
                 self.prog.funs[self.fid.0 as usize].caps.can_create = true;
                 self.prog.funs[self.fid.0 as usize].creates.insert(iid);
                 Ok(HirStmt::Ctor {
@@ -1635,6 +1807,7 @@ impl<'a> BodyChecker<'a> {
                             .with_code(codes::E_INVALID_LVALUE),
                         )?;
                     }
+                    self.check_not_a_parameter(vid, ident)?;
                     self.record_expr_type(ident.span, &ty);
                     Ok(HirLValue {
                         kind: HirLValueKind::Var(vid),
@@ -2428,6 +2601,7 @@ impl<'a> BodyChecker<'a> {
             }
             Expr::New {
                 interface,
+                names,
                 args,
                 span,
             } => {
@@ -2468,8 +2642,7 @@ impl<'a> BodyChecker<'a> {
                 self.prog
                     .index
                     .record_ref(SymbolRef::Interface(iid), interface.span);
-                let payload = self.prog.interfaces[iid.0 as usize].payload.clone();
-                self.validate_payload_types(&payload, &hargs, *span)?;
+                let hargs = self.check_new_args(iid, names, hargs, *span)?;
                 if !self.verif_mode {
                     self.prog.funs[self.fid.0 as usize].caps.can_create = true;
                     self.prog.funs[self.fid.0 as usize].creates.insert(iid);
@@ -3662,4 +3835,32 @@ pub fn format_num_args(message: &str) -> Option<usize> {
         }
     }
     Some(max)
+}
+
+/// Whether `e` clearly has no effect and makes no choice, so that it does not matter when it runs.
+fn only_reads(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Var(_)
+        | HirExprKind::EnumElem(..)
+        | HirExprKind::EventRef(_)
+        | HirExprKind::Bool(_)
+        | HirExprKind::Int(_)
+        | HirExprKind::Float(_)
+        | HirExprKind::Null
+        | HirExprKind::String(_)
+        | HirExprKind::This(_)
+        | HirExprKind::Default(_) => true,
+        HirExprKind::FieldAccess { base: e, .. }
+        | HirExprKind::TupleAccess { base: e, .. }
+        | HirExprKind::Keys(e)
+        | HirExprKind::Values(e)
+        | HirExprKind::Sizeof(e)
+        | HirExprKind::Unary { expr: e, .. }
+        | HirExprKind::Cast { expr: e, .. } => only_reads(e),
+        HirExprKind::Index { base, index } => only_reads(base) && only_reads(index),
+        HirExprKind::Binary { lhs, rhs, .. } => only_reads(lhs) && only_reads(rhs),
+        HirExprKind::Tuple(es) => es.iter().all(only_reads),
+        HirExprKind::NamedTuple(es) => es.iter().all(|(_, e)| only_reads(e)),
+        _ => false,
+    }
 }

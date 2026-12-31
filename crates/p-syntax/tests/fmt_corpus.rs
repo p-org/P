@@ -388,6 +388,36 @@ machine M {
 }
 
 #[test]
+fn formats_machine_parameters_and_named_arguments() {
+    let src = r#"
+machine  One( n:int )[buffer=queue]{ start state S{} }
+machine Node(id :int,
+    peers: set[ machine ], // who else
+    parent: machine) receives eA; { start state S { entry { var x: machine; x=new One(n=1);
+new Node( id=1,peers = p,parent=this ); new One(2); x = new  Node(1,p,this); } } }
+"#;
+    let expected = r#"machine One(n: int) [buffer = queue] {
+    start state S {}
+}
+
+machine Node(id: int, peers: set[machine], // who else
+    parent: machine) receives eA; {
+    start state S {
+        entry {
+            var x: machine;
+            x = new One(n = 1);
+            new Node(id = 1, peers = p, parent = this);
+            new One(2);
+            x = new Node(1, p, this);
+        }
+    }
+}
+"#;
+    let formatted = assert_format_invariants("machine_parameters", src, &FormatOptions::default());
+    assert_eq!(formatted, expected);
+}
+
+#[test]
 fn formats_module_algebra_strings_and_floats() {
     let src = r#"
 event eA;

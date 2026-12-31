@@ -176,7 +176,12 @@ fn emit_machine(
     let start_state_rust = start_sid
         .and_then(|sid| reg.state_names.get(&(m.id, sid)).cloned())
         .unwrap_or_else(|| "Init".to_string());
-    let start_payload_ptype = start_sid.and_then(|sid| state_entry_param_type(core, m.id, sid));
+    let params = &m.fields[..m.param_count];
+    let start_payload_ptype = if params.is_empty() {
+        start_sid.and_then(|sid| state_entry_param_type(core, m.id, sid))
+    } else {
+        Some(m.payload.clone())
+    };
     let start_payload_rust = start_payload_ptype
         .as_ref()
         .map(|ty| reg.format_ptype(ty, true))
@@ -337,8 +342,14 @@ fn emit_machine(
                     });
                     w.writeln(";");
                     w.writeln("self.started = true;");
+                    // The entry code of a machine with parameters takes no payload.
+                    let args = (reg.named_tuple_def(&m.payload)).map_or(&[][..], |d| &d.fields);
+                    for (vid, (_, arg, _)) in params.iter().zip(args) {
+                        w.writeln(&format!("self.{} = payload.{arg};", field_names[vid]));
+                    }
+                    let payload = if params.is_empty() { "(payload)" } else { "" };
                     w.writeln(&format!(
-                        "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}(payload)), effects)"
+                        "self.run_loop({flow_enum}::Enter({goto_enum}::{start_state_rust}{payload}), effects)"
                     ));
                 } else {
                     w.writeln("self.started = true;");

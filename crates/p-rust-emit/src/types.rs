@@ -374,6 +374,10 @@ impl RustTypeRegistry {
                 let hint = format!("{}InitPayload", reg.machine_names[&m.id]);
                 reg.collect_type(core, &pv.ty, Some(&hint));
             }
+            if m.param_count > 0 {
+                let hint = format!("{}InitPayload", reg.machine_names[&m.id]);
+                reg.collect_type(core, &m.payload, Some(&hint));
+            }
             for &vid in &m.fields {
                 if let Some(v) = core.vars.get(vid.0 as usize)
                     && !v.is_ghost

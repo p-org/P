@@ -160,6 +160,8 @@ impl BufferKind {
 pub struct MachineDecl {
     pub kind: MachineKind,
     pub name: Ident,
+    /// Read-only fields that `new` sets.
+    pub params: Vec<Param>,
     /// `[buffer = queue]` after the name.
     pub buffer: Option<BufferKind>,
     pub receives: Vec<Vec<EventRef>>,
@@ -414,6 +416,8 @@ pub enum Stmt {
     },
     Ctor {
         interface: Ident,
+        /// The names of the arguments, or nothing if they are given in order.
+        names: Vec<Ident>,
         args: Vec<Expr>,
         span: Span,
     },
@@ -588,6 +592,8 @@ pub enum Expr {
     Default(TypeExpr, Span),
     New {
         interface: Ident,
+        /// The names of the arguments, or nothing if they are given in order.
+        names: Vec<Ident>,
         args: Vec<Expr>,
         span: Span,
     },

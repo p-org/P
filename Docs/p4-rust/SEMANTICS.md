@@ -24,7 +24,7 @@
 - **2.5b Loops.** **[D]** If the entry code of `s` can lead back to `s` through `goto` and `raise` alone, with no `receive` on the way, it is a new segment, and the machine takes nothing before it. Otherwise that segment would never end. A checker should warn about such a loop and suggest an `action`; in proofs it is fine.
 - **2.5a** `return` inside a `receive` case ends the whole handler. **[P3]**
 - **2.6 `raise e`** ends the handler. The same machine handles `e` at once, in the same segment. Specs do not see it. If the state ignores `e`, nothing happens. If the state defers `e` or has no handler for it, that is an error. **[D]** (P 3 silently drops a deferred one.)
-- **2.7 `new M(x)`** gives the name at once. M's parameters have their values from then on. M's entry code is M's own first segment.
+- **2.7 `new M(x)`** gives the name at once. M's parameters have their values from then on, and never change. Arguments are evaluated from left to right as written; named arguments may be in another order than the parameters only if they just read. M's entry code is M's own first segment.
 - **2.8 `halt`.**
   - `raise halt` follows the current state's rule for `halt`. If there is none, the exit code runs and the machine stops for good. **[P3]** Its buffer is discarded. Later sends to it are dropped, but specs still see them.
   - `send m, halt` is an ordinary message. A state may handle, ignore or defer it. Otherwise the machine halts as above.
@@ -123,6 +123,8 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 - Without specs, nothing changes: the handler is one step, as 6.4 allows.
 - Not covered, and reported so: specs with loops, `announce` in a loop, sends of events held in variables, and spec assertions that quantify over machines or messages.
 - A proof starts without messages. So an event that no machine sends never occurs in it, and neither does what follows from that event. The report names the handled events that can never occur. To cover them, add a machine that sends the first message.
+- A proof starts with any number of machines, each in its start state, with the default value in its fields. A field that an `init-condition` mentions can start with any value that the condition allows. A parameter can start with any value of its type, because the proof does not know who created the machine: state what you need about it in an `init-condition`.
+- Not covered, and reported so: a machine with parameters that is created in a loop.
 - Not possible to say in an invariant: which machine sent an event. If two events of one handler wait and a spec needs them in order, the proof may need that.
 
 The outbox below is the full plan. `assume` is not in PLean yet.

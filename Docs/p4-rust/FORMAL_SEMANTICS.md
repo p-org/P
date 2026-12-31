@@ -183,6 +183,8 @@ deliver(m,t)  =  append m to b(t);  nothing if t is halted
 
 If the start state has no entry code, the new machine is `ready` with `i = •`.
 
+If `K'` has parameters `p₁ … pₖ`, then `e` is the tuple of the arguments, the new store is `σ₀[p₁ ↦ v₁, …, pₖ ↦ vₖ]` with `(v₁, …, vₖ) = ⟦e⟧σ`, and the entry code has no argument: `enter(•)` and `i = •`. No statement assigns to a parameter.
+
 **Faults**, only for `φ > 0`, which they reduce by one. Restarting is free.
 
 ```

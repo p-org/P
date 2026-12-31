@@ -863,7 +863,7 @@ impl Runtime {
         interface_id: Option<u32>,
         payload: Value,
     ) -> Result<MachineInstanceId, VmError> {
-        let fields = self.init_fields(machine_id)?;
+        let mut fields = self.init_fields(machine_id)?;
         let start_state = self.code.machines[machine_id as usize].start_state;
         let id = MachineInstanceId(self.next_instance_id);
         self.next_instance_id += 1;
@@ -883,6 +883,25 @@ impl Runtime {
                 Some(mdef.span),
             );
         }
+
+        // Parameters have their value from now on, not only once the entry code has run.
+        let param_count = self.code.machines[machine_id as usize].param_count;
+        let payload = if param_count == 0 {
+            payload
+        } else {
+            match &payload {
+                Value::NamedTuple(args) if args.1.len() == param_count => {
+                    fields[..param_count].clone_from_slice(&args.1);
+                }
+                _ => {
+                    return Err(VmError::InvalidOperation(format!(
+                        "machine '{}' needs {param_count} argument(s)",
+                        self.code.machines[machine_id as usize].name
+                    )));
+                }
+            }
+            Value::Null
+        };
 
         self.machines.push(MachineInstance {
             id,

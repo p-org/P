@@ -319,6 +319,106 @@ fn every_command_finds_the_project_from_inside_of_it() {
     }
 }
 
+/// Writes the files into an empty folder.
+fn folder_with(test: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = std::fs::remove_dir_all(&dir);
+    for (file, text) in files {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn a_log_has_the_full_names_of_other_projects() {
+    let common = "event eTimeout: int;
+        spec Rising observes eTimeout {
+            var last: int;
+            on eTimeout do (n: int) { assert n > last; last = n; }
+        }
+        spec Small observes eTimeout { on eTimeout do (n: int) { assert n < 9; } }";
+    let own = "spec Positive observes common.eTimeout, eOwn {
+            on common.eTimeout do (n: int) { assert n > 0; }
+            on eOwn do { }
+        }";
+    let app = "event eOwn;
+        machine Main { start state S { entry { announce common.eTimeout, 1; announce eOwn; } } }
+        test tcRising { system { Main }; main Main; check common.Rising; }";
+    let toml = "[project]\nname = \"app\"\n[dependencies]\ncommon = { path = \"../common\" }\n";
+    let line = |time: u32, event: &str, payload: &str| {
+        format!("{{\"timestamp_ns\":{time},\"event\":\"{event}\",\"payload\":{payload}}}\n")
+    };
+    let log = line(1, "common.eTimeout", "5") + &line(2, "eOwn", "null");
+    let log = log + &line(3, "common.eTimeout", "4");
+    let dir = folder_with(
+        "observe_projects",
+        &[
+            ("common/p.toml", "[project]\nname = \"common\"\n"),
+            ("common/src/Common.p", common),
+            ("app/p.toml", toml),
+            ("app/src/App.p", app),
+            ("app/spec/Own.p", own),
+            ("log.jsonl", &log),
+        ],
+    );
+    let app = dir.join("app");
+    let observe = |more: &[&str]| {
+        let args = [&["observe", "--input", "../log.jsonl"], more].concat();
+        let (code, stdout, stderr) = run_in(&app, &args);
+        (code, stdout + &stderr)
+    };
+    // Only the own spec runs by itself.
+    let (code, said) = observe(&[]);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("Positive") && !said.contains("Rising"),
+        "{said}"
+    );
+    for more in [&["--monitor", "common.Rising"][..], &["-tc", "tcRising"]] {
+        let (code, said) = observe(more);
+        assert_eq!(code, 1, "{said}");
+        assert!(
+            said.contains("common.Rising") && !said.contains("Small"),
+            "{said}"
+        );
+    }
+    let (code, said) = observe(&["--monitor", "common.Small"]);
+    assert_eq!(code, 0, "{said}");
+
+    std::fs::remove_file(app.join("spec/Own.p")).unwrap();
+    let (code, said) = observe(&[]);
+    assert_ne!(code, 0, "{said}");
+    let expected = "the project has no spec of its own: name one of another project with \
+                    `--monitor common.Rising`";
+    assert!(said.contains(expected), "{said}");
+}
+
+/// Two paths to one folder lead to one project, also with a link.
+#[cfg(unix)]
+#[test]
+fn a_project_behind_a_link_is_there_once() {
+    let uses = |name: &str, others: &str| format!("[project]\nname = \"{name}\"\n{others}");
+    let lib = uses("lib", "[dependencies]\nbase = { path = \"../link\" }\n");
+    let both = "[dependencies]\nbase = { path = \"../base\" }\nlib = { path = \"../lib\" }\n";
+    let app = "machine Main { start state S { on lib.eTick do (n: base.Count) { } } }";
+    let dir = folder_with(
+        "linked_project",
+        &[
+            ("base/p.toml", &uses("base", "")),
+            ("base/src/Base.p", "type Count = int;"),
+            ("lib/p.toml", &lib),
+            ("lib/src/Lib.p", "event eTick: base.Count;"),
+            ("app/p.toml", &uses("app", both)),
+            ("app/src/App.p", app),
+        ],
+    );
+    std::os::unix::fs::symlink(dir.join("base"), dir.join("link")).unwrap();
+    let (code, stdout, stderr) = run_in(&dir.join("app"), &["compile"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+}
+
 /// The settings of the project also hold for the runner of Rust code, and what it cannot do is an
 /// error. Nothing is built here: each case ends before that.
 #[test]

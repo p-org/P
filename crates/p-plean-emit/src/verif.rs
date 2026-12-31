@@ -10,6 +10,7 @@ use p_ir::p_sema::hir::{
     HirExpr, HirExprKind, HirInvariant, HirInvariantGroup, HirProofBlock, HirStmt, IsTarget,
     VarRole,
 };
+use p_ir::p_sema::projects::split_project;
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{BinOp, EventId, InvariantGroupKind, MachineId, MachineKind, QuantKind, VarId};
 use p_ir::{CoreProgram, IrFun};
@@ -509,7 +510,12 @@ pub(crate) fn emit_invariants_and_proofs(
                         let body = sc.emit_prop_open(&inv.body);
                         w.writeln(&format!("invariant {iname} : {body}"));
                         claims.push(claim(core, pures, inv, iname.clone()));
-                        member_to_group.insert(format!("{gname}_{iname}"), gname.clone());
+                        // Both names can start with a project: `common.L.safe`.
+                        let (_, short) = split_project(&inv.name);
+                        member_to_group.insert(
+                            sanitize_ident(&format!("{}_{short}", grp.name)),
+                            gname.clone(),
+                        );
                         member_to_group
                             .entry(iname)
                             .or_insert_with(|| gname.clone());

@@ -54,6 +54,65 @@ These options can be settings: `default-buffer`, `dpor`, `exact-state`, `invaria
 
 The name of a project has letters, digits and `_`, does not start with a digit, and is no word that P reserves.
 
+## Using another project
+
+`[dependencies]` names the projects that this one uses, each with the path to its folder:
+
+```toml
+[project]
+name = "app"
+
+[dependencies]
+common = { path = "../common" }    # from the folder of this file
+```
+
+Its names have the name of the project in front. This works in every place where a name can stand:
+
+```text
+machine Main {
+    var timer: common.Timer;
+    start state Init {
+        entry { timer = new common.Timer(this); send timer, common.eStart, common.LIMIT; }
+        on common.eTimeout do (t: common.tTimeout) { assert t.why == common.ELAPSED; }
+    }
+}
+test tc { system { Main, common.Timer }; main Main; check common.Rising; }
+```
+
+An `import` at the top level gives the short names in its file, and only there:
+
+```text
+import common.{Timer, eStart, eTimeout};
+```
+
+- Each project has its own names. `app` can declare its own `Timer` and use `common.Timer` too. Only an import of a name that `app` also declares is an error.
+- Nothing in `app` can be called `common`, not even a variable.
+- Everything in `src/` and `spec/` of a project is visible to those that use it. `test/` is not. So nothing in `src/` and `spec/` may use a name that is declared in `test/` (`E0112`).
+- Only the listed projects are visible, not the ones that they use themselves. If two of them use the same third project, it is there once.
+- In traces, logs and reports the names of `app` are plain, and those of others are `common.Timer(2)`. Generated Rust and Lean code writes `common_Timer`.
+
+What of the other project counts:
+
+| In `common` | In a command on `app` |
+|---|---|
+| `invariant`, `axiom`, `init` | count: they say something about its machines and functions |
+| `spec` | runs in the tests that name it: `check common.Rising`. `p observe` needs `--monitor common.Rising` or a test |
+| `test`, `implementation`, `reachable`, proofs | do not count |
+| errors | are shown |
+| warnings | are not shown; `p check` in `common` shows them |
+| `[check]` and other settings | do not count |
+| mutations of `p check --mutation` | are only made in the code of `app` |
+| Rust code in `foreign/` | is refused for now, unless `--ignore-foreign-files` leaves it out |
+
+`p fmt` formats only the files of the project itself. The language server finds definitions and uses in both projects, but renames a name only from the project that declares it. If `app` uses that name, `app` then has errors to fix.
+
+A mistake in `[dependencies]` is `P0002` if there is no project in the folder, and otherwise `P0007`:
+
+- The name has to be the one in the `p.toml` of the other project.
+- A path is written from the folder of the `p.toml`, not from `/`.
+- Projects cannot use each other in a circle, and two different projects cannot have the same name.
+- A folder of a project cannot contain another project that it uses.
+
 ## Several projects in one repository
 
 A `p.toml` at the top lists their folders. A `*` stands for any one folder:

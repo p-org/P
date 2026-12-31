@@ -55,6 +55,8 @@ pub struct ProgramFile {
 
 #[derive(Debug, Clone)]
 pub enum TopDecl {
+    /// `import common.{Timer};`
+    Import(ImportDecl),
     TypeDef(TypeDefDecl),
     Enum(EnumDecl),
     Event(EventDecl),
@@ -77,6 +79,43 @@ pub enum TopDecl {
     Reachable(InvariantDecl),
     ProofBlock(ProofBlockDecl),
     Error(Span),
+}
+
+impl TopDecl {
+    pub fn span(&self) -> Span {
+        match self {
+            TopDecl::Import(d) => d.span,
+            TopDecl::TypeDef(d) => d.span,
+            TopDecl::Enum(d) => d.span,
+            TopDecl::Event(d) => d.span,
+            TopDecl::EventSet(d) => d.span,
+            TopDecl::Interface(d) => d.span,
+            TopDecl::Machine(d) => d.span,
+            TopDecl::Fun(d) => d.span,
+            TopDecl::Pure(d) => d.span,
+            TopDecl::NamedModule(d) => d.span,
+            TopDecl::SpecGroup(d) => d.span,
+            TopDecl::Test(d) => d.span,
+            TopDecl::Implementation(d) => d.span,
+            TopDecl::GlobalParam(d) => d.span,
+            TopDecl::Const(d) => d.span,
+            TopDecl::Invariant(d) => d.span,
+            TopDecl::InvariantGroup(d) => d.span,
+            TopDecl::Axiom(d) => d.span,
+            TopDecl::InitCondition(d) => d.span,
+            TopDecl::Reachable(d) => d.span,
+            TopDecl::ProofBlock(d) => d.span,
+            TopDecl::Error(sp) => *sp,
+        }
+    }
+}
+
+/// Short names for what another project declares, in this file.
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    pub project: Ident,
+    pub names: Vec<Ident>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]

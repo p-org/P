@@ -26,7 +26,7 @@ use p_sema::hir::{
 };
 use p_sema::ty::PType;
 use p_sema::{MachineKind, Temperature};
-use p_span::Span;
+use p_span::{FileId, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
@@ -60,6 +60,9 @@ pub struct CoreProgram {
     pub unhashed: UnhashedMask,
     /// Variables that the program may read before they have a value.
     pub unassigned: Vec<Diagnostic>,
+    /// The files of other projects. A user of these projects cannot do anything about a warning
+    /// there.
+    pub files_of_others: Vec<FileId>,
 }
 
 #[derive(Debug, Clone)]
@@ -433,6 +436,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
         unassigned: (program.unassigned.iter())
             .map(|v| v.describe(program))
             .collect(),
+        files_of_others: program.projects.files_of_others(),
     };
 
     if opts.inline_machine_helpers {
@@ -622,8 +626,10 @@ fn build_system_plans(prog: &Program) -> Vec<SystemPlan> {
             }
         }
         for m in &prog.machines {
-            // Nothing gives a spec with parameters its arguments here.
-            if m.is_monitor() && m.params.is_empty() {
+            // Nothing gives a spec with parameters its arguments here, and the specs of another
+            // project only run in a test that checks them.
+            let is_own = !prog.projects.is_of_other_project(m.span.file);
+            if m.is_monitor() && m.params.is_empty() && is_own {
                 info.monitor_map.insert(m.id, bound_ifaces.clone());
             }
         }

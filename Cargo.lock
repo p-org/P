@@ -307,6 +307,7 @@ dependencies = [
  "p-lint",
  "p-lsp",
  "p-observe-core",
+ "p-plean-emit",
  "p-project",
  "p-rust-emit",
  "p-sema",

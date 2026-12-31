@@ -22,10 +22,16 @@ pub struct ParseOutput {
 
 /// Lexes and parses a single P source file with lossless trivia and multi-error recovery.
 pub fn parse(file: FileId, src: &str) -> ParseOutput {
+    parse_with_projects(file, src, &[])
+}
+
+/// Parses a file that can use names from other `projects`, such as `common.Timer`.
+pub fn parse_with_projects(file: FileId, src: &str, projects: &[&str]) -> ParseOutput {
     let lexed = lex(file, src);
     let mut parser = Parser {
         src,
-        tokens: lexed.tokens,
+        projects,
+        tokens: join_names(src, lexed.tokens, projects),
         pos: 0,
         start: 0,
         depth: 0,
@@ -40,11 +46,42 @@ pub fn parse(file: FileId, src: &str) -> ParseOutput {
     }
 }
 
+/// Makes one name out of `common.Timer` if `common` is another project. For the parser, it then is
+/// a name like any other. In `row.common.x`, `common` is a field.
+fn join_names(src: &str, tokens: Vec<Token>, projects: &[&str]) -> Vec<Token> {
+    if projects.is_empty() {
+        return tokens;
+    }
+    let mut joined: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut token = tokens[i];
+        let is_project = |span: Span| {
+            projects.contains(&&src[span.start as usize..span.end as usize])
+                && joined.last().is_none_or(|t| t.kind != TokenKind::Dot)
+        };
+        if token.kind == TokenKind::Ident
+            && let [_, dot, name, ..] = &tokens[i..]
+            && dot.kind == TokenKind::Dot
+            && name.kind == TokenKind::Ident
+            && is_project(token.span)
+        {
+            token.span = token.span.merge(name.span);
+            i += 2;
+        }
+        joined.push(token);
+        i += 1;
+    }
+    joined
+}
+
 /// The parameters of a test with a block, its `where` and its `cover`.
 type TestHeader = (Vec<ParamBinding>, Option<Expr>, Option<TWise>);
 
 struct Parser<'a> {
     src: &'a str,
+    /// The other projects that the file can use.
+    projects: &'a [&'a str],
     tokens: Vec<Token>,
     pos: usize,
     /// The token that starts the current statement or declaration. Only the hints need it.
@@ -351,10 +388,46 @@ impl<'a> Parser<'a> {
         Ok(Ident::new(self.slice(span), span))
     }
 
+    /// A name that is declared here, so it belongs to this project.
     fn expect_ident(&mut self) -> Result<Ident, ()> {
+        let id = self.expect_joined_name()?;
+        let project = id.as_str().split('.').next().unwrap_or_default();
+        if self.projects.contains(&project) {
+            let text =
+                format!("'{project}' is another project, so nothing else can have this name");
+            let help = "it is in the [dependencies] of the p.toml";
+            self.report(id.span, p_diag::codes::E_DUP_DECL, text, Some(help.into()));
+        }
+        Ok(id)
+    }
+
+    /// The name of something that is declared elsewhere, such as `Timer` or `common.Timer`.
+    fn expect_name(&mut self) -> Result<Ident, ()> {
+        let id = self.expect_joined_name()?;
+        if self.at(TokenKind::Dot) && Self::is_ident_kind(self.peek_at(1).kind) {
+            self.bump();
+            let name = self.bump().span;
+            let joined = format!("{}.{}", id.as_str(), self.slice(name));
+            return Ok(Ident::new(joined, id.span.merge(name)));
+        }
+        Ok(id)
+    }
+
+    /// A name in an expression. There, `row.x` is a field, unless `row` is a project.
+    fn expect_joined_name(&mut self) -> Result<Ident, ()> {
         if Self::is_ident_kind(self.peek_kind()) {
             let tok = self.bump();
-            Ok(Ident::new(self.slice(tok.span), tok.span))
+            let name = self.slice(tok.span);
+            let is_one_word = |c: char| c == '.' || c == '_' || c.is_alphanumeric();
+            if name.chars().all(is_one_word) {
+                return Ok(Ident::new(name, tok.span));
+            }
+            // `common . Timer`, also with a comment inside.
+            let parts = lex(tok.span.file, name).tokens;
+            let parts = parts
+                .iter()
+                .map(|t| &name[t.span.start as usize..t.span.end as usize]);
+            Ok(Ident::new(parts.collect::<String>(), tok.span))
         } else {
             let tok = self.peek();
             if tok.kind.is_keyword() {
@@ -603,6 +676,9 @@ impl<'a> Parser<'a> {
         if self.at_ident_text("const") {
             return self.parse_const().map(TopDecl::Const);
         }
+        if self.at_ident_text("import") && self.peek_at(1).kind == Ident {
+            return self.parse_import().map(TopDecl::Import);
+        }
         if self.at_ident_text("reachable") {
             let start = self.bump().span;
             return self.parse_named_property(start).map(TopDecl::Reachable);
@@ -649,6 +725,45 @@ impl<'a> Parser<'a> {
                 Err(())
             }
         }
+    }
+
+    /// `import common.{Timer, StartTimer};`
+    fn parse_import(&mut self) -> Result<ImportDecl, ()> {
+        let start = self.bump().span;
+        let project = self.expect_joined_name()?;
+        if !self.at(TokenKind::Dot) || self.peek_at(1).kind != TokenKind::LBrace {
+            let (project, name) = match project.as_str().split_once('.') {
+                Some(both) => both,
+                None => (project.as_str(), "Name"),
+            };
+            let text = format!("expected '.{{' after 'import {project}'");
+            let help = match self.projects.contains(&project) {
+                true => format!(
+                    "write `import {project}.{{{name}}};`, or write `{project}.{name}` where you \
+                     need it"
+                ),
+                false => crate::lexer::NO_IMPORTS.to_string(),
+            };
+            let code = p_diag::codes::E_SYNTAX;
+            self.report(self.peek().span, code, text, Some(help));
+            return Err(());
+        }
+        self.bump();
+        self.bump();
+        let mut names = Vec::new();
+        while !self.at(TokenKind::RBrace) {
+            names.push(self.expect_ident()?);
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        let end = self.expect(TokenKind::Semi)?.span;
+        Ok(ImportDecl {
+            project,
+            names,
+            span: start.merge(end),
+        })
     }
 
     fn parse_typedef(&mut self) -> Result<TypeDefDecl, ()> {
@@ -1099,7 +1214,7 @@ impl<'a> Parser<'a> {
                 });
             }
             let creates = if self.eat(TokenKind::Creates).is_some() {
-                Some(self.expect_ident()?)
+                Some(self.expect_name()?)
             } else {
                 None
             };
@@ -1225,7 +1340,7 @@ impl<'a> Parser<'a> {
             Entry => {
                 let start = self.bump().span;
                 if Self::is_ident_kind(self.peek_kind()) {
-                    let name = self.expect_ident()?;
+                    let name = self.expect_name()?;
                     let end = self.expect(Semi)?.span;
                     Ok(StateItem::Entry(HandlerRef::Named(name), start.merge(end)))
                 } else {
@@ -1237,7 +1352,7 @@ impl<'a> Parser<'a> {
             Exit => {
                 let start = self.bump().span;
                 if Self::is_ident_kind(self.peek_kind()) {
-                    let name = self.expect_ident()?;
+                    let name = self.expect_name()?;
                     let end = self.expect(Semi)?.span;
                     Ok(StateItem::Exit(HandlerRef::Named(name), start.merge(end)))
                 } else {
@@ -1263,7 +1378,7 @@ impl<'a> Parser<'a> {
                 let events = self.parse_event_list()?;
                 if self.eat(Do).is_some() {
                     if Self::is_ident_kind(self.peek_kind()) {
-                        let name = self.expect_ident()?;
+                        let name = self.expect_name()?;
                         let end = self.expect(Semi)?.span;
                         Ok(StateItem::OnDo {
                             events,
@@ -1283,7 +1398,7 @@ impl<'a> Parser<'a> {
                     let target = self.expect_ident()?;
                     if self.eat(With).is_some() {
                         if Self::is_ident_kind(self.peek_kind()) {
-                            let name = self.expect_ident()?;
+                            let name = self.expect_name()?;
                             let end = self.expect(Semi)?.span;
                             Ok(StateItem::OnGoto {
                                 events,
@@ -1675,7 +1790,7 @@ impl<'a> Parser<'a> {
             }
             New => {
                 let start = self.bump().span;
-                let interface = self.expect_ident()?;
+                let interface = self.expect_name()?;
                 let (names, args) = self.parse_new_args()?;
                 let end = self.expect(Semi)?.span;
                 Ok(Stmt::Ctor {
@@ -1776,7 +1891,7 @@ impl<'a> Parser<'a> {
                 }
                 // Disambiguate `fun(args);` vs `lvalue (= | += | -=) ...;`
                 if self.peek_at(1).kind == LParen {
-                    let name = self.expect_ident()?;
+                    let name = self.expect_joined_name()?;
                     self.expect(LParen)?;
                     let args = if self.at(RParen) {
                         Vec::new()
@@ -2252,7 +2367,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_lvalue(&mut self) -> Result<LValue, ()> {
-        let id = self.expect_ident()?;
+        let id = self.expect_joined_name()?;
         let mut lv = LValue::Var(id);
         loop {
             if self.at(TokenKind::Dot) && self.is_method_at(1) {
@@ -2311,7 +2426,17 @@ impl<'a> Parser<'a> {
 
     fn parse_type(&mut self) -> Result<TypeExpr, ()> {
         let first = self.pos;
-        let ty = self.parse_type_in_cast()?;
+        let mut ty = self.parse_type_in_cast()?;
+        // After `x as Row .a`, the '.' means something else.
+        if let TypeExpr::Named(project) = &ty
+            && self.at(TokenKind::Dot)
+            && Self::is_ident_kind(self.peek_at(1).kind)
+        {
+            self.bump();
+            let name = self.bump().span;
+            let joined = format!("{}.{}", project.as_str(), self.slice(name));
+            ty = TypeExpr::Named(Ident::new(joined, project.span.merge(name)));
+        }
         self.reject_foreign_type(first);
         Ok(ty)
     }
@@ -2420,7 +2545,7 @@ impl<'a> Parser<'a> {
                     let end = self.expect(RBrack)?.span;
                     return Ok(TypeExpr::Option(Box::new(inner), start.merge(end)));
                 }
-                let id = self.expect_ident()?;
+                let id = self.expect_joined_name()?;
                 Ok(TypeExpr::Named(id))
             }
             _ => {
@@ -2612,7 +2737,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Is => {
                 self.bump();
-                let kind = self.expect_ident()?;
+                let kind = self.expect_name()?;
                 let span = lhs.span().merge(kind.span);
                 Ok(Expr::Is {
                     expr: Box::new(lhs),
@@ -2841,7 +2966,7 @@ impl<'a> Parser<'a> {
             let end = self.expect(RParen)?.span;
             return Ok(Expr::StateOf(Box::new(e), start.merge(end)));
         }
-        let id = self.expect_ident()?;
+        let id = self.expect_joined_name()?;
         if self.at(LParen) && !self.is_twise_clause_at(0) {
             self.bump(); // '('
             let args = if self.at(RParen) {
@@ -2990,7 +3115,7 @@ impl<'a> Parser<'a> {
             }
             New => {
                 let start = self.bump().span;
-                let interface = self.expect_ident()?;
+                let interface = self.expect_name()?;
                 let (names, args) = self.parse_new_args()?;
                 Ok(Expr::New {
                     interface,
@@ -3278,9 +3403,9 @@ impl<'a> Parser<'a> {
                 let start = self.bump().span;
                 let mut binds = Vec::new();
                 loop {
-                    let m = self.expect_ident()?;
+                    let m = self.expect_name()?;
                     let (iface, bspan) = if self.eat(RArrow).is_some() {
-                        let i = self.expect_ident()?;
+                        let i = self.expect_name()?;
                         let sp = m.span.merge(i.span);
                         (Some(i), sp)
                     } else {
@@ -3334,7 +3459,7 @@ impl<'a> Parser<'a> {
             }
             HideI => {
                 let start = self.bump().span;
-                let ids = self.parse_ident_list()?;
+                let ids = self.parse_name_list()?;
                 self.expect(In)?;
                 let inner = self.parse_mod_expr()?;
                 let span = start.merge(inner.span());
@@ -3342,7 +3467,7 @@ impl<'a> Parser<'a> {
             }
             Assert => {
                 let start = self.bump().span;
-                let ids = self.parse_ident_list()?;
+                let ids = self.parse_name_list()?;
                 self.expect(In)?;
                 let inner = self.parse_mod_expr()?;
                 let span = start.merge(inner.span());
@@ -3350,9 +3475,9 @@ impl<'a> Parser<'a> {
             }
             Rename => {
                 let start = self.bump().span;
-                let old = self.expect_ident()?;
+                let old = self.expect_name()?;
                 self.expect(To)?;
-                let new = self.expect_ident()?;
+                let new = self.expect_name()?;
                 self.expect(In)?;
                 let inner = self.parse_mod_expr()?;
                 let span = start.merge(inner.span());
@@ -3365,7 +3490,7 @@ impl<'a> Parser<'a> {
             }
             Main => {
                 let start = self.bump().span;
-                let main = self.expect_ident()?;
+                let main = self.expect_name()?;
                 self.expect(In)?;
                 let inner = self.parse_mod_expr()?;
                 let span = start.merge(inner.span());
@@ -3377,9 +3502,9 @@ impl<'a> Parser<'a> {
             }
             Ident if self.at_ident_text("replace") && self.peek_at(1).kind == Ident => {
                 let start = self.bump().span;
-                let old = self.expect_ident()?;
+                let old = self.expect_name()?;
                 self.expect(With)?;
-                let new = self.expect_ident()?;
+                let new = self.expect_name()?;
                 self.expect(In)?;
                 let inner = self.parse_mod_expr()?;
                 let span = start.merge(inner.span());
@@ -3390,7 +3515,7 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
-            Ident | Forall | Exists => Ok(ModExpr::Named(self.expect_ident()?)),
+            Ident | Forall | Exists => Ok(ModExpr::Named(self.expect_name()?)),
             _ => {
                 self.unexpected(Wanted::Module, "module expression");
                 Err(())
@@ -3436,7 +3561,7 @@ impl<'a> Parser<'a> {
     /// `define f(x, y: int) = e;` or, for a constant, `define n = e;`
     fn parse_definition(&mut self) -> Result<Definition, ()> {
         let start = self.bump().span;
-        let name = self.expect_ident()?;
+        let name = self.expect_name()?;
         let mut params = None;
         if self.eat(TokenKind::LParen).is_some() {
             let mut list = Vec::new();
@@ -3497,7 +3622,7 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::LParen)?;
             let mut bindings = Vec::new();
             loop {
-                let pname = self.expect_ident()?;
+                let pname = self.expect_name()?;
                 self.expect(TokenKind::In)?;
                 self.expect(TokenKind::LBrack)?;
                 let mut vals = Vec::new();
@@ -3550,7 +3675,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LBrack)?;
         self.expect(TokenKind::Main)?;
         self.expect(TokenKind::Eq)?;
-        let main = self.expect_ident()?;
+        let main = self.expect_name()?;
         self.expect(TokenKind::RBrack)?;
         self.expect(TokenKind::Colon)?;
         let expr = self.parse_mod_expr()?;
@@ -3795,7 +3920,7 @@ impl<'a> Parser<'a> {
             return Err(());
         }
         self.bump();
-        let name = self.expect_ident()?;
+        let name = self.expect_name()?;
         if self.at(TokenKind::Comma) {
             let message =
                 "a test expects only one violation; write another test for each other one";
@@ -3830,7 +3955,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_test_use(&mut self) -> Result<TestUse, ()> {
-        let machine = self.expect_ident()?;
+        let machine = self.expect_name()?;
         let (mut names, mut args) = (Vec::new(), Vec::new());
         if self.at(TokenKind::LParen) {
             (names, args) = self.parse_new_args()?;
@@ -3855,7 +3980,7 @@ impl<'a> Parser<'a> {
                 let (v, sp) = self.parse_signed_int()?;
                 Ok(ParamVal::Int(v, sp))
             }
-            TokenKind::Ident => self.expect_ident().map(ParamVal::Const),
+            TokenKind::Ident => self.expect_name().map(ParamVal::Const),
             _ => {
                 let tok = self.peek();
                 self.error(
@@ -3876,7 +4001,7 @@ impl<'a> Parser<'a> {
         let main = if self.eat(TokenKind::LBrack).is_some() {
             self.expect(TokenKind::Main)?;
             self.expect(TokenKind::Eq)?;
-            let m = self.expect_ident()?;
+            let m = self.expect_name()?;
             self.expect(TokenKind::RBrack)?;
             Some(m)
         } else {
@@ -4065,6 +4190,14 @@ impl<'a> Parser<'a> {
 
     // ---- Shared list helpers ----
 
+    fn parse_name_list(&mut self) -> Result<Vec<Ident>, ()> {
+        let mut ids = vec![self.expect_name()?];
+        while self.eat(TokenKind::Comma).is_some() {
+            ids.push(self.expect_name()?);
+        }
+        Ok(ids)
+    }
+
     fn parse_ident_list(&mut self) -> Result<Vec<Ident>, ()> {
         let mut ids = vec![self.expect_ident()?];
         while self.eat(TokenKind::Comma).is_some() {
@@ -4148,7 +4281,7 @@ impl<'a> Parser<'a> {
         if let Some(tok) = self.eat(TokenKind::Halt) {
             Ok(EventRef::Halt(tok.span))
         } else {
-            Ok(EventRef::Named(self.expect_ident()?))
+            Ok(EventRef::Named(self.expect_name()?))
         }
     }
 
@@ -4166,7 +4299,7 @@ impl<'a> Parser<'a> {
         } else if let Some(tok) = self.eat(TokenKind::Halt) {
             Ok(EventRef::Halt(tok.span))
         } else {
-            Ok(EventRef::Named(self.expect_ident()?))
+            Ok(EventRef::Named(self.expect_name()?))
         }
     }
 

@@ -334,10 +334,13 @@ impl LspServer {
                         );
                     }
                 };
-                let edits = self
-                    .workspace
-                    .document_text(&p.text_document.uri)
-                    .map(|text| features::format_document(&text, p.options.tab_size))
+                let uri = &p.text_document.uri;
+                let text = self.workspace.document_text(uri);
+                let edits = text
+                    .zip(self.workspace.projects_used_by(uri))
+                    .map(|(text, projects)| {
+                        features::format_document(&text, p.options.tab_size, &projects)
+                    })
                     .unwrap_or_default();
                 let result = serde_json::to_value(edits)
                     .map_err(|e| format!("failed to serialize formatting: {e}"))?;

@@ -3,7 +3,7 @@
 use p_diag::Diagnostic;
 use p_project::{
     LoadError, LoadOptions, Manifest, PROJECT_FILE, ResolvedProject, Text, discover_from_paths,
-    find_project, load_manifest, load_project,
+    find_project, find_project_of, load_manifest, load_project,
 };
 use p_syntax::TokenKind;
 
@@ -70,10 +70,10 @@ pub(crate) fn load(host: &dyn Host, opts: &CompileOptions) -> Result<ResolvedPro
     match project_path(host, opts)? {
         Some(path) => {
             let project = load_project(&fs, &path, &load_opts)?;
-            match &project.manifest {
-                Some(manifest) => check_name(manifest).map(|()| project),
-                None => Ok(project),
+            for package in &project.packages {
+                check_name(&package.manifest)?;
             }
+            Ok(project)
         }
         None => {
             let text = format!("no {PROJECT_FILE} here or in a folder above");
@@ -111,6 +111,26 @@ fn project_path(host: &dyn Host, opts: &CompileOptions) -> Result<Option<String>
 /// The file or folder of the project that `opts` name, or of the one that is found without a name.
 pub fn project_file(host: &dyn Host, opts: &CompileOptions) -> Option<String> {
     project_path(host, opts).ok()?
+}
+
+/// The projects whose names this file can use, as `common.Timer`. It belongs to the nearest project
+/// above it.
+pub fn projects_used_by(host: &dyn Host, file: &str) -> Result<Vec<String>, LoadError> {
+    projects_used_in(host, find_project_of(&HostProjectFs(host), file))
+}
+
+/// The projects whose names a file of the current folder can use.
+pub(crate) fn projects_used_here(host: &dyn Host) -> Result<Vec<String>, LoadError> {
+    projects_used_in(host, find_project(&HostProjectFs(host))?)
+}
+
+fn projects_used_in(host: &dyn Host, project: Option<String>) -> Result<Vec<String>, LoadError> {
+    let manifest = match project {
+        Some(path) => load_manifest(&HostProjectFs(host), &path)?,
+        None => None,
+    };
+    let listed = manifest.into_iter().flat_map(|m| m.file.dependencies);
+    Ok(listed.map(|dependency| dependency.name.text).collect())
 }
 
 /// The `.rs` files of the project, for the runner of foreign code. Empty if there is no project;

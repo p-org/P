@@ -18,6 +18,7 @@ p-lint.workspace = true
 p-vm.workspace = true
 p-checker.workspace = true
 p-rust-emit.workspace = true
+p-plean-emit.workspace = true
 p-observe-core.workspace = true
 p-lsp.workspace = true
 p-driver.workspace = true

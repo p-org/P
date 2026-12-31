@@ -529,10 +529,7 @@ impl<'a> StmtEmitter<'a> {
                 w.writeln(&format!("assert ({prop})"));
                 true
             }
-            HirStmt::Assume { cond, span, .. } => {
-                let mut sc = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
-                    .with_var_renames(self.var_renames.clone());
-                let prop = sc.emit_prop_open(cond);
+            HirStmt::Assume { span, .. } => {
                 self.diags.push(
                     Diagnostic::warning(
                         *span,
@@ -540,7 +537,7 @@ impl<'a> StmtEmitter<'a> {
                     )
                     .with_code(codes::V_UNSUPPORTED_PLEAN),
                 );
-                w.writeln(&format!("-- assume ({prop})"));
+                w.writeln("-- an `assume` is left out here");
                 false
             }
             HirStmt::Print { msg, .. } => {

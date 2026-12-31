@@ -68,7 +68,7 @@ pub fn check_test_arguments(
         }
         for (clause, check) in block.checks.iter().enumerate() {
             for used in &check.specs {
-                if let Some(&group) = prog.spec_group_by_name.get(&used.machine.name) {
+                if let Some(&group) = prog.spec_group_by_name.get(&prog.full_name(&used.machine)) {
                     if let Some(first) = used.args.first() {
                         let message = format!(
                             "'{}' is a group of specs, without parameters",
@@ -119,7 +119,7 @@ fn spec_use(
 }
 
 fn find(name: &Ident, prog: &Program) -> Option<MachineId> {
-    prog.machine_by_name.get(&name.name).copied()
+    prog.machine_by_name.get(&prog.full_name(name)).copied()
 }
 
 fn kind(mid: MachineId, prog: &Program) -> MachineKind {

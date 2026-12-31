@@ -580,9 +580,16 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// Whether `text` is one word that can be a name.
+pub fn is_name(text: &str) -> bool {
+    let lexed = lex(FileId(0), text);
+    let is_all =
+        |token: &Token| token.kind == TokenKind::Ident && token.span.end as usize == text.len();
+    lexed.errors.is_empty() && lexed.tokens.first().is_some_and(is_all)
+}
+
 /// What to say when a file asks for another one.
-pub(crate) const NO_IMPORTS: &str =
-    "all files of a project see each other, so there is nothing to include or import";
+pub(crate) const NO_IMPORTS: &str = "all files of a project see each other; another project has to be in the [dependencies] of the p.toml";
 
 /// How many f-strings can be inside each other. The lexer calls itself for each of them.
 const MAX_FSTRINGS: u32 = 8;

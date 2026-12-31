@@ -188,11 +188,19 @@ pub fn collect_declarations(
                                 .with_code(codes::E_DUP_ENUM_VALUE),
                             )?;
                         }
+                        let full = prog.full_name(&v.name);
                         let twice = |e: &HirEnumElem| e.name == v.name.name;
                         // Several enums can have a value with the same name.
-                        let is_shared = prog.enum_elem_by_name.contains_key(&v.name.name)
-                            && !elems.iter().any(twice);
-                        if !is_shared && !check_dup(&mut value_ns, &v.name, "enum element", diag)? {
+                        let is_shared =
+                            prog.enum_elem_by_name.contains_key(&full) && !elems.iter().any(twice);
+                        if !is_shared
+                            && !check_dup(
+                                &mut value_ns,
+                                &Ident::new(full.clone(), v.name.span),
+                                "enum element",
+                                diag,
+                            )?
+                        {
                             continue;
                         }
                         let eid = EnumElemId(elems.len() as u32);
@@ -203,11 +211,10 @@ pub fn collect_declarations(
                             span: v.name.span,
                         });
                         if is_shared {
-                            let others = prog.shared_enum_elems.entry(v.name.name.clone());
+                            let others = prog.shared_enum_elems.entry(full);
                             others.or_default().push((id, eid));
                         } else {
-                            prog.enum_elem_by_name
-                                .insert(v.name.name.clone(), (id, eid));
+                            prog.enum_elem_by_name.insert(full, (id, eid));
                         }
                         prog.index
                             .record_def(SymbolRef::EnumElem(id, eid), v.name.span);
@@ -533,7 +540,7 @@ pub fn collect_declarations(
                     ast_index.reachable_asts.push((file_idx, decl_idx));
                 }
                 TopDecl::ProofBlock(_) => ast_index.proof_asts.push((file_idx, decl_idx)),
-                TopDecl::Error(_) => {}
+                TopDecl::Import(_) | TopDecl::Error(_) => {}
             }
         }
     }
@@ -893,7 +900,7 @@ fn resolve_type_expr_with_td(
             PType::NamedTuple(out)
         }
         TypeExpr::Named(ident) => {
-            if let Some(&tid) = prog.typedef_by_name.get(&ident.name) {
+            if let Some(&tid) = prog.typedef_by_name.get(&prog.full_name(ident)) {
                 prog.index.record_ref(SymbolRef::TypeDef(tid), ident.span);
                 resolve_typedef(tid, files, ast_index, prog, td_state, diag)?
             } else {
@@ -959,7 +966,7 @@ pub fn resolve_type_expr(
             PType::NamedTuple(out)
         }
         TypeExpr::Named(ident) => {
-            if let Some(&tid) = prog.typedef_by_name.get(&ident.name) {
+            if let Some(&tid) = prog.typedef_by_name.get(&prog.full_name(ident)) {
                 prog.index.record_ref(SymbolRef::TypeDef(tid), ident.span);
                 prog.typedefs[tid.0 as usize].ty.clone()
             } else {
@@ -977,20 +984,20 @@ fn resolve_named_type_ready(
     prog: &mut Program,
     diag: &mut DiagnosticBag,
 ) -> Result<PType, StrictAbort> {
-    if let Some(&eid) = prog.enum_by_name.get(&ident.name) {
+    if let Some(&eid) = prog.enum_by_name.get(&prog.full_name(ident)) {
         prog.index.record_ref(SymbolRef::Enum(eid), ident.span);
         return Ok(PType::Enum(eid));
     }
-    if let Some(&ftid) = prog.foreign_type_by_name.get(&ident.name) {
+    if let Some(&ftid) = prog.foreign_type_by_name.get(&prog.full_name(ident)) {
         prog.index
             .record_ref(SymbolRef::ForeignType(ftid), ident.span);
         return Ok(PType::Foreign(ftid));
     }
-    if let Some(&esid) = prog.event_set_by_name.get(&ident.name) {
+    if let Some(&esid) = prog.event_set_by_name.get(&prog.full_name(ident)) {
         prog.index.record_ref(SymbolRef::EventSet(esid), ident.span);
         return Ok(PType::EventSet(esid));
     }
-    if let Some(&iid) = prog.interface_by_name.get(&ident.name) {
+    if let Some(&iid) = prog.interface_by_name.get(&prog.full_name(ident)) {
         if let Some(mid) = prog.interfaces[iid.0 as usize].implicit_machine {
             prog.index.record_ref(SymbolRef::Machine(mid), ident.span);
             return Ok(PType::NamedMachine(mid));
@@ -998,11 +1005,11 @@ fn resolve_named_type_ready(
         prog.index.record_ref(SymbolRef::Interface(iid), ident.span);
         return Ok(PType::Interface(iid));
     }
-    if let Some(&mid) = prog.machine_by_name.get(&ident.name) {
+    if let Some(&mid) = prog.machine_by_name.get(&prog.full_name(ident)) {
         prog.index.record_ref(SymbolRef::Machine(mid), ident.span);
         return Ok(PType::NamedMachine(mid));
     }
-    if let Some(&evid) = prog.event_by_name.get(&ident.name) {
+    if let Some(&evid) = prog.event_by_name.get(&prog.full_name(ident)) {
         prog.index.record_ref(SymbolRef::Event(evid), ident.span);
         return Ok(PType::EventInstance(evid));
     }
@@ -1045,7 +1052,9 @@ fn option_of(inner: PType, span: Span, diag: &mut DiagnosticBag) -> Result<PType
 fn is_idle(er: &EventRef, prog: &Program) -> bool {
     match er {
         EventRef::Null(_) => true,
-        EventRef::Named(id) => id.as_str() == "idle" && !prog.event_by_name.contains_key("idle"),
+        EventRef::Named(id) => {
+            id.as_str() == "idle" && !prog.event_by_name.contains_key(&prog.full_name(id))
+        }
         EventRef::Halt(_) => false,
     }
 }
@@ -1092,7 +1101,7 @@ pub fn resolve_event_ref_flags(
             }
         }
         EventRef::Named(id) => {
-            if let Some(&eid) = prog.event_by_name.get(&id.name) {
+            if let Some(&eid) = prog.event_by_name.get(&prog.full_name(id)) {
                 prog.index.record_ref(SymbolRef::Event(eid), id.span);
                 Ok(Some(eid))
             } else {
@@ -1114,7 +1123,7 @@ pub(crate) fn check_constant_collision(
     prog: &Program,
     diag: &mut DiagnosticBag,
 ) -> Result<bool, StrictAbort> {
-    if let Some(declared) = prog.span_of_const(&ident.name) {
+    if let Some(declared) = prog.span_of_const(ident) {
         let text = format!(
             "{kind} '{}' has the same name as a constant",
             ident.as_str()
@@ -1138,7 +1147,7 @@ pub(crate) fn check_global_param_collision(
     if check_constant_collision(ident, kind, prog, diag)? {
         return Ok(true);
     }
-    if let Some(&vid) = prog.global_param_by_name.get(&ident.name) {
+    if let Some(&vid) = prog.global_param_by_name.get(&prog.full_name(ident)) {
         let prev = prog.vars[vid.0 as usize].span;
         let mut d = Diagnostic::error(
             ident.span,
@@ -1213,7 +1222,7 @@ fn resolve_fun_header(
     };
 
     let declared_creates = if let Some(cr) = &f.creates {
-        if let Some(&iid) = prog.interface_by_name.get(&cr.name) {
+        if let Some(&iid) = prog.interface_by_name.get(&prog.full_name(cr)) {
             prog.index.record_ref(SymbolRef::Interface(iid), cr.span);
             Some(iid)
         } else {
@@ -1794,7 +1803,7 @@ pub(crate) fn handler_param_type(
         let payload = match event {
             event if is_idle(event, prog) => PType::Null,
             EventRef::Named(id) => {
-                let Some(&eid) = prog.event_by_name.get(&id.name) else {
+                let Some(&eid) = prog.event_by_name.get(&prog.full_name(id)) else {
                     // Reported with the handler.
                     return Ok(PType::Error);
                 };
@@ -1851,7 +1860,7 @@ fn resolve_handler_ref(
                     prog.funs[fid.0 as usize].role = role;
                 }
                 Ok(Some(fid))
-            } else if let Some(&gfid) = prog.global_fun_by_name.get(&id.name) {
+            } else if let Some(&gfid) = prog.global_fun_by_name.get(&prog.full_name(id)) {
                 prog.index.record_ref(SymbolRef::Fun(gfid), id.span);
                 // Pass 2 MachineChecker validates no static/foreign handlers (or report here).
                 Ok(Some(gfid))

@@ -224,6 +224,28 @@ fn cartesian_product(
     Ok(out)
 }
 
+/// The condition of a test with the full names of the constants and `param`s in it. The parameters
+/// that the test declares itself (`own`) keep their names.
+fn with_full_names(cond: &Expr, own: &BTreeMap<SmolStr, VarId>, prog: &Program) -> Expr {
+    let mut cond = cond.clone();
+    let mut parts = vec![&mut cond];
+    while let Some(part) = parts.pop() {
+        match part {
+            Expr::Ident(name) if !own.contains_key(&name.name) => {
+                let full = prog.full_name(name);
+                // Without one, the message is about the name as it is written.
+                if !full.is_empty() {
+                    name.name = full;
+                }
+            }
+            Expr::Unary { expr, .. } => parts.push(expr),
+            Expr::Binary { lhs, rhs, .. } => parts.extend([&mut **lhs, &mut **rhs]),
+            _ => {}
+        }
+    }
+    cond
+}
+
 /// Validates and expands parametric tests (`[param ...]`, `assume`, `pairwise`/`twise`).
 pub fn check_parametric_tests(
     files: &[ProgramFile],
@@ -261,7 +283,12 @@ pub fn check_parametric_tests(
         let mut param_var_ids: BTreeMap<SmolStr, VarId> = BTreeMap::new();
 
         for binding in &test_ast.params {
-            if !seen_params.insert(binding.name.name.clone()) {
+            // With a type, the test declares its own parameter.
+            let full_name = match binding.ty {
+                Some(_) => binding.name.name.clone(),
+                None => prog.full_name(&binding.name),
+            };
+            if !seen_params.insert(full_name.clone()) {
                 diag.report(
                     Diagnostic::error(
                         binding.name.span,
@@ -280,7 +307,7 @@ pub fn check_parametric_tests(
                 };
                 Some(vid)
             } else {
-                prog.global_param_by_name.get(&binding.name.name).copied()
+                prog.global_param_by_name.get(&full_name).copied()
             };
             let Some(vid) = known else {
                 diag.report(crate::with_did_you_mean(
@@ -298,7 +325,7 @@ pub fn check_parametric_tests(
                 prog.index
                     .record_ref(SymbolRef::Var(vid), binding.name.span);
             }
-            param_var_ids.insert(binding.name.name.clone(), vid);
+            param_var_ids.insert(full_name.clone(), vid);
 
             let expected_ty = prog.vars[vid.0 as usize].ty.clone();
             let mut vals = Vec::with_capacity(binding.values.len());
@@ -307,14 +334,15 @@ pub fn check_parametric_tests(
                 let named;
                 let pv = match pv {
                     ParamVal::Const(name) => {
-                        if let Some(&id) = prog.const_by_name.get(&name.name) {
+                        if let Some(&id) = prog.const_by_name.get(&prog.full_name(name)) {
                             prog.index.record_ref(SymbolRef::Const(id), name.span);
                         }
-                        named = match constants.get(&name.name) {
+                        named = match constants.get(&prog.full_name(name)) {
                             Some(ConstVal::Int(n)) => ParamVal::Int(*n, name.span),
                             Some(ConstVal::Bool(b)) => ParamVal::Bool(*b, name.span),
                             None => {
-                                let is_open = prog.open_const_by_name.contains_key(&name.name);
+                                let is_open =
+                                    prog.open_const_by_name.contains_key(&prog.full_name(name));
                                 let text = match is_open {
                                     true => defined_later(name.as_str()),
                                     false => format!(
@@ -383,7 +411,7 @@ pub fn check_parametric_tests(
                     (ParamVal::Const(_), _) => unreachable!("replaced by its value"),
                 }
             }
-            param_domains.push((binding.name.name.clone(), vals));
+            param_domains.push((full_name, vals));
         }
 
         // Validate `twise` value (use declared count when all params resolved to avoid cascade).
@@ -440,9 +468,10 @@ pub fn check_parametric_tests(
 
         // An empty list of assignments must not look like a test without parameters: that one runs.
         let mut assume_excludes_all = false;
+        let assume =
+            (test_ast.assume.as_ref()).map(|cond| with_full_names(cond, &param_var_ids, prog));
         if !param_domains.is_empty() {
-            let assume = test_ast.assume.as_ref();
-            match generate_assignments(&param_domains, twise_k, assume, &constants) {
+            match generate_assignments(&param_domains, twise_k, assume.as_ref(), &constants) {
                 Ok(assigns) => {
                     assume_excludes_all = assigns.is_empty();
                     let mapped: Vec<BTreeMap<VarId, ConstVal>> = assigns
@@ -463,7 +492,7 @@ pub fn check_parametric_tests(
                     )?;
                 }
             }
-        } else if let Some(assume_expr) = &test_ast.assume {
+        } else if let Some(assume_expr) = &assume {
             match eval_simple_expr(&constants, assume_expr) {
                 Ok(ConstVal::Bool(holds)) => assume_excludes_all = !holds,
                 Ok(_) => {

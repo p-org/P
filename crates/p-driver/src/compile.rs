@@ -3,7 +3,7 @@
 use p_diag::{Diagnostic, JsonDiagnostic, Severity, codes};
 use p_ir::{CoreProgram, LowerOptions};
 use p_project::ResolvedProject;
-use p_sema::Program;
+use p_sema::{Program, Projects};
 use p_span::SourceMap;
 use serde::Serialize;
 
@@ -108,7 +108,9 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
 
     // 2. Load and parse all `.p` source files.
     let mut parsed_files = Vec::with_capacity(project.p_files.len());
-    for path in &project.p_files {
+    let mut projects = Projects::default();
+    for (path, package, is_test) in project.files() {
+        let others: Vec<&str> = package.iter().flat_map(|p| p.dependencies()).collect();
         let src = match host.read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
@@ -130,8 +132,11 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
                 continue;
             }
         };
-        let fid = sm.add_file(path.clone(), src.clone());
-        let parsed = p_syntax::parse(fid, &src);
+        let fid = sm.add_file(path, src.clone());
+        if let Some(package) = package {
+            projects.add_file(&package.name, &others, fid, is_test);
+        }
+        let parsed = p_syntax::parse_with_projects(fid, &src, &others);
         let had_parse_err = !parsed.errors.is_empty();
         if opts.strict_errors && had_parse_err {
             all_diags.push(parsed.errors.into_iter().next().unwrap());
@@ -164,7 +169,8 @@ pub fn compile(host: &dyn Host, opts: &CompileOptions) -> CompileOutput {
 
     // 3. Semantic analysis (`p-sema`).
     let continue_on_error = !opts.strict_errors;
-    let (program, sema_diag) = p_sema::analyze(&sm, &parsed_files, continue_on_error);
+    let (program, sema_diag) =
+        p_sema::analyze_projects(&sm, parsed_files, projects, continue_on_error);
     all_diags.extend(sema_diag.diagnostics);
 
     if all_diags.iter().any(|d| d.severity == Severity::Error) {

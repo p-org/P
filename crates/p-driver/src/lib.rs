@@ -23,7 +23,7 @@ pub use crate::compile::{
 pub use crate::host::{Host, HostProjectFs, MemHost};
 pub use crate::new::run_new_cmd;
 pub use crate::observe::{render_observe_json, render_observe_text};
-pub use crate::project::{foreign_rs_files, project_file};
+pub use crate::project::{foreign_rs_files, project_file, projects_used_by};
 pub use crate::report::{
     LegacyCheckArtifacts, render_check_json, render_check_text, render_legacy_outputs,
     render_legacy_outputs_with_strategy, render_mermaid_sequence, render_ndjson_final,
@@ -416,7 +416,14 @@ pub fn run_fmt_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             ..CompileOptions::default()
         };
         raw_paths = match project::load(host, &project) {
-            Ok(project) => project.p_files,
+            // The files of a dependency belong to somebody else.
+            Ok(mut project) => match project.packages.is_empty() {
+                true => project.p_files,
+                false => {
+                    let own = project.packages.swap_remove(0);
+                    [own.shared_files, own.test_files].concat()
+                }
+            },
             Err(failed) => {
                 for error in &failed.diagnostics {
                     host.write_stderr(&error.render_pretty(&failed.source_map));
@@ -454,7 +461,18 @@ pub fn run_fmt_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 continue;
             }
         };
-        match p_syntax::format_p(&src, &fmt_opts) {
+        let projects = match projects_used_by(host, path) {
+            Ok(projects) => projects,
+            Err(failed) => {
+                for error in &failed.diagnostics {
+                    host.write_stderr(&error.render_pretty(&failed.source_map));
+                }
+                had_error = true;
+                continue;
+            }
+        };
+        let projects: Vec<&str> = projects.iter().map(String::as_str).collect();
+        match p_syntax::format_p_with_projects(&src, &fmt_opts, &projects) {
             Ok(formatted) => {
                 if formatted != src {
                     if check_only {
@@ -582,7 +600,17 @@ pub fn format_p_stdin(src: &str, args: &[String], host: &mut dyn Host) -> i32 {
             return 2;
         }
     };
-    match p_syntax::format_p(src, &fmt_opts) {
+    let projects = match project::projects_used_here(host) {
+        Ok(projects) => projects,
+        Err(failed) => {
+            for error in &failed.diagnostics {
+                host.write_stderr(&error.render_pretty(&failed.source_map));
+            }
+            return 1;
+        }
+    };
+    let projects: Vec<&str> = projects.iter().map(String::as_str).collect();
+    match p_syntax::format_p_with_projects(src, &fmt_opts, &projects) {
         Ok(formatted) => {
             if check_only {
                 if formatted != src {

@@ -26,7 +26,7 @@ pub fn check_spec_group(
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
     for used in &group.specs {
-        if let Some(&other) = prog.spec_group_by_name.get(&used.machine.name) {
+        if let Some(&other) = prog.spec_group_by_name.get(&prog.full_name(&used.machine)) {
             prog.index
                 .record_ref(SymbolRef::SpecGroup(other), used.machine.span);
             let message = format!("'{}' is itself a group of specs", used.machine.as_str());
@@ -53,7 +53,7 @@ pub fn check_system(
     if !names_only_machines("system", system, &info, diag)? {
         return Ok(None);
     }
-    let Some(&mid) = prog.machine_by_name.get(&driver.name) else {
+    let Some(&mid) = prog.machine_by_name.get(&prog.full_name(driver)) else {
         return Ok(Some(info));
     };
     let machine = &prog.machines[mid.0 as usize];
@@ -138,7 +138,7 @@ pub fn attach_specs(
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
     for used in &check.specs {
-        match prog.spec_group_by_name.get(&used.machine.name) {
+        match prog.spec_group_by_name.get(&prog.full_name(&used.machine)) {
             Some(&group) => prog
                 .index
                 .record_ref(SymbolRef::SpecGroup(group), used.machine.span),
@@ -247,7 +247,7 @@ fn check_not_shared(
 /// How a trace names the module of `check S in M`.
 fn module_name(expr: &ModExpr, info: &ModuleInfo, prog: &Program) -> SmolStr {
     if let ModExpr::Named(name) = expr {
-        return name.name.clone();
+        return prog.full_name(name);
     }
     let names: Vec<&str> = (info.interface_def.keys())
         .map(|iid| prog.interfaces[iid.0 as usize].name.as_str())
@@ -280,13 +280,14 @@ pub fn check_expectation(
         )?;
     }
     let text = name.as_str();
-    if let Some(inv) = prog.verif.invariants.iter().find(|i| i.name == text) {
+    let full_name = prog.full_name(name);
+    if let Some(inv) = (prog.verif.invariants.iter()).find(|i| i.name == full_name) {
         let id = inv.id;
         prog.index.record_ref(SymbolRef::Invariant(id), name.span);
         prog.tests[idx].expect = Some(HirExpected::Invariant(id));
         return Ok(());
     }
-    if let Some(&mid) = prog.machine_by_name.get(&name.name) {
+    if let Some(&mid) = prog.machine_by_name.get(&full_name) {
         prog.index.record_ref(SymbolRef::Machine(mid), name.span);
         let kind = prog.machines[mid.0 as usize].kind;
         if kind != MachineKind::Spec {
@@ -301,12 +302,12 @@ pub fn check_expectation(
         }
         return Ok(());
     }
-    let group = prog.verif.groups.iter().find(|g| g.name == text);
+    let group = prog.verif.groups.iter().find(|g| g.name == full_name);
     let members: Vec<&str> = match group {
         Some(group) => (group.invariants.iter())
             .map(|i| prog.verif.invariants[i.0 as usize].name.as_str())
             .collect(),
-        None => match prog.spec_group_by_name.get(&name.name) {
+        None => match prog.spec_group_by_name.get(&full_name) {
             Some(g) => (prog.spec_groups[g.0 as usize].specs.iter())
                 .map(|used| prog.machines[used.spec.0 as usize].name.as_str())
                 .collect(),
@@ -355,7 +356,10 @@ pub fn check_all_clauses(
     let looks_for_something = matches!(test.expect, Some(HirExpected::Invariant(_)))
         || (prog.verif.reachables.iter()).any(|r| r.test == Some(test.id));
     let checks_nothing = test.checks.is_empty() && !looks_for_something;
-    if checks_nothing && prog.machines.iter().any(|m| m.kind == MachineKind::Spec) {
+    let mut specs = prog.machines.iter().filter(|m| m.kind == MachineKind::Spec);
+    // Nobody has to check the specs of a library.
+    let has_own_spec = specs.any(|m| !prog.projects.is_of_other_project(m.span.file));
+    if checks_nothing && has_own_spec {
         diag.warn(
             Diagnostic::warning(test.span, format!("test '{}' checks no spec", test.name))
                 .with_help("name the specs that it should check: `check S, T;`"),

@@ -262,6 +262,24 @@ impl Checker<'_> {
     /// use them. So they must not hide a top-level name. Locals are renamed instead.
     fn check_names(&mut self, core: &CoreProgram) {
         let globals = global_names(core);
+        // `common.Timer` of the project `common` and an own `common_Timer`.
+        let v = &core.verif;
+        let named = (v.invariants.iter().map(|i| (&i.name, i.span)))
+            .chain(v.groups.iter().map(|g| (&g.name, g.span)))
+            .chain((v.axioms.iter()).filter_map(|a| Some((a.name.as_ref()?, a.span))))
+            .chain(core.enums.iter().map(|e| (&e.name, e.span)))
+            .chain(core.events.iter().map(|e| (&e.name, e.span)))
+            .chain(core.machines.iter().map(|m| (&m.name, m.span)))
+            .chain(core.pures.iter().map(|p| (&p.name, p.span)))
+            .chain(core.funs.iter().map(|f| (&f.name, f.span)));
+        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+        for (name, span) in named {
+            let other = seen.insert(sanitize_ident(name), name);
+            if let Some(other) = other.filter(|&other| other != name) {
+                let text = format!("'{name}' and '{other}' have the same name in Lean");
+                self.report(span, text);
+            }
+        }
         for m in &core.machines {
             let mut seen: BTreeMap<String, &str> = BTreeMap::new();
             for v in m

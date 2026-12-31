@@ -6,7 +6,7 @@ use std::path::Path;
 use p_diag::Diagnostic;
 use p_driver::{CompileOptions, Host, HostProjectFs, compile};
 use p_ir::CoreProgram;
-use p_project::{LoadOptions, PROJECT_FILE, load_project};
+use p_project::{LoadOptions, PROJECT_FILE, Package, ResolvedProject, load_project};
 use p_sema::Program;
 use p_span::{FileId, SourceFile, SourceMap};
 use rustc_hash::FxHashMap;
@@ -28,6 +28,7 @@ pub struct OpenDoc {
 pub struct AnalysisSnapshot {
     pub trigger_uri: Option<String>,
     pub source_map: SourceMap,
+    pub project: Option<ResolvedProject>,
     pub program: Option<Program>,
     pub core_ir: Option<CoreProgram>,
     pub diagnostics: Vec<Diagnostic>,
@@ -47,6 +48,22 @@ impl AnalysisSnapshot {
             .iter()
             .find(|sf| canonical_or_normalized(&sf.name) == target_path)
             .map(|sf| sf.id)
+    }
+
+    /// The projects whose names this file can use.
+    pub fn projects_used_in(&self, file: &SourceFile) -> Vec<&Package> {
+        let packages = self.project.iter().flat_map(|p| &p.packages);
+        let has_file = |p: &&Package| {
+            let mut files = p.shared_files.iter().chain(&p.test_files);
+            files.any(|path| *path == file.name)
+        };
+        let Some(own) = packages.clone().find(has_file) else {
+            return Vec::new();
+        };
+        let used: Vec<&str> = own.dependencies().collect();
+        packages
+            .filter(|p| used.contains(&p.name.as_str()))
+            .collect()
     }
 
     pub fn uri_for_file(&self, fid: FileId) -> Option<&str> {
@@ -294,6 +311,15 @@ impl WorkspaceState {
         std::fs::read_to_string(path).ok()
     }
 
+    /// The projects whose names the document can use. `None`: its `p.toml` is wrong.
+    pub fn projects_used_by(&self, uri: &str) -> Option<Vec<String>> {
+        let Some(path) = uri_to_path(uri) else {
+            return Some(Vec::new());
+        };
+        let host = OverlayHost::from_open_docs(&self.open_docs);
+        p_driver::projects_used_by(&host, &path).ok()
+    }
+
     pub fn document_version(&self, uri: &str) -> Option<i64> {
         self.open_docs.get(uri).map(|d| d.version)
     }
@@ -319,6 +345,7 @@ impl WorkspaceState {
             AnalysisSnapshot {
                 trigger_uri: trigger_uri.map(String::from),
                 source_map: SourceMap::new(),
+                project: None,
                 program: None,
                 core_ir: None,
                 diagnostics: Vec::new(),
@@ -352,6 +379,7 @@ impl WorkspaceState {
             AnalysisSnapshot {
                 trigger_uri: trigger_uri.map(String::from),
                 source_map: out.source_map,
+                project: out.project,
                 program: out.program,
                 core_ir: out.core_ir,
                 diagnostics: out.diagnostics,

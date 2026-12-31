@@ -8,7 +8,7 @@ use p_span::{FileId, Span};
 
 use crate::ast::*;
 use crate::lexer::lex;
-use crate::parser::parse;
+use crate::parser::parse_with_projects;
 use crate::token::{Token, TokenKind, Trivia, TriviaKind};
 
 /// Canonical formatting options for `p fmt`.
@@ -31,7 +31,16 @@ impl Default for FormatOptions {
 ///
 /// Returns `Err(diagnostics)` without modifying source if `src` contains lex or parse errors.
 pub fn format_p(src: &str, opts: &FormatOptions) -> Result<String, Vec<Diagnostic>> {
-    let parsed = parse(FileId(0), src);
+    format_p_with_projects(src, opts, &[])
+}
+
+/// Like [`format_p`], for a file that can use names from other `projects`, such as `common.Timer`.
+pub fn format_p_with_projects(
+    src: &str,
+    opts: &FormatOptions,
+    projects: &[&str],
+) -> Result<String, Vec<Diagnostic>> {
+    let parsed = parse_with_projects(FileId(0), src, projects);
     if !parsed.errors.is_empty() {
         return Err(parsed.errors);
     }
@@ -439,8 +448,11 @@ impl<'a> Formatter<'a> {
         let mut prev_is_block = false;
 
         for (i, decl) in file.decls.iter().enumerate() {
-            let span = top_decl_span(decl);
-            let next_start = file.decls.get(i + 1).map_or(src_end, top_decl_span_start);
+            let span = decl.span();
+            let next_start = file
+                .decls
+                .get(i + 1)
+                .map_or(src_end, |next| next.span().start);
             let cur_is_block = top_decl_is_block(decl);
             let force_blank = i > 0 && (prev_is_block || cur_is_block);
 
@@ -459,6 +471,7 @@ impl<'a> Formatter<'a> {
 
     fn format_top_decl(&mut self, decl: &TopDecl, _next_start: u32) {
         match decl {
+            TopDecl::Import(d) => self.format_import(d),
             TopDecl::TypeDef(d) => self.format_typedef(d),
             TopDecl::Enum(d) => self.format_enum(d),
             TopDecl::Event(d) => self.format_event(d),
@@ -481,6 +494,25 @@ impl<'a> Formatter<'a> {
             TopDecl::ProofBlock(d) => self.format_proof_block(d),
             TopDecl::Error(_) => {}
         }
+    }
+
+    fn format_import(&mut self, d: &ImportDecl) {
+        self.write_indent();
+        self.out.push_str("import ");
+        self.flush_inline_comments(d.project.span.start, Some(d.span.start + 6), true, false);
+        self.out.push_str(d.project.as_str());
+        self.out.push_str(".{");
+        let mut prev_end = d.project.span.end;
+        for (i, name) in d.names.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.flush_inline_comments(name.span.start, Some(prev_end), true, false);
+            self.out.push_str(name.as_str());
+            prev_end = name.span.end;
+        }
+        self.flush_inline_comments(d.span.end, Some(prev_end), false, true);
+        self.out.push_str("};");
     }
 
     fn format_typedef(&mut self, d: &TypeDefDecl) {
@@ -4209,36 +4241,6 @@ impl<'a> Formatter<'a> {
 }
 
 // ---- Precedence & AST Classification Helpers ----
-
-fn top_decl_span(decl: &TopDecl) -> Span {
-    match decl {
-        TopDecl::TypeDef(d) => d.span,
-        TopDecl::Enum(d) => d.span,
-        TopDecl::Event(d) => d.span,
-        TopDecl::EventSet(d) => d.span,
-        TopDecl::Interface(d) => d.span,
-        TopDecl::Machine(d) => d.span,
-        TopDecl::Fun(d) => d.span,
-        TopDecl::Pure(d) => d.span,
-        TopDecl::NamedModule(d) => d.span,
-        TopDecl::SpecGroup(d) => d.span,
-        TopDecl::Test(d) => d.span,
-        TopDecl::Implementation(d) => d.span,
-        TopDecl::GlobalParam(d) => d.span,
-        TopDecl::Const(d) => d.span,
-        TopDecl::Invariant(d) => d.span,
-        TopDecl::InvariantGroup(d) => d.span,
-        TopDecl::Axiom(d) => d.span,
-        TopDecl::InitCondition(d) => d.span,
-        TopDecl::Reachable(d) => d.span,
-        TopDecl::ProofBlock(d) => d.span,
-        TopDecl::Error(sp) => *sp,
-    }
-}
-
-fn top_decl_span_start(decl: &TopDecl) -> u32 {
-    top_decl_span(decl).start
-}
 
 fn top_decl_is_block(decl: &TopDecl) -> bool {
     match decl {

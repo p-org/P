@@ -462,7 +462,10 @@ impl BodyChecker<'_> {
             "abs" => CollectionOp::Abs,
             _ => return Ok(None),
         };
-        let is_declared = self.prog.pure_by_name.contains_key(&name.name);
+        let is_declared = self
+            .prog
+            .pure_by_name
+            .contains_key(&self.prog.full_name(name));
         if is_declared || self.lookup_fun(name).is_some() {
             return Ok(None);
         }
@@ -569,7 +572,7 @@ impl BodyChecker<'_> {
                     format_type(ty, self.prog)
                 );
                 let is_machine = matches!(ty, PType::NamedMachine(_) | PType::Machine);
-                let help = is_machine.then(|| self.hint_for_machine_call(method.as_str()));
+                let help = is_machine.then(|| self.hint_for_machine_call(method));
                 self.report_method(method.span, text, help)?;
                 return Ok(None);
             }

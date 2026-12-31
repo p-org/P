@@ -9,13 +9,18 @@ use p_sema::hir::{
     EVENT_HALT, EVENT_NULL, FunId, FunRole, HirExpected, HirExpr, HirExprKind, HirLValue,
     HirLValueKind, HirStmt, HirTestDecl, MachineId, Program, PureId, TestId, VarId, VarRole,
 };
+use p_sema::projects::split_project;
 use p_sema::ty::{PType, format_type};
 use p_sema::{BufferKind, InvariantGroupKind, MachineKind, SymbolRef, Temperature};
 use p_span::{FileId, SourceFile, Span};
 use p_syntax::ast::{
-    EventRef, FunBody, HandlerRef, MachineDecl, ProgramFile, RecvCase, StateItem, Stmt, TopDecl,
+    EventRef, FunBody, HandlerRef, Ident, MachineDecl, ProgramFile, RecvCase, StateItem, Stmt,
+    TopDecl,
 };
-use p_syntax::{FormatOptions, TokenKind, did_you_mean, format_p, lex, parse};
+use p_syntax::{
+    FormatOptions, Token, TokenKind, did_you_mean, format_p_with_projects, lex, parse,
+    parse_with_projects,
+};
 
 use crate::analysis::{AnalysisSnapshot, WorkspaceState};
 use crate::protocol::{
@@ -574,7 +579,7 @@ pub fn prepare_rename(
 
     let (span, sym) = prog.index.symbol_at(fid, offset)?;
     let canon = canonical_symbol(prog, sym);
-    if !is_renameable_symbol(prog, canon) {
+    if !is_renameable_symbol(prog, canon) || project_of(snap, canon).is_some() {
         return None;
     }
     let range = span_to_range(&snap.source_map, span)?;
@@ -611,6 +616,16 @@ pub fn rename(
     let canon = canonical_symbol(prog, sym);
     if !is_renameable_symbol(prog, canon) {
         return Err("cannot rename built-in or non-local symbol".to_string());
+    }
+
+    // The tests of the other project, which nobody sees from here, can use the name too.
+    if let Some(project) = project_of(snap, canon) {
+        return Err(format!(
+            "this belongs to the project '{project}'; rename it there"
+        ));
+    }
+    if let Some(reason) = prog.projects.taken(new_name) {
+        return Err(reason);
     }
 
     let old_name = symbol_name(prog, canon);
@@ -1486,6 +1501,18 @@ fn is_renameable_symbol(prog: &Program, sym: SymbolRef) -> bool {
     prog.index.definition_of(sym).is_some()
 }
 
+/// The project that declares the symbol, if it is another one.
+fn project_of(snap: &AnalysisSnapshot, sym: SymbolRef) -> Option<&str> {
+    let prog = snap.program.as_ref()?;
+    let file = prog.index.definition_of(sym)?.file;
+    if !prog.projects.is_of_other_project(file) {
+        return None;
+    }
+    let path = &snap.source_map.get(file)?.name;
+    let mut packages = snap.project.as_ref()?.packages.iter();
+    packages.find_map(|p| p.shared_files.contains(path).then_some(p.name.as_str()))
+}
+
 fn canonical_symbol(prog: &Program, sym: SymbolRef) -> SymbolRef {
     match sym {
         SymbolRef::Interface(iid) => {
@@ -1638,6 +1665,17 @@ fn suggest_typo_for_diag(snap: &AnalysisSnapshot, diag: &Diagnostic) -> Option<(
         return Some((typo.to_string(), cand.to_string()));
     }
 
+    // The help shows the full name of something in another project.
+    let mut projects = snap.projects_used_in(sf).into_iter().map(|p| &p.name);
+    let full_name = projects.find_map(|project| {
+        let full_name = format!("{project}.{typo}");
+        let help = format!("write `{full_name}`");
+        (diag.help.as_ref() == Some(&help)).then_some(full_name)
+    });
+    if let Some(full_name) = full_name {
+        return Some((typo.to_string(), full_name));
+    }
+
     // 2. Compute suggestion via `p_syntax::did_you_mean` over scoped `Program` declarations.
     let prog = snap.program.as_ref()?;
     let code = diag.code?;
@@ -1667,11 +1705,7 @@ fn suggest_typo_for_diag(snap: &AnalysisSnapshot, diag: &Diagnostic) -> Option<(
                     c.push(e.name.as_str());
                 }
             }
-            for en in &prog.enums {
-                for el in &en.elements {
-                    c.push(el.name.as_str());
-                }
-            }
+            c.extend(prog.enum_elem_by_name.keys().map(|name| name.as_str()));
             if scope.in_verif_top_decl {
                 for m in &prog.machines {
                     c.push(m.name.as_str());
@@ -1744,7 +1778,8 @@ fn find_enclosing_scope_at(sf: &SourceFile, offset: u32, prog: &Program) -> Encl
     for decl in &parsed.file.decls {
         match decl {
             TopDecl::Machine(m) if span_contains(m.span, offset) => {
-                scope.machine = prog.machine_by_name.get(&m.name.name).copied();
+                let name = prog.full_name(&m.name);
+                scope.machine = prog.machine_by_name.get(&name).copied();
                 for f in &m.funs {
                     if span_contains(f.span, offset) {
                         collect_fun_decl_locals(f, offset, &mut scope.locals);
@@ -2459,12 +2494,13 @@ fn make_single_edit_action(
 
 // ---- 7. Document Formatting (`textDocument/formatting`) ----
 
-pub fn format_document(text: &str, tab_size: u32) -> Vec<TextEdit> {
+pub fn format_document(text: &str, tab_size: u32, projects: &[String]) -> Vec<TextEdit> {
+    let projects: Vec<&str> = projects.iter().map(String::as_str).collect();
     let opts = FormatOptions {
         indent_width: (tab_size as usize).clamp(1, 16),
         ..FormatOptions::default()
     };
-    match format_p(text, &opts) {
+    match format_p_with_projects(text, &opts, &projects) {
         Ok(formatted) => vec![TextEdit {
             range: full_document_range(text),
             new_text: formatted,
@@ -2778,6 +2814,7 @@ pub fn document_symbols(snap: &AnalysisSnapshot, uri: &str) -> Vec<DocumentSymbo
             TopDecl::Axiom(_)
             | TopDecl::InitCondition(_)
             | TopDecl::ProofBlock(_)
+            | TopDecl::Import(_)
             | TopDecl::Error(_) => {}
         }
     }
@@ -2992,6 +3029,7 @@ const P_KEYWORDS: &[&str] = &[
     "if",
     "ignore",
     "implementation",
+    "import",
     "in",
     "init",
     "int",
@@ -3048,17 +3086,132 @@ const P_KEYWORDS: &[&str] = &[
     "while",
 ];
 
-/// The words that fit at `offset`, if it is inside the annotation of a machine:
-/// `machine M [buffer = queue]`.
-fn buffer_annotation_words(sf: &SourceFile, offset: u32) -> Option<Vec<&'static str>> {
+/// The tokens before `offset`, without the word that is being typed there.
+fn tokens_before(sf: &SourceFile, offset: u32) -> Vec<Token> {
     let mut before: Vec<_> = (lex(sf.id, &sf.text).tokens.into_iter())
         .take_while(|t| t.span.end <= offset)
         .filter(|t| t.kind != TokenKind::Eof)
         .collect();
-    // The word that is being typed.
     if (before.last()).is_some_and(|t| t.kind == TokenKind::Ident && t.span.end == offset) {
         before.pop();
     }
+    before
+}
+
+/// What fits after `common.`, after `import` and inside of `import common.{ }`.
+fn names_of_projects(
+    snap: &AnalysisSnapshot,
+    sf: &SourceFile,
+    offset: u32,
+) -> Option<Vec<CompletionItem>> {
+    let used = snap.projects_used_in(sf);
+    let before = tokens_before(sf, offset);
+    let text = |t: &Token| sf.text.get(t.span.start as usize..t.span.end as usize);
+    let texts: Vec<&str> = before.iter().filter_map(text).collect();
+    let project = match texts[..] {
+        [.., "import"] if !used.is_empty() => {
+            let items = used.iter().map(|p| project_item(&p.name));
+            return Some(items.collect());
+        }
+        // In `x.common.`, `common` is a field.
+        [.., ".", _, "."] => return None,
+        [.., project, "."] => project,
+        _ => {
+            let open = texts.iter().rposition(|&t| t == "{" || t == "}")?;
+            match texts[..=open] {
+                [.., "import", project, ".", "{"] => project,
+                _ => return None,
+            }
+        }
+    };
+    let package = used.into_iter().find(|p| p.name == project)?;
+    let others: Vec<&str> = package.dependencies().collect();
+    let mut items = Vec::new();
+    for file in snap.source_map.files() {
+        if !package.shared_files.contains(&file.name) {
+            continue;
+        }
+        for decl in parse_with_projects(file.id, &file.text, &others).file.decls {
+            items.extend(declared_items(&decl, project));
+        }
+    }
+    items.sort_by(|a, b| (&a.label, a.kind).cmp(&(&b.label, b.kind)));
+    items.dedup_by(|a, b| (&a.label, a.kind) == (&b.label, b.kind));
+    Some(items)
+}
+
+fn project_item(name: &str) -> CompletionItem {
+    CompletionItem {
+        label: name.to_string(),
+        kind: Some(completion_item_kind::MODULE),
+        detail: Some("project".to_string()),
+    }
+}
+
+/// What the users of `project` can name in this declaration.
+fn declared_items(decl: &TopDecl, project: &str) -> Vec<CompletionItem> {
+    use completion_item_kind as kinds;
+    let item = |name: &Ident, kind: u32, what: &str| CompletionItem {
+        label: name.as_str().to_string(),
+        kind: Some(kind),
+        detail: Some(format!("{what} of {project}")),
+    };
+    let one = |name: &Ident, kind: u32, what: &str| vec![item(name, kind, what)];
+    match decl {
+        TopDecl::TypeDef(d) => one(&d.name, kinds::STRUCT, "type"),
+        TopDecl::Enum(d) => {
+            let values = d.variants.iter().map(|v| {
+                let what = format!("value of {}", d.name.as_str());
+                item(&v.name, kinds::ENUM_MEMBER, &what)
+            });
+            let mut items = one(&d.name, kinds::ENUM, "enum");
+            items.extend(values);
+            items
+        }
+        TopDecl::Event(d) => one(&d.name, kinds::EVENT, "event"),
+        TopDecl::EventSet(d) => one(&d.name, kinds::CONSTANT, "eventset"),
+        TopDecl::Interface(d) => one(&d.name, kinds::INTERFACE, "interface"),
+        TopDecl::Machine(d) => one(&d.name, kinds::CLASS, machine_kind_str(d.kind)),
+        TopDecl::Fun(d) => one(&d.name, kinds::FUNCTION, "function"),
+        TopDecl::Pure(d) => one(&d.name, kinds::FUNCTION, "pure function"),
+        TopDecl::Const(d) => one(&d.name, kinds::CONSTANT, "constant"),
+        TopDecl::NamedModule(d) => one(&d.name, kinds::MODULE, "module"),
+        TopDecl::SpecGroup(d) => one(&d.name, kinds::MODULE, "specs"),
+        TopDecl::Invariant(d) => one(&d.name, kinds::PROPERTY, "invariant"),
+        TopDecl::InvariantGroup(d) => {
+            let group = (&d.name, "lemma");
+            let members = d.invariants.iter().map(|i| (&i.name, "invariant"));
+            let names = std::iter::once(group).chain(members);
+            names
+                .map(|(name, what)| item(name, kinds::PROPERTY, what))
+                .collect()
+        }
+        TopDecl::Axiom(d) => {
+            let name = d.name.iter();
+            name.map(|name| item(name, kinds::PROPERTY, "axiom"))
+                .collect()
+        }
+        TopDecl::GlobalParam(d) => {
+            let names = d.names.iter();
+            names
+                .map(|name| item(name, kinds::VARIABLE, "param"))
+                .collect()
+        }
+        // Only the project itself uses these.
+        TopDecl::Import(_)
+        | TopDecl::Test(_)
+        | TopDecl::Implementation(_)
+        | TopDecl::Reachable(_)
+        | TopDecl::ProofBlock(_)
+        | TopDecl::InitCondition(_)
+        | TopDecl::Error(_) => Vec::new(),
+    }
+}
+
+/// The words that fit at `offset`, if it is inside the annotation of a machine:
+/// `machine M [buffer = queue]`.
+fn buffer_annotation_words(sf: &SourceFile, offset: u32) -> Option<Vec<&'static str>> {
+    let before = tokens_before(sf, offset);
     let kinds: Vec<TokenKind> = before.iter().map(|t| t.kind).collect();
     use TokenKind::{Eq, Ident, LBrack, Machine};
     if kinds.ends_with(&[Machine, Ident, LBrack]) {
@@ -3073,14 +3226,7 @@ fn buffer_annotation_words(sf: &SourceFile, offset: u32) -> Option<Vec<&'static 
 /// The name `M` if an argument of `new M(...)`, `main M(...)` or `check M(...)` can start at
 /// `offset`.
 fn machine_with_arguments(sf: &SourceFile, offset: u32) -> Option<&str> {
-    let mut before: Vec<_> = (lex(sf.id, &sf.text).tokens.into_iter())
-        .take_while(|t| t.span.end <= offset)
-        .filter(|t| t.kind != TokenKind::Eof)
-        .collect();
-    // The word that is being typed.
-    if (before.last()).is_some_and(|t| t.kind == TokenKind::Ident && t.span.end == offset) {
-        before.pop();
-    }
+    let before = tokens_before(sf, offset);
     use TokenKind::{
         Comma, Ident, LBrace, LBrack, LParen, Main, New, RBrace, RBrack, RParen, Semi,
     };
@@ -3143,17 +3289,38 @@ pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<Com
         };
         return words.into_iter().map(item).collect();
     }
+    if let Some(sf) = file
+        && let Some(names) = names_of_projects(snap, sf, position_to_offset(sf, pos))
+    {
+        return names;
+    }
 
     let mut items: Vec<CompletionItem> = Vec::new();
     let mut seen: BTreeSet<(String, u32)> = BTreeSet::new();
 
+    let projects = snap.program.as_ref().map(|prog| &prog.projects);
+    let visible = |project: &str| {
+        let used = projects.zip(file).map(|(p, sf)| p.visible_from(sf.id));
+        used.into_iter().flatten().any(|p| p == project)
+    };
     let mut push_item = |label: String, kind: u32, detail: Option<String>| {
-        if !label.is_empty() && seen.insert((label.clone(), kind)) {
-            items.push(CompletionItem {
-                label,
-                kind: Some(kind),
-                detail,
-            });
+        let (project, short) = split_project(&label);
+        // Projects used by another project are not visible here.
+        if label.is_empty() || project.is_some_and(|p| !visible(p)) {
+            return;
+        }
+        let is_imported = projects
+            .zip(file)
+            .is_some_and(|(p, sf)| p.is_imported(sf.id, &label));
+        let short = is_imported.then(|| short.to_string());
+        for label in short.into_iter().chain([label]) {
+            if seen.insert((label.clone(), kind)) {
+                items.push(CompletionItem {
+                    label,
+                    kind: Some(kind),
+                    detail: detail.clone(),
+                });
+            }
         }
     };
 
@@ -3259,9 +3426,14 @@ pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<Com
                 completion_item_kind::ENUM,
                 Some("enum".to_string()),
             );
+            let project = split_project(&en.name).0;
             for el in &en.elements {
+                let name = match project {
+                    Some(project) => format!("{project}.{}", el.name),
+                    None => el.name.to_string(),
+                };
                 push_item(
-                    el.name.to_string(),
+                    name,
                     completion_item_kind::ENUM_MEMBER,
                     Some(format!("{}::{}", en.name, el.name)),
                 );
@@ -3328,6 +3500,13 @@ pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<Com
         }
     }
 
+    for project in file.iter().flat_map(|sf| snap.projects_used_in(sf)) {
+        push_item(
+            project.name.clone(),
+            completion_item_kind::MODULE,
+            Some("project".to_string()),
+        );
+    }
     for &kw in P_KEYWORDS {
         push_item(
             kw.to_string(),
@@ -3353,7 +3532,7 @@ fn find_enclosing_machine(
             && m.span.start <= offset
             && offset <= m.span.end
         {
-            return prog.machine_by_name.get(&m.name.name).copied();
+            return prog.machine_by_name.get(&prog.full_name(&m.name)).copied();
         }
     }
     None

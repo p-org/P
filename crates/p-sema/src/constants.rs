@@ -116,7 +116,7 @@ fn check_constant(
     };
     names_in(expr, &mut names);
     for name in names {
-        let Some(&other) = prog.const_by_name.get(&name.name) else {
+        let Some(&other) = prog.const_by_name.get(&prog.full_name(name)) else {
             continue;
         };
         if progress[other.0 as usize] == Progress::Started {
@@ -191,7 +191,7 @@ pub(crate) fn check_field_values(
             let Some(init) = &vd.init else {
                 continue;
             };
-            if let Some((what, span)) = ctx.taken_by_constant(&name.name) {
+            if let Some((what, span)) = ctx.taken_by_constant(name) {
                 ctx.report_taken(name, what, span)?;
             }
             let declared = (vd.ty.is_some()).then(|| ctx.prog.vars[vid.0 as usize].ty.clone());

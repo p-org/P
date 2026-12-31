@@ -11,8 +11,8 @@ use p_checker::explicit::symmetry::{ChooseSymmetryReduction, CompositeReduction}
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
 use p_checker::{
     BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport, ExecutionTrace,
-    ExplicitConfig, ExplicitMode, ProgressEvent, StateKeyMode, Strategy, TimelineRepr, Verdict,
-    exit_code_for,
+    ExplicitConfig, ExplicitMode, NotEvaluated, ProgressEvent, StateKeyMode, Strategy,
+    TimelineRepr, Verdict, exit_code_for,
 };
 use p_diag::Severity;
 use p_span::SourceMap;
@@ -515,6 +515,9 @@ Exit codes:
   3  no bug, but no pass either: the check stopped at a limit (INCOMPLETE), every run was
      discarded by a false `assume`, or the model declares no test (NOTHING CHECKED)
 
+`p check` does not evaluate `invariant`, `init-condition` and `axiom`, and says so if the model has
+any. `p verify` uses them.
+
 A model without a `test` is checked only if it has a machine `Main` without a parameter. That
 check starts with this machine, includes every machine and spec, and is called `Default`.
 
@@ -601,7 +604,8 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     };
 
     if selected_indices.is_empty() {
-        let report = CheckReport::no_tests(opts.mode.clone());
+        let mut report = CheckReport::no_tests(opts.mode.clone());
+        report.not_evaluated = NotEvaluated::of(core);
         emit_report(host, &opts, &report, None, false);
         let exit_code = exit_code_for([&report]);
         if opts.json {
@@ -653,8 +657,9 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                     .get(plan_idx)
                     .map(|p| p.name.to_string())
                     .unwrap_or_else(|| format!("plan_{plan_idx}"));
-                let report =
+                let mut report =
                     CheckReport::not_run(tc_name, "feedbackpct", lint_out.json_diagnostics);
+                report.not_evaluated = NotEvaluated::of(core);
                 emit_report(host, &opts, &report, None, several);
                 reports.push(report);
                 continue;
@@ -685,6 +690,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 }
             };
             report.lints = lint_out.json_diagnostics;
+            report.not_evaluated = NotEvaluated::of(core);
             report.apply_expect_bug(opts.explicit.expect_bug);
             emit_report(host, &opts, &report, fb.first_bug_trace.as_ref(), several);
             if !(opts.ndjson || opts.json || opts.mermaid) {
@@ -736,6 +742,8 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 bf_out
             }
         };
+
+        outcome.report.not_evaluated = NotEvaluated::of(core);
 
         // 6. Optional `--legacy-output` artifact emission via `host.write_file`.
         if opts.legacy_output {

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::{
     BugFindingEngine, CheckConfig, CheckOutcome, CheckReport, ExplicitConfig, ExplicitOutcome,
+    NotEvaluated,
 };
 use p_diag::Severity;
 use p_driver::{CompileOptions, CompileOutput, Host, MemHost, compile};
@@ -1029,10 +1030,7 @@ impl ForeignCheckHarness {
         config: &CheckConfig,
     ) -> Result<Vec<CheckReport>, String> {
         let plans = p_driver::select_plans(&self.code, test_case)?;
-        if plans.is_empty() {
-            return Ok(vec![CheckReport::no_tests("bugfinding")]);
-        }
-        Ok(plans
+        let mut reports: Vec<CheckReport> = plans
             .into_iter()
             .map(|plan_idx| {
                 BugFindingEngine::check_with_context(
@@ -1046,7 +1044,14 @@ impl ForeignCheckHarness {
                 )
                 .report
             })
-            .collect())
+            .collect();
+        if reports.is_empty() {
+            reports.push(CheckReport::no_tests("bugfinding"));
+        }
+        for report in &mut reports {
+            report.not_evaluated = NotEvaluated::of(self.core_ir());
+        }
+        Ok(reports)
     }
 
     /// Runs unified `PEx` [`ExplicitEngine`] on `test_case` (or plan 0 if `None`).

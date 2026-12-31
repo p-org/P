@@ -3,6 +3,7 @@
 //! Single data model rendered by 4 pure views (text, `--json`/`--ndjson`, Mermaid, `--legacy-output`).
 
 use p_diag::{JsonDiagnostic, JsonSpan};
+use p_ir::CoreProgram;
 use p_vm::TransportMode;
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,8 @@ use crate::limits::LimitHit;
 /// Version of the `CheckReport` JSON shape.
 ///
 /// Version 3 put the reports of all selected tests into one [`CheckRunReport`]. The report of one
-/// test, which is also what an NDJSON result line holds, did not change.
+/// test, which is also what an NDJSON result line holds, got the verdict `no_tests` and the
+/// optional field `not_evaluated`.
 ///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
@@ -148,6 +150,46 @@ pub struct LivenessSummary {
     pub reason: Option<String>,
 }
 
+/// Declarations about the reachable states that `p check` does not look at, whatever its verdict
+/// says. `p verify` uses them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotEvaluated {
+    pub invariants: usize,
+    pub init_conditions: usize,
+    pub axioms: usize,
+}
+
+impl NotEvaluated {
+    pub fn of(core: &CoreProgram) -> Self {
+        Self {
+            invariants: core.verif.invariants.len(),
+            init_conditions: core.verif.inits.len(),
+            axioms: core.verif.axioms.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn note(&self) -> String {
+        let counts = [
+            (self.invariants, "`invariant`"),
+            (self.init_conditions, "`init-condition`"),
+            (self.axioms, "`axiom`"),
+        ];
+        let counts: Vec<String> = counts
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+        format!(
+            "Not evaluated: {} declaration(s). `p check` ignores them; `p verify` does not.",
+            counts.join(", ")
+        )
+    }
+}
+
 impl CheckReport {
     /// One sentence per thing that the reader must know to judge the verdict: what was covered,
     /// what was not, and why. Used by the text views.
@@ -220,6 +262,9 @@ impl CheckReport {
                 live.reason.as_deref().unwrap_or("not supported here")
             ));
         }
+        if !self.not_evaluated.is_empty() {
+            notes.push(self.not_evaluated.note());
+        }
         notes
     }
 }
@@ -282,6 +327,9 @@ pub struct CheckReport {
     pub exploration: Exploration,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub liveness: Option<LivenessSummary>,
+    /// Left out if the model has no such declarations.
+    #[serde(skip_serializing_if = "NotEvaluated::is_empty", default)]
+    pub not_evaluated: NotEvaluated,
     pub bugs_found: usize,
     pub lints: Vec<JsonDiagnostic>,
     pub bug: Option<BugSummary>,
@@ -307,6 +355,7 @@ impl CheckReport {
             limits: Vec::new(),
             exploration: Exploration::default(),
             liveness: None,
+            not_evaluated: NotEvaluated::default(),
             bugs_found: 0,
             lints: Vec::new(),
             bug: None,

@@ -69,6 +69,22 @@ def describe_inconclusive(data: Any) -> Optional[str]:
     )
 
 
+def describe_unchecked(data: Any) -> List[str]:
+    """What a report says nothing about, whatever its verdict; one sentence for each thing."""
+    if not is_check_report(data):
+        return []
+    notes = []
+    ignored = data.get("not_evaluated") or {}
+    counts = [
+        f"{ignored[key]} `{keyword}`"
+        for key, keyword in (("invariants", "invariant"), ("init_conditions", "init-condition"), ("axioms", "axiom"))
+        if ignored.get(key)
+    ]
+    if counts:
+        notes.append(f"`p check` did not evaluate {', '.join(counts)} declaration(s); only `p verify` uses them.")
+    return notes
+
+
 class CheckerErrorCategory(Enum):
     """Categories of PChecker errors."""
 
@@ -292,6 +308,8 @@ class CheckReport:
     exploration: Dict[str, Any] = field(default_factory=dict)
     liveness: Optional[Dict[str, Any]] = None
     replay: Optional[str] = None
+    # What the report says nothing about, in words.
+    unchecked: List[str] = field(default_factory=list)
 
     @property
     def inconclusive(self) -> bool:
@@ -308,6 +326,7 @@ class CheckReport:
             "limits": self.limits,
             "exploration": self.exploration,
             "liveness": self.liveness,
+            "unchecked": self.unchecked,
             "schedules_explored": self.schedules_explored,
             "bugs_found": self.bugs_found,
             "lints": self.lints,
@@ -483,6 +502,7 @@ class PCheckerErrorParser:
             exploration=dict(data.get("exploration") or {}),
             liveness=data.get("liveness"),
             replay=data.get("replay"),
+            unchecked=describe_unchecked(data),
         )
 
     @staticmethod

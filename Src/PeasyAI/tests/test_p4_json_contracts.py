@@ -554,6 +554,30 @@ test param (n in [1, 2]) tcSized [main=Sized]: { Sized };
         assert (report.ok, report.verdict, report.inconclusive) == (False, "no_tests", True)
         assert "no `test`" in describe_inconclusive(json.loads(run.stdout)["reports"][0])
 
+    def test_live_rust_p_check_says_what_a_pass_does_not_cover(self, tmp_path):
+        rust_p = _find_rust_p_binary()
+        if rust_p is None:
+            pytest.skip("Compiled Rust `p` binary not present in target/{release,debug}/p")
+
+        (tmp_path / "Gaps.pproj").write_text(
+            "<Project><ProjectName>Gaps</ProjectName><InputFiles><PFile>./</PFile></InputFiles></Project>",
+            encoding="utf-8",
+        )
+        (tmp_path / "Gaps.p").write_text(
+            """machine Main { var n: int; start state S { entry { n = 5; } } }
+invariant wrong: forall (m: Main) :: m.n < 3;
+test tc [main=Main]: { Main };
+""",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"PATH": str(rust_p.parent), "P_CLI_PATH": str(rust_p)}, clear=True):
+            res = CompilationService().run_checker(str(tmp_path), schedules=5)
+        assert res.success is True and res.passed_tests == ["tc"]
+        assert res.reports["tc"]["not_evaluated"] == {"invariants": 1, "init_conditions": 0, "axioms": 0}
+        assert res.unchecked == {
+            "tc": ["`p check` did not evaluate 1 `invariant` declaration(s); only `p verify` uses them."]
+        }
+
     def test_live_rust_p_check_failing_project_returns_the_bug(self, tmp_path):
         from ui.mcp.contracts import with_metadata
         from ui.mcp.tools.compilation import PCheckParams, register_compilation_tools

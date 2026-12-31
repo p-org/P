@@ -954,3 +954,39 @@ fn a_model_without_tests_is_not_a_pass() {
         );
     }
 }
+
+#[test]
+fn declarations_that_are_not_evaluated_are_counted() {
+    let decls = "init-condition true; axiom true; axiom 1 < 2; \
+                 invariant wrong: forall (m: Main) :: m.n < 3; \
+                 Lemma l { invariant a: true; invariant b: true; }";
+    let note = "Not evaluated: 3 `invariant`, 1 `init-condition`, 2 `axiom` declaration(s).";
+    let machine = |cond| {
+        format!(
+            "machine Main {{ var n: int; start state S {{ entry {{ n = 5; assert {cond}; }} }} }}"
+        )
+    };
+    let no_test = "machine Other { start state S {} }".to_string();
+    for (model, rc) in [(machine("true"), 0), (machine("false"), 1), (no_test, 3)] {
+        let decls = if rc == 3 {
+            decls.replace("(m: Main) :: m.n < 3", "(m: Other) :: true")
+        } else {
+            decls.to_string()
+        };
+        for mode in ["bugfinding", "pex", "bfs", "auto", "feedbackpct"] {
+            let src = format!("{model} {decls}");
+            let (code, host) = check_model(&src, &["--mode", mode]);
+            assert_eq!(code, rc, "{mode}: {} {}", host.stdout, host.stderr);
+            assert!(host.stdout.contains(note), "{mode}: {}", host.stdout);
+
+            let (_, host) = check_model(&src, &["--mode", mode, "--json"]);
+            let counts = only_report(&host.stdout).not_evaluated;
+            assert_eq!(
+                (counts.invariants, counts.init_conditions, counts.axioms),
+                (3, 1, 2)
+            );
+        }
+        let (_, host) = check_model(&model, &["--json"]);
+        assert!(!host.stdout.contains("not_evaluated"));
+    }
+}

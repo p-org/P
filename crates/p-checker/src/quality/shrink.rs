@@ -226,6 +226,9 @@ pub fn shrink_bug_trace(
 /// A step that leaves the spec hot adds one, one in which it was cold at any moment starts again
 /// from zero, and warm changes nothing. This is P 3's liveness temperature. A spec can be cold for
 /// a moment inside a step, when the entry of a cold state goes on to another state.
+///
+/// Steps of the setup do not count while other machines wait for it to end (SEMANTICS 2.1a). They
+/// would run in a fair run, so a setup that goes on for ever is not one.
 #[derive(Debug, Clone)]
 pub struct LivenessTracker {
     hot_steps_since_cold: Vec<usize>,
@@ -246,6 +249,9 @@ impl LivenessTracker {
         rt: &Runtime,
         meta: &TransitionMeta,
     ) -> Option<(MachineInstanceId, usize)> {
+        if rt.held_back_by_setup().next().is_some() {
+            return None;
+        }
         let mut worst: Option<(MachineInstanceId, usize)> = None;
         for ((mon_id, temp), count) in rt
             .spec_monitor_temperatures()

@@ -3,7 +3,7 @@
 **Status:** proposal. [`SEMANTICS.md`](SEMANTICS.md) gives the same rules in words. If the two differ, that is a bug in one of them; report it rather than choosing. Three differences are known, from decisions of 2026-12-30 that this file and the Lean model do not have yet:
 
 - **Faults are no longer in the language.** The rules below still have crashes, restarts, loss, duplicates and `durable` fields. For P 4, read them with `φ = 0`, `D = ∅` and no `restart` code. The theorems hold for every `φ`, so they cover this case.
-- **A test has no setup code** (SEMANTICS 2.1a). Below, the setup code of `ε` may do more; for P 4, read it as one `new` that creates the main machine.
+- **A test has no setup code** (SEMANTICS 2.1a). Below, the setup code of `ε` may do more; for P 4, read it as one `new` that creates the main machine. What SEMANTICS calls the setup is the beginning of that machine's entry code. Section C3 defines it and says why it may run alone (Theorem 7).
 - **`hide`, `rename` and declared interfaces** (Part B) are not in the language for now.
 
 - Part A defines machines and specs (monitors).
@@ -395,6 +395,17 @@ For (2), let `a` make the error while other machines are in the middle of a part
 
 So the choice matters in one place only: `P'` has extra quiet configurations, between a `goto` and the entry code, and there an invariant may be false. An invariant proved for `P'` holds for `P`. It says nothing about fair infinite runs.
 
+**Theorem 7 (setup).** Let `m` be the main machine, and assume that every segment ends and that no assertion or `assume` reads `Σ`. A configuration is *in the setup* if `m` is in its first segment, has done no `Send` or `Announce` in it, and is not at a false `assume` with other machines present. Let `→ˢ` be `→` without the steps of other machines in the setup. Then `→ˢ` reaches
+
+1. the same quiet configurations, with the same specs and the same `H`, and the same end points;
+2. `↯` if and only if `→` does.
+
+*Idea:* in the setup `m` does only local steps and `New`. By the table in C2 these are left movers. So in an execution of `→`, move every step that `m` does in the setup in front of all steps of other machines. The result is an execution of `→ˢ` with the same last configuration. If the execution stops with `↯`, or in the middle of the setup, let `m` go on to the end of the setup first. It gets there, because segments end and a false `assume` ends it.
+
+- The exception for `assume` is needed. Without it `new A(); assume false;` never shows a bug in the entry code of `A`.
+- The theorem says nothing about infinite runs. If segments may go on for ever, `→ˢ` has runs in which other machines never move. For fairness (A6), a machine that has status `enter` in the setup must still take its next step eventually. So these runs are not fair, with `→ˢ` as with `→`.
+- In a refinement test `New` has a label, so it is not a left mover, and this does not apply.
+
 ### C4. How sure is each part?
 
 | Claim | Evidence |
@@ -404,6 +415,7 @@ So the choice matters in one place only: `P'` has extra quiet configurations, be
 | Theorem 2 | **Proved in Lean.** Also random programs; there is a counterexample with `assume`. |
 | Theorem 3 | **Proved in Lean**, and random programs. |
 | Theorem 6 | **Proved in Lean**, and random programs. |
+| Theorem 7 | The idea above. Not proved in Lean. Tested on about 2,600 random programs whose main machine creates the others: `fuzz SETUP,SETUP-idle,SETUP-fix,SETUP-verdict,SETUP-assume,SETUP-actions 500`. `scripts/setup_vs_p.py` compares `p check` with the interpreter for all three kinds of buffers: no difference on about 1,650 programs, most of them with actions and half of them with a bug. For programs with `assume`, only the verdict was compared. The rule without the exception for `assume`, and one that lets the setup go past the first `send`, fail at once (`X-setup-assume`, `X-setup`). |
 | Theorems 4 and 5 | The idea above, and simulation of a few small systems. The paper proves them for its own rules. |
 | Fairness | One small family of programs. |
 

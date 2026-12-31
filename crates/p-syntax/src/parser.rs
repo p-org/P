@@ -2079,10 +2079,9 @@ impl<'a> Parser<'a> {
         Ok(lv)
     }
 
-    /// `keys` and `values` are reserved words, and also methods.
+    /// `keys`, `values` and `union` are reserved words, and also methods.
     fn is_method_at(&self, offset: usize) -> bool {
-        let name = self.peek_at(offset).kind;
-        (Self::is_ident_kind(name) || matches!(name, TokenKind::Keys | TokenKind::Values))
+        Self::is_field_name(self.peek_at(offset).kind)
             && self.peek_at(offset + 1).kind == TokenKind::LParen
     }
 

@@ -30,7 +30,9 @@ use p_span::Span;
 
 use crate::NotCovered;
 use crate::checks::{can_fail, children, global_names};
-use crate::expr::{Cast, PureMeta, SpecExprCtx, cast_of, expr_uses_world_state, is_enum_value};
+use crate::expr::{
+    Cast, PureMeta, SpecExprCtx, built_in_works, cast_of, expr_uses_world_state, is_enum_value,
+};
 use crate::types::{TypeRegistry, is_extensional_container, sanitize_ident};
 use crate::writer::LeanWriter;
 
@@ -873,6 +875,15 @@ impl<'a> Lowering<'a> {
                 op: CollectionOp::Value,
                 args,
             } => ok = and(ok, format!("({} ≠ none)", cx.emit_val(&args[0]))),
+            HirExprKind::Collection {
+                op: op @ (CollectionOp::Slice | CollectionOp::Least | CollectionOp::Greatest),
+                args,
+            } => {
+                let names: Vec<String> = args.iter().map(|a| cx.emit_val(a)).collect();
+                if let Some(works) = built_in_works(*op, &names, &args[0].ty) {
+                    ok = and(ok, works);
+                }
+            }
             HirExprKind::Collection {
                 op: CollectionOp::Literal,
                 args,

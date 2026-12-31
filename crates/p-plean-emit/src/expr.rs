@@ -1076,6 +1076,14 @@ impl<'a> SpecExprCtx<'a> {
     /// Emits `e` as a Lean `Prop` term for a place where nothing follows it.
     pub(crate) fn emit_prop_open(&mut self, e: &HirExpr) -> String {
         match &e.kind {
+            HirExprKind::Collection {
+                op: CollectionOp::IsSubset,
+                args,
+            } if !self.spec_code => {
+                let a = self.emit_val(&args[0]);
+                let b = self.emit_ref_expected(&args[1], Some(&args[0].ty));
+                is_subset(&a, &b, false)
+            }
             HirExprKind::Bool(true) => "True".to_string(),
             HirExprKind::Bool(false) => "False".to_string(),
             HirExprKind::Unary {
@@ -1489,8 +1497,13 @@ impl<'a> SpecExprCtx<'a> {
                 format!("(if {key} ∈ ({all}) then (({all}).get {key}).getD {other} else {other})")
             }
             (CollectionOp::KeySet, _) => format!("({all}).keySet"),
-            // `checks.rs` rejects the others, as evaluating their parts can change something.
-            _ => "default".to_string(),
+            _ => {
+                let mut names = vec![all];
+                for (e, ty) in args.iter().zip(built_in_params(op, args, ty)).skip(1) {
+                    names.push(self.emit_ref_expected(e, Some(ty)));
+                }
+                built_in(op, &names, &args[0].ty)
+            }
         }
     }
 
@@ -1815,6 +1828,70 @@ fn expr_contains_extensional_eq(e: &HirExpr) -> bool {
         HirExprKind::Unary { expr, .. } => expr_contains_extensional_eq(expr),
         HirExprKind::If(es) => es.iter().any(expr_contains_extensional_eq),
         _ => false,
+    }
+}
+
+/// The types that an operation of the library asks for, one for each argument.
+fn built_in_params<'t>(op: CollectionOp, args: &'t [HirExpr], ty: &'t PType) -> [&'t PType; 3] {
+    let first = &args[0].ty;
+    match (op, first) {
+        (CollectionOp::Slice, _) => [first, &PType::Int, &PType::Int],
+        (CollectionOp::IndexOf, PType::Seq(t)) => [first, t, t],
+        (CollectionOp::Concat | CollectionOp::Min | CollectionOp::Max, _) => [ty; 3],
+        _ => [first; 3],
+    }
+}
+
+/// An operation of the library, whose arguments are the terms `args`. `first` is the type of the
+/// first one.
+fn built_in(op: CollectionOp, args: &[String], first: &PType) -> String {
+    let all = match first {
+        PType::Set(_) => format!("({}).support", args[0]),
+        _ => format!("({})", args[0]),
+    };
+    let smaller = |a: &str, b: &str| format!("(if ({b}) < ({a}) then ({b}) else ({a}))");
+    match (op, args) {
+        (CollectionOp::Concat, [s, t]) => format!("(({s}) ++ ({t}))"),
+        (CollectionOp::Slice, [s, from, to]) => {
+            format!("((({s}).drop (({from}) : Int).toNat).take ((({to}) - ({from})) : Int).toNat)")
+        }
+        (CollectionOp::IndexOf, [s, x]) => format!("((({s}).idxOf? ({x})).map Int.ofNat)"),
+        (CollectionOp::Sum, [_]) => format!("({all}.sum)"),
+        (CollectionOp::Least, [_]) => format!("(({all}.min?).getD 0)"),
+        (CollectionOp::Greatest, [_]) => format!("(({all}.max?).getD 0)"),
+        (CollectionOp::Union, [a, b]) => format!("(PSet.union ({a}) ({b}))"),
+        (CollectionOp::Intersect, [a, b]) => format!("(PSet.inter ({a}) ({b}))"),
+        (CollectionOp::Difference, [a, b]) => format!("(PSet.sdiff ({a}) ({b}))"),
+        (CollectionOp::IsSubset, [a, b]) => format!("(decide {})", is_subset(a, b, true)),
+        (CollectionOp::Min, [a, b]) => smaller(a, b),
+        (CollectionOp::Max, [a, b]) => format!("(if ({a}) < ({b}) then ({b}) else ({a}))"),
+        (CollectionOp::Abs, [x]) => format!("(if ({x}) < 0 then (- ({x})) else ({x}))"),
+        // `checks.rs` rejects the others, as evaluating their parts can change something.
+        _ => "default".to_string(),
+    }
+}
+
+/// When an operation of the library does not fail, if it can.
+pub(crate) fn built_in_works(op: CollectionOp, args: &[String], first: &PType) -> Option<String> {
+    match (op, args) {
+        (CollectionOp::Slice, [s, from, to]) => Some(format!(
+            "((0 : Int) ≤ ({from}) ∧ ({from}) ≤ ({to}) ∧ ({to}) ≤ Int.ofNat ({s}).length)"
+        )),
+        (CollectionOp::Least | CollectionOp::Greatest, [c]) => Some(match first {
+            // In the form of 'c.size() > 0', which is how a model looks before it asks.
+            PType::Set(_) => format!("(Int.ofNat ({c}).card > 0)"),
+            _ => format!("(Int.ofNat ({c}).length > 0)"),
+        }),
+        _ => None,
+    }
+}
+
+/// `decidable` is for code, where Lean has to be able to compute the answer.
+fn is_subset(a: &str, b: &str, decidable: bool) -> String {
+    let x = "elem__of_subset";
+    match decidable {
+        true => format!("(∀ {x} ∈ ({a}).support, {x} ∈ ({b}))"),
+        false => format!("(∀ {x}, {x} ∈ ({a}) → {x} ∈ ({b}))"),
     }
 }
 
@@ -2174,8 +2251,18 @@ impl<'a> HandlerExprCtx<'a> {
                 format!("(if {key} ∈ ({all}) then (({all}).get {key}).getD {other} else {other})")
             }
             (CollectionOp::KeySet, _) => format!("({all}).keySet"),
-            // `checks.rs` rejects the others, as evaluating their parts can change something.
-            _ => "default".to_string(),
+            _ => {
+                // Some of the values are written down twice.
+                let mut names = vec![self.bind_if_complex(&args[0], all, "arg", None)];
+                for (e, ty) in args.iter().zip(built_in_params(op, args, ty)).skip(1) {
+                    let value = self.emit_val_expected(e, Some(ty));
+                    names.push(self.bind_if_complex(e, value, "arg", None));
+                }
+                if let Some(condition) = built_in_works(op, &names, &args[0].ty) {
+                    self.hoisted.push(format!("assert {condition}"));
+                }
+                built_in(op, &names, &args[0].ty)
+            }
         }
     }
 

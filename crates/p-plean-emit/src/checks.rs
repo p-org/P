@@ -470,6 +470,31 @@ impl Checker<'_> {
                     .into(),
             ),
             HirExprKind::Collection {
+                op: CollectionOp::IndexOf,
+                args,
+            } if holds_container_inside(&args[0].ty) => {
+                self.report(
+                    e.span,
+                    "Lean would compare the elements, which hold a set or map, by the order in \
+                     which they were filled"
+                        .into(),
+                );
+            }
+            HirExprKind::Collection {
+                op: CollectionOp::Least | CollectionOp::Greatest,
+                ..
+            } if e.ty != PType::Int => self.report(
+                e.span,
+                "PLean has 'min' and 'max' of a collection only for 'int'".into(),
+            ),
+            HirExprKind::Collection {
+                op: CollectionOp::Sum,
+                args,
+            } if e.ty == PType::Float && matches!(args[0].ty, PType::Set(_)) => self.report(
+                e.span,
+                "the elements of a set have another order in Lean, which can change the sum".into(),
+            ),
+            HirExprKind::Collection {
                 op: CollectionOp::Literal,
                 args,
             } if self.in_spec && matches!(e.ty, PType::Map(..)) => {
@@ -563,7 +588,10 @@ pub(crate) fn can_fail(e: &HirExpr) -> bool {
             &e.kind,
             HirExprKind::Index { .. }
                 | HirExprKind::Collection {
-                    op: CollectionOp::Value,
+                    op: CollectionOp::Value
+                        | CollectionOp::Slice
+                        | CollectionOp::Least
+                        | CollectionOp::Greatest,
                     ..
                 }
                 | HirExprKind::Choose(_)

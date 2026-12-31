@@ -1284,7 +1284,13 @@ fn emit_collection(
     for (i, arg) in args.iter().enumerate() {
         let expected = match (op, i) {
             (CollectionOp::Some, _) => inside,
+            (CollectionOp::Concat | CollectionOp::Min | CollectionOp::Max, _) => Some(ty),
             (_, 0) => None,
+            (CollectionOp::Union | CollectionOp::Intersect | CollectionOp::Difference, _) => {
+                Some(ty)
+            }
+            (CollectionOp::IsSubset, _) => Some(&args[0].ty),
+            (CollectionOp::Slice, _) => None,
             (CollectionOp::ValueOr, _) => Some(ty),
             (_, 1) => key_ty.as_ref(),
             _ => Some(ty),
@@ -1310,9 +1316,90 @@ fn emit_collection(
         (CollectionOp::KeySet, [m]) => {
             format!("{m}.keys().cloned().collect::<std::collections::BTreeSet<_>>()")
         }
-        _ => unreachable!("semantic analysis checks the number of arguments"),
+        (_, names) => emit_built_in(ctx, op, names, args),
     };
     format!("{{ {lets}{value} }}")
+}
+
+/// An operation of the library. `names` are variables that hold the values of `args`.
+fn emit_built_in(
+    ctx: &EmitCtx<'_>,
+    op: CollectionOp,
+    names: &[String],
+    args: &[HirExpr],
+) -> String {
+    let err = ctx.step_err();
+    let pfx = if ctx.qualify_types {
+        "crate::types::"
+    } else {
+        ""
+    };
+    let fail =
+        |text: &str| format!("return std::result::Result::Err({err}::InvalidOperation({text}))");
+    let set = "collect::<std::collections::BTreeSet<_>>()";
+    let element = match &args[0].ty {
+        PType::Seq(t) | PType::Set(t) => t,
+        other => other,
+    };
+    let is_float = *element == PType::Float;
+    let before = |a: &str, b: &str, sign: &str| match (is_float, sign) {
+        (true, "<") => format!("{a}.ieee_lt({b})"),
+        (true, _) => format!("{a}.ieee_gt({b})"),
+        (false, _) => format!("{a} {sign} {b}"),
+    };
+    match (op, names) {
+        (CollectionOp::Concat, [s, t]) => {
+            format!("{{ let mut all = {s}; all.extend({t}); all }}")
+        }
+        (CollectionOp::Slice, [s, from, to]) => {
+            let error = fail(&format!(
+                "format!(\"slice({{}}, {{}}) of a sequence with {{}} elements\", {from}, {to}, \
+                 {s}.len())"
+            ));
+            format!(
+                "if 0 <= {from} && {from} <= {to} && {to} <= {s}.len() as i64 {{ \
+                 {s}[{from} as usize..{to} as usize].to_vec() }} else {{ {error} }}"
+            )
+        }
+        (CollectionOp::IndexOf, [s, x]) => {
+            format!("{s}.iter().position(|y| *y == {x}).map(|at| at as i64)")
+        }
+        (CollectionOp::Sum, [c]) if is_float => {
+            format!("{c}.iter().fold({pfx}PFloat(0.0_f64), |sum, x| sum + *x)")
+        }
+        (CollectionOp::Sum, [c]) => {
+            format!("{c}.iter().fold(0_i64, |sum, x| sum.wrapping_add(*x))")
+        }
+        (CollectionOp::Least | CollectionOp::Greatest, [c]) => {
+            let what = match &args[0].ty {
+                PType::Set(_) => "set",
+                _ => "sequence",
+            };
+            let error = fail(&format!("\"the {what} is empty\".to_string()"));
+            let sign = if op == CollectionOp::Least { "<" } else { ">" };
+            let better = match is_float {
+                true => before("x", "*best", sign),
+                false => before("x", "best", sign),
+            };
+            format!(
+                "let mut all = {c}.iter(); let Some(mut best) = all.next() else {{ {error}; }}; \
+                 for x in all {{ if {better} {{ best = x; }} }} best.clone()"
+            )
+        }
+        (CollectionOp::Union, [a, b]) => format!("{a}.union(&{b}).cloned().{set}"),
+        (CollectionOp::Intersect, [a, b]) => format!("{a}.intersection(&{b}).cloned().{set}"),
+        (CollectionOp::Difference, [a, b]) => format!("{a}.difference(&{b}).cloned().{set}"),
+        (CollectionOp::IsSubset, [a, b]) => format!("{a}.is_subset(&{b})"),
+        (CollectionOp::Min, [a, b]) => {
+            format!("if {} {{ {b} }} else {{ {a} }}", before(b, a, "<"))
+        }
+        (CollectionOp::Max, [a, b]) => {
+            format!("if {} {{ {b} }} else {{ {a} }}", before(b, a, ">"))
+        }
+        (CollectionOp::Abs, [x]) if is_float => format!("{pfx}PFloat::new({x}.0.abs())"),
+        (CollectionOp::Abs, [x]) => format!("{x}.wrapping_abs()"),
+        _ => unreachable!("semantic analysis checks the number of arguments"),
+    }
 }
 
 /// What to add to an option with a `ty` in it, as one that holds `null` is empty.

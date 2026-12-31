@@ -413,6 +413,7 @@ fn analyze_reg_provenance(code: &Code, fun_idx: usize) -> Vec<Vec<RegProv>> {
             | Instr::Values(dst, _)
             | Instr::Sizeof(dst, _)
             | Instr::Format(dst, _, _, _)
+            | Instr::BuiltIn(dst, _, _, _)
             | Instr::Call(dst, _, _, _)
             | Instr::Create(dst, _, _)
             | Instr::Nondet(dst, _)

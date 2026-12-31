@@ -21,7 +21,7 @@ use crate::hir::{
 };
 use crate::index::SymbolRef;
 use crate::literals::has_literal;
-use crate::methods::Pop;
+use crate::methods::{FOUND_HELP, Pop, is_index_of, no_place};
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
 use crate::values::plain_text;
 
@@ -1168,7 +1168,7 @@ impl<'a> BodyChecker<'a> {
         })
     }
 
-    fn lookup_fun(&mut self, ident: &Ident) -> Option<FunId> {
+    pub(crate) fn lookup_fun(&mut self, ident: &Ident) -> Option<FunId> {
         if let Some(mid) = self.owner
             && let Some(&fid) = self.prog.machines[mid.0 as usize]
                 .fun_by_name
@@ -1663,6 +1663,12 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Stmt::FunCall { name, args, span } => {
+                if self.built_in_function(name, args, *span)?.is_some() {
+                    let text = format!("nothing uses the value that '{}' gives", name.as_str());
+                    let error = Diagnostic::error(name.span, text);
+                    self.diag.report(error.with_code(codes::E_TYPE_MISMATCH))?;
+                    return Ok(HirStmt::Error(*span));
+                }
                 // Always visit args BEFORE looking up function!
                 let hargs = self.check_call_values(name, args)?;
                 let Some(callee) = self.lookup_fun(name) else {
@@ -3052,11 +3058,32 @@ impl<'a> BodyChecker<'a> {
                         let hr = self.check_expr(rhs)?;
                         (self.as_option(hl, element_of(&hr.ty)), hr)
                     }
+                    BinOp::Add if matches!(expected, Some(PType::Seq(_))) => (
+                        self.check_expr_with(lhs, expected)?,
+                        self.check_expr_with(rhs, expected)?,
+                    ),
+                    // In `s + [1, none]`, `s` says what the other sequence holds.
+                    BinOp::Add if self.type_comes_from(rhs, lhs) => {
+                        let hr = self.check_expr(rhs)?;
+                        let is_seq = matches!(hr.ty, PType::Seq(_));
+                        (self.check_expr_with(lhs, is_seq.then_some(&hr.ty))?, hr)
+                    }
+                    BinOp::Add => {
+                        let hl = self.check_expr(lhs)?;
+                        let is_seq = matches!(hl.ty, PType::Seq(_));
+                        let hr = self.check_expr_with(rhs, is_seq.then_some(&hl.ty))?;
+                        (hl, hr)
+                    }
                     _ => (self.check_expr(lhs)?, self.check_expr(rhs)?),
                 };
                 // NestedExprErrors combiner rule: if either operand is ErrorType, suppress cascade!
                 if hl.ty.is_error() || hr.ty.is_error() {
                     return Ok(err_expr(*span));
+                }
+                if *op == BinOp::Add
+                    && let Some(joined) = self.concat(&hl, &hr, *span)
+                {
+                    return Ok(joined);
                 }
                 let ty = match op {
                     BinOp::Add => {
@@ -3067,17 +3094,26 @@ impl<'a> BodyChecker<'a> {
                         } else if hl.ty == PType::String && hr.ty == PType::String {
                             PType::String
                         } else {
-                            self.diag.report(
-                                Diagnostic::error(
-                                    *span,
-                                    format!(
-                                        "incompatible operand types '{}' and '{}' for '+'",
-                                        format_type(&hl.ty, self.prog),
-                                        format_type(&hr.ty, self.prog)
-                                    ),
-                                )
-                                .with_code(codes::E_TYPE_MISMATCH),
-                            )?;
+                            let text = format!(
+                                "incompatible operand types '{}' and '{}' for '+'",
+                                format_type(&hl.ty, self.prog),
+                                format_type(&hr.ty, self.prog)
+                            );
+                            let help = match (&hl.ty, &hr.ty) {
+                                (PType::Seq(t), x) if is_assignable_from(t, x, self.prog) => {
+                                    Some("to add one element, write 's + [x]' or 's.append(x);'")
+                                }
+                                (PType::Set(_), PType::Set(_)) => {
+                                    Some("for the elements of both, write 'a.union(b)'")
+                                }
+                                _ => None,
+                            };
+                            let mut error =
+                                Diagnostic::error(*span, text).with_code(codes::E_TYPE_MISMATCH);
+                            if let Some(help) = help {
+                                error = error.with_help(help);
+                            }
+                            self.diag.report(error)?;
                             return Ok(err_expr(*span));
                         }
                     }
@@ -3108,17 +3144,18 @@ impl<'a> BodyChecker<'a> {
                         {
                             PType::Bool
                         } else {
-                            self.diag.report(
-                                Diagnostic::error(
-                                    *span,
-                                    format!(
-                                        "incompatible operand types '{}' and '{}' for relational operator",
-                                        format_type(&hl.ty, self.prog),
-                                        format_type(&hr.ty, self.prog)
-                                    ),
-                                )
-                                .with_code(codes::E_TYPE_MISMATCH),
-                            )?;
+                            let text = format!(
+                                "incompatible operand types '{}' and '{}' for relational operator",
+                                format_type(&hl.ty, self.prog),
+                                format_type(&hr.ty, self.prog)
+                            );
+                            let error =
+                                Diagnostic::error(*span, text).with_code(codes::E_TYPE_MISMATCH);
+                            let is_place = is_index_of(&hl) || is_index_of(&hr);
+                            self.diag.report(match is_place {
+                                true => error.with_help(FOUND_HELP),
+                                false => error,
+                            })?;
                             return Ok(err_expr(*span));
                         }
                     }
@@ -3139,6 +3176,14 @@ impl<'a> BodyChecker<'a> {
                             )?;
                             return Ok(err_expr(*span));
                         }
+                    }
+                    BinOp::Eq | BinOp::Ne if no_place(&hl, &hr) || no_place(&hr, &hl) => {
+                        let text = "'indexOf' never gives a number below 0";
+                        let error = Diagnostic::error(*span, text)
+                            .with_code(codes::E_TYPE_MISMATCH)
+                            .with_help(FOUND_HELP);
+                        self.diag.report(error)?;
+                        return Ok(err_expr(*span));
                     }
                     BinOp::Eq | BinOp::Ne => {
                         if is_assignable_from(&hl.ty, &hr.ty, self.prog)
@@ -3971,6 +4016,9 @@ impl<'a> BodyChecker<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<HirExpr, StrictAbort> {
+        if let Some(value) = self.built_in_function(name, args, span)? {
+            return Ok(value);
+        }
         // FunCallArgErrors rule: ALWAYS visit args BEFORE lookup!
         let hargs = self.check_call_values(name, args)?;
         if let Some(&pid) = self.prog.pure_by_name.get(&name.name) {

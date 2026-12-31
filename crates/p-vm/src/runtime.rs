@@ -10,6 +10,7 @@ use p_ir::p_sema::{MachineKind, Temperature};
 
 use crate::VmStepper;
 use crate::buffer::{self, BufferKind};
+use crate::builtins::{self, compare_ordered};
 use crate::code::{
     CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeAction, CodePlanMonitor, CodeState, FuncId, Instr,
     Pc, RecvCaseCode, Reg, StateActionCode,
@@ -2090,6 +2091,11 @@ impl Runtime {
                         let len = frame.regs[coll as usize].container_len()?;
                         frame.regs[dst as usize] = Value::Int(len as i64);
                     }
+                    Instr::BuiltIn(dst, op, base, count) => {
+                        let args = &frame.regs[base as usize..(base + count) as usize];
+                        let value = builtins::apply(op, args, &self.strings)?;
+                        frame.regs[dst as usize] = value;
+                    }
                     Instr::Format(dst, tmpl_id, base, count) => {
                         let start = base as usize;
                         let end = start + count as usize;
@@ -3647,25 +3653,6 @@ impl VmStepper for Runtime {
             }
         }
         TemperatureSummary { any_hot, all_cold }
-    }
-}
-
-fn compare_ordered(
-    lhs: &Value,
-    rhs: &Value,
-    strings: &StringInterner,
-) -> Result<Option<Ordering>, VmError> {
-    match (lhs, rhs) {
-        (Value::Int(a), Value::Int(b)) => Ok(Some(a.cmp(b))),
-        (Value::Float(a), Value::Float(b)) => {
-            Ok(f64::from_bits(*a).partial_cmp(&f64::from_bits(*b)))
-        }
-        (Value::Str(a), Value::Str(b)) => Ok(Some(strings.get(*a).cmp(strings.get(*b)))),
-        (a, b) => Err(VmError::InvalidOperation(format!(
-            "invalid ordered comparison between tag {} and tag {}",
-            a.tag(),
-            b.tag()
-        ))),
     }
 }
 

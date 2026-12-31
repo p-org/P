@@ -3,6 +3,7 @@
 //! canonical `Box<[u8]>` state codec, and [`VmStepper`] interface (Contract 4).
 
 pub mod buffer;
+pub(crate) mod builtins;
 pub mod code;
 pub mod codec;
 pub mod compile;

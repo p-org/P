@@ -12,7 +12,6 @@ pub mod unhashed;
 use p_vm::code::Code;
 use p_vm::replay::CoverageTracker;
 use p_vm::runtime::Runtime;
-use p_vm::transport_bag::{BagAction, BagRuntime};
 use p_vm::{MachineInstanceId, StepAction, TransitionMeta, TransportMode, VmError, VmStepper};
 
 use crate::bugfinding::CheckOutcome;
@@ -150,20 +149,6 @@ impl ExplicitStats {
         rt.attach_coverage(std::mem::take(&mut self.coverage));
         let result = rt.step(action);
         self.coverage = rt.take_coverage().unwrap_or_default();
-        result
-    }
-
-    /// [`Self::step`] for a bag transport.
-    pub(crate) fn step_bag(
-        &mut self,
-        rt: &mut BagRuntime,
-        action: BagAction,
-    ) -> Result<TransitionMeta, VmError> {
-        self.transitions_explored += 1;
-        rt.runtime_mut()
-            .attach_coverage(std::mem::take(&mut self.coverage));
-        let result = rt.step(action);
-        self.coverage = rt.runtime_mut().take_coverage().unwrap_or_default();
         result
     }
 

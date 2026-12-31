@@ -9,7 +9,7 @@ use std::sync::Arc;
 use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::runtime::{DEFAULT_MAX_INSTRUCTIONS_PER_STEP, Runtime, RuntimeConfig};
-use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
+use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, TransportMode, VmStepper};
 use rustc_hash::FxHashMap;
 
 use crate::bugfinding::plan_has_hot_spec;
@@ -30,7 +30,7 @@ use crate::quality::trace_convert::{
 };
 use crate::report::{
     BugCategory, BugSummary, CheckReport, CoverageSummary, ExecutionTrace, Exploration,
-    LivenessSummary,
+    LivenessSummary, mode_with_transport,
 };
 
 /// Exponential moving average smoothing factor for actor/choice rewards.
@@ -52,6 +52,8 @@ pub struct FeedbackPctConfig {
     pub timeline_repr: TimelineRepr,
     pub steering_weight: f64,
     pub max_queue_size: Option<usize>,
+    /// How machine buffers deliver messages. With a bag, the schedule also picks the message.
+    pub transport: TransportMode,
 }
 
 impl Default for FeedbackPctConfig {
@@ -65,6 +67,7 @@ impl Default for FeedbackPctConfig {
             timeline_repr: TimelineRepr::default(),
             steering_weight: 2.0,
             max_queue_size: None,
+            transport: TransportMode::default(),
         }
     }
 }
@@ -98,6 +101,7 @@ pub struct FeedbackRunOutcome {
     /// Schedules that were still running at `step_bound`.
     pub cut_at_step_bound: usize,
     pub step_bound: usize,
+    pub transport: TransportMode,
     /// Limits other than the step bound that cut schedules short.
     pub limits: Vec<LimitHit>,
     pub liveness: Option<LivenessSummary>,
@@ -145,7 +149,10 @@ impl FeedbackRunOutcome {
             bug,
             coverage: self.first_bug_coverage.clone(),
             scenarios: Some(serde_json::to_value(&self.scenario_report)?),
-            ..CheckReport::new(self.scenario_report.test_case.clone(), "feedbackpct")
+            ..CheckReport::new(
+                self.scenario_report.test_case.clone(),
+                mode_with_transport("feedbackpct", self.transport),
+            )
         }
         .settle(self.schedules_explored > 0 && self.discarded == self.schedules_explored))
     }
@@ -404,11 +411,14 @@ impl<'a> SteeredPctScheduler<'a> {
             return first.unwrap_or(enabled[0]);
         }
 
+        // Rewards are kept per `choose` value; which message a bag delivers stays random, so that
+        // every message is taken sooner or later.
         // Pure exploration schedules, large choose(N) domains, or 35% epsilon-random picks keep
         // choice diversity high without locking onto a single withdrawal/payload value.
         if self.pure_explore
             || self.steering.steering_weight() == 0.0
             || count > 16
+            || matches!(first, Some(StepAction::Deliver { .. }))
             || self.rng.next_f64() < 0.35
         {
             let mut target = self.rng.gen_range(count);
@@ -490,6 +500,7 @@ impl FeedbackPctEngine {
         let liveness_threshold = config.effective_liveness_threshold();
         let runtime_config = RuntimeConfig {
             max_queue_size: config.max_queue_size,
+            transport: config.transport,
             ..RuntimeConfig::default()
         };
 
@@ -614,7 +625,7 @@ impl FeedbackPctEngine {
                         schedule_choices.push((actor, choice));
                         Some(choice)
                     }
-                    StepAction::RunActor(_) => None,
+                    StepAction::RunActor(_) | StepAction::Deliver { .. } => None,
                 };
                 if first_bug_actions.is_none() {
                     schedule_actions.push(action);
@@ -771,6 +782,7 @@ impl FeedbackPctEngine {
             discarded,
             cut_at_step_bound,
             step_bound,
+            transport: config.transport,
             limits: limits.to_hits(|kind| match kind {
                 LimitKind::Queue => config.max_queue_size.map(|n| n as u64),
                 LimitKind::Instructions => Some(DEFAULT_MAX_INSTRUCTIONS_PER_STEP as u64),

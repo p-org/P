@@ -19,7 +19,7 @@ use crate::meta::{
     VmError,
 };
 use crate::replay::{CoverageTracker, TraceEventKind, TraceRecorder};
-use crate::transport_bag::TransportMode;
+use crate::transport_bag::{TransportMode, queued_events_equiv};
 use crate::value::{StringInterner, Value};
 
 /// Default single-step bytecode instruction budget guarding against infinite loops inside a handler.
@@ -41,7 +41,7 @@ pub struct RuntimeConfig {
     pub max_instructions_per_step: Option<usize>,
     /// How machine buffers deliver messages. It decides at which sends a handler must pause:
     /// the order in which messages enter a FIFO queue is observable, the order in which they
-    /// enter a bag is not. [`crate::transport_bag::BagRuntime::new`] sets it.
+    /// enter a bag is not.
     pub transport: TransportMode,
 }
 
@@ -972,88 +972,39 @@ impl Runtime {
             .position(|c| c.events.contains(&CODE_EVENT_NULL))
     }
 
-    /// Returns all inbox queue indices eligible for delivery on `actor` under unordered bag
-    /// transport semantics (ignoring FIFO arrival order while strictly respecting `defer`
-    /// declarations and `receive` case filters).
+    /// Adds one [`StepAction::Deliver`] for each message that the idle or waiting `m` can take out
+    /// of a bag: any message that is not deferred or, in `receive`, that matches a case or is
+    /// `halt`. Returns `false` if there is none.
     ///
-    /// - In `MachineStage::Idle`: returns every index whose event is NOT marked `defer` in the
-    ///   actor's current state.
-    /// - In `MachineStage::WaitingReceive { cases, .. }`: returns every index whose event matches
-    ///   one of `cases` or is `halt`.
-    /// - In all other stages (or when halted): returns an empty `Vec`.
-    pub fn non_deferred_inbox_indices(&self, actor: MachineInstanceId) -> Vec<usize> {
-        let Some(actor_idx) = self.actor_index(actor) else {
-            return Vec::new();
-        };
-        let m = &self.machines[actor_idx];
-        if m.halted {
-            return Vec::new();
-        }
-        match &m.stage {
-            MachineStage::Idle => {
-                let state_def = &self.code.machines[m.machine_id as usize].states[m.state as usize];
-                m.queue
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, qe)| {
-                        (!matches!(
-                            state_def.handlers.get(&qe.event_id),
-                            Some(StateActionCode::Defer)
-                        ))
-                        .then_some(i)
-                    })
-                    .collect()
-            }
-            MachineStage::WaitingReceive { cases, .. } => m
-                .queue
-                .iter()
-                .enumerate()
-                .filter_map(|(i, qe)| {
-                    let matches_case = cases.iter().any(|c| c.events.contains(&qe.event_id));
-                    (matches_case || qe.event_id == CODE_EVENT_HALT).then_some(i)
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Returns `true` if `actor` is live and has an `on null` state handler (when `Idle`) or
-    /// `case null` handler (when `WaitingReceive`) that may fire when no inbox message is enabled.
-    pub fn has_null_fallback(&self, actor: MachineInstanceId) -> bool {
-        let Some(actor_idx) = self.actor_index(actor) else {
-            return false;
-        };
-        let m = &self.machines[actor_idx];
-        if m.halted {
-            return false;
-        }
-        match &m.stage {
-            MachineStage::Idle => self.has_null_state_handler(m),
+    /// Of several equal messages only the first gets an action, since taking either one leads to
+    /// the same state.
+    fn push_bag_deliveries(&self, m: &MachineInstance, actions: &mut Vec<StepAction>) -> bool {
+        let state_def = &self.code.machines[m.machine_id as usize].states[m.state as usize];
+        let can_take = |qe: &QueuedEvent| match &m.stage {
             MachineStage::WaitingReceive { cases, .. } => {
-                Self::find_null_receive_case(cases).is_some()
+                qe.event_id == CODE_EVENT_HALT
+                    || cases.iter().any(|c| c.events.contains(&qe.event_id))
             }
-            _ => false,
-        }
-    }
-
-    /// Steps `actor` by delivering the specific non-deferred message at `queue_index` in its
-    /// inbox (opt-in `TransportMode::UnorderedBag` delivery hook).
-    ///
-    /// Strictly respects `defer` rules in `Idle` and case matching / `halt` rules in
-    /// `WaitingReceive`. Does not alter default `ReceiverFifo` [`VmStepper::step`] behavior.
-    pub fn step_inbox_index(
-        &mut self,
-        actor: MachineInstanceId,
-        queue_index: usize,
-    ) -> Result<TransitionMeta, VmError> {
-        self.step_count += 1;
-        match self.execute_step_with_index(StepAction::RunActor(actor), Some(queue_index)) {
-            Ok(meta) => Ok(meta),
-            Err(err) => {
-                self.record_error_if_tracing(&err);
-                Err(err)
+            _ => !matches!(
+                state_def.handlers.get(&qe.event_id),
+                Some(StateActionCode::Defer)
+            ),
+        };
+        let mut distinct: Vec<&QueuedEvent> = Vec::new();
+        for (queue_index, qe) in m.queue.iter().enumerate() {
+            if can_take(qe)
+                && !distinct
+                    .iter()
+                    .any(|prev| queued_events_equiv(prev, qe, &self.strings))
+            {
+                distinct.push(qe);
+                actions.push(StepAction::Deliver {
+                    actor: m.id,
+                    queue_index,
+                });
             }
         }
+        !distinct.is_empty()
     }
 
     /// Executes `action` and then keeps running the same machine until its handler ends, waits
@@ -2736,18 +2687,10 @@ impl Runtime {
     }
 
     fn execute_step(&mut self, action: StepAction) -> Result<TransitionMeta, VmError> {
-        self.execute_step_with_index(action, None)
-    }
-
-    fn execute_step_with_index(
-        &mut self,
-        action: StepAction,
-        explicit_inbox_index: Option<usize>,
-    ) -> Result<TransitionMeta, VmError> {
         self.failed_meta = None;
         let mut ctx = StepCtx::new(self.config.max_instructions_per_step);
         let mut started = None;
-        let result = self.run_step(action, explicit_inbox_index, &mut ctx, &mut started);
+        let result = self.run_step(action, &mut ctx, &mut started);
         let meta = started.map(|(actor, kind)| ctx.into_meta(actor, kind));
         match (result, meta) {
             (Ok(()), Some(meta)) => Ok(meta),
@@ -2765,10 +2708,11 @@ impl Runtime {
     fn run_step(
         &mut self,
         action: StepAction,
-        explicit_inbox_index: Option<usize>,
         ctx: &mut StepCtx,
         started: &mut Option<(MachineInstanceId, ActionKind)>,
     ) -> Result<(), VmError> {
+        // The message to take, if the action names one.
+        let mut explicit_inbox_index = None;
         let (actor, actor_idx, kind, frames, cont) = match action {
             StepAction::Choose { actor, choice } => {
                 let Some(actor_idx) = self.actor_index(actor) else {
@@ -2836,7 +2780,16 @@ impl Runtime {
                     cont,
                 )
             }
-            StepAction::RunActor(actor) => {
+            StepAction::RunActor(actor) | StepAction::Deliver { actor, .. } => {
+                if let StepAction::Deliver { queue_index, .. } = action {
+                    if self.config.transport != TransportMode::UnorderedBag {
+                        return Err(VmError::InvalidOperation(format!(
+                            "actor {} cannot choose a message, because its buffer is a FIFO queue",
+                            actor.0
+                        )));
+                    }
+                    explicit_inbox_index = Some(queue_index);
+                }
                 let Some(actor_idx) = self.actor_index(actor) else {
                     return Err(VmError::InvalidOperation(format!(
                         "invalid actor id {} for RunActor",
@@ -3254,6 +3207,7 @@ impl Runtime {
 
 impl VmStepper for Runtime {
     fn enabled_actions(&self) -> Vec<StepAction> {
+        let bag = self.config.transport == TransportMode::UnorderedBag;
         let mut actions = Vec::new();
         for m in &self.machines {
             if m.halted {
@@ -3265,6 +3219,8 @@ impl VmStepper for Runtime {
                 | MachineStage::SendInFlight { .. } => {
                     actions.push(StepAction::RunActor(m.id));
                 }
+                MachineStage::Idle | MachineStage::WaitingReceive { .. }
+                    if bag && self.push_bag_deliveries(m, &mut actions) => {}
                 MachineStage::Idle => {
                     if self.find_next_dequeue_index(m).is_some() || self.has_null_state_handler(m) {
                         actions.push(StepAction::RunActor(m.id));

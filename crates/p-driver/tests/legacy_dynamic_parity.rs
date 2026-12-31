@@ -723,7 +723,7 @@ fn fest_eval_scenario_suites_compile_and_exercise_feedback_pct() {
         priority_switch_points: 3,
         timeline_repr: TimelineRepr::Hybrid,
         steering_weight: 2.0,
-        max_queue_size: None,
+        ..FeedbackPctConfig::default()
     };
 
     let mut summary_parts = Vec::with_capacity(suites.len());

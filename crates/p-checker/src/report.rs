@@ -3,6 +3,7 @@
 //! Single data model rendered by 4 pure views (text, `--json`/`--ndjson`, Mermaid, `--legacy-output`).
 
 use p_diag::{JsonDiagnostic, JsonSpan};
+use p_vm::TransportMode;
 use serde::{Deserialize, Serialize};
 
 use crate::limits::LimitHit;
@@ -239,6 +240,14 @@ impl LivenessSummary {
     }
 }
 
+/// The name of `mode` in reports: with a bag transport, `-bag` is added.
+pub(crate) fn mode_with_transport(mode: &str, transport: TransportMode) -> String {
+    match transport {
+        TransportMode::ReceiverFifo => mode.to_string(),
+        TransportMode::UnorderedBag => format!("{mode}-bag"),
+    }
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)] // signature required by serde
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -251,6 +260,7 @@ pub struct CheckReport {
     pub ok: bool,
     pub verdict: Verdict,
     pub test_case: String,
+    /// The engine that ran; a mode that ends in `-bag` took messages from bags, not queues.
     pub mode: String,
     /// Random schedules run; 0 (and absent from JSON) if the mode has no schedules.
     #[serde(skip_serializing_if = "is_zero", default)]
@@ -265,7 +275,8 @@ pub struct CheckReport {
     pub bugs_found: usize,
     pub lints: Vec<JsonDiagnostic>,
     pub bug: Option<BugSummary>,
-    /// Value for `--strategy` that runs the failing schedule again, given the same limits.
+    /// Value for `--strategy` that runs the failing schedule again, given the same limits and the
+    /// same `--transport`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub replay: Option<String>,
     /// `None` if this engine did not measure coverage.

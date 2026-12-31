@@ -250,21 +250,18 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| "--transport requires fifo|bag".to_string())?;
-                opts.explicit.transport_mode = match val.to_ascii_lowercase().as_str() {
+                let transport = match val.to_ascii_lowercase().as_str() {
                     "fifo" | "receiver-fifo" => p_checker::TransportMode::ReceiverFifo,
-                    "bag" | "unordered-bag" => {
-                        if opts.mode == "bugfinding" {
-                            opts.mode = "pex".to_string();
-                            opts.explicit.mode = ExplicitMode::Dfs;
-                        }
-                        p_checker::TransportMode::UnorderedBag
-                    }
+                    "bag" | "unordered-bag" => p_checker::TransportMode::UnorderedBag,
                     other => {
                         return Err(format!(
                             "unsupported --transport '{other}' (supported: fifo, bag)"
                         ));
                     }
                 };
+                opts.config.transport = transport;
+                opts.explicit.transport_mode = transport;
+                opts.feedback_pct.transport = transport;
                 i += 2;
             }
             "--expect-bug" => {
@@ -480,7 +477,8 @@ Options:
                                  a spec that is hot when a run ends is still reported
   --dpor / --symmetry            Enable Receiver-FIFO Actor DPOR / choose(n) symmetry in PEx
   --scalarset                    Enable opt-in scalarset machine-ID symmetry reduction in PEx
-  --transport <fifo|bag>         Transport model: receiver FIFO (default) or UnorderedBag (no cycle check for liveness)
+  --transport <fifo|bag>         How buffers deliver messages, in every mode: oldest first (default), or any message
+                                 (bag: --dpor has no effect and PEx has no cycle check for liveness)
   --max-states <N>               State cap for PEx/Auto modes (default: 250000)
   --max-depth <N>                Depth cap for PEx/Auto modes (default: 500)
   --expect-bug                   Succeed only if a bug is found
@@ -815,8 +813,7 @@ fn run_explicit_plan(
     let cfg = &opts.explicit;
     let has_queue_bound = cfg.max_queue_size.is_some();
     if cfg.transport_mode == p_checker::TransportMode::UnorderedBag {
-        // Safety-only UnorderedBag disables FIFO DPOR while preserving `cfg.enable_symmetry`
-        // directly inside `ExplicitEngine::run_with_context`.
+        // The search over bags applies its own reductions: `cfg.enable_symmetry`, but not DPOR.
         return ExplicitEngine::run_with_context(core, code, plan_idx, registry, sm, cfg).check;
     }
     let exp = match (cfg.mode, cfg.enable_dpor, cfg.enable_symmetry) {

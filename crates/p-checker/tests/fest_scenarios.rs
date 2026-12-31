@@ -371,7 +371,7 @@ fn scenario_coverage_basic_exact_counts_liveness_exemption_and_v1_json_schema() 
         priority_switch_points: 2,
         timeline_repr: TimelineRepr::Hybrid,
         steering_weight: 2.0,
-        max_queue_size: None,
+        ..FeedbackPctConfig::default()
     };
 
     let outcome = FeedbackPctEngine::run(code, 0, Arc::new(ForeignRegistry::new()), &cfg);
@@ -488,7 +488,7 @@ fn start_cold_state_without_observed_events_is_not_trivially_satisfied() {
         priority_switch_points: 1,
         timeline_repr: TimelineRepr::Pairwise,
         steering_weight: 1.0,
-        max_queue_size: None,
+        ..FeedbackPctConfig::default()
     };
 
     let outcome = FeedbackPctEngine::run(code, 0, Arc::new(ForeignRegistry::new()), &cfg);
@@ -546,7 +546,7 @@ fn feedback_pct_engine_on_client_server_discovers_timelines_and_scenarios() {
         priority_switch_points: 4,
         timeline_repr: TimelineRepr::Hybrid,
         steering_weight: 2.0,
-        max_queue_size: None,
+        ..FeedbackPctConfig::default()
     };
 
     let multi_out = FeedbackPctEngine::run(

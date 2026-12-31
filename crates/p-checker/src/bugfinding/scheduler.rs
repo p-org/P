@@ -194,10 +194,7 @@ impl Strategy {
 /// Extracts the owning actor `MachineInstanceId` of a [`StepAction`].
 #[inline]
 pub fn action_actor(action: StepAction) -> MachineInstanceId {
-    match action {
-        StepAction::RunActor(id) => id,
-        StepAction::Choose { actor, .. } => actor,
-    }
+    action.actor()
 }
 
 /// Groups enabled actions by distinct enabled actor while preserving deterministic order.
@@ -212,7 +209,7 @@ fn distinct_actors(enabled: &[StepAction], out: &mut Vec<MachineInstanceId>) {
 }
 
 /// Picks an action belonging to `actor` from `enabled`, choosing uniformly at random if `actor`
-/// is at a `Choose` point with multiple choices.
+/// has several: at a `Choose` point with multiple choices, or with several messages in a bag.
 fn pick_action_for_actor(
     enabled: &[StepAction],
     actor: MachineInstanceId,
@@ -511,7 +508,7 @@ impl Scheduler {
             // Always re-roll the executed actor's priority.
             priorities.insert(meta.actor, self.rng.next_u64());
 
-            // Re-roll any actor that received a message in this step (receiver-FIFO conflict).
+            // Re-roll any actor that received a message in this step (it conflicts with taking one).
             for send in &meta.sends {
                 if let std::collections::hash_map::Entry::Occupied(mut entry) =
                     priorities.entry(send.receiver)

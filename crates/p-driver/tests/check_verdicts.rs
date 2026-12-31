@@ -75,7 +75,7 @@ fn a_search_cut_short_is_incomplete_in_every_view() {
         &["--dpor"],
         &["--dpor", "--no-liveness"],
         &["--mode", "pex", "--no-liveness", "-j", "2"],
-        &["--transport", "bag"],
+        &["--mode", "pex", "--transport", "bag"],
     ] {
         for (flags, limit, bound) in [
             (["--max-depth", "12"], LimitKind::Depth, 12),
@@ -166,7 +166,8 @@ fn a_check_whose_runs_are_all_discarded_is_not_a_pass() {
         &["--sch-feedbackpct", "-s", "5"],
         &["--mode", "pex"],
         &["--dpor", "--no-liveness"],
-        &["--transport", "bag"],
+        &["--transport", "bag", "-s", "5"],
+        &["--mode", "pex", "--transport", "bag"],
         &["--mode", "auto"],
     ] {
         let (rc, report) = check_json(DISCARDED, mode);
@@ -309,4 +310,82 @@ fn exceeding_the_queue_bound_is_a_limit() {
         let (rc, _) = check_json(src, &[mode, &["--max-queue-size", "2"]].concat());
         assert_eq!(rc, 0, "{mode:?}");
     }
+}
+
+/// Fails only if the second message is taken first, which a bag allows and a queue does not.
+const REORDER: &str = r#"
+    event eFirst;
+    event eSecond;
+    machine Receiver {
+        var sawFirst: bool;
+        start state S {
+            on eFirst do { sawFirst = true; }
+            on eSecond do { assert sawFirst, "wrong order"; }
+        }
+    }
+    machine Main {
+        start state S {
+            entry {
+                var r: Receiver;
+                r = new Receiver();
+                send r, eFirst;
+                send r, eSecond;
+            }
+        }
+    }
+"#;
+
+#[test]
+fn every_mode_checks_with_the_transport_that_was_asked_for() {
+    for mode in [
+        &[][..],
+        &["--mode", "bugfinding"],
+        &["--strategy", "pct"],
+        &["--strategy", "fairpct"],
+        &["--strategy", "pos"],
+        &["--strategy", "probabilistic", "-j", "2"],
+        &["--mode", "feedbackpct"],
+        &["--sch-feedbackpct"],
+        &["--mode", "pex"],
+        &["--bfs"],
+        &["--iddfs"],
+        &["--symmetry"],
+        &["--scalarset"],
+        &["--mode", "auto"],
+        // Too few states for the search, so the bug is left to the random schedules.
+        &["--mode", "auto", "--max-states", "2"],
+    ] {
+        let bag = &["--transport", "bag"][..];
+        for args in [[mode, bag].concat(), [bag, mode].concat()] {
+            let (rc, report) = check_json(REORDER, &args);
+            assert_eq!((rc, report.verdict), (1, Verdict::Bug), "{args:?}");
+            assert!(report.mode.ends_with("-bag"), "{args:?}: {}", report.mode);
+        }
+        let (rc, report) = check_json(REORDER, mode);
+        assert_ne!((rc, report.verdict), (1, Verdict::Bug), "{mode:?}");
+        assert!(!report.mode.ends_with("-bag"), "{mode:?}: {}", report.mode);
+    }
+}
+
+#[test]
+fn a_bug_that_needs_a_bag_is_shrunk_and_replayed_with_the_bag() {
+    let (_, host) = check(REORDER, &["--transport", "bag"]);
+    let line = host
+        .stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Replay:"))
+        .expect("a line that says how to replay the bug");
+    let replay: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(replay[..2], ["--transport", "bag"]);
+    // The shrunk schedule: Main sends both, Receiver starts, Receiver takes the second message.
+    assert!(host.stdout.contains("3 shrunk step(s)"), "{}", host.stdout);
+    assert!(
+        host.stdout.contains("dequeue Receiver(1) event=eSecond"),
+        "{}",
+        host.stdout
+    );
+
+    let (rc, report) = check_json(REORDER, &replay);
+    assert_eq!((rc, report.schedules_explored), (1, 1));
+    assert!(report.bug.unwrap().message.contains("wrong order"));
 }

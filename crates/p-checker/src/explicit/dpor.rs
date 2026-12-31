@@ -1711,7 +1711,6 @@ fn run_source_set_dpor_inner(
                             category,
                             message: format_vm_error(&code, Some(&child_rt), &err),
                             actions: bug_actions,
-                            bag_actions: None,
                             is_liveness_cycle: false,
                             liveness_ce: None,
                         });

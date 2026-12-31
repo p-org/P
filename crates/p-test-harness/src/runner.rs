@@ -774,8 +774,7 @@ fn run_check_or_conformance_mode(
         ));
     }
 
-    let default_fifo_engines = vec![EngineKind::BugFinding, EngineKind::Pex];
-    let default_bag_engines = vec![EngineKind::Pex];
+    let default_engines = vec![EngineKind::BugFinding, EngineKind::Pex];
 
     for plan_idx in 0..code.plans.len() {
         // Verify `hash_incremental == hash_full` and `decode(encode(s)) == s` codec round-trip.
@@ -787,10 +786,7 @@ fn run_check_or_conformance_mode(
 
         for &(transport, expected_verdict) in &transport_matrix {
             let engines: Vec<EngineKind> = if dirs.engines.is_empty() {
-                match transport {
-                    TransportMode::ReceiverFifo => default_fifo_engines.clone(),
-                    TransportMode::UnorderedBag => default_bag_engines.clone(),
-                }
+                default_engines.clone()
             } else {
                 dirs.engines.clone()
             };
@@ -815,10 +811,6 @@ fn run_check_or_conformance_mode(
                         }
                     }
                     EngineKind::BugFinding => {
-                        if transport == TransportMode::UnorderedBag {
-                            // BugFindingEngine runs ReceiverFifo; skip under bag transport.
-                            continue;
-                        }
                         let strategy = Strategy::Random;
                         let bf_cfg = CheckConfig {
                             schedules: dirs.schedules.max(20),
@@ -826,6 +818,7 @@ fn run_check_or_conformance_mode(
                             seed: 0x5034_5445_5354,
                             strategy: strategy.clone(),
                             workers: 1,
+                            transport,
                             run_lints: false,
                             shrink_bug_trace: dirs.verify_shrink,
                             ..CheckConfig::default()
@@ -901,9 +894,8 @@ fn run_check_or_conformance_mode(
                 }
             }
 
-            // Replay & shrink verification for buggy FIFO tests.
-            if transport == TransportMode::ReceiverFifo
-                && let ExpectVerdict::Bug(expected_bug) = expected_verdict
+            // Replay & shrink verification for buggy tests.
+            if let ExpectVerdict::Bug(expected_bug) = expected_verdict
                 && (dirs.verify_replay || dirs.verify_shrink)
             {
                 verify_bug_replay_and_shrink(
@@ -912,6 +904,7 @@ fn run_check_or_conformance_mode(
                     plan_idx,
                     expected_bug,
                     dirs,
+                    transport,
                     winning_bf_seed.as_ref(),
                     report,
                 )?;
@@ -1226,15 +1219,21 @@ struct CapturedBugTrace {
     vm_error: Option<VmError>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_bug_replay_and_shrink(
     name: &str,
     code: &Arc<Code>,
     plan_idx: usize,
     expected_bug: ExpectedBug,
     dirs: &TestDirectives,
+    transport: TransportMode,
     winning_bf_seed: Option<&(Strategy, u64)>,
     report: &mut TestRunReport,
 ) -> Result<(), String> {
+    let runtime_config = RuntimeConfig {
+        transport,
+        ..RuntimeConfig::default()
+    };
     let reg = Arc::new(ForeignRegistry::new());
     let liveness_threshold = if dirs.max_steps >= 100 {
         (dirs.max_steps / 2).min(1000)
@@ -1250,6 +1249,7 @@ fn verify_bug_replay_and_shrink(
         target_cat,
         dirs.max_steps,
         liveness_threshold,
+        &runtime_config,
         winning_bf_seed,
     )
     .ok_or_else(|| {
@@ -1259,10 +1259,11 @@ fn verify_bug_replay_and_shrink(
     })?;
 
     if dirs.verify_replay {
-        let (_trace, _cov, replay_res) = ReplayDriver::replay(
+        let (_trace, _cov, replay_res) = ReplayDriver::replay_with_config(
             Arc::clone(code),
             plan_idx,
             Arc::clone(&reg),
+            runtime_config.clone(),
             &captured.actions,
         );
         match (&captured.vm_error, replay_res) {
@@ -1289,7 +1290,7 @@ fn verify_bug_replay_and_shrink(
                     Arc::clone(code),
                     plan_idx,
                     Arc::clone(&reg),
-                    RuntimeConfig::default(),
+                    runtime_config.clone(),
                 )
                 .map_err(|e| format!("verify-replay init failed: {e:?}"))?;
                 let mut liveness = LivenessTracker::new(&rt);
@@ -1327,7 +1328,7 @@ fn verify_bug_replay_and_shrink(
             Arc::clone(code),
             plan_idx,
             Arc::clone(&reg),
-            RuntimeConfig::default(),
+            runtime_config.clone(),
             liveness_threshold,
             &captured.actions,
             target_cat,
@@ -1346,7 +1347,7 @@ fn verify_bug_replay_and_shrink(
             Arc::clone(code),
             plan_idx,
             Arc::clone(&reg),
-            RuntimeConfig::default(),
+            runtime_config.clone(),
         ) {
             Ok(rt) => rt,
             Err(err) => {
@@ -1414,6 +1415,7 @@ fn verify_bug_replay_and_shrink(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_failing_actions(
     code: &Arc<Code>,
     plan_idx: usize,
@@ -1421,6 +1423,7 @@ fn capture_failing_actions(
     target_cat: BugCategory,
     max_steps: usize,
     liveness_threshold: usize,
+    runtime_config: &RuntimeConfig,
     winning_bf_seed: Option<&(Strategy, u64)>,
 ) -> Option<CapturedBugTrace> {
     // 1. Try the exact winning BugFinding seed first if available.
@@ -1434,6 +1437,7 @@ fn capture_failing_actions(
             target_cat,
             max_steps,
             liveness_threshold,
+            runtime_config,
         )
     {
         return Some(cap);
@@ -1451,13 +1455,14 @@ fn capture_failing_actions(
             target_cat,
             max_steps,
             liveness_threshold,
+            runtime_config,
         ) {
             return Some(cap);
         }
     }
 
     // 3. Bounded BFS fallback for rare corner-case safety/deadlock bugs.
-    bfs_capture_actions(code, plan_idx, reg, target_cat, 4_000)
+    bfs_capture_actions(code, plan_idx, reg, target_cat, 4_000, runtime_config)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1470,12 +1475,13 @@ fn run_scheduled_capture(
     target_cat: BugCategory,
     max_steps: usize,
     liveness_threshold: usize,
+    runtime_config: &RuntimeConfig,
 ) -> Option<CapturedBugTrace> {
     let mut rt = match Runtime::new_with_config(
         Arc::clone(code),
         plan_idx,
         Arc::clone(reg),
-        RuntimeConfig::default(),
+        runtime_config.clone(),
     ) {
         Ok(rt) => rt,
         Err(err) => {
@@ -1543,12 +1549,13 @@ fn bfs_capture_actions(
     reg: &Arc<ForeignRegistry>,
     target_cat: BugCategory,
     max_states: usize,
+    runtime_config: &RuntimeConfig,
 ) -> Option<CapturedBugTrace> {
     let mut root = Runtime::new_with_config(
         Arc::clone(code),
         plan_idx,
         Arc::clone(reg),
-        RuntimeConfig::default(),
+        runtime_config.clone(),
     )
     .ok()?;
     let mut visited = std::collections::HashSet::new();

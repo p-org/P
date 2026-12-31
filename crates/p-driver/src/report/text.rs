@@ -82,7 +82,12 @@ pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -
             bug.shrunk_steps, bug.original_steps
         );
         if let Some(spec) = &report.replay {
-            let _ = writeln!(out, "  Replay:   --strategy {spec}");
+            let transport = if report.mode.ends_with("-bag") {
+                "--transport bag "
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "  Replay:   {transport}--strategy {spec}");
         }
         if let Some(path) = &bug.full_trace_path {
             let _ = writeln!(out, "  Saved to: {path}");

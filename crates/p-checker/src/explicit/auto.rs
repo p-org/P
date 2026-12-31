@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use p_ir::CoreProgram;
 use p_span::SourceMap;
-use p_vm::ForeignRegistry;
 use p_vm::code::{Code, Instr};
+use p_vm::{ForeignRegistry, TransportMode};
 use serde::{Deserialize, Serialize};
 
 use crate::bugfinding::prng::mix64;
@@ -24,7 +24,7 @@ use crate::explicit::engine::{ExplicitEngine, check_blocking_lints_early, config
 use crate::explicit::{ExplicitConfig, ExplicitMode, ExplicitOutcome, NoReduction, Reduction};
 use crate::limits::LimitKind;
 use crate::quality::coverage::CoverageAggregator;
-use crate::report::{CheckReport, Exploration, Verdict};
+use crate::report::{CheckReport, Exploration, Verdict, mode_with_transport};
 
 /// Default schedules per portfolio arm when `Auto` hands off to `BugFindingEngine`
 /// and no explicit schedule count was specified.
@@ -51,7 +51,9 @@ pub fn run_auto_with_context(
     config: &ExplicitConfig,
 ) -> ExplicitOutcome {
     let has_queue_bound = config.max_queue_size.is_some();
-    match (config.enable_dpor, config.enable_symmetry) {
+    // The search over bags applies its own reductions.
+    let fifo = config.transport_mode == TransportMode::ReceiverFifo;
+    match (fifo && config.enable_dpor, fifo && config.enable_symmetry) {
         (true, true) => {
             let mut red = crate::explicit::symmetry::CompositeReduction::new(
                 crate::explicit::dpor::ActorDporReduction::for_plan(Arc::clone(&code), plan_idx)
@@ -130,8 +132,9 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
     reduction: &mut R,
 ) -> ExplicitOutcome {
     let start_time = Instant::now();
+    let mode_name = mode_with_transport("auto", config.transport_mode);
     if let Some(early) =
-        check_blocking_lints_early(core, &code, plan_idx, sm, config, "auto", start_time)
+        check_blocking_lints_early(core, &code, plan_idx, sm, config, &mode_name, start_time)
     {
         return early;
     }
@@ -157,7 +160,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
 
     if explicit_out.stats.exhaustive_completed || explicit_out.check.report.bugs_found > 0 {
         explicit_out.stats.handed_off_to_bugfinding = false;
-        explicit_out.check.report.mode = "auto".to_string();
+        explicit_out.check.report.mode = mode_name;
         explicit_out.check.strategy_name = "auto".to_string();
         explicit_out.check.elapsed_ms = start_time.elapsed().as_millis() as u64;
         explicit_out
@@ -238,6 +241,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
             workers: config.workers.max(1),
             timeout_ms: remaining_ms,
             max_queue_size: config.max_queue_size,
+            transport: config.transport_mode,
             liveness_temperature_threshold: None,
             run_lints: false,
             fail_on_blocking_lints: false,
@@ -308,7 +312,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
         bug,
         replay,
         coverage: Some(coverage_summary),
-        ..CheckReport::new(test_case, "auto")
+        ..CheckReport::new(test_case, mode_name)
     }
     .settle(false);
     report.apply_expect_bug(config.expect_bug);

@@ -1,25 +1,15 @@
-//! Opt-in safety-only `UnorderedBag` transport mode aligning with `PLean .bag` semantics
-//! (Specialist `W4-D`).
+//! The bag buffer: any message that the receiver does not defer may be taken next.
 //!
-//! # Semantics & Safety-Only Invariant
-//! - [`TransportMode::ReceiverFifo`] (default): standard P receiver-FIFO delivery per actor inbox
-//!   (earliest non-deferred message in each live actor's inbox).
-//! - [`TransportMode::UnorderedBag`]: opt-in unordered multiset ("bag") network semantics matching
-//!   `PLean`'s `.bag` transport model. Any **non-deferred** message index in a live actor's inbox
-//!   (or any matching/`halt` message index for an actor blocked in `receive`) is an enabled delivery
-//!   action, modeling arbitrary in-transit message reordering.
+//! [`Runtime`] itself offers these choices as [`StepAction::Deliver`] when
+//! [`RuntimeConfig::transport`] is [`TransportMode::UnorderedBag`]. This module has what else
+//! differs from a FIFO queue:
 //!
-//! ## Safety-Only Contract
-//! Under [`TransportMode::UnorderedBag`]:
-//! 1. **Receiver-FIFO DPOR assumptions are invalid and MUST be disabled**: two sends to the same
-//!    receiver no longer establish a FIFO arrival-order dependency, while delivery choices branch
-//!    across all distinct non-deferred messages in the receiver's bag.
-//! 2. **Weak-fairness FIFO liveness checking is disabled**: `UnorderedBag` exploration verifies
-//!    safety properties (assertions, unhandled events, null targets, queue bounds, and deadlocks)
-//!    only, without weak-fairness FIFO liveness assumptions.
-//! 3. **Canonical bag multiset hashing**: [`bag_state_hash`] and [`bag_canonical_bytes`] treat
-//!    each actor's inbox as an unordered multiset so states differing solely in arrival order
-//!    collapse to the exact same canonical state key.
+//! - [`bag_state_hash`] and [`bag_canonical_bytes`] treat a buffer as a multiset, so that states
+//!   which differ only in the order of arrival count as one state.
+//! - Partial-order reduction must not be used: its independence rules assume FIFO queues.
+//! - The explicit search does not look for hot cycles. Taking each message is strongly fair
+//!   (SEMANTICS 8.3), which its cycle check does not support. Random testing can judge liveness,
+//!   because it takes every message sooner or later.
 
 use std::collections::VecDeque;
 use std::hash::Hasher;
@@ -31,7 +21,7 @@ use crate::VmStepper;
 use crate::code::{Code, RecvCaseCode};
 use crate::foreign::ForeignRegistry;
 use crate::hash::hash_value;
-use crate::meta::{MachineInstanceId, StepAction, TransitionMeta, VmError};
+use crate::meta::{StepAction, VmError};
 use crate::runtime::{
     CallFrame, ChooseDomain, MachineInstance, MachineStage, MonitorInstance, QueuedEvent, Runtime,
     RuntimeConfig, TransitionCont,
@@ -44,188 +34,8 @@ pub enum TransportMode {
     /// Standard P receiver-FIFO delivery per actor inbox.
     #[default]
     ReceiverFifo,
-    /// Opt-in safety-only unordered bag delivery (any non-deferred inbox message may be delivered
-    /// next; disables receiver-FIFO POR assumptions and matches `PLean .bag`).
+    /// Any message in the buffer that is not deferred may be taken next, as in PLean's `.bag`.
     UnorderedBag,
-}
-
-/// Schedulable action for [`BagRuntime`] supporting both standard [`StepAction`] transitions
-/// and arbitrary non-deferred inbox index deliveries under [`TransportMode::UnorderedBag`].
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum BagAction {
-    /// Standard non-reordered VM step (`PendingEntry`, `Yielded`, `Choose`, `on null`, or
-    /// receiver-FIFO delivery when running under [`TransportMode::ReceiverFifo`]).
-    Step(StepAction),
-    /// Deliver the non-deferred inbox entry at `queue_index` on `actor`
-    /// (enabled under [`TransportMode::UnorderedBag`]).
-    DeliverInbox {
-        actor: MachineInstanceId,
-        queue_index: usize,
-    },
-}
-
-impl BagAction {
-    /// Returns the actor targeted by this action.
-    #[inline]
-    pub fn actor(self) -> MachineInstanceId {
-        match self {
-            BagAction::Step(StepAction::RunActor(id))
-            | BagAction::Step(StepAction::Choose { actor: id, .. })
-            | BagAction::DeliverInbox { actor: id, .. } => id,
-        }
-    }
-}
-
-/// Wrapper around [`Runtime`] parameterized by [`TransportMode`].
-///
-/// Under [`TransportMode::ReceiverFifo`], delegates directly to [`Runtime`]'s standard
-/// receiver-FIFO [`VmStepper`] semantics. Under [`TransportMode::UnorderedBag`], exposes all
-/// distinct non-deferred inbox indices as enabled [`BagAction::DeliverInbox`] transitions and
-/// computes arrival-order-independent bag multiset state hashes and canonical encodings.
-#[derive(Clone, Debug)]
-pub struct BagRuntime {
-    rt: Runtime,
-    mode: TransportMode,
-}
-
-impl BagRuntime {
-    /// Wraps `rt` with the requested [`TransportMode`].
-    pub fn new(mut rt: Runtime, mode: TransportMode) -> Self {
-        rt.config.transport = mode;
-        Self { rt, mode }
-    }
-
-    /// Returns the active [`TransportMode`].
-    #[inline]
-    pub fn mode(&self) -> TransportMode {
-        self.mode
-    }
-
-    /// Immutable reference to the underlying [`Runtime`].
-    #[inline]
-    pub fn runtime(&self) -> &Runtime {
-        &self.rt
-    }
-
-    /// Mutable reference to the underlying [`Runtime`].
-    #[inline]
-    pub fn runtime_mut(&mut self) -> &mut Runtime {
-        &mut self.rt
-    }
-
-    /// Unwraps and returns the underlying [`Runtime`].
-    #[inline]
-    pub fn into_runtime(self) -> Runtime {
-        self.rt
-    }
-
-    /// Returns all enabled [`BagAction`] transitions under the active [`TransportMode`].
-    ///
-    /// Under [`TransportMode::UnorderedBag`], every non-deferred inbox index on an `Idle` actor
-    /// (and every matching-case or `halt` inbox index on a `WaitingReceive` actor) is enabled.
-    /// Exact duplicate `(event_id, sender, payload)` entries within the same actor's inbox are
-    /// deduplicated to their earliest index because removing either identical copy yields the
-    /// exact same post-state multiset and transition.
-    pub fn enabled_actions(&self) -> Vec<BagAction> {
-        match self.mode {
-            TransportMode::ReceiverFifo => self
-                .rt
-                .enabled_actions()
-                .into_iter()
-                .map(BagAction::Step)
-                .collect(),
-            TransportMode::UnorderedBag => {
-                let mut actions = Vec::new();
-                for m in self.rt.machines() {
-                    if m.halted {
-                        continue;
-                    }
-                    match &m.stage {
-                        MachineStage::PendingEntry { .. }
-                        | MachineStage::Yielded { .. }
-                        | MachineStage::SendInFlight { .. } => {
-                            actions.push(BagAction::Step(StepAction::RunActor(m.id)));
-                        }
-                        MachineStage::WaitingChoose { choices, .. } => {
-                            for choice in 0..choices.len() {
-                                actions.push(BagAction::Step(StepAction::Choose {
-                                    actor: m.id,
-                                    choice,
-                                }));
-                            }
-                        }
-                        MachineStage::Idle | MachineStage::WaitingReceive { .. } => {
-                            let indices = self.rt.non_deferred_inbox_indices(m.id);
-                            if !indices.is_empty() {
-                                // Deduplicate structurally identical queued messages within the
-                                // same bag so identical copies do not cause redundant branches.
-                                let mut seen_indices: Vec<usize> =
-                                    Vec::with_capacity(indices.len());
-                                for idx in indices {
-                                    let qe = &m.queue[idx];
-                                    let is_dup = seen_indices.iter().any(|&prev| {
-                                        queued_events_equiv(&m.queue[prev], qe, self.rt.strings())
-                                    });
-                                    if !is_dup {
-                                        seen_indices.push(idx);
-                                        actions.push(BagAction::DeliverInbox {
-                                            actor: m.id,
-                                            queue_index: idx,
-                                        });
-                                    }
-                                }
-                            } else if self.rt.has_null_fallback(m.id) {
-                                actions.push(BagAction::Step(StepAction::RunActor(m.id)));
-                            }
-                        }
-                    }
-                }
-                actions
-            }
-        }
-    }
-
-    /// Executes a single [`BagAction`] step.
-    pub fn step(&mut self, action: BagAction) -> Result<TransitionMeta, VmError> {
-        match action {
-            BagAction::Step(sa) => self.rt.step(sa),
-            BagAction::DeliverInbox { actor, queue_index } => match self.mode {
-                TransportMode::UnorderedBag => self.rt.step_inbox_index(actor, queue_index),
-                TransportMode::ReceiverFifo => Err(VmError::InvalidOperation(format!(
-                    "BagAction::DeliverInbox(actor={}, idx={queue_index}) is only valid under TransportMode::UnorderedBag",
-                    actor.0
-                ))),
-            },
-        }
-    }
-
-    /// Computes the transport-appropriate 128-bit state hash.
-    ///
-    /// - [`TransportMode::ReceiverFifo`]: standard O(k) incremental FIFO state hash.
-    /// - [`TransportMode::UnorderedBag`]: arrival-order-independent [`bag_state_hash`].
-    pub fn state_hash_u128(&mut self) -> u128 {
-        match self.mode {
-            TransportMode::ReceiverFifo => self.rt.state_hash_u128(),
-            TransportMode::UnorderedBag => bag_state_hash(&self.rt),
-        }
-    }
-
-    /// Computes the transport-appropriate canonical state key bytes.
-    ///
-    /// - [`TransportMode::ReceiverFifo`]: standard canonical snapshot bytes.
-    /// - [`TransportMode::UnorderedBag`]: arrival-order-independent [`bag_canonical_bytes`].
-    pub fn canonical_state_bytes(&self) -> Box<[u8]> {
-        match self.mode {
-            TransportMode::ReceiverFifo => crate::codec::encode_state_key(&self.rt, true),
-            TransportMode::UnorderedBag => bag_canonical_bytes(&self.rt),
-        }
-    }
-
-    /// Returns `true` if no action is enabled under the active [`TransportMode`] while at least
-    /// one live actor is blocked inside a `receive` statement.
-    pub fn is_deadlocked(&self) -> bool {
-        self.enabled_actions().is_empty() && self.rt.has_blocked_receives()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -646,7 +456,11 @@ pub fn bag_state_hash_with_unhashed(rt: &Runtime, respect_unhashed: bool) -> u12
     acc
 }
 
-fn queued_events_equiv(a: &QueuedEvent, b: &QueuedEvent, strings: &StringInterner) -> bool {
+pub(crate) fn queued_events_equiv(
+    a: &QueuedEvent,
+    b: &QueuedEvent,
+    strings: &StringInterner,
+) -> bool {
     if a.event_id != b.event_id || a.sender != b.sender {
         return false;
     }
@@ -970,7 +784,7 @@ pub fn bag_canonical_bytes_with_unhashed(rt: &Runtime, respect_unhashed: bool) -
 }
 
 // ---------------------------------------------------------------------------
-// Self-contained safety-only BFS explorer over `BagRuntime`
+// Self-contained safety-only BFS explorer
 // ---------------------------------------------------------------------------
 
 /// Configuration for [`explore_bag_safety`].
@@ -997,7 +811,7 @@ impl Default for BagExploreConfig {
 #[derive(Clone, Debug)]
 pub struct BagExploreBug {
     pub error: VmError,
-    pub trace: Vec<BagAction>,
+    pub trace: Vec<StepAction>,
 }
 
 /// Summary report returned by [`explore_bag_safety`].
@@ -1023,32 +837,38 @@ pub fn explore_bag_safety(
     registry: Arc<ForeignRegistry>,
     config: &BagExploreConfig,
 ) -> BagExploreReport {
-    let root_rt =
-        match Runtime::new_with_config(code, plan_idx, registry, config.runtime_config.clone()) {
-            Ok(rt) => rt,
-            Err(err) => {
-                let bug = if Runtime::is_assumption_failure(&err) {
-                    None
-                } else {
-                    Some(BagExploreBug {
-                        error: err,
-                        trace: Vec::new(),
-                    })
-                };
-                return BagExploreReport {
-                    mode: config.mode,
-                    states_visited: 0,
-                    transitions_explored: 0,
-                    max_depth_reached: 0,
-                    exhaustive_completed: bug.is_none(),
-                    bug,
-                };
-            }
-        };
+    let runtime_config = RuntimeConfig {
+        transport: config.mode,
+        ..config.runtime_config.clone()
+    };
+    let state_hash = |rt: &mut Runtime| match config.mode {
+        TransportMode::ReceiverFifo => rt.state_hash_u128(),
+        TransportMode::UnorderedBag => bag_state_hash(rt),
+    };
+    let mut root = match Runtime::new_with_config(code, plan_idx, registry, runtime_config) {
+        Ok(rt) => rt,
+        Err(err) => {
+            let bug = if Runtime::is_assumption_failure(&err) {
+                None
+            } else {
+                Some(BagExploreBug {
+                    error: err,
+                    trace: Vec::new(),
+                })
+            };
+            return BagExploreReport {
+                mode: config.mode,
+                states_visited: 0,
+                transitions_explored: 0,
+                max_depth_reached: 0,
+                exhaustive_completed: bug.is_none(),
+                bug,
+            };
+        }
+    };
 
-    let mut root = BagRuntime::new(root_rt, config.mode);
     let mut visited: FxHashSet<u128> = FxHashSet::default();
-    let root_hash = root.state_hash_u128();
+    let root_hash = state_hash(&mut root);
     visited.insert(root_hash);
 
     let mut report = BagExploreReport {
@@ -1073,7 +893,7 @@ pub fn explore_bag_safety(
         return report;
     }
 
-    let mut queue: VecDeque<(BagRuntime, Vec<BagAction>)> = VecDeque::new();
+    let mut queue: VecDeque<(Runtime, Vec<StepAction>)> = VecDeque::new();
     queue.push_back((root, Vec::new()));
     let mut truncated = false;
 
@@ -1100,7 +920,7 @@ pub fn explore_bag_safety(
                     break 'bfs;
                 }
                 Ok(_) => {
-                    let h = next.state_hash_u128();
+                    let h = state_hash(&mut next);
                     if !visited.insert(h) {
                         continue;
                     }

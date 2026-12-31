@@ -307,7 +307,7 @@ fn event_payload_type<'a>(core: &'a CoreProgram, event: &HirExpr) -> Option<&'a 
 }
 
 /// Names that Lean or PLean gives a meaning inside a handler.
-const HANDLER_NAMES: &[&str] = &[
+pub(crate) const HANDLER_NAMES: &[&str] = &[
     "this", "hs", "exit", "pref", "suff", "some", "none", "default", "decide", "choose", "not",
     "PLean", "PSet", "PMap", "Int", "stateOf",
 ];
@@ -538,13 +538,14 @@ impl<'a> StmtEmitter<'a> {
                 false
             }
             HirStmt::Print { msg, .. } => {
+                let core = self.core;
                 let mut ec = self.make_ec();
                 let args = match &msg.kind {
                     HirExprKind::Format { args, .. } => args.as_slice(),
                     _ => std::slice::from_ref(msg),
                 };
                 let fallible: Vec<String> = (args.iter())
-                    .filter(|a| can_fail(a))
+                    .filter(|a| can_fail(core, a))
                     .map(|a| ec.emit_val(a))
                     .collect();
                 let mut any = Self::flush_hoisted(w, ec.hoisted);
@@ -982,7 +983,7 @@ fn key_type(ty: &PType) -> Option<&PType> {
 
 fn emit_index(ec: &mut HandlerExprCtx<'_>, index: &HirExpr) -> String {
     let i = ec.emit_val(index);
-    ec.bind_if_complex(index, i, "idx", Some("Int"))
+    ec.bind_if_complex(index, i, "idx")
 }
 
 /// Whether `e` is the size of the sequence at `place`, so that inserting there is an append.

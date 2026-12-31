@@ -19,20 +19,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_ir::p_sema::hir::{
-    CollectionOp, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction, HirStmt,
-};
-use p_ir::p_sema::literals::keys_to_compare;
+use p_ir::p_sema::hir::{HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStateAction, HirStmt};
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, EventId, FunId, MachineId, MachineKind, StateId, Temperature, VarId};
+use p_ir::p_sema::{EventId, FunId, MachineId, MachineKind, StateId, Temperature, VarId};
 use p_ir::{CoreProgram, IrMachine, IrVar};
 use p_span::Span;
 
 use crate::NotCovered;
 use crate::checks::{can_fail, children, global_names};
-use crate::expr::{
-    Cast, PureMeta, SpecExprCtx, built_in_works, cast_of, expr_uses_world_state, is_enum_value,
-};
+use crate::expr::{PureMeta, SpecExprCtx, and, expr_uses_world_state, in_range, pure_is_recursive};
 use crate::types::{TypeRegistry, is_extensional_container, sanitize_ident};
 use crate::writer::LeanWriter;
 
@@ -298,14 +293,6 @@ struct Env {
 struct Outcome {
     ok: String,
     next: State,
-}
-
-fn and(a: String, b: String) -> String {
-    match (a.as_str(), b.as_str()) {
-        ("True", _) => b,
-        (_, "True") => a,
-        _ => format!("({a} ∧ {b})"),
-    }
 }
 
 impl<'a> Lowering<'a> {
@@ -631,13 +618,13 @@ impl<'a> Lowering<'a> {
                         });
                         continue;
                     }
-                    let safe = self.no_failure(&env, cond)?;
+                    let safe = self.cx(&env).no_failure(cond);
                     let cond = self.cx(&env).emit_prop(cond);
                     ok = and(ok, and(safe, cond));
                 }
                 HirStmt::Print { msg, .. } => {
                     self.check(msg)?;
-                    let safe = self.no_failure(&env, msg)?;
+                    let safe = self.cx(&env).no_failure(msg);
                     ok = and(ok, safe);
                 }
                 HirStmt::Assign { lhs, rhs, .. } => {
@@ -688,7 +675,7 @@ impl<'a> Lowering<'a> {
                     ..
                 } => {
                     self.check(cond)?;
-                    let safe = self.no_failure(&env, cond)?;
+                    let safe = self.cx(&env).no_failure(cond);
                     let cond = self.cx(&env).emit_prop(cond);
                     let mut then_todo = todo.clone();
                     then_todo.push(then_branch);
@@ -767,7 +754,8 @@ impl<'a> Lowering<'a> {
 
     fn value(&self, env: &Env, e: &HirExpr) -> Result<(String, String), Unsupported> {
         self.check(e)?;
-        Ok((self.no_failure(env, e)?, self.cx(env).emit_val(e)))
+        let mut cx = self.cx(env);
+        Ok((cx.no_failure(e), cx.emit_val(e)))
     }
 
     fn check(&self, e: &HirExpr) -> Result<(), Unsupported> {
@@ -792,11 +780,16 @@ impl<'a> Lowering<'a> {
             HirExprKind::PureCall { pure, .. } if self.pures.state_dep_pures.contains(pure) => {
                 return Some("reads the state of machines or messages");
             }
+            HirExprKind::PureCall { pure, .. }
+                if pure_is_recursive(self.core, *pure) && can_fail(self.core, e) =>
+            {
+                return Some("calls a function that calls itself and can fail");
+            }
             HirExprKind::Quant { binders, body, .. } => {
                 if !quantifiers {
                     return Some("decides on a quantified formula");
                 }
-                if can_fail(body) {
+                if can_fail(self.core, body) {
                     return Some("has a lookup inside a quantifier");
                 }
                 let over_world = (binders.iter())
@@ -817,85 +810,6 @@ impl<'a> Lowering<'a> {
             _ => {}
         }
         (children(e).into_iter()).find_map(|c| self.cannot_translate(c, quantifiers))
-    }
-
-    /// The condition for evaluating `e` without an error.
-    fn no_failure(&self, env: &Env, e: &HirExpr) -> Result<String, Unsupported> {
-        if !can_fail(e) {
-            return Ok("True".into());
-        }
-        if let HirExprKind::Binary { op, lhs, rhs } = &e.kind
-            && matches!(op, BinOp::And | BinOp::Or | BinOp::Implies)
-        {
-            // The right side only runs if the left side does not decide.
-            let left = self.no_failure(env, lhs)?;
-            let right = self.no_failure(env, rhs)?;
-            if right == "True" {
-                return Ok(left);
-            }
-            let l = self.cx(env).emit_prop(lhs);
-            let runs = if *op == BinOp::Or {
-                format!("¬ ({l})")
-            } else {
-                l
-            };
-            return Ok(and(left, format!("({runs} → {right})")));
-        }
-        if let HirExprKind::If(parts) = &e.kind {
-            let ok = self.no_failure(env, &parts[0])?;
-            let cond = self.cx(env).emit_prop(&parts[0]);
-            let then = self.no_failure(env, &parts[1])?;
-            let other = self.no_failure(env, &parts[2])?;
-            return Ok(and(
-                ok,
-                format!("(({cond} → {then}) ∧ (¬ ({cond}) → {other}))"),
-            ));
-        }
-        let mut ok = "True".to_string();
-        for c in children(e) {
-            ok = and(ok, self.no_failure(env, c)?);
-        }
-        let mut cx = self.cx(env);
-        match &e.kind {
-            HirExprKind::Index { base, index } => {
-                let (b, i) = (cx.emit_val(base), cx.emit_val(index));
-                ok = and(ok, in_range(&base.ty, &b, &i));
-            }
-            HirExprKind::Binary {
-                op: BinOp::Div | BinOp::Mod,
-                rhs,
-                ..
-            } => ok = and(ok, format!("({} ≠ 0)", cx.emit_val(rhs))),
-            HirExprKind::Cast { expr, target, .. } => {
-                if let Some(Cast::IntToEnum(en)) = cast_of(&expr.ty, target) {
-                    ok = and(ok, is_enum_value(self.core, en, &cx.emit_val(expr)));
-                }
-            }
-            HirExprKind::Collection {
-                op: CollectionOp::Value,
-                args,
-            } => ok = and(ok, format!("({} ≠ none)", cx.emit_val(&args[0]))),
-            HirExprKind::Collection {
-                op: op @ (CollectionOp::Slice | CollectionOp::Least | CollectionOp::Greatest),
-                args,
-            } => {
-                let names: Vec<String> = args.iter().map(|a| cx.emit_val(a)).collect();
-                if let Some(works) = built_in_works(*op, &names, &args[0].ty) {
-                    ok = and(ok, works);
-                }
-            }
-            HirExprKind::Collection {
-                op: CollectionOp::Literal,
-                args,
-            } if matches!(e.ty, PType::Map(..)) => {
-                for (i, j) in keys_to_compare(args) {
-                    let (k, l) = (cx.emit_val(&args[i]), cx.emit_val(&args[j]));
-                    ok = and(ok, format!("({k} ≠ {l})"));
-                }
-            }
-            _ => {}
-        }
-        Ok(ok)
     }
 
     fn read(&self, env: &Env, lv: &HirLValue) -> Result<(String, String), Unsupported> {
@@ -946,13 +860,6 @@ impl<'a> Lowering<'a> {
                 unsupported("it changes part of a tuple", lv.span)
             }
         }
-    }
-}
-
-fn in_range(collection: &PType, c: &str, index: &str) -> String {
-    match collection {
-        PType::Map(..) => format!("({index} ∈ {c})"),
-        _ => format!("(0 ≤ {index} ∧ {index} < Int.ofNat ({c}).length)"),
     }
 }
 

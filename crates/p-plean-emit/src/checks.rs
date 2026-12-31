@@ -16,7 +16,9 @@ use p_ir::p_sema::{BinOp, EVENT_HALT, EVENT_NULL, EventId, MachineId, MachineKin
 use p_ir::{CoreProgram, IrFun};
 use p_span::Span;
 
-use crate::expr::{Cast, PureMeta, cast_of, resolve_interface_machine};
+use crate::expr::{
+    Cast, PureMeta, cast_of, int_literal, is_integer, pure_is_recursive, resolve_interface_machine,
+};
 use crate::stmt::uses_plean_spec;
 use crate::types::sanitize_ident;
 use crate::verif::fields_with_init_condition;
@@ -492,6 +494,22 @@ impl Checker<'_> {
     }
 
     fn expr(&mut self, e: &HirExpr) {
+        let is_new = matches!(
+            &e.kind,
+            HirExprKind::Collection {
+                op: CollectionOp::Literal,
+                ..
+            }
+        );
+        if is_new && let Some(inner) = unordered_key(&e.ty) {
+            self.report(
+                e.span,
+                format!(
+                    "this holds a set or map {inner}, which Lean would compare by the order in \
+                     which it was filled"
+                ),
+            );
+        }
         match &e.kind {
             HirExprKind::Binary { op, lhs, rhs } => match op {
                 BinOp::Eq | BinOp::Ne => {
@@ -619,6 +637,17 @@ impl Checker<'_> {
                         .into(),
                 );
             }
+            HirExprKind::PureCall { pure, .. }
+                if !self.in_spec
+                    && pure_is_recursive(self.core, *pure)
+                    && can_fail(self.core, e) =>
+            {
+                let name = &self.core.pures[pure.0 as usize].name;
+                self.report(
+                    e.span,
+                    format!("PLean cannot check that '{name}' does not fail, as it calls itself"),
+                );
+            }
             HirExprKind::Format { args, .. } if !args.is_empty() => self.report(
                 e.span,
                 "Lean would ignore the arguments of this 'format', whose result the model uses"
@@ -644,37 +673,48 @@ fn any_order(e: &HirExpr) -> &HirExpr {
     }
 }
 
-/// Whether evaluating `e` can fail, so that dropping it would hide an error.
-pub(crate) fn can_fail(e: &HirExpr) -> bool {
-    let checked_cast =
-        |from: &HirExpr, to| matches!(cast_of(&from.ty, to), Some(Cast::IntToEnum(_)));
-    let same_keys = match &e.kind {
-        HirExprKind::Collection { op, args } if matches!(e.ty, PType::Map(..)) => {
-            *op == CollectionOp::Literal && !keys_to_compare(args).is_empty()
+/// Whether evaluating `e` can fail, itself or in the pure functions it calls.
+pub(crate) fn can_fail(core: &CoreProgram, e: &HirExpr) -> bool {
+    fails(core, e, &mut BTreeSet::new())
+}
+
+fn fails(core: &CoreProgram, e: &HirExpr, seen: &mut BTreeSet<PureId>) -> bool {
+    let here = match &e.kind {
+        HirExprKind::Index { .. }
+        | HirExprKind::Choose(_)
+        | HirExprKind::New { .. }
+        | HirExprKind::Call { .. } => true,
+        HirExprKind::Binary {
+            op: BinOp::Div | BinOp::Mod,
+            lhs,
+            rhs,
+        } => divides_by_zero(lhs, rhs),
+        HirExprKind::Collection { op, args } => match op {
+            CollectionOp::Value
+            | CollectionOp::Slice
+            | CollectionOp::Least
+            | CollectionOp::Greatest => true,
+            CollectionOp::Literal if matches!(e.ty, PType::Map(..)) => {
+                !keys_to_compare(args).is_empty()
+            }
+            _ => false,
+        },
+        HirExprKind::Cast { expr, target, .. } => {
+            matches!(cast_of(&expr.ty, target), Some(Cast::IntToEnum(_)))
+        }
+        // Each function has to be looked at once, even if it calls itself.
+        HirExprKind::PureCall { pure, .. } if seen.insert(*pure) => {
+            let body = &core.pures[pure.0 as usize].body;
+            body.as_ref().is_some_and(|b| fails(core, b, seen))
         }
         _ => false,
     };
-    same_keys
-        || matches!(
-            &e.kind,
-            HirExprKind::Index { .. }
-                | HirExprKind::Collection {
-                    op: CollectionOp::Value
-                        | CollectionOp::Slice
-                        | CollectionOp::Least
-                        | CollectionOp::Greatest,
-                    ..
-                }
-                | HirExprKind::Choose(_)
-                | HirExprKind::New { .. }
-                | HirExprKind::Call { .. }
-                | HirExprKind::Binary {
-                    op: BinOp::Div | BinOp::Mod,
-                    ..
-                }
-        )
-        || matches!(&e.kind, HirExprKind::Cast { expr, target, .. } if checked_cast(expr, target))
-        || children(e).into_iter().any(can_fail)
+    here || children(e).into_iter().any(|x| fails(core, x, seen))
+}
+
+/// Whether `lhs / rhs` could be a division by zero. That is only an error for integers.
+pub(crate) fn divides_by_zero(lhs: &HirExpr, rhs: &HirExpr) -> bool {
+    is_integer(lhs) && !matches!(int_literal(rhs), Some(n) if n != 0)
 }
 
 /// Comparing with an empty collection never looks at an element.

@@ -12,9 +12,14 @@ use p_ir::p_sema::{
 };
 use p_ir::{CoreProgram, IrMachine};
 
-use crate::checks::children;
+use crate::checks::{can_fail, children, divides_by_zero};
 use crate::specs::{Specs, compares_containers};
+use crate::stmt::HANDLER_NAMES;
 use crate::types::{TypeRegistry, is_extensional_container, sanitize_ident};
+
+mod failures;
+
+pub(crate) use failures::{and, in_range};
 
 /// Shared analysis metadata about pure functions & spec singleton references.
 pub(crate) struct PureMeta {
@@ -137,7 +142,7 @@ fn expr_has_prop_subexpr(e: &HirExpr, prop_pures: &BTreeSet<PureId>) -> bool {
     here || (e.children().into_iter()).any(|x| expr_has_prop_subexpr(x, prop_pures))
 }
 
-fn pure_is_recursive(core: &CoreProgram, start: PureId) -> bool {
+pub(crate) fn pure_is_recursive(core: &CoreProgram, start: PureId) -> bool {
     let mut visited = BTreeSet::new();
     let mut stack = vec![start];
     while let Some(cur) = stack.pop() {
@@ -363,6 +368,15 @@ fn emit_cast(core: &CoreProgram, cast: &Cast, value: String) -> String {
     }
 }
 
+/// Lean takes numbers for a `Nat` if nothing around them says otherwise, and there 3 - 5 is 0.
+fn difference(l: &str, r: &str, ty: &PType) -> String {
+    let ty = match ty {
+        PType::Float => "Float",
+        _ => "Int",
+    };
+    format!("({l} - {r} : {ty})")
+}
+
 /// The option that holds `value`, which is `e`. One that holds `null` is empty.
 fn some(e: &HirExpr, value: String) -> String {
     match e.kind {
@@ -433,8 +447,11 @@ pub(crate) struct SpecExprCtx<'a> {
     active_names: BTreeSet<String>,
     /// Active stack of inlined `PureId`s (guards against cycles).
     inline_stack: Vec<PureId>,
-    /// In code that a spec runs, where sets and maps are compared by content.
+    /// In code that a spec or a handler runs.
     spec_code: bool,
+    /// Lean has to be able to compute whether the formula holds. It compares sets and maps by
+    /// content then too, but only with `==`.
+    computes: bool,
     /// In an `init-condition`: every spec still has its first state.
     initial: bool,
 }
@@ -464,6 +481,7 @@ impl<'a> SpecExprCtx<'a> {
             active_names,
             inline_stack: Vec::new(),
             spec_code: false,
+            computes: false,
             initial: false,
         }
     }
@@ -472,6 +490,16 @@ impl<'a> SpecExprCtx<'a> {
     pub(crate) fn for_spec_code(mut self) -> Self {
         self.active_names.extend(["w".to_string(), "p".to_string()]);
         self.spec_code = true;
+        self.computes = true;
+        self
+    }
+
+    /// The part of a handler that runs for every element of a collection.
+    fn for_handler(mut self) -> Self {
+        self.active_names.extend(state_names(self.core));
+        (self.active_names).extend(HANDLER_NAMES.iter().map(|n| n.to_string()));
+        self.spec_code = true;
+        self.computes = true;
         self
     }
 
@@ -667,7 +695,8 @@ impl<'a> SpecExprCtx<'a> {
                     ..
                 } => return self.emit_val(e),
                 HirExprKind::If(es) => {
-                    let (cond, then) = (self.emit_prop(&es[0]), self.emit_bool_val(&es[1]));
+                    let cond = self.computed(|cx| cx.emit_prop(&es[0]));
+                    let then = self.emit_bool_val(&es[1]);
                     return format!(
                         "(if {cond} then {then} else {})",
                         self.emit_bool_val(&es[2])
@@ -676,7 +705,8 @@ impl<'a> SpecExprCtx<'a> {
                 _ => {}
             }
         }
-        format!("decide ({})", self.emit_prop_open(e))
+        let prop = self.computed(|cx| cx.emit_prop_open(e));
+        format!("decide ({prop})")
     }
 
     /// Emits `e` as a Lean `Prop` term that can stand inside a larger one.
@@ -1025,7 +1055,7 @@ impl<'a> SpecExprCtx<'a> {
                 }
             }
         }
-        if self.spec_code && compares_containers(lhs, rhs) {
+        if self.computes && compares_containers(lhs, rhs) {
             let eq = format!("{} == {}", self.emit_val(lhs), self.emit_val(rhs));
             return format!("(({eq}) = {})", !negated);
         }
@@ -1124,6 +1154,20 @@ impl<'a> SpecExprCtx<'a> {
                 built_in(op, &names, &args[0].ty)
             }
         }
+    }
+
+    /// Runs `write` for a term whose truth Lean has to be able to compute.
+    fn computed(&mut self, write: impl FnOnce(&mut Self) -> String) -> String {
+        let outer = std::mem::replace(&mut self.computes, true);
+        let term = write(self);
+        self.computes = outer;
+        term
+    }
+
+    /// Emits a formula as a `Bool`.
+    fn emit_decided(&mut self, e: &HirExpr) -> String {
+        let prop = self.computed(|cx| cx.emit_prop(e));
+        format!("(decide ({prop}))")
     }
 
     pub(crate) fn emit_val_expected(&mut self, e: &HirExpr, expected: Option<&PType>) -> String {
@@ -1313,7 +1357,7 @@ impl<'a> SpecExprCtx<'a> {
                     }
                     // `toNat` turns a negative index into the first one.
                     PType::Seq(_) => format!(
-                        "(if (0 : Int) ≤ ({idx}) then ({b}).getD ({idx}).toNat {dflt} else {dflt})"
+                        "(if (0 : Int) ≤ ({idx}) then ({b}).getD ({idx} : Int).toNat {dflt} else {dflt})"
                     ),
                     _ => format!("({b}[{idx}])"),
                 }
@@ -1321,7 +1365,7 @@ impl<'a> SpecExprCtx<'a> {
             HirExprKind::Keys(inner) => format!("({}).keySet.support", self.emit_val(inner)),
             HirExprKind::Values(inner) => format!("({}).values", self.emit_val(inner)),
             HirExprKind::If(es) => {
-                let cond = self.emit_prop(&es[0]);
+                let cond = self.computed(|cx| cx.emit_prop(&es[0]));
                 let ty = self.types.format_ptype(self.core, &e.ty, false);
                 let [then, other] =
                     [&es[1], &es[2]].map(|x| self.emit_ref_expected(x, Some(&e.ty)));
@@ -1404,7 +1448,10 @@ impl<'a> SpecExprCtx<'a> {
                         format!("({} + {})", self.emit_val(lhs), self.emit_val(rhs))
                     }
                 }
-                BinOp::Sub => format!("({} - {})", self.emit_val(lhs), self.emit_val(rhs)),
+                BinOp::Sub => {
+                    let (l, r) = (self.emit_val(lhs), self.emit_val(rhs));
+                    difference(&l, &r, &e.ty)
+                }
                 BinOp::Mul => format!("({} * {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Div | BinOp::Mod => {
                     truncating(*op, lhs, &self.emit_val(lhs), &self.emit_val(rhs))
@@ -1414,7 +1461,7 @@ impl<'a> SpecExprCtx<'a> {
                     let sym = if *op == BinOp::Eq { "==" } else { "!=" };
                     format!("({} {sym} {})", self.emit_val(lhs), self.emit_val(rhs))
                 }
-                _ => format!("(decide ({}))", self.emit_prop(e)),
+                _ => self.emit_decided(e),
             },
             HirExprKind::Cast { expr, target, .. } => {
                 let value = self.emit_ref_expected(expr, Some(target));
@@ -1423,7 +1470,7 @@ impl<'a> SpecExprCtx<'a> {
                     None => value,
                 }
             }
-            _ => format!("(decide ({}))", self.emit_prop(e)),
+            _ => self.emit_decided(e),
         }
     }
 }
@@ -1597,18 +1644,15 @@ impl<'a> HandlerExprCtx<'a> {
         e: &HirExpr,
         rendered: String,
         prefix: &str,
-        ty_annot: Option<&str>,
     ) -> String {
         if is_atomic(e) {
             return rendered;
         }
         let tmp = self.fresh_tmp(prefix);
-        if let Some(ty) = ty_annot {
-            self.hoisted
-                .push(format!("let {tmp} : {ty} := ({rendered})"));
-        } else {
-            self.hoisted.push(format!("let {tmp} := ({rendered})"));
-        }
+        // Lean takes a number for a `Nat` if nothing says otherwise, and there 3 - 5 is 0.
+        let ty = self.types.format_ptype(self.core, &e.ty, false);
+        self.hoisted
+            .push(format!("let {tmp} : {ty} := ({rendered})"));
         tmp
     }
 
@@ -1872,10 +1916,10 @@ impl<'a> HandlerExprCtx<'a> {
             (CollectionOp::KeySet, _) => format!("({all}).keySet"),
             _ => {
                 // Some of the values are written down twice.
-                let mut names = vec![self.bind_if_complex(&args[0], all, "arg", None)];
+                let mut names = vec![self.bind_if_complex(&args[0], all, "arg")];
                 for (e, ty) in args.iter().zip(built_in_params(op, args, ty)).skip(1) {
                     let value = self.emit_val_expected(e, Some(ty));
-                    names.push(self.bind_if_complex(e, value, "arg", None));
+                    names.push(self.bind_if_complex(e, value, "arg"));
                 }
                 if let Some(condition) = built_in_works(op, &names, &args[0].ty) {
                     self.hoisted.push(format!("assert {condition}"));
@@ -1939,7 +1983,7 @@ impl<'a> HandlerExprCtx<'a> {
                 // `choose(n)` is one of 0 .. n in both languages, and both fail for a negative number.
                 PType::Int => {
                     let n = self.emit_val(inner);
-                    let n_ref = self.bind_if_complex(inner, n, "choose_n", Some("Int"));
+                    let n_ref = self.bind_if_complex(inner, n, "choose_n");
                     let tmp = self.fresh_tmp("choose");
                     self.hoisted
                         .push(format!("let {tmp} ← choose (({n_ref}) : Int)"));
@@ -1947,7 +1991,7 @@ impl<'a> HandlerExprCtx<'a> {
                 }
                 PType::Seq(_) => {
                     let seq = self.emit_val(inner);
-                    let seq_ref = self.bind_if_complex(inner, seq, "choose_seq", None);
+                    let seq_ref = self.bind_if_complex(inner, seq, "choose_seq");
                     let idx = self.fresh_tmp("choose_idx");
                     let tmp = self.fresh_tmp("choose");
                     self.hoisted
@@ -2081,28 +2125,7 @@ impl<'a> HandlerExprCtx<'a> {
                 _ => format!("(Int.ofNat ({}).card)", self.emit_val(inner)),
             },
             HirExprKind::Call { fun, args } => self.emit_foreign_call(*fun, args),
-            HirExprKind::PureCall { pure, args } => {
-                let p_info = self.core.pures.get(pure.0 as usize);
-                let pname = p_info
-                    .map(|p| sanitize_ident(&p.name))
-                    .unwrap_or_else(|| format!("pure_{}", pure.0));
-                if args.is_empty() {
-                    pname
-                } else {
-                    let arg_strs: Vec<String> = args
-                        .iter()
-                        .enumerate()
-                        .map(|(i, a)| {
-                            let exp_p = p_info
-                                .and_then(|p| p.params.get(i))
-                                .and_then(|vid| self.core.vars.get(vid.0 as usize))
-                                .map(|v| &v.ty);
-                            self.emit_val_expected(a, exp_p)
-                        })
-                        .collect();
-                    format!("({pname} {})", arg_strs.join(" "))
-                }
-            }
+            HirExprKind::PureCall { pure, args } => self.emit_pure_call(*pure, args),
             HirExprKind::Unary {
                 op: UnaryOp::Neg,
                 expr,
@@ -2121,14 +2144,17 @@ impl<'a> HandlerExprCtx<'a> {
                         format!("({} + {})", self.emit_val(lhs), self.emit_val(rhs))
                     }
                 }
-                BinOp::Sub => format!("({} - {})", self.emit_val(lhs), self.emit_val(rhs)),
+                BinOp::Sub => {
+                    let (l, r) = (self.emit_val(lhs), self.emit_val(rhs));
+                    difference(&l, &r, &e.ty)
+                }
                 BinOp::Mul => format!("({} * {})", self.emit_val(lhs), self.emit_val(rhs)),
                 BinOp::Div | BinOp::Mod if is_integer(lhs) => {
                     let l = self.emit_val(lhs);
-                    let l = self.bind_if_complex(lhs, l, "lhs", Some("Int"));
+                    let l = self.bind_if_complex(lhs, l, "lhs");
                     let r = self.emit_val(rhs);
-                    let r = self.bind_if_complex(rhs, r, "rhs", Some("Int"));
-                    if !matches!(int_literal(rhs), Some(n) if n != 0) {
+                    let r = self.bind_if_complex(rhs, r, "rhs");
+                    if divides_by_zero(lhs, rhs) {
                         self.hoisted.push(format!("assert (({r} : Int) ≠ 0)"));
                     }
                     truncating(*op, lhs, &l, &r)
@@ -2144,10 +2170,10 @@ impl<'a> HandlerExprCtx<'a> {
                     return value;
                 };
                 if let Cast::EnumToInt(_) = cast {
-                    value = self.bind_if_complex(expr, value, "enum", None);
+                    value = self.bind_if_complex(expr, value, "enum");
                 }
                 if let Cast::IntToEnum(e) = cast {
-                    value = self.bind_if_complex(expr, value, "enum", Some("Int"));
+                    value = self.bind_if_complex(expr, value, "enum");
                     let valid = is_enum_value(self.core, e, &value);
                     self.hoisted.push(format!("assert {valid}"));
                 }
@@ -2163,6 +2189,40 @@ impl<'a> HandlerExprCtx<'a> {
             | HirExprKind::Received(_)
             | HirExprKind::NewSends { .. } => self.emit_bool(e),
             HirExprKind::Error => "default".to_string(),
+        }
+    }
+
+    /// Emits what the handler evaluates without effects and in one piece.
+    fn without_effects(&self) -> SpecExprCtx<'a> {
+        SpecExprCtx::new(self.core, self.types, self.pures, None, true)
+            .with_var_renames(self.var_renames.clone())
+            .for_handler()
+    }
+
+    fn emit_pure_call(&mut self, pure: PureId, args: &[HirExpr]) -> String {
+        let function = &self.core.pures[pure.0 as usize];
+        let checked = (function.body.as_ref()).is_some_and(|b| can_fail(self.core, b));
+        let mut terms = Vec::with_capacity(args.len());
+        for (a, p) in args.iter().zip(&function.params) {
+            let ty = &self.core.vars[p.0 as usize].ty;
+            let term = self.emit_val_expected(a, Some(ty));
+            terms.push(match checked {
+                true => self.bind_if_complex(a, term, "arg"),
+                false => term,
+            });
+        }
+        if checked {
+            let fine = self
+                .without_effects()
+                .pure_does_not_fail(pure, terms.clone());
+            if fine != "True" {
+                self.hoisted.push(format!("assert {fine}"));
+            }
+        }
+        let name = sanitize_ident(&function.name);
+        match terms.is_empty() {
+            true => name,
+            false => format!("({name} {})", terms.join(" ")),
         }
     }
 
@@ -2343,11 +2403,11 @@ pub(crate) fn can_check_at_call(core: &CoreProgram, requires: &HirExpr) -> bool 
     !expr_uses_world_state(core, requires)
 }
 
-fn is_integer(e: &HirExpr) -> bool {
+pub(crate) fn is_integer(e: &HirExpr) -> bool {
     !matches!(e.ty, PType::Float)
 }
 
-fn int_literal(e: &HirExpr) -> Option<i64> {
+pub(crate) fn int_literal(e: &HirExpr) -> Option<i64> {
     match &e.kind {
         HirExprKind::Int(n) => Some(*n),
         HirExprKind::Unary {

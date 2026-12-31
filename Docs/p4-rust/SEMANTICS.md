@@ -160,6 +160,8 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 - A proof starts with any number of machines, each in its start state, with the default value in its fields. A field that an `init-condition` mentions can start with any value that the condition allows. A parameter can start with any value of its type, because the proof does not know who created the machine: state what you need about it in an `init-condition`.
 - A spec's parameters are constants without a known value, `S.p` in an invariant. The proof covers every value that the `init-condition` declarations allow, whatever arguments a test gives. Repeat in an invariant what a step needs to know about them. A `check` line has no meaning in a proof.
 - Not covered, and reported so: a machine with parameters that is created in a loop.
+- A term in Lean always has a value. So in a handler or a spec, whatever can be an error in P (10.5) becomes an assertion in front of the statement. For a call of a `pure` function, it says that the body does not fail for these arguments. This is not possible for a function that can fail and calls itself, and it is reported.
+- Not covered, and reported so: a collection of sets or maps that is written out, such as `{ {1, 2}, s }`. PLean compares the inner sets by the order in which they were filled, so `{ {1, 2}, {2, 1} }` would have two elements.
 - Not possible to say in an invariant: which machine sent an event. If two events of one handler wait and a spec needs them in order, the proof may need that.
 
 The outbox below is the full plan. `assume` is not in PLean yet.

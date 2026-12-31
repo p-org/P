@@ -44,6 +44,8 @@ A `reachable` declaration says that the system can get to a state that satisfies
 
 `p check --invariants` looks for such a state, and fails if no test gets to one. The report says whether the search saw every state, or whether random testing only did not get there. `p verify` does not use the declaration.
 
+Invariants, axioms, lemmas, theorems and `reachable` declarations each need a name of their own, because the reports and proofs use these names.
+
 === "Reachable States"
 
     ``` java

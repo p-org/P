@@ -870,34 +870,19 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
                 return Err(format!("implementation '{new_name}' already exists"));
             }
         }
-        SymbolRef::Invariant(id) => {
-            if prog
-                .verif
+        SymbolRef::Invariant(_) | SymbolRef::Reachable(_) | SymbolRef::Group(_) => {
+            let v = &prog.verif;
+            let taken = (v
                 .invariants
                 .iter()
-                .any(|inv| inv.id != id && inv.name == new_name)
-                || prog.verif.groups.iter().any(|g| g.name == new_name)
-            {
+                .map(|i| (SymbolRef::Invariant(i.id), &i.name)))
+            .chain((v.reachables.iter()).map(|r| (SymbolRef::Reachable(r.id), &r.name)))
+            .chain((v.groups.iter()).map(|g| (SymbolRef::Group(g.id), &g.name)))
+            .any(|(other, name)| other != sym && name == new_name)
+                || (v.axioms.iter()).any(|a| a.name.as_deref() == Some(new_name));
+            if taken {
                 return Err(format!(
-                    "verification invariant or group '{new_name}' already exists"
-                ));
-            }
-        }
-        SymbolRef::Reachable(id) => {
-            if (prog.verif.reachables.iter()).any(|r| r.id != id && r.name == new_name) {
-                return Err(format!("reachable '{new_name}' already exists"));
-            }
-        }
-        SymbolRef::Group(id) => {
-            if prog
-                .verif
-                .groups
-                .iter()
-                .any(|g| g.id != id && g.name == new_name)
-                || prog.verif.invariants.iter().any(|inv| inv.name == new_name)
-            {
-                return Err(format!(
-                    "verification invariant or group '{new_name}' already exists"
+                    "an invariant, axiom, lemma, theorem or reachable '{new_name}' already exists"
                 ));
             }
         }

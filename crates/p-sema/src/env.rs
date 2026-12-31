@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
 use p_syntax::ast::{
-    self, EventRef, FunDecl, HandlerParam, HandlerRef, Ident, MachineDecl, MachineKind,
-    ProgramFile, StateItem, Temperature, TopDecl, TypeExpr,
+    self, EventRef, FunDecl, HandlerParam, HandlerRef, Ident, InvariantGroupKind, MachineDecl,
+    MachineKind, ProgramFile, StateItem, Temperature, TopDecl, TypeExpr,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -130,7 +130,8 @@ pub fn collect_declarations(
     let mut type_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     let mut value_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     let mut fun_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
-    let mut reachable_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
+    // Reports and proofs name these declarations, so one name must not stand for two of them.
+    let mut property_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     value_ns.insert(SmolStr::new_static("null"), Span::DUMMY);
     value_ns.insert(SmolStr::new_static("halt"), Span::DUMMY);
 
@@ -484,14 +485,31 @@ pub fn collect_declarations(
                         prog.index.record_def(SymbolRef::Var(vid), name.span);
                     }
                 }
-                TopDecl::Invariant(_) => ast_index.invariant_asts.push((file_idx, decl_idx)),
-                TopDecl::InvariantGroup(_) => ast_index.group_asts.push((file_idx, decl_idx)),
-                TopDecl::Axiom(_) => ast_index.axiom_asts.push((file_idx, decl_idx)),
+                TopDecl::Invariant(inv) => {
+                    check_dup(&mut property_ns, &inv.name, "invariant", diag)?;
+                    ast_index.invariant_asts.push((file_idx, decl_idx));
+                }
+                TopDecl::InvariantGroup(group) => {
+                    let kind = match group.kind {
+                        InvariantGroupKind::Lemma => "lemma",
+                        InvariantGroupKind::Theorem => "theorem",
+                    };
+                    check_dup(&mut property_ns, &group.name, kind, diag)?;
+                    for inv in &group.invariants {
+                        check_dup(&mut property_ns, &inv.name, "invariant", diag)?;
+                    }
+                    ast_index.group_asts.push((file_idx, decl_idx));
+                }
+                TopDecl::Axiom(axiom) => {
+                    if let Some(name) = &axiom.name {
+                        check_dup(&mut property_ns, name, "axiom", diag)?;
+                    }
+                    ast_index.axiom_asts.push((file_idx, decl_idx));
+                }
                 TopDecl::InitCondition(_) => ast_index.init_asts.push((file_idx, decl_idx)),
                 TopDecl::Reachable(r) => {
-                    if check_dup(&mut reachable_ns, &r.name, "reachable", diag)? {
-                        ast_index.reachable_asts.push((file_idx, decl_idx));
-                    }
+                    check_dup(&mut property_ns, &r.name, "reachable", diag)?;
+                    ast_index.reachable_asts.push((file_idx, decl_idx));
                 }
                 TopDecl::ProofBlock(_) => ast_index.proof_asts.push((file_idx, decl_idx)),
                 TopDecl::Error(_) => {}

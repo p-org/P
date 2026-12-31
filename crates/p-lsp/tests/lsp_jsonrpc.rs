@@ -3226,3 +3226,31 @@ reachable both: exists (m: M) ::
     let counts: Vec<usize> = results[2..].iter().map(edits).collect();
     assert_eq!(counts, [2, 5, 0, 0], "{results:?}");
 }
+
+/// The compiler reports two of these with one name, so a rename must not make them.
+#[test]
+fn a_property_cannot_get_the_name_of_another_one() {
+    let uri = "file:///virtual/p_lsp_ask/names.p";
+    let src = "\
+machine M { var x: int; start state S { } }
+invariant small: forall (m: M) :: m.x < 9;
+axiom fact: 1 > 0;
+reachable first: exists (m: M) :: m.x == 1;
+Lemma group { invariant inner: forall (m: M) :: m.x < 10; }
+";
+    let rename = |of, to| json!({ "position": position(src, of), "newName": to });
+    let cases = [
+        ("small:", "fact", false),
+        ("small:", "first", false),
+        ("small:", "group", false),
+        ("first:", "inner", false),
+        ("group {", "small", false),
+        ("inner:", "outer", true),
+    ];
+    let requests: Vec<_> = (cases.iter())
+        .map(|&(of, to, _)| ("textDocument/rename", rename(of, to)))
+        .collect();
+    for (result, (of, to, works)) in ask(uri, src, &requests).iter().zip(cases) {
+        assert_eq!(!result.is_null(), works, "{of} {to}: {result}");
+    }
+}

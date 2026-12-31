@@ -26,7 +26,6 @@ pure positive(reachable: int): bool = reachable > 0;
 
 reachable reachable: exists (e: eSet) :: received e;
 
-// The names of invariants are separate.
-invariant someone: forall (m: Main) :: m.reachable >= 0;
+invariant small: forall (m: Main) :: m.reachable >= 0;
 
 test tc [main=Main]: { Main };

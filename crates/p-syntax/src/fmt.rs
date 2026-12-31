@@ -468,6 +468,7 @@ impl<'a> Formatter<'a> {
             TopDecl::Test(d) => self.format_test_decl(d),
             TopDecl::Implementation(d) => self.format_impl_decl(d),
             TopDecl::GlobalParam(d) => self.format_global_param(d),
+            TopDecl::Const(d) => self.format_const(d),
             TopDecl::Invariant(d) => self.format_invariant(d),
             TopDecl::InvariantGroup(d) => self.format_invariant_group(d),
             TopDecl::Axiom(d) => self.format_axiom(d),
@@ -927,7 +928,18 @@ impl<'a> Formatter<'a> {
             self.out.push_str(name.as_str());
             prev_end = Some(name.span.end);
         }
-        if let Some(ty) = &v.ty {
+        self.format_type_and_value(v.ty.as_ref(), v.init.as_ref(), prev_end, v.span.end);
+    }
+
+    /// The rest of a declaration after the name: `: int = 3;`
+    fn format_type_and_value(
+        &mut self,
+        ty: Option<&TypeExpr>,
+        value: Option<&Expr>,
+        mut prev_end: Option<u32>,
+        end: u32,
+    ) {
+        if let Some(ty) = ty {
             let colon = prev_end.and_then(|pe| {
                 self.find_token_in_range(TokenKind::Colon, pe, ty.span().start)
                     .map(|t| t.span)
@@ -940,7 +952,7 @@ impl<'a> Formatter<'a> {
             self.format_type(ty);
             prev_end = Some(ty.span().end);
         }
-        if let Some(init) = &v.init {
+        if let Some(init) = value {
             let eq = prev_end.and_then(|pe| {
                 self.find_token_in_range(TokenKind::Eq, pe, init.span().start)
                     .map(|t| t.span)
@@ -954,8 +966,17 @@ impl<'a> Formatter<'a> {
             self.format_expr(init, 0, true);
             prev_end = Some(init.span().end);
         }
-        self.flush_inline_comments(v.span.end, prev_end, false, true);
+        self.flush_inline_comments(end, prev_end, false, true);
         self.out.push(';');
+    }
+
+    fn format_const(&mut self, d: &ConstDecl) {
+        self.write_indent();
+        self.out.push_str("const ");
+        self.flush_inline_comments(d.name.span.start, Some(d.span.start + 5), true, false);
+        self.out.push_str(d.name.as_str());
+        let name_end = Some(d.name.span.end);
+        self.format_type_and_value(d.ty.as_ref(), Some(&d.value), name_end, d.span.end);
     }
 
     fn format_fun_decl(&mut self, f: &FunDecl) {
@@ -1459,7 +1480,10 @@ impl<'a> Formatter<'a> {
             self.push_space_unless_line_indent();
             self.out.push('(');
             self.flush_inline_comments(p.span.start, lparen.map(|s| s.end), true, false);
-            self.format_param(p);
+            self.out.push_str(p.name.as_str());
+            if let Some(ty) = &p.ty {
+                self.format_param_type(&p.name, ty);
+            }
             if let Some(rp) = rparen {
                 self.flush_inline_comments(rp.start, Some(p.span.end), false, true);
                 cur_end = rp.end;
@@ -2089,6 +2113,12 @@ impl<'a> Formatter<'a> {
                 self.flush_inline_comments(span.end, Some(cur_end), false, true);
                 self.out.push(';');
             }
+            Stmt::Switch {
+                value,
+                cases,
+                default,
+                span,
+            } => self.format_switch(value, cases, default.as_deref(), *span),
             Stmt::Receive { cases, span } => {
                 self.out.push_str("receive");
                 let lbrace = self
@@ -2118,8 +2148,8 @@ impl<'a> Formatter<'a> {
                         .map(|t| t.span);
                     if let Some(co) = colon {
                         self.flush_inline_comments(co.start, Some(ev_end), false, false);
+                        self.out.push(':');
                     }
-                    self.out.push(':');
                     self.format_anon_handler(&c.handler, colon.map_or(ev_end, |s| s.end));
                     let ctrail = self.flush_trailing_same_line_comments(c.span.end, cnext, false);
                     self.out.push('\n');
@@ -2135,6 +2165,73 @@ impl<'a> Formatter<'a> {
             }
             Stmt::Error(_) => {}
         }
+    }
+
+    fn format_switch(
+        &mut self,
+        value: &Expr,
+        cases: &[SwitchCase],
+        default: Option<&Stmt>,
+        span: Span,
+    ) {
+        self.out.push_str("switch (");
+        self.flush_inline_comments(value.span().start, Some(span.start + 6), true, false);
+        self.format_expr(value, 0, true);
+        let value_end = value.span().end;
+        let lbrace = self
+            .find_token_in_range(TokenKind::LBrace, value_end, span.end)
+            .map_or(value.span(), |t| t.span);
+        self.flush_inline_comments(lbrace.start, Some(value_end), false, true);
+        self.out.push_str(") {");
+        let rbrace_start = span.end.saturating_sub(1);
+        let mut prev_end = self.flush_trailing_same_line_comments(lbrace.end, rbrace_start, true);
+        self.out.push('\n');
+        self.indent += 1;
+
+        // Each part starts with its word, `case` or `default`.
+        let mut parts: Vec<(u32, &[Expr], &Stmt)> = (cases.iter())
+            .map(|c| (c.span.start, &c.values[..], &c.body))
+            .collect();
+        if let Some(body) = default {
+            let last = cases.last().map_or(lbrace.end, |c| c.span.end);
+            let word = self
+                .find_token_in_range(TokenKind::Default, last, body.span().start)
+                .map_or(body.span().start, |t| t.span.start);
+            parts.push((word, &[], body));
+        }
+        for (i, (start, values, body)) in parts.iter().enumerate() {
+            let next = parts.get(i + 1).map_or(rbrace_start, |p| p.0);
+            self.prepare_item(*start, prev_end, false, i > 0);
+            self.write_indent();
+            let mut end = if values.is_empty() {
+                self.out.push_str("default");
+                start + 7
+            } else {
+                self.out.push_str("case ");
+                start + 4
+            };
+            for (j, v) in values.iter().enumerate() {
+                if j > 0 {
+                    let comma = self
+                        .find_token_in_range(TokenKind::Comma, end, v.span().start)
+                        .map_or(end, |t| t.span.end);
+                    self.flush_inline_comments(comma, Some(end), false, true);
+                    self.out.push_str(", ");
+                    end = comma;
+                }
+                self.flush_inline_comments(v.span().start, Some(end), true, false);
+                self.format_expr(v, 0, true);
+                end = v.span().end;
+            }
+            self.format_control_body(body, end, next);
+            let trail = self.flush_trailing_same_line_comments(body.span().end, next, false);
+            self.out.push('\n');
+            prev_end = Some(trail.unwrap_or(body.span().end));
+        }
+        self.flush_leading_comments(rbrace_start, prev_end, false, prev_end.is_some());
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push('}');
     }
 
     fn format_control_body(&mut self, body: &Stmt, header_end: u32, next_start: u32) {
@@ -2578,10 +2675,6 @@ impl<'a> Formatter<'a> {
                     self.format_expr(val, 0, true);
                     prev_end = Some(val.span().end);
                 }
-                // 1-element named tuple REQUIRES trailing comma `(a = 1,)`.
-                if fields.len() == 1 {
-                    self.out.push(',');
-                }
                 self.flush_inline_comments(sp.end, prev_end, false, true);
                 self.out.push(')');
             }
@@ -2660,6 +2753,11 @@ impl<'a> Formatter<'a> {
                 self.out.push_str(name.as_str());
                 self.format_call_args(args, name.span.end, span.end);
             }
+            Expr::Unary { .. } if not_in(expr).is_some() => {
+                if let Some((lhs, rhs)) = not_in(expr) {
+                    self.format_binary(BinOp::In, lhs, rhs, allow_open_binder, true);
+                }
+            }
             Expr::Unary { op, expr, span } => {
                 let op_str = match op {
                     UnaryOp::Neg => "-",
@@ -2685,47 +2783,7 @@ impl<'a> Formatter<'a> {
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
-                let (l_bp, r_bp) = binop_bp(*op);
-                self.format_expr(lhs, l_bp, false);
-
-                let op_tok = if self.has_trivia_before(rhs.span().start) || *op == BinOp::Precedes {
-                    self.find_token_in_range(
-                        binop_token_kind(*op),
-                        lhs.span().end,
-                        rhs.span().start,
-                    )
-                } else {
-                    None
-                };
-
-                if let Some(ot) = op_tok {
-                    self.flush_inline_comments(ot.span.start, Some(lhs.span().end), false, false);
-                }
-
-                let op_str = match op {
-                    BinOp::Precedes => {
-                        if let Some(ot) = op_tok
-                            && self.slice(ot.span) == "<~"
-                        {
-                            "<~"
-                        } else {
-                            "≺"
-                        }
-                    }
-                    _ => binop_str(*op),
-                };
-
-                self.push_space_unless_line_indent();
-                self.out.push_str(op_str);
-                self.out.push(' ');
-
-                self.flush_inline_comments(
-                    rhs.span().start,
-                    op_tok.map(|t| t.span.end).or(Some(lhs.span().end)),
-                    true,
-                    false,
-                );
-                self.format_expr(rhs, r_bp, allow_open_binder);
+                self.format_binary(*op, lhs, rhs, allow_open_binder, false);
             }
             Expr::Cast { expr, kind, ty, .. } => {
                 self.format_expr(expr, 50, false);
@@ -3227,6 +3285,7 @@ impl<'a> Formatter<'a> {
                 let (text, span) = match val {
                     ParamVal::Bool(b, sp) => (b.to_string(), sp),
                     ParamVal::Int(v, sp) => (v.to_string(), sp),
+                    ParamVal::Const(name) => (name.as_str().to_string(), &name.span),
                 };
                 self.flush_inline_comments(span.start, prev, true, false);
                 self.out.push_str(&text);
@@ -3784,17 +3843,69 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    fn format_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        allow_open_binder: bool,
+        is_not: bool,
+    ) {
+        let (l_bp, r_bp) = binop_bp(op);
+        self.format_expr(lhs, l_bp, false);
+
+        let op_tok = if self.has_trivia_before(rhs.span().start) || op == BinOp::Precedes {
+            self.find_token_in_range(binop_token_kind(op), lhs.span().end, rhs.span().start)
+        } else {
+            None
+        };
+
+        if let Some(ot) = op_tok {
+            self.flush_inline_comments(ot.span.start, Some(lhs.span().end), false, false);
+        }
+
+        let op_str = match op {
+            BinOp::Precedes => {
+                if let Some(ot) = op_tok
+                    && self.slice(ot.span) == "<~"
+                {
+                    "<~"
+                } else {
+                    "≺"
+                }
+            }
+            _ if is_not => "!in",
+            _ => binop_str(op),
+        };
+
+        self.push_space_unless_line_indent();
+        self.out.push_str(op_str);
+        self.out.push(' ');
+
+        self.flush_inline_comments(
+            rhs.span().start,
+            op_tok.map(|t| t.span.end).or(Some(lhs.span().end)),
+            true,
+            false,
+        );
+        self.format_expr(rhs, r_bp, allow_open_binder);
+    }
+
     fn format_param(&mut self, p: &Param) {
         self.out.push_str(p.name.as_str());
+        self.format_param_type(&p.name, &p.ty);
+    }
+
+    fn format_param_type(&mut self, name: &Ident, ty: &TypeExpr) {
         let colon = self
-            .find_token_in_range(TokenKind::Colon, p.name.span.end, p.ty.span().start)
+            .find_token_in_range(TokenKind::Colon, name.span.end, ty.span().start)
             .map(|t| t.span);
         if let Some(c) = colon {
-            self.flush_inline_comments(c.start, Some(p.name.span.end), false, false);
+            self.flush_inline_comments(c.start, Some(name.span.end), false, false);
         }
         self.out.push_str(": ");
-        self.flush_inline_comments(p.ty.span().start, colon.map(|s| s.end), true, false);
-        self.format_type(&p.ty);
+        self.flush_inline_comments(ty.span().start, colon.map(|s| s.end), true, false);
+        self.format_type(ty);
     }
 
     fn format_ident_list(&mut self, ids: &[Ident], mut prev_end: Option<u32>) {
@@ -3853,6 +3964,7 @@ fn top_decl_span(decl: &TopDecl) -> Span {
         TopDecl::Test(d) => d.span,
         TopDecl::Implementation(d) => d.span,
         TopDecl::GlobalParam(d) => d.span,
+        TopDecl::Const(d) => d.span,
         TopDecl::Invariant(d) => d.span,
         TopDecl::InvariantGroup(d) => d.span,
         TopDecl::Axiom(d) => d.span,
@@ -3940,8 +4052,30 @@ fn binop_token_kind(op: BinOp) -> TokenKind {
     }
 }
 
+/// The two sides of `x !in s`.
+fn not_in(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::Unary {
+        op: UnaryOp::Not,
+        expr: inner,
+        span,
+    } = expr
+    else {
+        return None;
+    };
+    match &**inner {
+        Expr::Binary {
+            op: BinOp::In,
+            lhs,
+            rhs,
+            span: whole,
+        } if whole == span => Some((lhs, rhs)),
+        _ => None,
+    }
+}
+
 fn expr_bp(expr: &Expr) -> u8 {
     match expr {
+        _ if not_in(expr).is_some() => binop_bp(BinOp::In).0,
         Expr::Binary { op, .. } => binop_bp(*op).0,
         Expr::Cast { .. } => 50,
         Expr::Unary { .. } => 80,

@@ -1,6 +1,6 @@
 Here is the P enums guide:
 <P_enums_guide>
-1. Enum values in P are considered as global constants and must have unique name.
+1. Enum values in P are global constants. Several enums can have a value with the same name: write `Color.GREEN` where the place does not say which one is meant.
 2. If an enum is used in a user defined type declaration, the enum identifier cannot be a reserved keyword.
 
 Syntax:: enum enumName { enumElemList }
@@ -27,5 +27,31 @@ fun CheckStatus() {
   assert (status to int) == 500;
 }
 </enum_declaration_with_values_example>
+
+Here is an example of enums that share the name of a value:
+<enums_with_the_same_value_name_example>
+enum tColor { RED, GREEN, NONE }
+enum tLight { GREEN, YELLOW, NONE }
+
+fun Next(light: tLight): tLight {
+  // the type of `light` says which GREEN this is
+  if (light == GREEN) { return YELLOW; }
+  assert tColor.NONE != tColor.GREEN;
+  return tLight.GREEN;
+}
+</enums_with_the_same_value_name_example>
+
+Constants are declared at the top level:
+Syntax:: const name: type = value;
+The value is a number, a string, a boolean, an enum value, an event, a collection or tuple of these, another constant, or a calculation with integers. The type can be left out.
+<constants_example>
+const NUM_NODES: int = 3;
+const QUORUM = NUM_NODES / 2 + 1;
+const NAMES = ["a", "b", "c"];
+
+fun IsMajority(votes: set[int]): bool {
+  return votes.size() >= QUORUM;
+}
+</constants_example>
 
 </P_enums_guide>

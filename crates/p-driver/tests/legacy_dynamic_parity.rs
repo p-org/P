@@ -178,8 +178,12 @@ fn legacy_dynamic_regression_parity() {
     let manifest: GoldenManifest = serde_json::from_str(&raw).expect("parse golden_424.json");
     assert_eq!(manifest.total, 424, "expected 424 total regression cases");
 
-    let mut dynamic_cases: Vec<&GoldenCase> =
-        manifest.cases.iter().filter(|c| c.expected_ok).collect();
+    // P 4 also accepts one program that P 3 rejects. Its `Main` takes a parameter, so it cannot
+    // run. `regression_parity` compiles it.
+    let (accepted_since, mut dynamic_cases): (Vec<&GoldenCase>, Vec<&GoldenCase>) =
+        (manifest.cases.iter().filter(|c| c.expected_ok))
+            .partition(|c| c.category == "StaticError");
+    assert_eq!(accepted_since.len(), 1, "programs that only P 4 accepts");
     assert_eq!(
         dynamic_cases.len(),
         271,

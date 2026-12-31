@@ -76,20 +76,13 @@ pair = (x, y);
 
 <create_named_tuple_value>
 A named tuple value can be created using the following syntax:
-Syntax:: (iden = rvalue,) for a single field named tuple value, or (iden = rvalue (, iden = rvalue)+) for a named tuple with multiple fields.
-A trailing comma is required after the value assignment in a single field named tuple. The TYPE of such a tuple has no trailing comma: (reqId: int).
+Syntax:: (iden = rvalue (, iden = rvalue)*)
 
 Here is an example of creating a single field named tuple value:
 <creating_single_field_named_tuple_value_example>
 var req: (reqId: int);
-req = (reqId = 10,);
+req = (reqId = 10);
 </creating_single_field_named_tuple_value_example>
-
-Here is an incorrect example of creating a single field named tuple value:
-<creating_single_field_named_tuple_value_incorrect_example>
-var req: (reqId: int);
-req = (reqId = 10); // Missing comma
-</creating_single_field_named_tuple_value_incorrect_example>
 
 Here is an example of creating a named tuple with multiple fields:
 <creating_named_tuple_with_multiple_fields_example>
@@ -578,10 +571,9 @@ foreach(iter in values(rooms))
 <about_in_expression>
 1. P provides the in operation to check if an element (or key in the case of a map) belongs to a collection.
 2. The in expression evaluates to true if the collection contains the element and false otherwise.
-3. !in is NOT supported in P.
-4. 'not in' is NOT supported in P.
+3. `x !in c` is the opposite of `x in c`. There is no `not in`.
 
-Syntax:: expr_e in expr_c
+Syntax:: expr_e in expr_c, expr_e !in expr_c
 expr_e is the element (or key in the case of map) and expr_c is the collection value.
 
 Here is an example of checking whether an element is contained in a collection:
@@ -593,7 +585,7 @@ var i: int;
 if(rr in sq && rr in values(mp) && i in mp) { 
   // do something 
 }
-if (!(rr in sq)) {
+if (rr !in sq) {
   // do something else
 }
 </in_expression_example>

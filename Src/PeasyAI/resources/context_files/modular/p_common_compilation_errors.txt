@@ -25,16 +25,12 @@ This context file provides guidance for fixing common P language compilation err
    A machine reference that was never assigned is null.
    CORRECT: if (server != null) { send server, ePing; }
 
-5. Single-Field Named Tuple (CRITICAL, most common error):
-   A VALUE with a single field REQUIRES a trailing comma. Its TYPE has none.
+5. Named Tuple with One Field:
+   It is written like any other named tuple. Every field needs its name.
    CORRECT: type tRequest = (requestId: int);
-   WRONG: type tRequest = (requestId: int,);
-   CORRECT: send target, eRequest, (requestId = 42,);
-   WRONG: send target, eRequest, (requestId = 42);
-   CORRECT: worker = new Worker((coordinator = this,));
-   WRONG: worker = new Worker((coordinator = this));
-   The error message says: "expected ',', found ')'"
-   Fix: Add a trailing comma before the closing parenthesis.
+   CORRECT: send target, eRequest, (requestId = 42);
+   WRONG: send target, eRequest, (42);
+   CORRECT: worker = new Worker((coordinator = this));
 
 6. Payloads with Named Fields:
    Given: type tResult = (requestId: int, value: int);

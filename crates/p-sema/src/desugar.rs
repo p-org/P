@@ -502,6 +502,12 @@ fn step_before_continue(
 fn leaves(stmt: &HirStmt) -> bool {
     match stmt {
         HirStmt::Block(stmts, _) => stmts.last().is_some_and(leaves),
+        HirStmt::If {
+            then_branch,
+            else_branch: Some(other),
+            ..
+        } => leaves(then_branch) && leaves(other),
+        HirStmt::Assert { cond, .. } => matches!(cond.kind, HirExprKind::Bool(false)),
         HirStmt::Break(_)
         | HirStmt::Continue(_)
         | HirStmt::Return { .. }

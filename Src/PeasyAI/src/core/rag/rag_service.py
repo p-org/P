@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 MACHINE_SYNTAX_HINTS = [
     "A variable can be declared anywhere in a block, and is gone after the block. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.",
     "A declaration can have a type, a value, or both: `var x: int;`, `var x = 5;`, `var x: int = 5;`. The value of a machine's field must be a constant.",
-    "A single-field named tuple value requires a trailing comma: `(field = value,)`. Its type has none: `(field: int)`.",
+    "A named tuple with one field is written like any other: `(field = value)`, with the type `(field: int)`.",
     "Use `this` to reference the current machine (NOT `self`).",
     "State machines must have exactly one `start state`.",
     "Entry functions take at most 1 parameter: the payload of `new` for the start state, and the payload of the goto or the event for the others.",
@@ -36,11 +36,11 @@ MACHINE_SYNTAX_HINTS = [
     "Collections have methods: `s.append(x)`, `s.popFront()`, `set.add(x)`, `m.get(k, d)`, `m.remove(k)`, `c.contains(x)`, `c.size()`. There is no `push`, `length` or `indexOf`.",
     "Collections can be written out: `[1, 2]`, `{a, b}`, `{1: a}`. `[]` and `{}` need a declared type: `var ids: set[int] = {};`.",
     "A `for` loop declares its variable: `for (x in xs)`, `for (k, v in m)`, `for (i in 0 ..< n)`. The older `foreach` needs `var` before the loop.",
-    "Switch/case is NOT supported — use if/else chains.",
-    "`const` keyword is NOT supported in P.",
+    "`switch (x) { case A, B { ... } default { ... } }`: braces without a colon, no fall-through, no `break` at the end of a case. The values are constants. `default` can only be left out if the cases name every value of an enum.",
+    "A constant is declared at the top level: `const N: int = 3;`.",
+    "A handler can leave out the type of its parameter: `on eReq do (r) { ... }`.",
     "`+=`, `-=`, `*=`, `/=` and `%=` work on `int` and `float`, and `+=` on `string`: `i += 1;`. There is no `i++`.",
-    "The `!` operator with `in` requires parentheses: `!(x in collection)` — NOT `!x in collection`.",
-    "`!in` and `not in` are NOT supported.",
+    "To check that a collection does not contain something, write `x !in collection` — NOT `!x in collection` or `x not in collection`.",
     "Formatted strings: `format(\"text {0} {1}\", arg0, arg1)`",
 ]
 

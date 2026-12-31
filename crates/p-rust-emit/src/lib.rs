@@ -26,6 +26,7 @@ use crate::expr::EmitLog;
 use crate::machines::emit_machines_rs;
 use crate::monitors::emit_monitors_rs;
 use crate::types::{RustTypeRegistry, emit_types_rs, sanitize_crate_name};
+pub use crate::types::{sanitize_ident, to_upper_ident};
 use crate::writer::RustWriter;
 
 /// Options controlling Sans-I/O Rust code generation.
@@ -239,6 +240,9 @@ mod tests {
         assert_eq!(sanitize_ident("123abc"), "p_123abc");
         assert_eq!(sanitize_ident("accountId"), "accountId");
         assert_eq!(sanitize_ident("__p_tmp_l"), "p___p_tmp_l");
+        assert_eq!(sanitize_ident("p_type"), "p_p_type");
+        assert_eq!(sanitize_ident("p_p_type"), "p_p_p_type");
+        assert_eq!(sanitize_ident("p_id"), "p_id");
 
         assert_eq!(to_upper_ident("eGrant"), "EGrant");
         assert_eq!(to_upper_ident("eWithDrawReq"), "EWithDrawReq");

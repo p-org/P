@@ -118,6 +118,9 @@ There are none in the language. **[D]** Buffers never lose or duplicate a messag
 - **10.6 Collection queries** (`forall`, `exists`, `{ e for x in s }`) have bodies without side effects or choices. If the body fails for any element, the query is an error, whatever the order.
 - **10.7 Named tuples** keep their field names inside `any`.
 - **10.8 A declaration** `var x = e;` runs each time it is reached, so in a loop `x` starts anew in each round. `x` ends with its block. The value of a field is a constant, and the field has it before any code of the machine runs.
+- **10.9 A constant** `const N = 3;` stands for its value wherever its name is used. The compiler computes it, so there it reports an integer that does not fit, instead of wrapping. Constants can use each other in any order, but not in a circle.
+- **10.10 `switch (e) { case a, b { ... } default { ... } }`** evaluates `e` once and runs the block of the case with an equal value, or else the `default`. Exactly one block runs. The values are constants, and no two are equal. Without a `default`, the cases must name every value of an enum, or both booleans. `break` and `continue` act on the loop around the `switch`.
+- **10.11 Names of enum values.** Several enums can have a value with the same name. A name alone means the value of the enum that its place asks for. If no place says which one, it is an error, and `Color.RED` is the way to write it.
 
 ## 11. Lean
 

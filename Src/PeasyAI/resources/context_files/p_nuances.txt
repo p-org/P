@@ -1,7 +1,7 @@
 <sytax_nuances>
-1. Switch case statements are NOT supported in P. Instead, use IfThenElse statements as described in <about_if_then_else_statement></about_if_then_else_statement> tags.
+1. A `switch` has no fall-through and no `break`, as described in <about_switch_statement></about_switch_statement> tags.
 2. Usage of 'with' keyword is VALID ONLY in the syntax of event handlers as described in <about_event_handler_with_goto></about_event_handler_with_goto> tags.
-3. 'const' keyword is NOT supported in P. Constants in P are defined as described in <about_variables_in_machine></about_variables_in_machine> tags.
+3. A constant is declared at the top level, `const N: int = 3;`, not in a machine or a function.
 4. 'is' operator is NOT supported in the P language.
 5. 'self' keyword is NOT supported in the P language.
 6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack (seq), add, remove (set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). indexOf(), push() and other library functions of other programming languages are NOT supported in P.
@@ -15,14 +15,14 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 5. Named function at entry CANNOT take more than 1 parameter, as described in <about_functions_in_machine></about_functions_in_machine> tags.
 6. Exit functions cannot have parameters.
 7. The target machine in a `send` statement must be a variable of the same type as the target machine.
-8. The logical not operator `!` must be used with parentheses: `!(expr in expr)`.
-9. '!in' and 'not in' are not supported for collection membership checks.
+8. To check that a collection does not contain something, write `x !in c`. `!x in c` is an error.
+9. Handlers can leave out the type of their parameter: `on eReq do (r) { ... }`.
 10. Default values for types are obtained using 'default(type)' syntax.
 11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
 12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
 13. The `ignore` statement must list the event names: `ignore eventList;`.
 14. Formatted strings use a specific syntax: `format("formatString {0} {1}", arg1, arg2)`.
-15. Creating a single field named tuple requires a trailing comma after the value assignment, as described in <create_named_tuple_value><create_named_tuple_value> tags.
+15. A named tuple with one field is written `(reqId = 10)`, and a tuple without names `(10,)`.
 16. User defined types are assigned values using named tuples as detailed in <create_named_tuple_value></create_named_tuple_value> tags.
 17. Do NOT access functions contained inside of other machines.
 18. Entry functions in spec machines CANNOT take any parameter.

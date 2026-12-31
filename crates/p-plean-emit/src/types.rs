@@ -690,7 +690,9 @@ pub(crate) fn sanitize_ident(raw: &str) -> String {
     if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
         s.insert(0, '_');
     }
-    if is_lean_keyword(&s) {
+    // `type_` becomes `type__`, so that it differs from the new name of `type`.
+    let word = s.trim_end_matches('_');
+    if word.is_empty() || is_lean_keyword(word) {
         s.push('_');
     }
     s
@@ -717,107 +719,315 @@ pub fn sanitize_module_name(raw: &str) -> String {
     s
 }
 
-fn is_lean_keyword(s: &str) -> bool {
-    matches!(
-        s,
-        // Lean 4 language keywords & core syntax
-        "abbrev"
-            | "attribute"
-            | "axiom"
-            | "break"
-            | "by"
-            | "calc"
-            | "catch"
-            | "class"
-            | "continue"
-            | "decide"
-            | "def"
-            | "deriving"
-            | "do"
-            | "elab"
-            | "else"
-            | "end"
-            | "example"
-            | "exists"
-            | "export"
-            | "finally"
-            | "for"
-            | "forall"
-            | "from"
-            | "fun"
-            | "have"
-            | "if"
-            | "import"
-            | "in"
-            | "inductive"
-            | "instance"
-            | "lemma"
-            | "let"
-            | "local"
-            | "macro"
-            | "match"
-            | "mut"
-            | "mutual"
-            | "namespace"
-            | "nomatch"
-            | "noncomputable"
-            | "opaque"
-            | "open"
-            | "partial"
-            | "private"
-            | "protected"
-            | "pure"
-            | "return"
-            | "scoped"
-            | "section"
-            | "set_option"
-            | "show"
-            | "sorry"
-            | "structure"
-            | "syntax"
-            | "then"
-            | "theorem"
-            | "throw"
-            | "try"
-            | "universe"
-            | "unsafe"
-            | "variable"
-            | "where"
-            | "while"
-            | "with"
-            // Lean core sorts & PLean built-in type/module constants
-            | "Prop"
-            | "Type"
-            | "Sort"
-            | "PLean"
-            | "PSet"
-            | "PMap"
-            // PLean DSL keywords & `#gen_module`-reserved identifiers
-            | "pmodule"
-            | "paxiom"
-            | "pinstance"
-            | "pnew"
-            | "function"
-            | "system"
-            | "observes"
-            | "done_with"
-            | "decreasing"
-            | "new_sends"
-            | "ref"
-            | "GW"
-            | "HM"
-            | "prog"
-            | "InitConditions"
-            | "AllInv"
-            | "NoHalt"
-            | "Transient"
-            | "Waiting"
-            | "safe"
-            | "safe_fifo"
-            | "hs"
-            | "pref"
-            | "suff"
-            | "exit"
-            | "start"
-    )
+/// Whether the emitted files need another name for something called `s`.
+pub fn is_lean_keyword(s: &str) -> bool {
+    LEAN_WORDS.contains(&s) || TAKEN_NAMES.contains(&s)
 }
+
+/// Every word that Lean reads as a token of its own once PLean is imported. The test
+/// `live_every_word_of_lean_is_renamed` compares it with Lean's own table.
+const LEAN_WORDS: &[&str] = &[
+    "Alethe",
+    "CPC",
+    "Lemma",
+    "Obligation",
+    "Proof",
+    "Prop",
+    "Sort",
+    "StateRefT",
+    "Theorem",
+    "Type",
+    "abbrev",
+    "add_decl_doc",
+    "announce",
+    "as",
+    "assert",
+    "assert_not_exists",
+    "assert_not_imported",
+    "at",
+    "attribute",
+    "axiom",
+    "bif",
+    "binder_predicate",
+    "break",
+    "builtin_cbv_simproc",
+    "builtin_cbv_simproc_decl",
+    "builtin_dsimproc",
+    "builtin_dsimproc_decl",
+    "builtin_grind_propagator",
+    "builtin_initialize",
+    "builtin_simproc",
+    "builtin_simproc_decl",
+    "by",
+    "by_elab",
+    "calc",
+    "case",
+    "catch",
+    "cbv_eval",
+    "cbv_simproc",
+    "cbv_simproc_decl",
+    "class",
+    "coinductive",
+    "coinductive_fixpoint",
+    "cold",
+    "continue",
+    "crush_map",
+    "crush_map_sort",
+    "dbg_trace",
+    "declare_bitwise_int_theorems",
+    "declare_bitwise_uint_theorems",
+    "declare_command_config_elab",
+    "declare_command_config_elab_legacy",
+    "declare_config_elab",
+    "declare_config_elab_legacy",
+    "declare_core_config_elab",
+    "declare_decidable_int_quantifiers",
+    "declare_decidable_uint_quantifiers",
+    "declare_eval_bin",
+    "declare_eval_bin_bitwise",
+    "declare_eval_bin_bool_pred",
+    "declare_int_theorems",
+    "declare_simp_like_tactic",
+    "declare_sint_simprocs",
+    "declare_syntax_cat",
+    "declare_term_config_elab",
+    "declare_uint_simprocs",
+    "declare_uint_theorems",
+    "decreasing",
+    "decreasing_by",
+    "def",
+    "def_eval_config_item",
+    "defer",
+    "deprecated_module",
+    "deprecated_syntax",
+    "deriving",
+    "do",
+    "docs_to_verso",
+    "done_with",
+    "dsimproc",
+    "dsimproc_decl",
+    "elab",
+    "elab_rules",
+    "elab_stx_quot",
+    "else",
+    "end",
+    "entry",
+    "enum",
+    "eval_prec",
+    "eval_prio",
+    "event",
+    "eventset",
+    "example",
+    "exists",
+    "export",
+    "extends",
+    "finally",
+    "for",
+    "forall",
+    "foreach",
+    "from",
+    "fun",
+    "function",
+    "generalizing",
+    "goto",
+    "grind_annotated",
+    "grind_pattern",
+    "grind_propagator",
+    "have",
+    "haveI",
+    "hiding",
+    "hot",
+    "idbg",
+    "if",
+    "ignore",
+    "import",
+    "in",
+    "include",
+    "include_str",
+    "inductive",
+    "inductive_fixpoint",
+    "inferInstanceAs",
+    "infix",
+    "infixl",
+    "infixr",
+    "init_grind_norm",
+    "init_quot",
+    "initialize",
+    "instance",
+    "invariant",
+    "is",
+    "leading_parser",
+    "let",
+    "letI",
+    "let_delayed",
+    "let_expr",
+    "let_fun",
+    "let_tmp",
+    "liveness",
+    "local",
+    "logNamedError",
+    "logNamedErrorAt",
+    "logNamedWarning",
+    "logNamedWarningAt",
+    "machine",
+    "macro",
+    "macro_rules",
+    "match",
+    "match_expr",
+    "matches",
+    "max_prec",
+    "meta",
+    "mod_cast",
+    "monotonicity_by",
+    "multicast",
+    "mut",
+    "mutual",
+    "namespace",
+    "nat_lit",
+    "new_sends",
+    "no_index",
+    "nofun",
+    "nomatch",
+    "noncomputable",
+    "nonrec",
+    "norm_cast_add_elim",
+    "notation",
+    "observes",
+    "omit",
+    "on",
+    "opaque",
+    "open",
+    "partial",
+    "partial_fixpoint",
+    "paxiom",
+    "pdata",
+    "pinstance",
+    "pmodule",
+    "pnew",
+    "postfix",
+    "prefix",
+    "private",
+    "protected",
+    "prove",
+    "public",
+    "raise",
+    "recall",
+    "receive",
+    "recommended_spelling",
+    "register_builtin_option",
+    "register_crush_replay",
+    "register_error_explanation",
+    "register_grind_attr",
+    "register_label_attr",
+    "register_linter_set",
+    "register_lowering",
+    "register_option",
+    "register_parser_alias",
+    "register_replay_rule",
+    "register_simp_attr",
+    "register_sym_dsimp",
+    "register_sym_simp",
+    "register_sym_simp_attr",
+    "register_tactic_tag",
+    "renaming",
+    "repeat",
+    "reprove",
+    "return",
+    "run_cmd",
+    "run_elab",
+    "run_meta",
+    "scoped",
+    "seal",
+    "section",
+    "send",
+    "set_library_suggestions",
+    "set_option",
+    "show",
+    "show_panel_widgets",
+    "show_term",
+    "show_term_elab",
+    "simproc",
+    "simproc_decl",
+    "some_send",
+    "sorry",
+    "spec",
+    "start",
+    "state",
+    "structure",
+    "suffices",
+    "syntax",
+    "system",
+    "tactic_alt",
+    "tactic_extension",
+    "tactic_name",
+    "tactic_tag",
+    "targets",
+    "termination_by",
+    "test_extern",
+    "then",
+    "theorem",
+    "throwError",
+    "throwErrorAt",
+    "throwNamedError",
+    "throwNamedErrorAt",
+    "trailing_parser",
+    "try",
+    "type",
+    "unif_hint",
+    "universe",
+    "unless",
+    "unlock_limits",
+    "unsafe",
+    "unseal",
+    "until",
+    "using",
+    "var",
+    "variable",
+    "where",
+    "while",
+    "with",
+    "with_annotate_term",
+    "with_weak_namespace",
+    "without_expected_type",
+];
+
+/// Names that Lean, PLean or `#gen_module` use for something else.
+const TAKEN_NAMES: &[&str] = &[
+    "decide",
+    "lemma",
+    "pure",
+    "throw",
+    "PLean",
+    "PSet",
+    "PMap",
+    "ref",
+    "GW",
+    "HM",
+    "prog",
+    "InitConditions",
+    "AllInv",
+    "NoHalt",
+    "Transient",
+    "Waiting",
+    "safe",
+    "safe_fifo",
+    "hs",
+    "pref",
+    "suff",
+    "exit",
+    // What every structure and enumeration has in Lean.
+    "mk",
+    "rec",
+    "recOn",
+    "casesOn",
+    "noConfusion",
+    "noConfusionType",
+    "ctorIdx",
+    "toCtorIdx",
+    "ctorElim",
+    "ctorElimType",
+    "ofNat",
+    "ofNat_ctorIdx",
+    "_sizeOf_1",
+    "_sizeOf_inst",
+];

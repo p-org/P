@@ -16,7 +16,7 @@ var, type, enum, event, on, do, goto, data, send, announce, receive, case, raise
 
 Here is the P enums guide:
 <P_enums_guide>
-1. Enum values in P are considered as global constants and must have unique name.
+1. Enum values in P are global constants. Several enums can have a value with the same name: write `Color.GREEN` where the place does not say which one is meant.
 2. Enums by default are given integer values starting from 0 (if no values are assigned to the elements).
 3. Enums in P can be coerced to int.
 4. If an enum is used in a user defined type declaration, the enum identifier cannot be a reserved keyword listed in the <reserved_keywords></reserved_keywords> tags.
@@ -45,6 +45,32 @@ fun CheckStatus() {
   assert (status to int) == 500;
 }
 </enum_declaration_with_values_example>
+
+Here is an example of enums that share the name of a value:
+<enums_with_the_same_value_name_example>
+enum tColor { RED, GREEN, NONE }
+enum tLight { GREEN, YELLOW, NONE }
+
+fun Next(light: tLight): tLight {
+  // the type of `light` says which GREEN this is
+  if (light == GREEN) { return YELLOW; }
+  assert tColor.NONE != tColor.GREEN;
+  return tLight.GREEN;
+}
+</enums_with_the_same_value_name_example>
+
+Constants are declared at the top level:
+Syntax:: const name: type = value;
+The value is a number, a string, a boolean, an enum value, an event, a collection or tuple of these, another constant, or a calculation with integers. The type can be left out.
+<constants_example>
+const NUM_NODES: int = 3;
+const QUORUM = NUM_NODES / 2 + 1;
+const NAMES = ["a", "b", "c"];
+
+fun IsMajority(votes: set[int]): bool {
+  return votes.size() >= QUORUM;
+}
+</constants_example>
 </P_enums_guide>
 
 Here is the P types guide:
@@ -125,20 +151,13 @@ pair = (x, y);
 
 <create_named_tuple_value>
 A named tuple value can be created using the following syntax:
-Syntax:: (iden = rvalue,) for a single field named tuple value, or (iden = rvalue (, iden = rvalue)+) for a named tuple with multiple fields.
-A trailing comma is required after the value assignment in a single field named tuple. The TYPE of such a tuple has no trailing comma: (reqId: int).
+Syntax:: (iden = rvalue (, iden = rvalue)*)
 
 Here is an example of creating a single field named tuple value:
 <creating_single_field_named_tuple_value_example>
 var req: (reqId: int);
-req = (reqId = 10,);
+req = (reqId = 10);
 </creating_single_field_named_tuple_value_example>
-
-Here is an incorrect example of creating a single field named tuple value:
-<creating_single_field_named_tuple_value_incorrect_example>
-var req: (reqId: int);
-req = (reqId = 10); // Missing comma
-</creating_single_field_named_tuple_value_incorrect_example>
 
 Here is an example of creating a named tuple with multiple fields:
 <creating_named_tuple_with_multiple_fields_example>
@@ -616,10 +635,9 @@ foreach(iter in values(rooms))
 <about_in_expression>
 1. P provides the in operation to check if an element (or key in the case of a map) belongs to a collection.
 2. The in expression evaluates to true if the collection contains the element and false otherwise.
-3. !in is NOT supported in P.
-4. 'not in' is NOT supported in P.
+3. `x !in c` is the opposite of `x in c`. There is no `not in`.
 
-Syntax:: expr_e in expr_c
+Syntax:: expr_e in expr_c, expr_e !in expr_c
 expr_e is the element (or key in the case of map) and expr_c is the collection value.
 
 Here is an example of checking whether an element is contained in a collection:
@@ -631,7 +649,7 @@ var i: int;
 if(rr in sq && rr in values(mp) && i in mp) { 
   // do something 
 }
-if (!(rr in sq)) {
+if (rr !in sq) {
   // do something else
 }
 </in_expression_example>
@@ -914,17 +932,12 @@ print format("{0} {1}, and {2} is {3}!", h, w, tup.0, tup.1);
 P supports two unary operations:
 1. - on integers and floats values (i.e., negation) and 
 2. ! on boolean values (i.e., logical not). 
-3. !in is NOT supported in P.
 
-Here is an example that shows an incorrect usage of the logical not operation with the in expression:
-<incorrect_use_of_logical_not_operation_example>
+To check that a collection does not contain something, write `!in`. `!x in c` is an error, as it means `(!x) in c`.
+<not_in_example>
 assert resp.roomNum !in roomAssignments, "Room double booked!";
-</incorrect_use_of_logical_not_operation_example>
+</not_in_example>
 
-Here is an example that shows the correct way of using the logical not operation with the in expression:
-<correct_use_of_logical_not_operation_example>
-assert !(resp.roomNum in roomAssignments), "Room double booked!";
-</correct_use_of_logical_not_operation_example>
 </about_negation_and_not>
 
 <about_arithmetic>
@@ -1112,6 +1125,41 @@ else
 }
 </if_else_statement_example>
 </about_if_then_else_statement>
+
+<about_switch_statement>
+A `switch` runs the block of the case that has the value.
+Syntax:: switch (expr) { case value (, value)* { ... } ... default { ... } }
+1. Every case has its statements in braces, without a colon. Exactly one block runs: there is no fall-through, and no `break` at the end of a case.
+2. The values are constants: numbers, strings, booleans, enum values, events and `const` names. Use `if` for other conditions.
+3. `default` comes last. It can only be left out if the cases name every value of an enum, or both booleans.
+4. `break` and `continue` in a case belong to the loop around the `switch`.
+
+<switch_statement_example>
+enum tStatus { OK, BUSY, FAILED }
+
+fun Describe(status: tStatus, tries: int): string {
+  switch (tries) {
+    case 0, 1 { return "early"; }
+    default { }
+  }
+  switch (status) {
+    case OK { return "ok"; }
+    case BUSY, FAILED { return "try again"; }
+  }
+}
+</switch_statement_example>
+
+<switch_statement_incorrect_example>
+enum tStatus { OK, BUSY, FAILED }
+
+fun Describe(status: tStatus): string {
+  switch (status) {
+    case OK: return "ok";
+    default: return "try again";
+  }
+}
+</switch_statement_incorrect_example>
+</about_switch_statement>
 
 <about_break_and_continue_statement>
 break and continue statements in P are just like in other popular programming languages like C, C# or Java to break out of the while loop or to continue to the next iteration of the loop respectively.
@@ -1392,9 +1440,9 @@ fun WaitForTime(timer: Timer, time: int)
 </about_receive_statement>
 
 <additional_instructions>
-1. Switch case statements are NOT supported in P. Instead, use IfThenElse statements as described in <about_if_then_else_statement></about_if_then_else_statement> tags.
+1. A `switch` has no fall-through and no `break`, as described in <about_switch_statement></about_switch_statement> tags.
 2. Usage of 'with' keyword is VALID ONLY in the syntax of event handlers as described in <about_event_handler_with_goto></about_event_handler_with_goto> tags.
-3. 'const' keyword is NOT supported in P. Constants in P are defined as described in <about_variables_in_machine></about_variables_in_machine> tags.
+3. A constant is declared at the top level, `const N: int = 3;`, not in a machine or a function.
 4. 'is' operator is NOT supported in the P language.
 5. 'self' keyword is NOT supported in the P language.
 6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack (seq), add, remove (set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). indexOf(), push() and other library functions of other programming languages are NOT supported in P.
@@ -1408,14 +1456,14 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 5. Named function at entry CANNOT take more than 1 parameter, as described in <about_functions_in_machine></about_functions_in_machine> tags.
 6. Exit functions cannot have parameters.
 7. The target machine in a `send` statement must be a variable of the same type as the target machine.
-8. The logical not operator `!` must be used with parentheses: `!(expr in expr)`.
-9. '!in' and 'not in' are not supported for collection membership checks.
+8. To check that a collection does not contain something, write `x !in c`. `!x in c` is an error.
+9. Handlers can leave out the type of their parameter: `on eReq do (r) { ... }`.
 10. Default values for types are obtained using 'default(type)' syntax.
 11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
 12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
 13. The `ignore` statement must list the event names: `ignore eventList;`.
 14. Formatted strings use a specific syntax: `format("formatString {0} {1}", arg1, arg2)`.
-15. Creating a single field named tuple requires a trailing comma after the value assignment, as described in <create_named_tuple_value><create_named_tuple_value> tags.
+15. A named tuple with one field is written `(reqId = 10)`, and a tuple without names `(10,)`.
 16. User defined types are assigned values using named tuples as detailed in <create_named_tuple_value></create_named_tuple_value> tags.
 17. Do NOT access functions contained inside of other machines.
 18. Entry functions in spec machines CANNOT take any parameter.
@@ -1696,6 +1744,7 @@ state EncounteredError {
 Syntax:: on eNameList do funName;
 eNameList should STRICTLY contain only one or more event names.
 The parameter of funName should STRICTLY be same as the payloadType of eName.
+A function body after `do` can name the payload. Its type comes from the event: `on eRead do (client) { send client, eResp; }`.
 
 Here is an example of event handler:
 <event_handler_example>

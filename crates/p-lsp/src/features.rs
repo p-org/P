@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, LabelStyle, Severity, codes};
+use p_sema::constants::constant_text;
 use p_sema::hir::{
     EVENT_HALT, EVENT_NULL, FunId, FunRole, HirExpr, HirExprKind, HirLValue, HirLValueKind,
     HirStmt, HirTestDecl, MachineId, Program, PureId, VarId, VarRole,
@@ -362,6 +363,13 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
             let m = &prog.modules[mod_id.0 as usize];
             format_md_block(&format!("module {}", m.name), &[])
         }
+        SymbolRef::Const(id) => {
+            let c = &prog.consts[id.0 as usize];
+            let ty = format_type(&c.ty, prog);
+            let value = c.value.as_ref().map(|v| constant_text(prog, v));
+            let text = value.unwrap_or_else(|| "?".to_string());
+            format_md_block(&format!("const {}: {ty} = {text};", c.name), &[])
+        }
         SymbolRef::SpecGroup(id) => {
             let group = &prog.spec_groups[id.0 as usize];
             let specs: Vec<&str> = (group.specs.iter())
@@ -624,7 +632,6 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
     if symbol_name(prog, sym) == Some(new_name) {
         return Ok(());
     }
-
     match sym {
         SymbolRef::TypeDef(_)
         | SymbolRef::ForeignType(_)
@@ -833,6 +840,14 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
             }
         }
         SymbolRef::SpecGroup(_) => check_type_ns_conflict(prog, new_name, sym)?,
+        SymbolRef::Const(_) => {
+            check_global_value_ns_conflict(prog, new_name, sym)?;
+            // The checked program has values in place of constants, so it does not say where a
+            // variable with this name would hide the constant.
+            if prog.vars.iter().any(|v| v.name == new_name) {
+                return Err(format!("a variable is already called '{new_name}'"));
+            }
+        }
         SymbolRef::Test(id) => {
             if prog
                 .test_by_name
@@ -944,6 +959,11 @@ fn check_global_value_ns_conflict(
         && ignore != SymbolRef::Var(vid)
     {
         return Err(format!("global param '{new_name}' is already declared"));
+    }
+    if let Some(&id) = prog.const_by_name.get(new_name)
+        && ignore != SymbolRef::Const(id)
+    {
+        return Err(format!("constant '{new_name}' is already declared"));
     }
     Ok(())
 }
@@ -1664,6 +1684,7 @@ fn symbol_name(prog: &Program, sym: SymbolRef) -> Option<&str> {
         SymbolRef::Var(id) => prog.vars[id.0 as usize].name.as_str(),
         SymbolRef::Module(id) => prog.modules[id.0 as usize].name.as_str(),
         SymbolRef::SpecGroup(id) => prog.spec_groups[id.0 as usize].name.as_str(),
+        SymbolRef::Const(id) => prog.consts[id.0 as usize].name.as_str(),
         SymbolRef::Test(id) => prog.tests[id.0 as usize].name.as_str(),
         SymbolRef::Impl(id) => prog.impls[id.0 as usize].name.as_str(),
         SymbolRef::Invariant(id) => prog.verif.invariants[id.0 as usize].name.as_str(),
@@ -2000,6 +2021,11 @@ fn collect_stmt_nested_locals(stmt: &Stmt, offset: u32, out: &mut Vec<String>) {
         Stmt::For { vars, body, .. } => {
             out.extend(vars.iter().map(|v| v.as_str().to_string()));
             collect_stmt_nested_locals(body, offset, out);
+        }
+        Stmt::Switch { cases, default, .. } => {
+            for body in cases.iter().map(|c| &c.body).chain(default.as_deref()) {
+                collect_stmt_nested_locals(body, offset, out);
+            }
         }
         Stmt::Receive { cases, .. } => {
             for c in cases {
@@ -2400,6 +2426,9 @@ fn find_recv_case_at(file: &ProgramFile, sp: Span) -> Option<(usize, &RecvCase)>
             Stmt::While { body, .. } | Stmt::Foreach { body, .. } | Stmt::For { body, .. } => {
                 walk_stmt(body, sp)
             }
+            Stmt::Switch { cases, default, .. } => (cases.iter().map(|c| &c.body))
+                .chain(default.as_deref())
+                .find_map(|body| walk_stmt(body, sp)),
             _ => None,
         }
     }
@@ -2750,6 +2779,19 @@ pub fn document_symbols(snap: &AnalysisSnapshot, uri: &str) -> Vec<DocumentSymbo
                     symbols.push(sym);
                 }
             }
+            TopDecl::Const(c) => {
+                if let Some(sym) = make_doc_symbol(
+                    sf,
+                    c.name.as_str(),
+                    Some("const".to_string()),
+                    symbol_kind::CONSTANT,
+                    c.span,
+                    c.name.span,
+                    None,
+                ) {
+                    symbols.push(sym);
+                }
+            }
             TopDecl::GlobalParam(gp) => {
                 for name in &gp.names {
                     if let Some(sym) = make_doc_symbol(
@@ -2992,6 +3034,7 @@ const P_KEYWORDS: &[&str] = &[
     "check",
     "choose",
     "cold",
+    "const",
     "continue",
     "cover",
     "creates",
@@ -3054,6 +3097,7 @@ const P_KEYWORDS: &[&str] = &[
     "start",
     "state",
     "string",
+    "switch",
     "system",
     "test",
     "this",
@@ -3319,6 +3363,13 @@ pub fn completions(snap: &AnalysisSnapshot, uri: &str, pos: Position) -> Vec<Com
                 group.name.to_string(),
                 completion_item_kind::MODULE,
                 Some("specs".to_string()),
+            );
+        }
+        for c in &prog.consts {
+            push_item(
+                c.name.to_string(),
+                completion_item_kind::CONSTANT,
+                Some(format_type(&c.ty, prog)),
             );
         }
         for m in &prog.modules {

@@ -9,9 +9,10 @@ use p_syntax::ast::{self, BinOp, CastKind, Expr, Ident, LValue, ProgramFile, Stm
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
+use crate::constants::{check_constants, check_field_values};
 use crate::env::{
-    AstIndex, alloc_var, check_global_param_collision, lookup_action_condition, lookup_fun_body,
-    resolve_event_ref, resolve_type_expr,
+    AstIndex, alloc_var, check_global_param_collision, handler_param_type, lookup_action_condition,
+    lookup_fun_body, resolve_event_ref, resolve_type_expr,
 };
 use crate::hir::{
     EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,
@@ -284,6 +285,7 @@ pub fn check_function_bodies(
     diag: &mut DiagnosticBag,
 ) -> Result<(), StrictAbort> {
     // The bodies need the types that these give to fields.
+    check_constants(files, ast_index, prog, diag)?;
     check_field_values(files, ast_index, prog, diag)?;
 
     let fun_count = prog.funs.len();
@@ -302,136 +304,6 @@ pub fn check_function_bodies(
         check_single_fun_body(fid, body, prog, diag)?;
     }
     Ok(())
-}
-
-/// Checks the constants that machine and spec fields start with.
-fn check_field_values(
-    files: &[ProgramFile],
-    ast_index: &AstIndex,
-    prog: &mut Program,
-    diag: &mut DiagnosticBag,
-) -> Result<(), StrictAbort> {
-    for m_idx in 0..prog.machines.len() {
-        let mid = MachineId(m_idx as u32);
-        let Some(&(file, decl)) = ast_index.machine_asts.get(&mid) else {
-            continue;
-        };
-        let ast::TopDecl::Machine(m) = &files[file].decls[decl] else {
-            continue;
-        };
-        for vd in &m.vars {
-            let (Some(name), Some(init)) = (vd.names.first(), &vd.init) else {
-                continue;
-            };
-            let vid = prog.machines[m_idx].var_by_name.get(&name.name).copied();
-            let Some(vid) = vid.filter(|v| prog.vars[v.0 as usize].span == name.span) else {
-                continue; // reported as a duplicate
-            };
-            let mut ctx = BodyChecker {
-                fid: FunId(0),
-                owner: Some(mid),
-                locals: FxHashMap::default(),
-                loop_depth: 0,
-                alias: None,
-                verif_mode: false,
-                quant_binders: Vec::new(),
-                prog,
-                diag,
-            };
-            if let Some((what, span)) = ctx.taken_by_constant(&name.name) {
-                ctx.report_taken(name, what, span)?;
-            }
-            let declared = vd
-                .ty
-                .is_some()
-                .then(|| ctx.prog.vars[vid.0 as usize].ty.clone());
-            let value = match is_constant_syntax(init) {
-                true => constant_value(ctx.check_expr_with(init, declared.as_ref())?),
-                false => Err(init.span()),
-            };
-            let value = match value {
-                Ok(value) => value,
-                Err(span) => {
-                    diag.report(
-                        Diagnostic::error(
-                            span,
-                            format!(
-                                "the value of field '{}' must be a constant, such as a number, a \
-                                 string or an enum value",
-                                name.as_str()
-                            ),
-                        )
-                        .with_code(codes::E_FIELD_VALUE)
-                        .with_help("set the field in the entry of the start state instead"),
-                    )?;
-                    continue;
-                }
-            };
-            if let Some(ty) = declared {
-                ctx.check_assignable(&ty, &value.ty, value.span)?;
-            } else {
-                ctx.prog.vars[vid.0 as usize].ty = value.ty.clone();
-                ctx.record_expr_type(name.span, &value.ty);
-            }
-            prog.vars[vid.0 as usize].init = Some(value);
-        }
-    }
-    Ok(())
-}
-
-/// Whether `e` can be a constant. A name can still turn out to be a variable.
-fn is_constant_syntax(e: &Expr) -> bool {
-    match e {
-        Expr::Ident(_)
-        | Expr::Bool(..)
-        | Expr::Int(..)
-        | Expr::Float(..)
-        | Expr::String(..)
-        | Expr::Halt(_) => true,
-        Expr::Unary { op, expr, .. } => {
-            *op == UnaryOp::Neg && matches!(**expr, Expr::Int(..) | Expr::Float(..))
-        }
-        Expr::Tuple(es, _) | Expr::Seq(es, _) | Expr::Set(es, _) => {
-            es.iter().all(is_constant_syntax)
-        }
-        Expr::Map(pairs, _) => pairs
-            .iter()
-            .all(|(k, v)| is_constant_syntax(k) && is_constant_syntax(v)),
-        Expr::NamedTuple(fs, _) => fs.iter().all(|(_, e)| is_constant_syntax(e)),
-        _ => false,
-    }
-}
-
-/// `e` as a value that every backend can write without computing anything, or the part of it that
-/// is a variable.
-fn constant_value(mut e: HirExpr) -> Result<HirExpr, Span> {
-    e.kind = match e.kind {
-        HirExprKind::Var(_) => return Err(e.span),
-        HirExprKind::Unary { op, expr } => match expr.kind {
-            HirExprKind::Int(n) => HirExprKind::Int(-n),
-            HirExprKind::Float(x) => HirExprKind::Float(-x),
-            _ => HirExprKind::Unary { op, expr },
-        },
-        HirExprKind::Tuple(es) => HirExprKind::Tuple(
-            es.into_iter()
-                .map(constant_value)
-                .collect::<Result<_, _>>()?,
-        ),
-        HirExprKind::Collection { op, args } => HirExprKind::Collection {
-            op,
-            args: args
-                .into_iter()
-                .map(constant_value)
-                .collect::<Result<_, _>>()?,
-        },
-        HirExprKind::NamedTuple(fs) => HirExprKind::NamedTuple(
-            fs.into_iter()
-                .map(|(n, e)| constant_value(e).map(|e| (n, e)))
-                .collect::<Result<_, _>>()?,
-        ),
-        kind => kind,
-    };
-    Ok(e)
 }
 
 /// Runs Pass 2C: call-graph capability propagation, capability restrictions, and `creates` inference.
@@ -766,7 +638,7 @@ impl<'a> BodyChecker<'a> {
             .is_some_and(|mid| self.prog.machines[mid.0 as usize].is_monitor())
     }
 
-    fn record_expr_type(&mut self, span: Span, ty: &PType) {
+    pub(crate) fn record_expr_type(&mut self, span: Span, ty: &PType) {
         if !ty.is_error() {
             let tid = self.prog.types.intern(ty.clone());
             self.prog.index.record_type(span, tid);
@@ -1146,33 +1018,26 @@ impl<'a> BodyChecker<'a> {
     }
 
     fn lookup_var(&mut self, ident: &Ident) -> Option<VarId> {
-        for frame in self.quant_binders.iter().rev() {
-            if let Some(&vid) = frame.get(&ident.name) {
-                self.prog.index.record_ref(SymbolRef::Var(vid), ident.span);
-                return Some(vid);
-            }
-        }
-        if let Some(&vid) = self.locals.get(&ident.name) {
-            self.prog.index.record_ref(SymbolRef::Var(vid), ident.span);
-            return Some(vid);
-        }
-        if let Some(mid) = self.owner
-            && let Some(&vid) = self.prog.machines[mid.0 as usize]
-                .var_by_name
-                .get(&ident.name)
-        {
-            self.prog.index.record_ref(SymbolRef::Var(vid), ident.span);
-            return Some(vid);
-        }
-        if let Some(&vid) = self.prog.global_param_by_name.get(&ident.name) {
-            self.prog.index.record_ref(SymbolRef::Var(vid), ident.span);
-            return Some(vid);
-        }
-        None
+        let vid = self.find_var(&ident.name)?;
+        self.prog.index.record_ref(SymbolRef::Var(vid), ident.span);
+        Some(vid)
+    }
+
+    pub(crate) fn find_var(&self, name: &SmolStr) -> Option<VarId> {
+        let field = || {
+            let mid = self.owner?;
+            self.prog.machines[mid.0 as usize].var_by_name.get(name)
+        };
+        (self.quant_binders.iter().rev())
+            .find_map(|frame| frame.get(name))
+            .or_else(|| self.locals.get(name))
+            .or_else(field)
+            .or_else(|| self.prog.global_param_by_name.get(name))
+            .copied()
     }
 
     /// What else has this name: an event, an enum value or a global param.
-    fn taken_by_constant(&self, name: &SmolStr) -> Option<(&'static str, Span)> {
+    pub(crate) fn taken_by_constant(&self, name: &SmolStr) -> Option<(&'static str, Span)> {
         let prog = &*self.prog;
         if let Some(vid) = prog.global_param_by_name.get(name) {
             return Some(("a global param", prog.vars[vid.0 as usize].span));
@@ -1180,12 +1045,20 @@ impl<'a> BodyChecker<'a> {
         if let Some(eid) = prog.event_by_name.get(name) {
             return Some(("an event", prog.events[eid.0 as usize].span));
         }
+        if let Some(id) = prog.const_by_name.get(name) {
+            return Some(("a constant", prog.consts[id.0 as usize].span));
+        }
         let (eid, elem) = prog.enum_elem_by_name.get(name)?;
         let elem = &prog.enums[eid.0 as usize].elements[elem.0 as usize];
         Some(("an enum value", elem.span))
     }
 
-    fn report_taken(&mut self, name: &Ident, what: &str, span: Span) -> Result<(), StrictAbort> {
+    pub(crate) fn report_taken(
+        &mut self,
+        name: &Ident,
+        what: &str,
+        span: Span,
+    ) -> Result<(), StrictAbort> {
         let mut d = Diagnostic::error(
             name.span,
             format!("'{}' is already {what}; choose another name", name.as_str()),
@@ -1731,6 +1604,12 @@ impl<'a> BodyChecker<'a> {
                     span: *span,
                 })
             }
+            Stmt::Switch {
+                value,
+                cases,
+                default,
+                span,
+            } => self.check_switch(value, cases, default.as_deref(), *span),
             Stmt::Ctor {
                 interface,
                 names,
@@ -2083,7 +1962,7 @@ impl<'a> BodyChecker<'a> {
                     let mut child_locals = self.locals.clone();
                     if let Some(p) = &c.handler.param {
                         check_global_param_collision(&p.name, "parameter", self.prog, self.diag)?;
-                        let pty = resolve_type_expr(&p.ty, self.prog, self.diag)?;
+                        let pty = handler_param_type(p, &c.events, self.prog, self.diag)?;
                         let vid = alloc_var(
                             self.prog,
                             p.name.name.clone(),
@@ -2234,6 +2113,17 @@ impl<'a> BodyChecker<'a> {
                         span: ident.span,
                     })
                 }
+                None if self.prog.const_by_name.contains_key(&ident.name) => {
+                    let text = format!("cannot assign to constant '{}'", ident.as_str());
+                    self.diag.report(
+                        Diagnostic::error(ident.span, text).with_code(codes::E_INVALID_LVALUE),
+                    )?;
+                    Ok(HirLValue {
+                        kind: HirLValueKind::Error,
+                        ty: PType::Error,
+                        span: ident.span,
+                    })
+                }
                 None => {
                     let var_cands =
                         self.locals
@@ -2376,7 +2266,7 @@ impl<'a> BodyChecker<'a> {
             }
             LValue::Index(base, index, span) => {
                 let hb = self.check_lvalue(base)?;
-                let hi = self.check_expr(index)?;
+                let hi = self.check_expr_with(index, key_and_element(&hb.ty).0)?;
                 match hb.ty.clone() {
                     PType::Seq(elem) => {
                         self.check_assignable(&PType::Int, &hi.ty, hi.span)?;
@@ -2461,15 +2351,11 @@ impl<'a> BodyChecker<'a> {
                         span: ident.span,
                     });
                 }
-                if let Some(&(eid, elem_id)) = self.prog.enum_elem_by_name.get(&ident.name) {
-                    self.prog
-                        .index
-                        .record_ref(SymbolRef::EnumElem(eid, elem_id), ident.span);
-                    return Ok(HirExpr {
-                        kind: HirExprKind::EnumElem(eid, elem_id),
-                        ty: PType::Enum(eid),
-                        span: ident.span,
-                    });
+                if self.prog.enum_elem_by_name.contains_key(&ident.name) {
+                    return self.enum_value(ident, expected);
+                }
+                if let Some(&id) = self.prog.const_by_name.get(&ident.name) {
+                    return Ok(self.constant(id, ident.span));
                 }
                 if let Some(&evid) = self.prog.event_by_name.get(&ident.name) {
                     self.prog
@@ -2499,6 +2385,7 @@ impl<'a> BodyChecker<'a> {
                     .chain(self.quant_binders.iter().flat_map(|s| s.keys()))
                     .chain(self.prog.global_param_by_name.keys())
                     .chain(self.prog.enum_elem_by_name.keys())
+                    .chain(self.prog.const_by_name.keys())
                     .chain(self.prog.event_by_name.keys())
                     .chain(
                         self.owner
@@ -2752,6 +2639,9 @@ impl<'a> BodyChecker<'a> {
             }
             Expr::Seq(..) | Expr::Set(..) | Expr::Map(..) => self.check_literal(expr, expected),
             Expr::FieldAccess { base, field, span } => {
+                if let Some(value) = self.qualified_enum_value(base, field, *span)? {
+                    return Ok(value);
+                }
                 let hb = self.check_expr(base)?;
                 match hb.ty.clone() {
                     PType::NamedTuple(fields) => {
@@ -2918,7 +2808,7 @@ impl<'a> BodyChecker<'a> {
             }
             Expr::Index { base, index, span } => {
                 let hb = self.check_expr(base)?;
-                let hi = self.check_expr(index)?;
+                let hi = self.check_expr_with(index, key_and_element(&hb.ty).0)?;
                 match hb.ty.clone() {
                     PType::Seq(elem) => {
                         self.check_assignable(&PType::Int, &hi.ty, hi.span)?;
@@ -3173,9 +3063,24 @@ impl<'a> BodyChecker<'a> {
             Expr::Binary { op, lhs, rhs, span } => {
                 let (hl, hr) = match op {
                     // '[] == log'
-                    BinOp::Eq | BinOp::Ne if has_literal(lhs) && !has_literal(rhs) => {
+                    BinOp::Eq | BinOp::Ne if self.needs_type(lhs) && !self.needs_type(rhs) => {
                         let hr = self.check_expr(rhs)?;
                         (self.check_expr_with(lhs, Some(&hr.ty))?, hr)
+                    }
+                    BinOp::In if self.is_shared_enum_value(lhs) => {
+                        let hr = self.check_expr(rhs)?;
+                        let element = match &hr.ty {
+                            PType::Seq(t) | PType::Set(t) | PType::Map(t, _) => Some(&**t),
+                            _ => None,
+                        };
+                        (self.check_expr_with(lhs, element)?, hr)
+                    }
+                    BinOp::In if has_literal(rhs) => {
+                        let hl = self.check_expr(lhs)?;
+                        let elements = PType::Set(Box::new(hl.ty.clone()));
+                        let is_enum = matches!(hl.ty, PType::Enum(_));
+                        let hr = self.check_expr_with(rhs, is_enum.then_some(&elements))?;
+                        (hl, hr)
                     }
                     BinOp::Eq | BinOp::Ne => {
                         let hl = self.check_expr(lhs)?;
@@ -3460,6 +3365,7 @@ impl<'a> BodyChecker<'a> {
                 })
             }
             Expr::Choose { arg, span } => {
+                let elements = expected.map(|t| PType::Set(Box::new(t.clone())));
                 if self.verif_mode {
                     self.diag.report(
                         Diagnostic::error(
@@ -3487,7 +3393,7 @@ impl<'a> BodyChecker<'a> {
                         span: *span,
                     }),
                     Some(sub) => {
-                        let hs = self.check_expr(sub)?;
+                        let hs = self.check_expr_with(sub, elements.as_ref())?;
                         if hs.ty.is_error() {
                             return Ok(err_expr(*span));
                         }

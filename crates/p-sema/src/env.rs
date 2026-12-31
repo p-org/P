@@ -6,21 +6,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
 use p_syntax::ast::{
-    self, EventRef, FunDecl, HandlerRef, Ident, MachineDecl, MachineKind, ProgramFile, StateItem,
-    Temperature, TopDecl, TypeExpr,
+    self, EventRef, FunDecl, HandlerParam, HandlerRef, Ident, MachineDecl, MachineKind,
+    ProgramFile, StateItem, Temperature, TopDecl, TypeExpr,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
 use crate::hir::{
-    EVENT_HALT, EVENT_NULL, EnumElemId, EnumId, EventId, EventSetId, ForeignTypeId, FunId, FunRole,
-    HirAction, HirEnum, HirEnumElem, HirEvent, HirEventSet, HirFun, HirInterface, HirMachine,
-    HirModuleDecl, HirPure, HirSpecGroup, HirState, HirStateAction, HirTestDecl, HirTypeDef,
-    HirVar, ImplId, InterfaceId, MachineId, ModuleId, Program, PureId, SpecGroupId, StateId,
-    TestId, TypeDefId, VarId, VarRole,
+    ConstId, EVENT_HALT, EVENT_NULL, EnumElemId, EnumId, EventId, EventSetId, ForeignTypeId, FunId,
+    FunRole, HirAction, HirConst, HirEnum, HirEnumElem, HirEvent, HirEventSet, HirFun,
+    HirInterface, HirMachine, HirModuleDecl, HirPure, HirSpecGroup, HirState, HirStateAction,
+    HirTestDecl, HirTypeDef, HirVar, ImplId, InterfaceId, MachineId, ModuleId, Program, PureId,
+    SpecGroupId, StateId, TestId, TypeDefId, VarId, VarRole,
 };
 use crate::index::SymbolRef;
-use crate::ty::PType;
+use crate::ty::{PType, is_same_type};
 
 /// Maps AST function/handler/decl locations to allocated HIR IDs so Pass 2–4 can lower bodies.
 #[derive(Debug, Default)]
@@ -30,6 +30,7 @@ pub struct AstIndex {
     pub pure_ast: FxHashMap<PureId, (usize, usize)>,
     pub module_ast: FxHashMap<ModuleId, (usize, usize)>,
     pub spec_group_ast: FxHashMap<SpecGroupId, (usize, usize)>,
+    pub const_ast: FxHashMap<ConstId, (usize, usize)>,
     pub test_ast: FxHashMap<TestId, (usize, usize)>,
     pub impl_ast: FxHashMap<ImplId, (usize, usize)>,
     pub invariant_asts: Vec<(usize, usize)>,
@@ -182,7 +183,11 @@ pub fn collect_declarations(
                                 .with_code(codes::E_DUP_ENUM_VALUE),
                             )?;
                         }
-                        if !check_dup(&mut value_ns, &v.name, "enum element", diag)? {
+                        let twice = |e: &HirEnumElem| e.name == v.name.name;
+                        // Several enums can have a value with the same name.
+                        let is_shared = prog.enum_elem_by_name.contains_key(&v.name.name)
+                            && !elems.iter().any(twice);
+                        if !is_shared && !check_dup(&mut value_ns, &v.name, "enum element", diag)? {
                             continue;
                         }
                         let eid = EnumElemId(elems.len() as u32);
@@ -192,8 +197,13 @@ pub fn collect_declarations(
                             value: val,
                             span: v.name.span,
                         });
-                        prog.enum_elem_by_name
-                            .insert(v.name.name.clone(), (id, eid));
+                        if is_shared {
+                            let others = prog.shared_enum_elems.entry(v.name.name.clone());
+                            others.or_default().push((id, eid));
+                        } else {
+                            prog.enum_elem_by_name
+                                .insert(v.name.name.clone(), (id, eid));
+                        }
                         prog.index
                             .record_def(SymbolRef::EnumElem(id, eid), v.name.span);
                     }
@@ -359,6 +369,22 @@ pub fn collect_declarations(
                     prog.module_by_name.insert(m.name.name.clone(), id);
                     prog.index.record_def(SymbolRef::Module(id), m.name.span);
                     ast_index.module_ast.insert(id, (file_idx, decl_idx));
+                }
+                TopDecl::Const(c) => {
+                    if !check_dup(&mut value_ns, &c.name, "constant", diag)? {
+                        continue;
+                    }
+                    let id = ConstId(prog.consts.len() as u32);
+                    prog.consts.push(HirConst {
+                        id,
+                        name: c.name.name.clone(),
+                        ty: PType::Error,
+                        value: None,
+                        span: c.name.span,
+                    });
+                    prog.const_by_name.insert(c.name.name.clone(), id);
+                    prog.index.record_def(SymbolRef::Const(id), c.name.span);
+                    ast_index.const_ast.insert(id, (file_idx, decl_idx));
                 }
                 TopDecl::SpecGroup(g) => {
                     if !check_dup(&mut type_ns, &g.name, "spec group", diag)? {
@@ -989,6 +1015,19 @@ pub(crate) fn check_global_param_collision(
     prog: &Program,
     diag: &mut DiagnosticBag,
 ) -> Result<bool, StrictAbort> {
+    if let Some(&id) = prog.const_by_name.get(&ident.name) {
+        let text = format!(
+            "{kind} '{}' has the same name as a constant",
+            ident.as_str()
+        );
+        let declared = prog.consts[id.0 as usize].span;
+        diag.report(
+            Diagnostic::error(ident.span, text)
+                .with_code(codes::E_DUP_DECL)
+                .with_secondary(declared, "constant declared here"),
+        )?;
+        return Ok(true);
+    }
     if let Some(&vid) = prog.global_param_by_name.get(&ident.name) {
         let prev = prog.vars[vid.0 as usize].span;
         let mut d = Diagnostic::error(
@@ -1370,6 +1409,7 @@ fn resolve_machine_decl(
                     let fid = resolve_handler_ref(
                         mid,
                         href,
+                        &[],
                         FunRole::EntryHandler,
                         FunAstRef::AnonEntry {
                             file_idx,
@@ -1400,6 +1440,7 @@ fn resolve_machine_decl(
                     let fid = resolve_handler_ref(
                         mid,
                         href,
+                        &[],
                         FunRole::ExitHandler,
                         FunAstRef::AnonExit {
                             file_idx,
@@ -1496,6 +1537,7 @@ fn resolve_machine_decl(
                     let fid = resolve_handler_ref(
                         mid,
                         handler,
+                        events,
                         FunRole::EventHandler,
                         FunAstRef::AnonOnDo {
                             file_idx,
@@ -1572,6 +1614,7 @@ fn resolve_machine_decl(
                         resolve_handler_ref(
                             mid,
                             href,
+                            events,
                             FunRole::TransitionFunction,
                             FunAstRef::AnonOnGoto {
                                 file_idx,
@@ -1623,10 +1666,63 @@ fn resolve_machine_decl(
     Ok(())
 }
 
+/// The type of `(x: T)` or `(x)` in a handler for `events`. There are no events for `entry`.
+pub(crate) fn handler_param_type(
+    param: &HandlerParam,
+    events: &[EventRef],
+    prog: &mut Program,
+    diag: &mut DiagnosticBag,
+) -> Result<PType, StrictAbort> {
+    if let Some(ty) = &param.ty {
+        return resolve_type_expr(ty, prog, diag);
+    }
+    let name = param.name.as_str();
+    let mut known: Option<(SmolStr, PType)> = None;
+    for event in events {
+        let payload = match event {
+            EventRef::Named(id) => {
+                let Some(&eid) = prog.event_by_name.get(&id.name) else {
+                    // Reported with the handler.
+                    return Ok(PType::Error);
+                };
+                prog.events[eid.0 as usize].payload.clone()
+            }
+            EventRef::Null(_) | EventRef::Halt(_) => PType::Null,
+        };
+        let problem = match &known {
+            _ if payload.is_error() => return Ok(PType::Error),
+            _ if payload == PType::Null => format!("'{}' has no payload", event.name()),
+            Some((first, ty)) if !is_same_type(ty, &payload, prog) => format!(
+                "'{first}' and '{}' have different payloads, so '{name}' needs a type: `({name}: any)`",
+                event.name()
+            ),
+            _ => {
+                known.get_or_insert((event.name().into(), payload));
+                continue;
+            }
+        };
+        diag.report(
+            Diagnostic::error(param.span, problem).with_code(codes::E_INVALID_HANDLER_SIG),
+        )?;
+        return Ok(PType::Error);
+    }
+    match known {
+        Some((_, ty)) => Ok(ty),
+        None => {
+            let message = format!("'{name}' needs a type: `entry ({name}: T)`");
+            diag.report(
+                Diagnostic::error(param.span, message).with_code(codes::E_INVALID_HANDLER_SIG),
+            )?;
+            Ok(PType::Error)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_handler_ref(
     mid: MachineId,
     href: &HandlerRef,
+    events: &[EventRef],
     role: FunRole,
     anon_ref: FunAstRef,
     prog: &mut Program,
@@ -1668,7 +1764,7 @@ fn resolve_handler_ref(
             let mut params = Vec::new();
             if let Some(p) = &anon.param {
                 let _ = check_global_param_collision(&p.name, "parameter", prog, diag)?;
-                let ty = resolve_type_expr(&p.ty, prog, diag)?;
+                let ty = handler_param_type(p, events, prog, diag)?;
                 let vid = alloc_var(
                     prog,
                     p.name.name.clone(),

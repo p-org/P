@@ -18,6 +18,7 @@ use p_ir::p_sema::{MachineKind, Temperature};
 use p_ir::{CoreProgram, LowerOptions};
 use p_observe_core::{EventRecord, VmMonitorFactory};
 use p_rust_emit::{EmittedRust, RustEmitOptions, emit_rust};
+pub(crate) use p_rust_emit::{sanitize_ident, to_upper_ident};
 use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::compile::compile_program;
@@ -2117,49 +2118,6 @@ fn parse_monitor_stdout(stdout: &str) -> Result<Vec<MonitorStepSnapshot>, String
     Ok(out)
 }
 
-pub(crate) fn sanitize_ident(raw: &str) -> String {
-    let mut s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
-        s.insert_str(0, "p_");
-    }
-    if is_rust_keyword(&s) {
-        s.insert_str(0, "p_");
-    }
-    s
-}
-
-pub(crate) fn to_upper_ident(raw: &str) -> String {
-    let mut s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
-        s.insert(0, 'P');
-    } else if s.as_bytes()[0].is_ascii_lowercase() {
-        let upper = (s.as_bytes()[0] as char).to_ascii_uppercase();
-        s.replace_range(0..1, &upper.to_string());
-    }
-    if is_rust_keyword(&s) {
-        s.insert(0, 'P');
-    }
-    s
-}
-
 pub(crate) fn sanitize_crate_name(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_underscore = false;
@@ -2179,48 +2137,4 @@ pub(crate) fn sanitize_crate_name(raw: &str) -> String {
         out.insert_str(0, "p_");
     }
     out
-}
-
-fn is_rust_keyword(s: &str) -> bool {
-    matches!(
-        s,
-        "as" | "async"
-            | "await"
-            | "break"
-            | "const"
-            | "continue"
-            | "crate"
-            | "dyn"
-            | "else"
-            | "enum"
-            | "extern"
-            | "false"
-            | "fn"
-            | "for"
-            | "gen"
-            | "if"
-            | "impl"
-            | "in"
-            | "let"
-            | "loop"
-            | "match"
-            | "mod"
-            | "move"
-            | "mut"
-            | "pub"
-            | "ref"
-            | "return"
-            | "self"
-            | "Self"
-            | "static"
-            | "struct"
-            | "super"
-            | "trait"
-            | "true"
-            | "type"
-            | "unsafe"
-            | "use"
-            | "where"
-            | "while"
-    )
 }

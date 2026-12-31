@@ -34,6 +34,7 @@ define_id!(PureId);
 define_id!(VarId);
 define_id!(ModuleId);
 define_id!(SpecGroupId);
+define_id!(ConstId);
 define_id!(TestId);
 define_id!(ImplId);
 define_id!(InvariantId);
@@ -66,6 +67,7 @@ pub struct Program {
 
     pub modules: Vec<HirModuleDecl>,
     pub spec_groups: Vec<HirSpecGroup>,
+    pub consts: Vec<HirConst>,
     pub tests: Vec<HirTestDecl>,
     pub impls: Vec<HirImplDecl>,
     pub global_params: Vec<VarId>,
@@ -78,6 +80,8 @@ pub struct Program {
     pub interface_by_name: FxHashMap<SmolStr, InterfaceId>,
     pub enum_by_name: FxHashMap<SmolStr, EnumId>,
     pub enum_elem_by_name: FxHashMap<SmolStr, (EnumId, EnumElemId)>,
+    /// The names that more than one enum has, with the enums after the first one.
+    pub shared_enum_elems: FxHashMap<SmolStr, Vec<(EnumId, EnumElemId)>>,
     pub typedef_by_name: FxHashMap<SmolStr, TypeDefId>,
     pub foreign_type_by_name: FxHashMap<SmolStr, ForeignTypeId>,
     pub event_set_by_name: FxHashMap<SmolStr, EventSetId>,
@@ -85,6 +89,7 @@ pub struct Program {
     pub pure_by_name: FxHashMap<SmolStr, PureId>,
     pub module_by_name: FxHashMap<SmolStr, ModuleId>,
     pub spec_group_by_name: FxHashMap<SmolStr, SpecGroupId>,
+    pub const_by_name: FxHashMap<SmolStr, ConstId>,
     pub test_by_name: FxHashMap<SmolStr, TestId>,
     pub impl_by_name: FxHashMap<SmolStr, ImplId>,
     pub global_param_by_name: FxHashMap<SmolStr, VarId>,
@@ -735,6 +740,17 @@ pub struct ModuleInfo {
     pub creates: BTreeSet<InterfaceId>,
     /// How many of the combined modules list each machine.
     pub listed: BTreeMap<InterfaceId, usize>,
+}
+
+/// `const N: int = 3;`
+#[derive(Debug, Clone)]
+pub struct HirConst {
+    pub id: ConstId,
+    pub name: SmolStr,
+    pub ty: PType,
+    /// Nothing if there was an error in it.
+    pub value: Option<HirExpr>,
+    pub span: Span,
 }
 
 /// `specs Safety = Agreement, Validity(3);`

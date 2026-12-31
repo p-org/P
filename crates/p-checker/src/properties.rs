@@ -18,7 +18,7 @@ use crate::bugfinding::prng::mix64;
 use crate::explicit::ExplicitConfig;
 use crate::quality::shrink::{RunEnd, classify_vm_error};
 use crate::quality::trace_convert::span_to_json;
-use crate::report::{BugCategory, CheckReport, ReductionWithoutEffect};
+use crate::report::{BugCategory, CheckReport, HotSpec, ReductionWithoutEffect};
 
 /// Steps to spend on finishing the paused handlers of one state.
 const MAX_FINISHING_STEPS: usize = 1_000;
@@ -250,17 +250,25 @@ impl CheckReport {
     /// Whether [`combine_tests`] can change this report.
     pub fn waits_for_other_tests(&self) -> bool {
         (self.properties.iter()).any(PropertyReport::waits_for_other_tests)
+            || self.hot_specs().iter().any(HotSpec::is_unreached)
     }
 }
 
-/// Some test has to reach a `reachable`, and some test has to check an invariant that reads a spec,
-/// but not every test. Takes the reports of all tests of one command, of which the model has
+/// Some test has to reach a `reachable`, get a spec into a `hot` state, or check an invariant that
+/// reads a spec, but not every test. Takes the reports of all tests of one command, of which the model has
 /// `not_run` more.
 pub fn combine_tests(reports: &mut [CheckReport], not_run: usize) {
     let (mut reached, mut evaluated) = (BTreeMap::new(), BTreeMap::new());
     // A test that expects a violation says nothing about where the invariant holds.
-    let others = (reports.iter()).filter(|r| r.expected_violation.is_none());
-    let of_all = others.flat_map(|r| r.properties.iter().map(|p| (&r.test_case, p)));
+    let others = || (reports.iter()).filter(|r| r.expected_violation.is_none());
+    let mut hot = BTreeMap::new();
+    for report in others() {
+        for spec in report.hot_specs().iter().filter(|s| s.became_hot > 0) {
+            hot.entry(spec.name.clone())
+                .or_insert_with(|| report.test_case.clone());
+        }
+    }
+    let of_all = others().flat_map(|r| r.properties.iter().map(|p| (&r.test_case, p)));
     for (test, p) in of_all {
         if p.status == PropertyStatus::Reached {
             reached
@@ -283,6 +291,15 @@ pub fn combine_tests(reports: &mut [CheckReport], not_run: usize) {
                 &p.checked_by
             };
             if let (None, Some(reason), 1..) = (by, &mut p.reason, not_run) {
+                reason.push_str(&format!("; {not_run} other test(s) were not run"));
+            }
+        }
+        let specs = report.liveness.iter_mut().flat_map(|l| &mut l.specs);
+        for spec in specs.filter(|s| s.is_unreached()) {
+            spec.hot_in = hot.get(&spec.name).cloned();
+            if spec.hot_in.is_some() {
+                spec.reason = None;
+            } else if let (Some(reason), 1..) = (&mut spec.reason, not_run) {
                 reason.push_str(&format!("; {not_run} other test(s) were not run"));
             }
         }

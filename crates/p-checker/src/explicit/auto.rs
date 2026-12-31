@@ -19,13 +19,13 @@ use p_vm::code::{Code, Instr};
 use serde::{Deserialize, Serialize};
 
 use crate::bugfinding::prng::mix64;
-use crate::bugfinding::{BugFindingEngine, CheckConfig, CheckOutcome, Strategy};
+use crate::bugfinding::{BugFindingEngine, CheckConfig, CheckOutcome, Strategy, plan_has_hot_spec};
 use crate::explicit::engine::{
     ExplicitEngine, check_blocking_lints_early, configured_bound, dpor_obstacle,
 };
 use crate::explicit::{ExplicitConfig, ExplicitMode, ExplicitOutcome, NoReduction, Reduction};
 use crate::limits::LimitKind;
-use crate::properties::{PropertyStatus, add_reports};
+use crate::properties::add_reports;
 use crate::quality::coverage::CoverageAggregator;
 use crate::report::{CheckReport, Exploration, Verdict};
 
@@ -196,6 +196,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
     let mut specs_without_events = explicit_out.check.report.specs_without_events.clone();
     let mut properties = explicit_out.check.report.properties.clone();
     let mut expected_violation = explicit_out.check.report.expected_violation.take();
+    let mut liveness = explicit_out.check.report.liveness.take();
     let mut cut_at_step_bound = 0usize;
     let mut winning_arm: Option<CheckOutcome> = None;
     let mut timed_out = explicit_out.check.timed_out;
@@ -276,6 +277,11 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
         {
             all.add(&arm.other_bugs);
         }
+        if let (Some(all), Some(arm)) = (&mut liveness, &arm_out.report.liveness) {
+            for (spec, more) in all.specs.iter_mut().zip(&arm.specs) {
+                spec.became_hot += more.became_hot;
+            }
+        }
         specs_without_events.retain(|s| arm_out.report.specs_without_events.contains(s));
         cut_at_step_bound += arm_out.report.exploration.schedules_cut_at_step_bound;
         cov_agg.merge_snapshot(&arm_out.coverage_snapshot);
@@ -321,7 +327,7 @@ pub fn run_auto_with_reduction_and_context<R: Reduction>(
             schedules_cut_at_step_bound: cut_at_step_bound,
             ..phase1.exploration
         },
-        liveness: phase1.liveness,
+        liveness,
         expected_violation,
         specs_without_events,
         properties,
@@ -584,16 +590,15 @@ pub fn run_mutation_check(
     mutant_cfg.shrink_bug_trace = false;
 
     // What this test reaches without a mutation. Another test may have to reach the rest.
-    let reached: Vec<String> = if (config.invariants && !core.verif.reachables.is_empty())
+    let reached = if (config.invariants && !core.verif.reachables.is_empty())
         || !core.plans[plan_idx].reachables.is_empty()
+        || plan_has_hot_spec(&code, plan_idx)
     {
         let registry = Arc::clone(&registry);
-        let original =
-            ExplicitEngine::run(core, Arc::clone(&code), plan_idx, registry, &mutant_cfg);
-        (original.check.report.properties.into_iter())
-            .filter(|p| p.status == PropertyStatus::Reached)
-            .map(|p| p.name)
-            .collect()
+        ExplicitEngine::run(core, Arc::clone(&code), plan_idx, registry, &mutant_cfg)
+            .check
+            .report
+            .goals(true)
     } else {
         Vec::new()
     };
@@ -618,9 +623,7 @@ pub fn run_mutation_check(
         let report = &outcome.check.report;
         let caught = match report.verdict {
             Verdict::Bug => true,
-            Verdict::NotReached => {
-                (report.properties.iter()).any(|p| p.is_unreached() && reached.contains(&p.name))
-            }
+            Verdict::NotReached => report.goals(false).iter().any(|it| reached.contains(it)),
             _ => false,
         };
         if caught {

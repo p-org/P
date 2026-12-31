@@ -9,14 +9,14 @@ use std::sync::Arc;
 use p_span::SourceMap;
 use p_vm::code::Code;
 use p_vm::runtime::{
-    DEFAULT_MAX_INSTRUCTIONS_PER_STEP, FailedStart, Runtime, RuntimeConfig, SpecEventLog,
+    DEFAULT_MAX_INSTRUCTIONS_PER_STEP, FailedStart, Runtime, RuntimeConfig, SpecLog,
 };
 use p_vm::{BufferKind, ForeignRegistry, MachineInstanceId, StepAction, VmStepper};
 use rustc_hash::FxHashMap;
 
 use crate::bugfinding::prng::{Xoshiro256StarStar, mix64};
 use crate::bugfinding::scheduler::action_actor;
-use crate::bugfinding::{plan_has_hot_spec, specs_without_events};
+use crate::bugfinding::{plan_has_hot_spec, specs_without_events, with_hot_specs};
 use crate::fest::minhash::NoveltyCorpus;
 use crate::fest::scenarios::{ScenarioComplianceObserver, ensure_scenarios_attached};
 use crate::fest::timelines::TimelineBuilder;
@@ -505,7 +505,7 @@ impl FeedbackPctEngine {
         let runtime_config = RuntimeConfig {
             max_queue_size: config.max_queue_size,
             default_buffer: config.default_buffer,
-            spec_events: Some(SpecEventLog::new(&code)),
+            spec_log: Some(SpecLog::new(&code)),
             ..RuntimeConfig::default()
         };
 
@@ -795,8 +795,10 @@ impl FeedbackPctEngine {
                 _ => None,
             }),
             specs_without_events: specs_without_events(&code, plan_idx, &runtime_config),
-            liveness: plan_has_hot_spec(&code, plan_idx)
-                .then(|| LivenessSummary::threshold(liveness_threshold)),
+            liveness: plan_has_hot_spec(&code, plan_idx).then(|| {
+                let summary = LivenessSummary::threshold(liveness_threshold);
+                with_hot_specs(summary, &code, plan_idx, &runtime_config)
+            }),
         }
     }
 }

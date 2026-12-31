@@ -50,6 +50,7 @@ spec ReqIdsAreMonotonicallyIncreasing observes eRequest {
 4. For 'every event X is eventually followed by Y', mark the waiting state hot and the state without open requests cold. Without the cold mark, a correct system that serves requests forever fails.
 5. For 'eventually the system enters a convergence state and stays there', mark the other states hot and leave the convergence state without a mark. With a cold mark, a system that leaves it again and again would pass.
 6. If requests overlap forever, a spec that is cold only when no request is open fails, although each request is answered.
+7. Some test has to bring each such spec into a hot state. Otherwise nothing was ever pending, and `p check` says NOT REACHED instead of PASS.
 
 Here is a specification that checks the global liveness property that every event eRequest is eventually followed by a corresponding successful eResponse event:
 <liveness_specification_example>

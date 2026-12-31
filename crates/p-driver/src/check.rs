@@ -528,7 +528,7 @@ Options:
 Exit codes:
   0  pass (with --expect-bug: a bug was found; for a test with `expect violation X;`: X failed)
   1  bug found, expected bug or violation not found, compile error, or no test that ran got to a
-     state that satisfies some `reachable` (NOT REACHED)
+     state that satisfies some `reachable`, or to a `hot` state of some spec (NOT REACHED)
   2  command-line usage error
   3  no bug, but no pass either: the check stopped at a limit (INCOMPLETE), every run was
      discarded by a false `assume`, the model declares no test (NOTHING CHECKED), or some
@@ -1013,7 +1013,7 @@ fn mermaid_note(report: &CheckReport) -> String {
         Verdict::Pass => "passed",
         Verdict::Incomplete => "did not finish",
         Verdict::InvariantsNotChecked => "did not check every invariant",
-        Verdict::NotReached => "did not reach every `reachable`",
+        Verdict::NotReached => "did not get everywhere that it has to",
         Verdict::AllRunsDiscarded | Verdict::NoTests => "checked nothing",
         Verdict::Bug | Verdict::ExpectedBugNotFound | Verdict::NotRun => "failed",
     };

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::expectation::{OtherBug, OtherBugs};
 use crate::limits::LimitHit;
-use crate::properties::{PropertyReport, ViolatedProperty};
+use crate::properties::{PropertyReport, PropertyStatus, ViolatedProperty};
 
 /// Version of the `CheckReport` JSON shape.
 ///
@@ -21,6 +21,8 @@ use crate::properties::{PropertyReport, ViolatedProperty};
 /// then the verdict `not_reached`, and in `properties` the fields `reached_by` and `checked_by`.
 /// For a test with `expect violation X;` it got `expected_violation` and the verdict
 /// `expected_bug_not_found`; if the violation is found, `verdict` is `bug` and `ok` is true.
+/// `liveness.specs` says how often each spec became hot, and the verdict `not_reached` is also for
+/// one that never does.
 ///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
@@ -115,9 +117,9 @@ pub enum Verdict {
     /// No bug, but `--invariants` was given and some invariant was not checked, by this test or by
     /// one that can; [`CheckReport::properties`] says which and why.
     InvariantsNotChecked,
-    /// No bug, but the check got to no state that satisfies some `reachable`.
-    /// [`CheckReport::properties`] says how much that means: random testing does not see every
-    /// state.
+    /// No bug, but the check got to no state that satisfies some `reachable`, or to no `hot` state
+    /// of some spec that has one. [`CheckReport::properties`] or [`LivenessSummary::specs`] say how
+    /// much that means: random testing does not see every state.
     NotReached,
     /// `--expect-bug` was given, or the test has `expect violation X;`, and the check finished
     /// without finding one.
@@ -172,6 +174,46 @@ pub struct LivenessSummary {
     pub threshold: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reason: Option<String>,
+    /// How often each spec with `hot` states got into one, in all runs together.
+    #[serde(default)]
+    pub specs: Vec<HotSpec>,
+}
+
+/// A spec with `hot` states. If it never gets into one, nothing was ever pending, and the check
+/// says nothing about whether it ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotSpec {
+    pub name: String,
+    /// In all runs of random testing, or all steps that an exhaustive search tried.
+    pub became_hot: u64,
+    /// If it never became hot here: another test of the same command in which it did.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub hot_in: Option<String>,
+    /// If it became hot in no test: how much that means.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reason: Option<String>,
+}
+
+impl HotSpec {
+    /// Whether this makes the check fail: it became hot in no test.
+    pub fn is_unreached(&self) -> bool {
+        self.became_hot == 0 && self.hot_in.is_none()
+    }
+
+    fn describe(&self) -> String {
+        let name = &self.name;
+        match (self.became_hot, &self.hot_in) {
+            (0, Some(test)) => {
+                format!("Spec {name} never became hot here; it does in test `{test}`.")
+            }
+            (0, None) => {
+                let reason = self.reason.as_deref().unwrap_or("no reason is known");
+                format!("Spec {name} never became hot, so its liveness was not checked: {reason}.")
+            }
+            (1, _) => format!("Spec {name} became hot once."),
+            (n, _) => format!("Spec {name} became hot {n} times."),
+        }
+    }
 }
 
 /// Declarations about the reachable states that `p check` does not look at without `--invariants`,
@@ -265,10 +307,12 @@ impl CheckReport {
             Verdict::NotReached => {
                 let missing = self.properties.iter().filter(|p| p.is_unreached());
                 let names: Vec<String> = missing.map(|p| format!("`{}`", p.name)).collect();
-                notes.push(format!(
-                    "The check got to no state that satisfies the `reachable` {}, so this is not a pass.",
-                    names.join(", ")
-                ));
+                if !names.is_empty() {
+                    notes.push(format!(
+                        "The check got to no state that satisfies the `reachable` {}, so this is not a pass.",
+                        names.join(", ")
+                    ));
+                }
             }
             Verdict::ExpectedBugNotFound => {
                 notes.push("A bug was expected (--expect-bug), but none was found.".to_string());
@@ -355,6 +399,9 @@ impl CheckReport {
                 unused.reduction, unused.reason
             ));
         }
+        if self.verdict != Verdict::Bug || self.expected_violation.is_some() {
+            notes.extend(self.hot_specs().iter().map(HotSpec::describe));
+        }
         if !self.specs_without_events.is_empty() {
             notes.push(format!(
                 "No event reached spec {} in any run, so this check says nothing about it.",
@@ -374,6 +421,7 @@ impl LivenessSummary {
             infinite_runs: InfiniteRunCheck::Cycles,
             threshold: None,
             reason: None,
+            specs: Vec::new(),
         }
     }
 
@@ -382,6 +430,7 @@ impl LivenessSummary {
             infinite_runs: InfiniteRunCheck::Threshold,
             threshold: Some(steps),
             reason: None,
+            specs: Vec::new(),
         }
     }
 
@@ -390,6 +439,7 @@ impl LivenessSummary {
             infinite_runs: InfiniteRunCheck::NotChecked,
             threshold: None,
             reason: Some(reason.into()),
+            specs: Vec::new(),
         }
     }
 }
@@ -538,6 +588,10 @@ impl CheckReport {
         for p in self.properties.iter_mut().filter(|p| p.is_unreached()) {
             p.reason = Some(why_not_reached.to_string());
         }
+        let specs = self.liveness.iter_mut().flat_map(|l| &mut l.specs);
+        for spec in specs.filter(|s| s.is_unreached()) {
+            spec.reason = Some(why_not_reached.to_string());
+        }
         self.verdict = if self.bugs_found > 0 {
             Verdict::Bug
         } else if !self.limits.is_empty() {
@@ -555,8 +609,31 @@ impl CheckReport {
         self
     }
 
+    /// The specs of the test that have `hot` states.
+    pub fn hot_specs(&self) -> &[HotSpec] {
+        self.liveness.as_ref().map_or(&[], |l| &l.specs)
+    }
+
+    /// What the check got to, or what it did not get to if `reached` is false: each `reachable` and
+    /// each spec with `hot` states, by kind and name.
+    pub(crate) fn goals(&self, reached: bool) -> Vec<(&'static str, String)> {
+        let states = (self.properties.iter()).filter(|p| match reached {
+            true => p.status == PropertyStatus::Reached,
+            false => p.is_unreached(),
+        });
+        let specs = (self.hot_specs().iter()).filter(|s| match reached {
+            true => s.became_hot > 0,
+            false => s.is_unreached(),
+        });
+        (states.map(|p| ("reachable", p.name.clone())))
+            .chain(specs.map(|s| ("spec", s.name.clone())))
+            .collect()
+    }
+
     fn verdict_on_properties(&self) -> Verdict {
-        if self.properties.iter().any(PropertyReport::is_unreached) {
+        if self.properties.iter().any(PropertyReport::is_unreached)
+            || self.hot_specs().iter().any(HotSpec::is_unreached)
+        {
             Verdict::NotReached
         } else if self.properties.iter().any(PropertyReport::is_missing) {
             Verdict::InvariantsNotChecked

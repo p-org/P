@@ -1471,9 +1471,11 @@ pub fn run_source_set_dpor_with_context(
     if config.check_liveness
         && let Some(liveness) = &mut out.check.report.liveness
     {
-        *liveness = LivenessSummary::not_checked(
+        let not_checked = LivenessSummary::not_checked(
             "source-set DPOR does not keep the state graph that the cycle check needs",
         );
+        liveness.infinite_runs = not_checked.infinite_runs;
+        liveness.reason = not_checked.reason;
     }
     out
 }

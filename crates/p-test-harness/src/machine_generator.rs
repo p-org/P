@@ -66,23 +66,31 @@ impl Ty {
         )
     }
 
-    /// Whether an expression where this type is expected can have a narrower one: anything goes
-    /// into `any`, and `this` has the type of its own machine.
-    fn has_subtypes(&self) -> bool {
+    /// Whether this type is one of `leaves` or has one of them inside.
+    fn holds(&self, leaves: &[Ty]) -> bool {
         match self {
-            Ty::Any | Ty::Machine => true,
-            Ty::Seq(t) | Ty::Set(t) => t.has_subtypes(),
-            Ty::Map(k, v) => k.has_subtypes() || v.has_subtypes(),
-            Ty::Tuple(ts) => ts.iter().any(Ty::has_subtypes),
-            Ty::Named(fs) => fs.iter().any(|(_, t)| t.has_subtypes()),
-            _ => false,
+            Ty::Seq(t) | Ty::Set(t) => t.holds(leaves),
+            Ty::Map(k, v) => k.holds(leaves) || v.holds(leaves),
+            Ty::Tuple(ts) => ts.iter().any(|t| t.holds(leaves)),
+            Ty::Named(fs) => fs.iter().any(|(_, t)| t.holds(leaves)),
+            _ => leaves.contains(self),
         }
     }
 
-    /// Whether a value of type `other` can be used where this type is expected.
+    /// Whether an expression where this type is expected can have a narrower one: anything goes
+    /// into `any`, and `this` has the type of its own machine.
+    fn has_subtypes(&self) -> bool {
+        self.holds(&[Ty::Any, Ty::Machine])
+    }
+
+    /// Whether a variable of type `other` can be used where this type is expected.
+    ///
+    /// P also takes one that has an `any` inside where `any` is expected. If programs did that, a
+    /// loop with `x += (y); y += (x);` would soon make a value that is too large to print.
     fn accepts(&self, other: &Ty) -> bool {
         match (self, other) {
-            (Ty::Any, _) => true,
+            (Ty::Any, Ty::Any) => true,
+            (Ty::Any, t) => !t.holds(&[Ty::Any]),
             (Ty::Seq(a), Ty::Seq(b)) | (Ty::Set(a), Ty::Set(b)) => a.accepts(b),
             (Ty::Map(a, b), Ty::Map(c, d)) => a.accepts(c) && b.accepts(d),
             (Ty::Tuple(a), Ty::Tuple(b)) => {
@@ -148,6 +156,8 @@ struct Gen {
     may_leave: bool,
     ret: Option<Ty>,
     in_loop: bool,
+    /// Whether the current expression is only printed, and not kept in a variable.
+    printed: bool,
     /// Whether `value` makes a constructor argument.
     constructing: bool,
     /// Whether the current declaration is a `spec`, which cannot send or create.
@@ -198,6 +208,7 @@ impl Gen {
             may_leave: false,
             ret: None,
             in_loop: false,
+            printed: false,
             constructing: false,
             spec: false,
         }
@@ -430,11 +441,43 @@ impl Gen {
 
     fn call_fun(&mut self, i: usize, depth: usize) -> String {
         let params = self.funs[i].params.clone();
+        let printed = std::mem::replace(&mut self.printed, false);
         let args: Vec<String> = params
             .iter()
             .map(|p| self.expr(p, depth.saturating_sub(1)))
             .collect();
+        self.printed = printed;
         format!("{}({})", self.funs[i].name, args.join(", "))
+    }
+
+    /// A value that does not depend on any variable.
+    fn constant(&mut self, ty: &Ty) -> String {
+        let maker = self.funs[..self.makers]
+            .iter()
+            .find(|f| f.ret.as_ref() == Some(ty));
+        match maker {
+            Some(f) => format!("{}()", f.name),
+            None => format!("default({})", ty.syntax()),
+        }
+    }
+
+    /// An argument of `format`. Text that is kept is made from at most one variable with text, as
+    /// `s = format("{0}{1}", s, s)` doubles its length each time.
+    fn format_arg(&mut self, depth: usize) -> String {
+        let ty = self.pool_ty();
+        if !self.printed && ty.holds(&[Ty::Str, Ty::Any]) {
+            self.constant(&ty)
+        } else {
+            self.expr(&ty, depth)
+        }
+    }
+
+    /// The message of an `assert` or `assume`.
+    fn message(&mut self) -> String {
+        self.printed = true;
+        let text = self.expr(&Ty::Str, 2);
+        self.printed = false;
+        text
     }
 
     fn expr(&mut self, ty: &Ty, depth: usize) -> String {
@@ -525,14 +568,16 @@ impl Gen {
             }
             Ty::Str => {
                 if self.chance(35) {
-                    format!("({} + {})", self.expr(&Ty::Str, d), self.expr(&Ty::Str, d))
+                    let lhs = self.expr(&Ty::Str, d);
+                    let rhs = if self.printed {
+                        self.expr(&Ty::Str, d)
+                    } else {
+                        self.literal(&Ty::Str, 0)
+                    };
+                    format!("({lhs} + {rhs})")
                 } else {
-                    let (a, b) = (self.pool_ty(), self.pool_ty());
-                    format!(
-                        "format(\"{{0}}|{{1}}\", {}, {})",
-                        self.expr(&a, d),
-                        self.expr(&b, d)
-                    )
+                    let (a, b) = (self.format_arg(d), self.format_arg(d));
+                    format!("format(\"{{0}}|{{1}}\", {a}, {b})")
                 }
             }
             Ty::Color => {
@@ -552,6 +597,8 @@ impl Gen {
                 };
                 if inner == Ty::Any {
                     self.literal(ty, d)
+                } else if inner.holds(&[Ty::Any]) {
+                    self.constant(&inner)
                 } else {
                     self.expr(&inner, d)
                 }
@@ -599,10 +646,12 @@ impl Gen {
 
     fn new_expr(&mut self, depth: usize) -> String {
         let i = self.rng.gen_range(self.helpers.len());
+        let printed = std::mem::replace(&mut self.printed, false);
         let arg = match self.helpers[i].clone() {
             Some(t) => self.expr(&t, depth),
             None => String::new(),
         };
+        self.printed = printed;
         format!("new Helper{i}({arg})")
     }
 
@@ -721,7 +770,11 @@ impl Gen {
                 if !boxes.is_empty() && !targets.is_empty() && ty != Ty::Any {
                     let any = self.pick(&boxes).clone();
                     let target = self.pick(&targets).clone();
-                    let value = self.expr(&ty, 2);
+                    let value = if ty.holds(&[Ty::Any]) {
+                        self.constant(&ty)
+                    } else {
+                        self.expr(&ty, 2)
+                    };
                     self.line(out, indent, &format!("{any} = {value};"));
                     let text = format!("{target} = ({any} as {});", ty.syntax());
                     self.line(out, indent, &text);
@@ -735,7 +788,7 @@ impl Gen {
             }
             22 if self.chance(30) => {
                 let cond = self.expr(&Ty::Bool, 2);
-                let msg = self.expr(&Ty::Str, 2);
+                let msg = self.message();
                 // Generated Rust refuses an `assume` in a spec.
                 let word = if self.spec || self.chance(80) {
                     "assert"
@@ -967,6 +1020,8 @@ impl Gen {
         };
         let x = self.fresh("x");
         self.locals.push((x.clone(), elem.clone()));
+        // The body may add to the collection. Without a limit it could double it each time.
+        self.line(out, indent, &format!("if (sizeof({over}) < 8) {{"));
         self.line(out, indent, &format!("foreach ({x} in {over}) {{"));
         self.scope.push(Var {
             name: x,
@@ -976,7 +1031,7 @@ impl Gen {
         let outer = std::mem::replace(&mut self.in_loop, true);
         self.block(out, indent + 1, 2, depth - 1);
         self.in_loop = outer;
-        self.line(out, indent, "}");
+        self.line(out, indent, "} }");
     }
 
     // ---- Declarations ----

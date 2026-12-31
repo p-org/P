@@ -201,8 +201,16 @@ impl<'a> Lexer<'a> {
                     self.push(TokenKind::Comma, start);
                 }
                 b'.' => {
-                    self.pos += 1;
-                    self.push(TokenKind::Dot, start);
+                    if self.bytes[self.pos..].starts_with(b"..<") {
+                        self.pos += 3;
+                        self.push(TokenKind::DotDotLt, start);
+                    } else if self.peek_at(1) == Some(b'.') {
+                        self.pos += 2;
+                        self.push(TokenKind::DotDot, start);
+                    } else {
+                        self.pos += 1;
+                        self.push(TokenKind::Dot, start);
+                    }
                 }
                 b':' => {
                     self.pos += 1;

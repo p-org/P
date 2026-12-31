@@ -1547,6 +1547,9 @@ impl<'a> Parser<'a> {
                         _ => {}
                     }
                 }
+                if self.at_for_loop() {
+                    return self.parse_for_loop();
+                }
                 // Disambiguate `fun(args);` vs `lvalue (= | += | -=) ...;`
                 if self.peek_at(1).kind == LParen {
                     let name = self.expect_ident()?;
@@ -1645,6 +1648,70 @@ impl<'a> Parser<'a> {
                 Err(())
             }
         }
+    }
+
+    /// `for` is not a reserved word, so `for(a, b);` can be a call.
+    fn at_for_loop(&self) -> bool {
+        use TokenKind::*;
+        self.at_ident_text("for")
+            && self.peek_at(1).kind == LParen
+            && match self.peek_at(2).kind {
+                Var | Ghost => true,
+                Ident => match self.peek_at(3).kind {
+                    In | Colon => true,
+                    Comma => self.peek_at(4).kind == Ident && self.peek_at(5).kind == In,
+                    _ => false,
+                },
+                _ => false,
+            }
+    }
+
+    /// An error in the header does not end the parse, as the body would make many more.
+    #[inline(never)]
+    fn parse_for_loop(&mut self) -> Result<Stmt, ()> {
+        let start = self.bump().span;
+        self.expect(TokenKind::LParen)?;
+        while matches!(self.peek_kind(), TokenKind::Var | TokenKind::Ghost) {
+            let word = self.bump();
+            let word_text = word.kind.describe();
+            self.error(
+                word.span,
+                format!("a 'for' loop declares its variable; remove {word_text}"),
+            );
+        }
+        let mut vars = vec![self.expect_ident()?];
+        if self.eat(TokenKind::Comma).is_some() {
+            vars.push(self.expect_ident()?);
+        }
+        if let Some(colon) = self.eat(TokenKind::Colon) {
+            let text = "a 'for' loop knows the type of its variable; remove ':' and the type";
+            self.error(colon.span, text);
+            self.parse_type()?;
+        }
+        self.expect(TokenKind::In)?;
+        let first = self.parse_expr()?;
+        let over = if let Some(dots) = self.eat(TokenKind::DotDot) {
+            let text = "a range is written with '..<', as its end is not a part of it";
+            self.error(dots.span, text);
+            ForOver::Range(first, self.parse_expr()?)
+        } else if self.eat(TokenKind::DotDotLt).is_some() {
+            ForOver::Range(first, self.parse_expr()?)
+        } else {
+            ForOver::Collection(first)
+        };
+        self.expect(TokenKind::RParen)?;
+        let mut invariants = Vec::new();
+        while self.at(TokenKind::Invariant) {
+            invariants.push(self.parse_loop_invariant()?);
+        }
+        let body = Box::new(self.parse_stmt()?);
+        Ok(Stmt::For {
+            vars,
+            over,
+            invariants,
+            span: start.merge(body.span()),
+            body,
+        })
     }
 
     fn reject_var_outside_block(&mut self) -> Result<Stmt, ()> {

@@ -1035,6 +1035,36 @@ machine M { var n: int; start state S { entry {
     assert!(new_exists.protocol_lean.contains("(¬ (new_sends x =>"));
 }
 
+/// A range loop is a `while` loop with what Lean needs to know about its hidden counter.
+#[test]
+fn a_range_loop_brings_its_own_invariants() {
+    let emitted = |body: &str| {
+        let text = emit_with_diagnostics(&format!(
+            "machine M {{ var n: int; start state S {{ entry {{
+  for (i in 1 ..< n) invariant i >= 0; {{ {body} }}
+}} }} }}"
+        ))
+        .protocol_lean;
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let plain = emitted("print format(\"{0}\", i);");
+    for part in [
+        "while ((next_i < end_i))",
+        "(next_i ≥ 0)",
+        "(1 ≤ next_i)",
+        "((1 ≤ end_i) → (next_i ≤ end_i))",
+        "decreasing ((end_i - next_i)).toNat",
+    ] {
+        assert!(plain.contains(part), "no '{part}' in {plain}");
+    }
+    assert!(!plain.contains("done_with"), "{plain}");
+    for early in ["break;", "return;", "while (true) { return; }"] {
+        assert!(emitted(early).contains("done_with True"), "{early}");
+    }
+    let inner = emitted("while (true) { break; }");
+    assert!(!inner.contains("done_with"), "{inner}");
+}
+
 #[test]
 fn fa4_emitter_soundness_regressions() {
     // 1. Division truncates and checks that the divisor is not 0, enum sorted by min value,

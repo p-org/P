@@ -2537,6 +2537,61 @@ machine Worker {
     assert_eq!(edits.matches("\"newText\":\"word\"").count(), 2, "{edits}");
 }
 
+/// The code that a loop stands for has variables of its own, which must not show.
+#[test]
+fn variables_of_a_loop_have_hover_definition_and_rename() {
+    let uri = "file:///virtual/p_lsp_ask/loops.p";
+    let src = "\
+machine Worker {
+    var ages: map[string, int];
+    start state Idle {
+        entry {
+            var sum = 0;
+            for (i in 0 ..< 3)
+                invariant i <= 3;
+            {
+                if (i == 1) { break; }
+                sum += i;
+            }
+            for (name, i in ages) { sum += i; }
+        }
+    }
+}
+";
+    let at = |needle| json!({ "position": position(src, needle) });
+    let rename = |needle| json!({ "position": position(src, needle), "newName": "round" });
+    let results = ask(
+        uri,
+        src,
+        &[
+            ("textDocument/hover", at("i <= 3")),
+            ("textDocument/hover", at("i == 1")),
+            ("textDocument/hover", at("name, i")),
+            ("textDocument/hover", at("i in ages")),
+            ("textDocument/definition", at("i <= 3")),
+            ("textDocument/rename", rename("i == 1")),
+            ("textDocument/rename", rename("i in ages")),
+        ],
+    );
+    for (result, text) in results
+        .iter()
+        .zip(["i: int", "i: int", "name: string", "i: int"])
+    {
+        assert!(result.to_string().contains(text), "{result}");
+    }
+    let (line, _) = pos_of(src, "i in 0");
+    let definition = results[4].to_string();
+    assert!(
+        definition.contains(&format!("\"line\":{line}")),
+        "{definition}"
+    );
+    for (edits, count) in results[5..].iter().zip([4, 2]) {
+        let edits = edits.to_string();
+        let found = edits.matches("\"newText\":\"round\"").count();
+        assert_eq!(found, count, "{edits}");
+    }
+}
+
 /// The fix for a typo offers a variable only where the variable is visible.
 #[test]
 fn typo_fixes_know_the_blocks() {

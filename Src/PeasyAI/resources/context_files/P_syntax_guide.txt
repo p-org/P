@@ -178,8 +178,44 @@ Syntax:: expr_c[expr_i]
 3. If expr_c is a value of map type, then expr_i represents the key to look up and expr_c[expr_i] represents the value for the key expr_i.
 </about_indexing_into_collection>
 
+<about_for_loop>
+A `for` loop goes through a collection or a range of integers.
+Syntax:: for (iden in collection), for (key, value in map), for (iden in low ..< high)
+1. The loop declares its variables. Do NOT declare them before the loop, and do not write `var` or a type.
+2. A loop over a map with one variable goes through its keys.
+3. A range starts at `low` and ends before `high`: `for (i in 0 ..< 3)` gives 0, 1 and 2. There is no `..`.
+4. The body cannot assign the loop variables.
+5. The loop goes through the collection as it was when the loop began, so the body can change it. Both ends of a range are evaluated once.
+
+Here is an example of for loops:
+<for_loop_example>
+var names: seq[string];
+var ages: map[string, int];
+var sum: int;
+
+for (name in names) {
+  print name;
+}
+for (name, age in ages) {
+  sum += age;
+}
+for (i in 0 ..< sizeof(names)) {
+  print format("{0} {1}", i, names[i]);
+}
+</for_loop_example>
+
+Here is an INCORRECT example of a for loop:
+<for_loop_incorrect_example>
+var i: int;
+// 'i' is declared twice
+for (i in 0 ..< 3) {
+  print format("{0}", i);
+}
+</for_loop_incorrect_example>
+</about_for_loop>
+
 <about_foreach_statement>
-foreach statement can be used to iterate over a collection in P.
+foreach is the older loop over a collection. Prefer `for`, which declares its variable.
 Syntax:: foreach (iden in expr)
 Declare iden at the top of the function body in EACH function. Type of iden must be same as the elements type in the collection.
 
@@ -1306,7 +1342,7 @@ fun WaitForTime(timer: Timer, time: int)
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
 1. A variable can get its value where it is declared: `var x: int = 5;`, or `var x = 5;`, which takes the type of the value.
 2. A variable can be declared anywhere in a block, before its first use. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.
-3. The `foreach` loop must declare the iteration variable at the top of the function body.
+3. A `for` loop declares its variable: `for (x in xs)`, `for (k, v in m)`, `for (i in 0 ..< n)`. The older `foreach (x in xs)` needs `var x` before the loop.
 4. Do not use 'self' or 'this' for accessing variables inside a machine. 
 5. Named function at entry CANNOT take more than 1 parameter, as described in <about_functions_in_machine></about_functions_in_machine> tags.
 6. Exit functions cannot have parameters.

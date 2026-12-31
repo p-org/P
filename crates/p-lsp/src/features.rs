@@ -1978,6 +1978,10 @@ fn collect_stmt_nested_locals(stmt: &Stmt, offset: u32, out: &mut Vec<String>) {
         Stmt::While { body, .. } | Stmt::Foreach { body, .. } => {
             collect_stmt_nested_locals(body, offset, out);
         }
+        Stmt::For { vars, body, .. } => {
+            out.extend(vars.iter().map(|v| v.as_str().to_string()));
+            collect_stmt_nested_locals(body, offset, out);
+        }
         Stmt::Receive { cases, .. } => {
             for c in cases {
                 if span_contains(c.span, offset) {
@@ -2374,7 +2378,9 @@ fn find_recv_case_at(file: &ProgramFile, sp: Span) -> Option<(usize, &RecvCase)>
                 ..
             } => walk_stmt(then_branch, sp)
                 .or_else(|| else_branch.as_deref().and_then(|eb| walk_stmt(eb, sp))),
-            Stmt::While { body, .. } | Stmt::Foreach { body, .. } => walk_stmt(body, sp),
+            Stmt::While { body, .. } | Stmt::Foreach { body, .. } | Stmt::For { body, .. } => {
+                walk_stmt(body, sp)
+            }
             _ => None,
         }
     }
@@ -2971,6 +2977,7 @@ const P_KEYWORDS: &[&str] = &[
     "fair",
     "false",
     "float",
+    "for",
     "forall",
     "foreach",
     "format",

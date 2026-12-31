@@ -15,8 +15,8 @@ use crate::env::{
 };
 use crate::hir::{
     EVENT_HALT, EVENT_NULL, EventId, FunId, FunRole, HirExpr, HirExprKind, HirFun, HirLValue,
-    HirLValueKind, HirLoopInvariant, HirRecvCase, HirStateAction, HirStmt, InterfaceId, MachineId,
-    Program, StateId, VarId, VarRole,
+    HirLValueKind, HirRecvCase, HirStateAction, HirStmt, InterfaceId, MachineId, Program, StateId,
+    VarId, VarRole,
 };
 use crate::index::SymbolRef;
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
@@ -330,6 +330,7 @@ fn check_field_values(
                 owner: Some(mid),
                 locals: FxHashMap::default(),
                 loop_depth: 0,
+                alias: None,
                 verif_mode: false,
                 quant_binders: Vec::new(),
                 prog,
@@ -573,6 +574,7 @@ pub(crate) fn check_test_code<T>(
         owner: None,
         locals,
         loop_depth: 0,
+        alias: None,
         verif_mode: false,
         quant_binders: Vec::new(),
         prog,
@@ -592,6 +594,7 @@ fn check_action_condition(
         owner: prog.funs[fid.0 as usize].owner,
         locals: FxHashMap::default(),
         loop_depth: 0,
+        alias: None,
         verif_mode: false,
         quant_binders: Vec::new(),
         prog,
@@ -679,6 +682,7 @@ fn check_single_fun_body(
         owner,
         locals: locals_map,
         loop_depth: 0,
+        alias: None,
         verif_mode: false,
         quant_binders: Vec::new(),
         prog,
@@ -731,6 +735,8 @@ pub struct BodyChecker<'a> {
     pub owner: Option<MachineId>,
     pub locals: FxHashMap<SmolStr, VarId>,
     pub loop_depth: u32,
+    /// In the invariants of a range loop, the first variable stands for the second.
+    pub alias: Option<(VarId, VarId)>,
     pub verif_mode: bool,
     pub quant_binders: Vec<FxHashMap<SmolStr, VarId>>,
     pub prog: &'a mut Program,
@@ -748,6 +754,20 @@ impl<'a> BodyChecker<'a> {
             let tid = self.prog.types.intern(ty.clone());
             self.prog.index.record_type(span, tid);
         }
+    }
+
+    fn check_not_loop_var(&mut self, vid: VarId, span: Span) -> Result<(), StrictAbort> {
+        let var = &self.prog.vars[vid.0 as usize];
+        if !var.is_loop_var {
+            return Ok(());
+        }
+        let text = format!(
+            "'{0}' is the variable of a 'for' loop and cannot be changed; copy it first, with \
+             'var copy = {0};'",
+            var.name
+        );
+        self.diag
+            .report(Diagnostic::error(span, text).with_code(codes::E_INVALID_LVALUE))
     }
 
     pub(crate) fn check_assignable(
@@ -1061,7 +1081,7 @@ impl<'a> BodyChecker<'a> {
     }
 
     /// Declares a variable that is visible from here on. It must not hide another name.
-    fn declare_local(
+    pub(crate) fn declare_local(
         &mut self,
         name: &Ident,
         ty: PType,
@@ -1424,18 +1444,9 @@ impl<'a> BodyChecker<'a> {
             } => {
                 let hc = self.check_expr(cond)?;
                 self.check_assignable(&PType::Bool, &hc.ty, hc.span)?;
-                let mut hinvs = Vec::with_capacity(invariants.len());
+                let hinvs = self.check_loop_invariants(invariants)?;
                 let prev_vm = self.verif_mode;
                 self.verif_mode = true;
-                for inv in invariants {
-                    let ib = self.check_expr(&inv.body)?;
-                    self.check_assignable(&PType::Bool, &ib.ty, ib.span)?;
-                    hinvs.push(HirLoopInvariant {
-                        name: inv.name.as_ref().map(|i| i.name.clone()),
-                        body: ib,
-                        span: inv.span,
-                    });
-                }
                 let hdone = match done_with {
                     Some(e) => {
                         let he = self.check_expr(e)?;
@@ -1475,6 +1486,7 @@ impl<'a> BodyChecker<'a> {
             } => {
                 let item_vid = match self.lookup_var(item) {
                     Some(vid) => {
+                        self.check_not_loop_var(vid, item.span)?;
                         if self.prog.vars[vid.0 as usize].role == VarRole::GlobalParam {
                             self.diag.report(
                                 Diagnostic::error(
@@ -1540,19 +1552,7 @@ impl<'a> BodyChecker<'a> {
                     self.prog.verif.verifiable_foreach_spans.push(*span);
                 }
 
-                let mut hinvs = Vec::with_capacity(invariants.len());
-                let prev_vm = self.verif_mode;
-                self.verif_mode = true;
-                for inv in invariants {
-                    let ib = self.check_expr(&inv.body)?;
-                    self.check_assignable(&PType::Bool, &ib.ty, ib.span)?;
-                    hinvs.push(HirLoopInvariant {
-                        name: inv.name.as_ref().map(|i| i.name.clone()),
-                        body: ib,
-                        span: inv.span,
-                    });
-                }
-                self.verif_mode = prev_vm;
+                let hinvs = self.check_loop_invariants(invariants)?;
 
                 // Always visit the foreach body so body-internal errors surface in collecting mode!
                 self.loop_depth += 1;
@@ -1570,6 +1570,13 @@ impl<'a> BodyChecker<'a> {
                     None => Ok(HirStmt::Error(*span)),
                 }
             }
+            Stmt::For {
+                vars,
+                over,
+                invariants,
+                body,
+                span,
+            } => self.check_for(vars, over, invariants, body, *span),
             Stmt::If {
                 cond,
                 then_branch,
@@ -2060,7 +2067,9 @@ impl<'a> BodyChecker<'a> {
                         fid: rfid,
                         owner: self.owner,
                         locals: child_locals,
-                        loop_depth: 0,
+                        // 'break' in a case leaves the loop around the 'receive'.
+                        loop_depth: self.loop_depth,
+                        alias: None,
                         verif_mode: self.verif_mode,
                         quant_binders: self.quant_binders.clone(),
                         prog: self.prog,
@@ -2094,6 +2103,7 @@ impl<'a> BodyChecker<'a> {
         match lv {
             LValue::Var(ident) => match self.lookup_var(ident) {
                 Some(vid) => {
+                    self.check_not_loop_var(vid, ident.span)?;
                     let var = &self.prog.vars[vid.0 as usize];
                     let ty = var.ty.clone();
                     if var.role == VarRole::GlobalParam {
@@ -2313,7 +2323,12 @@ impl<'a> BodyChecker<'a> {
     fn check_expr_inner(&mut self, expr: &Expr) -> Result<HirExpr, StrictAbort> {
         match expr {
             Expr::Ident(ident) => {
-                if let Some(vid) = self.lookup_var(ident) {
+                if let Some(mut vid) = self.lookup_var(ident) {
+                    if let Some((var, meant)) = self.alias
+                        && var == vid
+                    {
+                        vid = meant;
+                    }
                     let ty = self.prog.vars[vid.0 as usize].ty.clone();
                     return Ok(HirExpr {
                         kind: HirExprKind::Var(vid),

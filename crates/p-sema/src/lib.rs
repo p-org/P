@@ -437,17 +437,15 @@ machine M {
     }
 
     #[test]
-    fn sema3_resets_loop_depth_inside_receive_handlers() {
+    fn sema3_break_in_a_receive_case_needs_a_loop_around_it() {
         let bad_src = r#"
 event ePing;
 machine M {
     start state S {
         entry {
-            while (true) {
-                receive {
-                    case ePing: {
-                        break;
-                    }
+            receive {
+                case ePing: {
+                    break;
                 }
             }
         }
@@ -457,7 +455,7 @@ machine M {
         let (_prog, diag) = analyze_src(bad_src);
         assert!(
             has_code(&diag, p_diag::codes::E_INVALID_LOOP_CTRL),
-            "break directly inside receive must fail E_INVALID_LOOP_CTRL: {:?}",
+            "break in a receive case without a loop must fail: {:?}",
             diag.diagnostics
         );
 
@@ -472,6 +470,7 @@ machine M {
                         while (true) {
                             break;
                         }
+                        break;
                     }
                 }
             }
@@ -482,7 +481,7 @@ machine M {
         let (_prog2, diag2) = analyze_src(ok_src);
         assert!(
             !diag2.has_errors(),
-            "loop inside receive may break: {:?}",
+            "break leaves the loop around the receive: {:?}",
             diag2.diagnostics
         );
     }

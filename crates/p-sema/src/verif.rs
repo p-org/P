@@ -424,6 +424,7 @@ fn check_verif_expr(
         owner,
         locals,
         loop_depth: 0,
+        alias: None,
         verif_mode: true,
         quant_binders: Vec::new(),
         prog,

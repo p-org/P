@@ -267,8 +267,13 @@ SECTION 3: Common Compilation Pitfalls
    WRONG: fun F() { { var x = 1; } x = 2; }
    WRONG: fun F(x: int) { var x = 1; }  // 'x' is already a parameter
 
-9. Foreach iteration variable:
-   The loop variable is declared before the loop, not in the loop.
+9. Loop variable:
+   A `for` loop declares its variable. The older `foreach` needs the declaration before the loop.
+   CORRECT: for (x in collection) { total += x; }
+   CORRECT: for (k, v in m) { total += v; }
+   CORRECT: for (i in 0 ..< sizeof(s)) { total += s[i]; }
+   WRONG: for (var i = 0; i < 3; i += 1) { }
+   WRONG: for (i in 0..3) { }
    WRONG: foreach(var x: int in collection) { total = total + x; }
    CORRECT: var x: int; foreach(x in collection) { total = total + x; }
 

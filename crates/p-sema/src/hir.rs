@@ -193,6 +193,8 @@ pub struct HirVar {
     pub owner_machine: Option<MachineId>,
     /// The constant a field starts with, if not the default of its type.
     pub init: Option<HirExpr>,
+    /// Declared by a `for` loop, so the program cannot assign it.
+    pub is_loop_var: bool,
     pub span: Span,
 }
 

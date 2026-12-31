@@ -430,6 +430,7 @@ pub fn collect_declarations(
                             role: VarRole::GlobalParam,
                             owner_machine: None,
                             init: None,
+                            is_loop_var: false,
                             span: name.span,
                         });
                         prog.global_params.push(vid);
@@ -668,6 +669,7 @@ pub fn alloc_var(
         role,
         owner_machine,
         init: None,
+        is_loop_var: false,
         span,
     });
     prog.index.record_def(SymbolRef::Var(id), span);

@@ -422,6 +422,14 @@ pub enum Stmt {
         body: Box<Stmt>,
         span: Span,
     },
+    /// `for (x in c)`, `for (k, v in m)` or `for (i in lo ..< hi)`. It declares its variables.
+    For {
+        vars: Vec<Ident>,
+        over: ForOver,
+        invariants: Vec<LoopInvariant>,
+        body: Box<Stmt>,
+        span: Span,
+    },
     If {
         cond: Expr,
         then_branch: Box<Stmt>,
@@ -471,6 +479,23 @@ pub enum Stmt {
     Error(Span),
 }
 
+/// What a `for` loop goes through.
+#[derive(Debug, Clone)]
+pub enum ForOver {
+    Collection(Expr),
+    /// From the first number up to, and not including, the second.
+    Range(Expr, Expr),
+}
+
+impl ForOver {
+    pub fn span(&self) -> Span {
+        match self {
+            ForOver::Collection(e) => e.span(),
+            ForOver::Range(lo, hi) => lo.span().merge(hi.span()),
+        }
+    }
+}
+
 impl Stmt {
     pub fn span(&self) -> Span {
         match self {
@@ -489,6 +514,7 @@ impl Stmt {
             | Stmt::Remove { span: s, .. }
             | Stmt::While { span: s, .. }
             | Stmt::Foreach { span: s, .. }
+            | Stmt::For { span: s, .. }
             | Stmt::If { span: s, .. }
             | Stmt::Ctor { span: s, .. }
             | Stmt::FunCall { span: s, .. }

@@ -779,7 +779,7 @@ impl Gen {
     }
 
     fn stmt(&mut self, out: &mut String, indent: usize, depth: usize) {
-        match self.rng.gen_range(26) {
+        match self.rng.gen_range(28) {
             0..=4 => self.assign(out, indent),
             5..=9 => self.update_container(out, indent),
             10 | 11 if !self.spec => self.send(out, indent),
@@ -804,6 +804,7 @@ impl Gen {
             }
             15 if depth > 0 => self.while_loop(out, indent, depth),
             16 if depth > 0 => self.foreach_loop(out, indent, depth),
+            26 | 27 if depth > 0 => self.for_loop(out, indent, depth),
             17 if !self.spec => {
                 let (ev, payload) = self.event_and_payload(2);
                 self.line(out, indent, &format!("announce {ev}{payload};"));
@@ -1126,6 +1127,58 @@ impl Gen {
         self.block(out, indent + 1, 2, depth - 1);
         self.in_loop = outer;
         self.line(out, indent, "} }");
+    }
+
+    fn for_loop(&mut self, out: &mut String, indent: usize, depth: usize) {
+        let x = self.fresh("x");
+        let (vars, over, limit) = if self.chance(40) {
+            let lo = self.pick(&["0", "-1", "2"]).to_string();
+            let hi = self.expr(&Ty::Int, 2);
+            // A range can be long, so this one has an end near its start.
+            let over = format!("{lo} ..< ({hi}) % 4");
+            (vec![(x, Ty::Int)], over, None)
+        } else {
+            let ty = self.container_ty();
+            let Some(over) = self.exact_expr(&ty, 2) else {
+                return;
+            };
+            let vars = match &ty {
+                Ty::Map(k, v) if self.chance(70) => {
+                    vec![(x, (**k).clone()), (self.fresh("y"), (**v).clone())]
+                }
+                Ty::Seq(t) | Ty::Set(t) | Ty::Map(t, _) => vec![(x, (**t).clone())],
+                _ => unreachable!(),
+            };
+            // The body may add to the collection, which could double it each time.
+            let limit = format!("if (sizeof({over}) < 8) ");
+            (vars, over, Some(limit))
+        };
+        let names: Vec<&str> = vars.iter().map(|(n, _)| n.as_str()).collect();
+        let head = format!(
+            "{}for ({} in {over}) {{",
+            limit.unwrap_or_default(),
+            names.join(", ")
+        );
+        self.line(out, indent, &head);
+        let scope = self.scope.len();
+        self.scope.extend(vars.into_iter().map(|(name, ty)| Var {
+            name,
+            ty,
+            read_only: true,
+            in_block: true,
+        }));
+        let outer = std::mem::replace(&mut self.in_loop, true);
+        self.block(out, indent + 1, 2, depth - 1);
+        if self.chance(30) {
+            let cond = self.expr(&Ty::Bool, 1);
+            let word = self.pick(&["break", "continue"]).to_string();
+            self.line(out, indent + 1, &format!("if ({cond}) {{ {word}; }}"));
+            self.stmt(out, indent + 1, 0);
+        }
+        self.in_loop = outer;
+        let inner = self.scope.split_off(scope);
+        self.scope.extend(inner.into_iter().filter(|v| !v.in_block));
+        self.line(out, indent, "}");
     }
 
     // ---- Declarations ----

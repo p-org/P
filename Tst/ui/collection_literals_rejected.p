@@ -62,7 +62,7 @@ machine Main {
         var f: seq[set[int]] = [{1}, {true}]; //~ ERROR E0201: type mismatch: expected 'int', found 'bool'
         var g: map[int, seq[int]] = {1: {}}; //~ ERROR E0201: '{}' is a set or a map, but the type here is 'seq[int]'
         //~ HELP write '[]'
-        var h = [new A(), new B()]; //~ ERROR E0201: the first element has type 'A', but this has type 'B'
+        var h = [new A(), 1]; //~ ERROR E0201: the first element has type 'A', but this has type 'int'
         var i: int = [1]; //~ ERROR E0201: type mismatch: expected 'int', found 'seq[int]'
         var j: seq[int] = [Missing(), 2]; //~ ERROR E0105: undefined function 'Missing'
         a = [1, 2];

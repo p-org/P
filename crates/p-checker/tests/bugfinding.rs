@@ -83,7 +83,7 @@ fn bug_category_unhandled_event() {
         }
 
         machine Main {
-            var srv: Server;
+            var srv: machine;
             start state Init {
                 entry {
                     srv = new Server();

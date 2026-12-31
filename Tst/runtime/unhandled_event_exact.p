@@ -14,7 +14,7 @@ machine Worker {
 machine Main {
     start state Boot {
         entry {
-            var w: Worker;
+            var w: machine;
             w = new Worker();
             send w, eStart;
             send w, eSurprise, 99;

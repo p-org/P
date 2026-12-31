@@ -624,12 +624,12 @@ fn oracle_protocols() -> Vec<OracleProtocol> {
             expect_ok: false,
             expect_bug: Some(BugCategory::Deadlock),
             src: r#"
-                event eReq: Peer;
+                event eReq: Client;
                 event eResp;
 
                 machine Peer {
                     start state S {
-                        on eReq do (caller: Peer) {
+                        on eReq do (caller: Client) {
                             if ($) {
                                 send caller, eResp;
                             }

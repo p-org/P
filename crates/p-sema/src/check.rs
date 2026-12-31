@@ -3098,7 +3098,8 @@ impl<'a> BodyChecker<'a> {
                     }
                     BinOp::In if self.type_comes_from(rhs, lhs) => {
                         let hr = self.check_expr(rhs)?;
-                        (self.check_expr_with(lhs, element_of(&hr.ty))?, hr)
+                        let wanted = element_of(&hr.ty).map(PType::beside);
+                        (self.check_expr_with(lhs, wanted.as_ref())?, hr)
                     }
                     BinOp::In if has_literal(rhs) => {
                         let hl = self.check_expr(lhs)?;
@@ -3248,6 +3249,7 @@ impl<'a> BodyChecker<'a> {
                     BinOp::Eq | BinOp::Ne => {
                         if is_assignable_from(&hl.ty, &hr.ty, self.prog)
                             || is_assignable_from(&hr.ty, &hl.ty, self.prog)
+                            || hl.ty.is_machine() && hr.ty.is_machine()
                         {
                             PType::Bool
                         } else {
@@ -3273,7 +3275,9 @@ impl<'a> BodyChecker<'a> {
                         };
                         match expected_elem {
                             Some(elem_ty) => {
-                                if !is_assignable_from(&elem_ty, &hl.ty, self.prog) {
+                                if !is_assignable_from(&elem_ty, &hl.ty, self.prog)
+                                    && !(elem_ty.is_machine() && hl.ty.is_machine())
+                                {
                                     self.diag.report(
                                         Diagnostic::error(
                                             *span,

@@ -113,6 +113,7 @@ fn run_passes(
     // Pass 2D: What each machine can send, and sends that its `sends` list does not allow.
     effects::infer_send_sets(prog, diag)?;
     effects::check_monitor_handlers(prog, diag);
+    effects::check_that_targets_take_events(prog, diag)?;
 
     if diag.has_errors() {
         return Ok(());
@@ -169,6 +170,37 @@ machine Main {
 
         let (_, ty_id) = prog.index.type_at(fid, count_use).expect("type at use");
         assert_eq!(prog.types.get(ty_id), &PType::Int);
+    }
+
+    #[test]
+    fn an_event_that_the_target_never_takes_is_followed_into_a_helper() {
+        let src = "event eGo; event eStop;
+            machine Server { start state S { on eGo do { } } }
+            fun tell(s: Server, what: event) { send s, what; }
+            machine Main { start state S { entry {
+                var s: Server; s = new Server();
+                tell(s, eGo); tell(s, eStop); send s, eStop;
+            } } }";
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("send.p", src);
+        let parsed = p_syntax::parse(fid, src);
+        let (_, diag) = analyze(&sm, &[parsed.file], true);
+        let labels = |d: &Diagnostic| -> Vec<(&str, String)> {
+            let at = |s: p_span::Span| &src[s.start as usize..s.end as usize];
+            let labels = d.labels.iter();
+            (labels.map(|l| (at(l.span), l.message.clone().unwrap_or_default()))).collect()
+        };
+        let found: Vec<_> = diag.diagnostics.iter().map(labels).collect();
+        let none = String::new;
+        let declared = ("Server", "'Server' is declared here".to_string());
+        let sent = ("send s, what;", "the event is sent here".to_string());
+        assert_eq!(
+            found,
+            [
+                vec![("tell(s, eStop);", none()), declared.clone(), sent],
+                vec![("send s, eStop;", none()), declared],
+            ]
+        );
     }
 
     #[test]

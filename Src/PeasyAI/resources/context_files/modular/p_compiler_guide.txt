@@ -139,7 +139,7 @@ Best Practices:
    - Set: add(element)
    - Map: myMap[key] = value
 3. The older += (index, value) and += (element) still work, with parentheses
-4. Never try to concatenate sequences with +
+4. `s + t` joins two sequences
 5. Read a key that may be missing with get(key, default)
 
 5. Undefined Names
@@ -166,3 +166,11 @@ machine Client {
 Error: "reserved keyword 'state' cannot be used as an identifier"
 Problem: Words of the P language cannot name variables, fields, parameters or declarations. Common mistakes are state, data, type, event, machine, start, values and keys.
 Solution: Choose another name, for example currentState, payload or kind.
+
+7. An Event That Its Target Never Takes
+Error: "'Server' takes 'eStop' in none of its states"
+Problem: The target has a type that says which machine it is, and no state of that machine handles, defers or ignores the event. No `receive` in it waits for the event either. So the message could never be taken.
+Solution:
+- If the target should do something, add a handler: on eStop do { ... }
+- If it may come too late to matter, add it to an ignore list: ignore eStop;
+- If the event or the target is the wrong one, correct the send

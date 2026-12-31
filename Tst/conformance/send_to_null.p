@@ -14,6 +14,7 @@ machine Sender {
         on eGo do (n: int) {
             send target, eNote, Bump(n);
         }
+        ignore eNote;
     }
 
     fun Bump(n: int): int {

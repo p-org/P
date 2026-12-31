@@ -14,6 +14,7 @@ machine Unhandled {
             send this, eStray;
             goto Waits;
         }
+        ignore eStray;
     }
 
     // No statement fails here: the state has no handler for the event.

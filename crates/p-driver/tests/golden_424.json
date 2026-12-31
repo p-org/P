@@ -19,7 +19,8 @@
       "files": [
         "Tst/RegressionTests/Combined/Correct/variableType/variableType.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "It sends a machine an event that this machine takes in none of its states (E0316).",
       "dotnet_exit_code": 0
     },
     {
@@ -552,7 +553,8 @@
       "files": [
         "Tst/RegressionTests/Feature1SMLevelDecls/DynamicError/StaticFunctionInMonitor/StaticFunctionInMonitor.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "It sends a machine an event that this machine takes in none of its states (E0316).",
       "dotnet_exit_code": 0
     },
     {
@@ -1517,7 +1519,8 @@
       "files": [
         "Tst/RegressionTests/Feature2Stmts/DynamicError/receive10/receive10.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "It sends a machine an event that this machine takes in none of its states (E0316).",
       "dotnet_exit_code": 0
     },
     {
@@ -1527,7 +1530,8 @@
       "files": [
         "Tst/RegressionTests/Feature2Stmts/DynamicError/receive11/receive11.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "It sends a machine an event that this machine takes in none of its states (E0316).",
       "dotnet_exit_code": 0
     },
     {
@@ -1547,7 +1551,8 @@
       "files": [
         "Tst/RegressionTests/Feature2Stmts/DynamicError/receive12/receive12.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "It sends a machine an event that this machine takes in none of its states (E0316).",
       "dotnet_exit_code": 0
     },
     {
@@ -3707,7 +3712,8 @@
       "files": [
         "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_12/PushExplicitPop.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "It sends a machine an event that this machine takes in none of its states (E0316).",
       "dotnet_exit_code": 0
     },
     {
@@ -3717,7 +3723,8 @@
       "files": [
         "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_13/PushTransInheritance.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "It sends a machine an event that this machine takes in none of its states (E0316).",
       "dotnet_exit_code": 0
     },
     {
@@ -3747,7 +3754,8 @@
       "files": [
         "Tst/RegressionTests/Integration/DynamicError/SEM_OneMachine_16/ExplicitPopExit.p"
       ],
-      "expected_ok": true,
+      "expected_ok": false,
+      "p4_reason": "It sends a machine an event that this machine takes in none of its states (E0316).",
       "dotnet_exit_code": 0
     },
     {

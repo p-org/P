@@ -224,7 +224,11 @@ impl BodyChecker<'_> {
         e: &Expr,
         all: &mut Elements,
     ) -> Result<HirExpr, StrictAbort> {
-        let checked = self.check_expr_with(e, all.ty.as_ref())?;
+        let beside = (all.ty.as_ref()).map(|ty| match all.is_inferred {
+            true => ty.beside(),
+            false => ty.clone(),
+        });
+        let checked = self.check_expr_with(e, beside.as_ref())?;
         let Some(ty) = &all.ty else {
             if checked.ty == PType::Null {
                 let error = Diagnostic::error(
@@ -240,6 +244,10 @@ impl BodyChecker<'_> {
         };
         if !all.is_inferred {
             self.check_assignable(ty, &checked.ty, checked.span)?;
+        } else if ty.is_machine() && checked.ty.is_machine() {
+            if !is_assignable_from(ty, &checked.ty, self.prog) {
+                all.ty = Some(PType::Machine);
+            }
         } else if !is_assignable_from(ty, &checked.ty, self.prog) {
             let first = format_type(ty, self.prog);
             let found = format_type(&checked.ty, self.prog);

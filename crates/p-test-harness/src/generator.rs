@@ -297,7 +297,8 @@ fn gen_symmetric_worker_pool(seed: u64, rng: &mut SplitMix64) -> GeneratedMultiA
     }
     if bug_variant == 2 {
         let _ = writeln!(s, "            if (completed == {num_workers}) {{");
-        s.push_str("                send this, eUnexpected;\n");
+        s.push_str("                var me: machine = this;\n");
+        s.push_str("                send me, eUnexpected;\n");
         s.push_str("            }\n");
     }
     s.push_str("        }\n");
@@ -465,7 +466,8 @@ fn gen_concurrent_actors_protocol(seed: u64, rng: &mut SplitMix64) -> GeneratedM
     }
     if bug_kind == 1 {
         s.push_str("            if (received == 2) {\n");
-        s.push_str("                send this, eFault;\n");
+        s.push_str("                var me: machine = this;\n");
+        s.push_str("                send me, eFault;\n");
         s.push_str("            }\n");
     }
     if bug_kind == 2 {

@@ -155,7 +155,7 @@ fn machine_symmetry_covers_what_is_remembered() {
     // The lost message has its sender as payload.
     let lost = "
         event eHi: N; event eOver: Sink;
-        machine Sink { start state S { entry (m: Main) { send m, eOver, this; raise halt; } } }
+        machine Sink { start state S { entry (m: Main) { send m, eOver, this; raise halt; } ignore eHi; } }
         machine N {
             var sink: Sink;
             start state S { entry (s: Sink) { sink = s; } on null do { send sink, eHi, this; } }

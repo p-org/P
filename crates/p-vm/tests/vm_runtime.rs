@@ -268,9 +268,11 @@ fn unhandled_event_returns_structured_error() {
     let src = r#"
 event eSurprise: int;
 machine Main {
+    var me: machine;
     start state Waiting {
         entry {
-            send this, eSurprise, 7;
+            me = this;
+            send me, eSurprise, 7;
         }
     }
 }
@@ -591,6 +593,7 @@ machine Worker {
         entry {
             raise halt;
         }
+        ignore ePing;
     }
 }
 

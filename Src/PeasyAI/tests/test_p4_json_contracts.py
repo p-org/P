@@ -837,7 +837,7 @@ test tcThree { system { Main }; main Main(3); }
             """machine Client {
     start state Init {
         entry {
-            var s: Server;
+            var s: machine;
             s = new Server();
             send s, eCancel;
         }

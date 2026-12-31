@@ -6,9 +6,9 @@
 */
 
 // Client requests
-type tClientRequest = (transId: TransId, client: Client, cmd: Command, sender: Client);
-type tClientPutRequest = (transId: TransId, client: Client, key: KeyT, value: ValueT, sender: Client);
-type tClientGetRequest = (transId: TransId, client: Client, key: KeyT, sender: Client);
+type tClientRequest = (transId: TransId, client: Client, cmd: Command, sender: machine);
+type tClientPutRequest = (transId: TransId, client: Client, key: KeyT, value: ValueT, sender: machine);
+type tClientGetRequest = (transId: TransId, client: Client, key: KeyT, sender: machine);
 event eClientPutRequest: tClientPutRequest;
 event eClientGetRequest: tClientGetRequest;
 // event eClientRequest: tClientRequest;

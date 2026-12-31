@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p_diag::{Diagnostic, DiagnosticBag, StrictAbort};
+use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
 use rustc_hash::FxHashSet;
 
@@ -18,6 +18,7 @@ use crate::hir::{
     HirStmt, HirTestDecl, InterfaceId, MachineId, ModuleInfo, Program, PureId, StateId, VarId,
     VarRole,
 };
+use crate::ty::PType;
 
 /// Effects of one machine or monitor, over all its states.
 #[derive(Debug, Default)]
@@ -40,6 +41,17 @@ struct Effects {
     /// The same, with one place that defines it.
     defines: BTreeMap<PureId, Span>,
     undeclared_sends: Vec<UndeclaredSend>,
+    /// Each `send` of a known event to a machine whose kind is known.
+    directed_sends: BTreeSet<DirectedSend>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DirectedSend {
+    /// Where the event leaves the machine's own code, as in [`UndeclaredSend`].
+    span: Span,
+    inner: Option<Span>,
+    target: MachineId,
+    event: EventId,
 }
 
 /// A `send` or `announce` of a known event that is not in the machine's `sends` list.
@@ -97,6 +109,54 @@ pub fn infer_send_sets(prog: &mut Program, diag: &mut DiagnosticBag) -> Result<(
         };
     }
     Ok(())
+}
+
+/// Reports each `send` of an event that its target takes in no state.
+pub fn check_that_targets_take_events(
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let assigned = assigned_vars(prog);
+    let mut takes: BTreeMap<MachineId, BTreeSet<EventId>> = BTreeMap::new();
+    let mut sends = BTreeSet::new();
+    for m in &prog.machines {
+        let effects = machine_effects(prog, m.id, &assigned);
+        let mut taken = effects.receives;
+        taken.extend(m.states.iter().flat_map(|s| s.handlers.keys()));
+        // It takes its own `halt`, too.
+        taken.insert(EVENT_HALT);
+        takes.insert(m.id, taken);
+        sends.extend(effects.directed_sends);
+    }
+    for s in sends
+        .iter()
+        .filter(|s| !takes[&s.target].contains(&s.event))
+    {
+        let target = &prog.machines[s.target.0 as usize];
+        let event = &prog.events[s.event.0 as usize].name;
+        let text = format!("'{}' takes '{event}' in none of its states", target.name);
+        let mut d = Diagnostic::error(s.span, text)
+            .with_code(codes::E_NEVER_TAKEN)
+            .with_secondary(target.span, format!("'{}' is declared here", target.name))
+            .with_help(format!(
+                "handle '{event}' in '{}', or `ignore` it there",
+                target.name
+            ));
+        if let Some(inner) = s.inner {
+            d = d.with_secondary(inner, "the event is sent here");
+        }
+        diag.report(d)?;
+    }
+    Ok(())
+}
+
+/// The machine that `target` stands for, if its type says which kind it is.
+fn machine_kind(target: &HirExpr) -> Option<MachineId> {
+    match (&target.ty, &target.kind) {
+        (PType::NamedMachine(m), _) => Some(*m),
+        (_, HirExprKind::Cast { expr, .. }) => machine_kind(expr),
+        _ => None,
+    }
 }
 
 /// Warns about handlers that a monitor can never run: it neither observes nor raises the event.
@@ -512,11 +572,23 @@ impl Walker<'_> {
                 event,
                 args,
                 span,
-                ..
+                is_ghost,
             } => {
                 self.exprs([target, event], call);
                 self.exprs(args, call);
                 self.emit(event, *span, call);
+                // A proof does not ask a machine to handle a ghost message.
+                if !is_ghost
+                    && let Some(target) = machine_kind(target)
+                    && let Some(event) = self.known_event(event, call)
+                {
+                    self.out.directed_sends.insert(DirectedSend {
+                        span: call.via.unwrap_or(*span),
+                        inner: call.via.map(|_| *span),
+                        target,
+                        event,
+                    });
+                }
             }
             HirStmt::Announce {
                 event, args, span, ..

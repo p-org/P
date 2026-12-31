@@ -12,6 +12,7 @@ from core.security import (
     MAX_CODE_BYTES,
     PathSecurityError,
     check_input_size,
+    has_project_file,
     validate_file_write_path,
 )
 
@@ -41,9 +42,9 @@ class SavePFileParams(BaseModel):
 
 
 def _find_project_root(file_path: str) -> Optional[str]:
-    """Return the closest directory above ``file_path`` that has a ``.pproj`` file."""
+    """Return the closest directory above ``file_path`` that has a ``p.toml`` or a ``.pproj`` file."""
     for parent in list(Path(file_path).parents)[:10]:
-        if any(parent.glob("*.pproj")):
+        if has_project_file(parent):
             return str(parent)
     return None
 

@@ -68,7 +68,9 @@ fn find_pprojs(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn p4tests_include_cycle_rejected_with_p0003() {
     let path = repo_root().join("Tst/P4Tests/Project/IncludeCycle/A.pproj");
-    let errs = load_project(&StdFs, path.to_str().unwrap(), &LoadOptions::default()).unwrap_err();
+    let errs = load_project(&StdFs, path.to_str().unwrap(), &LoadOptions::default())
+        .unwrap_err()
+        .diagnostics;
     assert!(
         errs.iter().any(|e| e.code == Some(codes::P_INCLUDE_CYCLE)),
         "expected P0003 cycle error, got: {errs:?}"
@@ -78,7 +80,9 @@ fn p4tests_include_cycle_rejected_with_p0003() {
 #[test]
 fn p4tests_foreign_csharp_rejected_unless_ignored() {
     let path = repo_root().join("Tst/P4Tests/Project/ForeignCSharpRejected/ForeignCSharp.pproj");
-    let errs = load_project(&StdFs, path.to_str().unwrap(), &LoadOptions::default()).unwrap_err();
+    let errs = load_project(&StdFs, path.to_str().unwrap(), &LoadOptions::default())
+        .unwrap_err()
+        .diagnostics;
     assert!(
         errs.iter()
             .any(|e| e.code == Some(codes::P_UNSUPPORTED_FOREIGN)),
@@ -133,7 +137,8 @@ fn loads_all_22_tutorial_pprojs_cleanly() {
             }
             Err(errs) => {
                 assert!(
-                    errs.iter()
+                    errs.diagnostics
+                        .iter()
                         .all(|e| e.code == Some(codes::P_UNSUPPORTED_FOREIGN)),
                     "unexpected error in {p_str}: {errs:?}"
                 );
@@ -177,7 +182,11 @@ fn loads_portfolio_and_observe_pprojs() {
             if p_str.ends_with("Tst/PortfolioTests/2PC/TwoPhaseCommit/TwoPhaseCommit.pproj") {
                 // Upstream file references ../Common/ even though Common/ sits inside TwoPhaseCommit/.
                 let errs = res.unwrap_err();
-                assert!(errs.iter().all(|e| e.code == Some(codes::P_MISSING_PATH)));
+                assert!(
+                    errs.diagnostics
+                        .iter()
+                        .all(|e| e.code == Some(codes::P_MISSING_PATH))
+                );
             } else {
                 let proj = res.unwrap_or_else(|e| panic!("failed to load {p_str}: {e:?}"));
                 assert!(!proj.p_files.is_empty(), "{p_str} discovered zero .p files");

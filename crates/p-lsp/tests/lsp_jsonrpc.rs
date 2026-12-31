@@ -3780,3 +3780,82 @@ fn typo_fixes_know_a_reachable_in_a_test() {
     );
     assert!(results[0].to_string().contains("added"), "{}", results[0]);
 }
+
+/// The messages in an editor that opens the file `open` of a project on disk with `text`, each
+/// behind the name of its file.
+fn messages_in_project(name: &str, files: &[(&str, &str)], open: &str, text: &str) -> Vec<String> {
+    let root = std::env::temp_dir().join(format!("p4-lsp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (file, content) in files {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let uri = path_to_uri(&root.join(open).to_string_lossy());
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "rootUri": path_to_uri(&root.to_string_lossy()), "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": {
+                "uri": uri, "languageId": "p", "version": 1, "text": text
+            } }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+    let _ = std::fs::remove_dir_all(&root);
+    let mut messages = Vec::new();
+    for response in &responses {
+        if response["method"] == "textDocument/publishDiagnostics" {
+            let uri = response["params"]["uri"].as_str().unwrap();
+            let file = uri.rsplit('/').next().unwrap();
+            let diagnostics = response["params"]["diagnostics"].as_array().unwrap();
+            let shown = diagnostics.iter().map(|d| d["message"].as_str().unwrap());
+            messages.extend(shown.map(|message| format!("{file}: {message}")));
+        }
+    }
+    messages
+}
+
+#[test]
+fn a_file_belongs_to_the_project_of_its_p_toml() {
+    let toml = "[project]\nname = \"lock\"\n";
+    let uses = "machine Uses { start state S { on eShared do { } } }\n";
+    let shared = ("src/Shared.p", "event eShared;\n");
+    let open = |name: &str, files: &[(&str, &str)], open: &str| {
+        messages_in_project(name, files, open, uses)
+    };
+    let unknown = |messages: Vec<String>| messages.iter().any(|m| m.contains("'eShared'"));
+
+    let project = [("p.toml", toml), shared];
+    assert_eq!(open("toml", &project, "src/Uses.p"), [""; 0]);
+    assert_eq!(open("toml-deep", &project, "test/deep/Uses.p"), [""; 0]);
+    // It wins over a `.pproj` in the same folder, which knows only the open file.
+    let pproj = "<Project><InputFiles><PFile>src/Uses.p</PFile></InputFiles></Project>";
+    let both = [
+        ("A.pproj", pproj),
+        ("p.toml", toml),
+        shared,
+        ("src/Uses.p", uses),
+    ];
+    assert_eq!(open("toml-pproj", &both, "src/Uses.p"), [""; 0]);
+    let only = [both[0], both[2], both[3]];
+    assert!(unknown(open("pproj", &only, "src/Uses.p")));
+    // The nearest project is the right one.
+    let nested = [
+        ("p.toml", toml),
+        shared,
+        ("inner/p.toml", toml),
+        ("inner/src/B.p", "event eB;"),
+    ];
+    assert!(unknown(open("toml-nested", &nested, "inner/src/Uses.p")));
+
+    // A mistake in the project file is shown there.
+    let broken = [("p.toml", "[project]\nname = 5"), shared];
+    let expected = ["p.toml: 'name' has to be a text in quotes"];
+    assert_eq!(open("toml-broken", &broken, "src/Uses.p"), expected);
+}

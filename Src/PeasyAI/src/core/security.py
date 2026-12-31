@@ -23,12 +23,20 @@ MAX_USER_GUIDANCE_BYTES = 50_000     # 50 KB
 
 ALLOWED_P_EXTENSIONS = {".p", ".pproj"}
 
+# The file that describes a project. Older projects have a .pproj file instead.
+PROJECT_FILE = "p.toml"
+
 # Directories inside a P project that may contain writable files.
 P_PROJECT_SUBDIRS = {"PSrc", "PSpec", "PTst"}
 
 
 class PathSecurityError(Exception):
     """Raised when a path fails security validation."""
+
+
+def has_project_file(folder: Path) -> bool:
+    """Whether *folder* is the top folder of a P project."""
+    return (folder / PROJECT_FILE).is_file() or any(folder.glob("*.pproj"))
 
 
 def validate_project_path(path: str) -> Path:
@@ -39,7 +47,7 @@ def validate_project_path(path: str) -> Path:
     - Path is absolute
     - Path exists and is a directory
     - No ``..`` components after resolution
-    - Contains at least one P project marker (.pproj or PSrc/)
+    - Contains at least one P project marker (p.toml, .pproj or PSrc/)
 
     Returns the resolved ``Path`` on success, raises ``PathSecurityError``
     on failure.
@@ -55,12 +63,11 @@ def validate_project_path(path: str) -> Path:
     if ".." in Path(path).parts:
         raise PathSecurityError("Path traversal ('..') is not allowed")
 
-    has_pproj = any(resolved.glob("*.pproj"))
     has_psrc = (resolved / "PSrc").is_dir()
-    if not has_pproj and not has_psrc:
+    if not has_project_file(resolved) and not has_psrc:
         raise PathSecurityError(
             "Path does not look like a P project "
-            "(no .pproj file and no PSrc/ directory)"
+            f"(no {PROJECT_FILE}, no .pproj file and no PSrc/ directory)"
         )
 
     return resolved
@@ -98,9 +105,9 @@ def validate_file_write_path(
             f"({resolved_project})"
         )
 
-    if resolved_file.suffix not in ALLOWED_P_EXTENSIONS:
+    if resolved_file.suffix not in ALLOWED_P_EXTENSIONS and resolved_file.name != PROJECT_FILE:
         raise PathSecurityError(
-            f"Only P files ({', '.join(ALLOWED_P_EXTENSIONS)}) can be written; "
+            f"Only P files ({', '.join(sorted(ALLOWED_P_EXTENSIONS))}, {PROJECT_FILE}) can be written; "
             f"got '{resolved_file.suffix}'"
         )
 

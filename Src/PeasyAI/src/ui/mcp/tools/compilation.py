@@ -20,7 +20,7 @@ class PCompileParams(BaseModel):
     """Parameters for compilation"""
     path: str = Field(
         ...,
-        description="Absolute path to the P project directory (must contain .pproj file)"
+        description="Absolute path to the P project directory (must contain a p.toml or .pproj file)"
     )
 
 
@@ -72,7 +72,7 @@ def register_compilation_tools(mcp, get_services, with_metadata):
 
     @mcp.tool(
         name="peasy-ai-compile",
-        description="Compile a P project and return compilation results. The project directory must contain a .pproj file. On failure, the response includes ALL parsed errors with file, line, and message details."
+        description="Compile a P project and return compilation results. The project directory must contain a p.toml or .pproj file. On failure, the response includes ALL parsed errors with file, line, and message details."
     )
     def p_compile(params: PCompileParams) -> Dict[str, Any]:
         logger.info(f"[TOOL] peasy-ai-compile: {params.path}")

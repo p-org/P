@@ -1,15 +1,22 @@
 #![forbid(unsafe_code)]
-//! P project (`.pproj`) XML loader and host-abstracted source discovery.
+//! P projects: reads `p.toml` and `.pproj`, and finds the source files, without direct file access.
 //!
 //! Strictly decoupled from `p-syntax` and `std::fs` (WASM-safe pure crate).
 
 pub mod fs;
+mod manifest;
+mod workspace;
 
 use std::collections::BTreeSet;
 
 use p_diag::{Diagnostic, codes};
+use p_span::SourceMap;
 
 pub use crate::fs::ProjectFs;
+pub use crate::manifest::{
+    CheckSettings, PROJECT_FILE, ProjectFile, Setting, Text, is_project_name, setting_names,
+};
+pub use crate::workspace::{Workspace, find_workspace};
 
 /// Parsed representation of a single `.pproj` XML manifest (no filesystem I/O).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -29,15 +36,55 @@ pub struct LoadOptions {
     pub ignore_foreign_files: bool,
 }
 
-/// Fully resolved project file graph after expanding `<IncludeProject>` and directory entries.
+/// The folders with the P code of a project with a `p.toml`, in the order in which they are read.
+pub const SOURCE_FOLDERS: [&str; 3] = ["src", "spec", "test"];
+/// The folder with its Rust code.
+pub const FOREIGN_FOLDER: &str = "foreign";
+
+/// A project with the paths of all its files.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedProject {
     pub name: String,
-    pub root_pproj: Option<String>,
+    /// The `p.toml` or `.pproj`. A list of `.p` files has none.
+    pub root_file: Option<String>,
+    /// What the `p.toml` says, if there is one.
+    pub manifest: Option<Manifest>,
+    /// Things to tell the user that are no errors.
+    pub warnings: Vec<Diagnostic>,
     pub p_files: Vec<String>,
     pub rust_foreign_files: Vec<String>,
     pub ignored_foreign_files: Vec<String>,
     pub included_projects: Vec<String>,
+}
+
+/// A `p.toml` that was read, with its text, which the places of its settings refer to.
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    pub file: ProjectFile,
+    pub source_map: SourceMap,
+}
+
+/// Why there is no project to compile.
+#[derive(Debug, Clone, Default)]
+pub struct LoadError {
+    pub diagnostics: Vec<Diagnostic>,
+    /// The `p.toml` files that the diagnostics refer to.
+    pub source_map: SourceMap,
+}
+
+impl From<Vec<Diagnostic>> for LoadError {
+    fn from(diagnostics: Vec<Diagnostic>) -> Self {
+        Self {
+            diagnostics,
+            source_map: SourceMap::new(),
+        }
+    }
+}
+
+impl From<Diagnostic> for LoadError {
+    fn from(diagnostic: Diagnostic) -> Self {
+        vec![diagnostic].into()
+    }
 }
 
 /// Parses a `.pproj` XML document from text.
@@ -93,29 +140,85 @@ fn element_text(node: roxmltree::Node<'_, '_>) -> String {
         .collect()
 }
 
-/// Resolves a `.pproj` manifest, its transitive `<IncludeProject>` dependencies, and all `.p`
-/// source files through the zero-I/O [`ProjectFs`] abstraction.
+/// The project file for a command without one: the `p.toml` of the current folder or of the nearest
+/// folder above it, or else the only `.pproj` of the current folder.
+pub fn find_project(fs: &dyn ProjectFs) -> Result<Option<String>, Diagnostic> {
+    let here = fs.canonicalize(".").unwrap_or_else(|_| ".".to_string());
+    if let Some(found) = project_file_in(fs, &here)? {
+        return Ok(Some(found));
+    }
+    let mut folders = folders_above(&here);
+    Ok(folders.find_map(|dir| existing_file(fs, &join_lexical(dir, PROJECT_FILE))))
+}
+
+/// The folders that contain `dir`, the nearest one first.
+fn folders_above(dir: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(parent_dir(dir), |dir| match *dir {
+        "/" => None,
+        dir => parent_dir(dir),
+    })
+}
+
+fn existing_file(fs: &dyn ProjectFs, path: &str) -> Option<String> {
+    (fs.exists(path) && !fs.is_dir(path)).then(|| path.to_string())
+}
+
+/// The `p.toml` of a folder, or else its only `.pproj`.
+fn project_file_in(fs: &dyn ProjectFs, dir: &str) -> Result<Option<String>, Diagnostic> {
+    if let Some(found) = existing_file(fs, &join_lexical(dir, PROJECT_FILE)) {
+        return Ok(Some(found));
+    }
+    let mut pprojs = fs.read_dir(dir).unwrap_or_default();
+    pprojs.retain(|path| has_ext_ignore_case(path, ".pproj") && !is_hidden_basename(path));
+    pprojs.sort();
+    match pprojs.len() {
+        0 | 1 => Ok(pprojs.pop()),
+        n => Err(Diagnostic::bare_error(format!(
+            "'{dir}' has {n} .pproj files; name the one that you want"
+        ))
+        .with_code(codes::P_MISSING_PATH)),
+    }
+}
+
+/// Loads the project that `path` stands for: a `p.toml`, a `.pproj`, or a folder with one of them.
+/// A `.pproj` brings the files of all projects that it includes.
 pub fn load_project(
     fs: &dyn ProjectFs,
-    pproj_path: &str,
+    path: &str,
     opts: &LoadOptions,
-) -> Result<ResolvedProject, Vec<Diagnostic>> {
+) -> Result<ResolvedProject, LoadError> {
     let mut state = LoaderState::new(opts);
-    let root_canon = match resolve_existing_path(fs, None, pproj_path) {
-        Ok(p) => p,
-        Err(d) => return Err(vec![d]),
-    };
+    let mut root_canon = resolve_existing_path(fs, None, path)?;
+    if fs.is_dir(&root_canon) {
+        root_canon = project_file_in(fs, &root_canon)?.ok_or_else(|| {
+            let text = format!("no {PROJECT_FILE} in '{path}'");
+            Diagnostic::bare_error(text)
+                .with_code(codes::P_MISSING_PATH)
+                .with_help("`p new` creates a project; for loose files, use `-pf`")
+        })?;
+    }
+    if basename(&root_canon) == PROJECT_FILE {
+        return state.load_toml(fs, root_canon);
+    }
+    if !has_ext_ignore_case(&root_canon, ".pproj") {
+        let text = format!("'{path}' is no project: name a {PROJECT_FILE}, its folder or a .pproj");
+        return Err(Diagnostic::bare_error(text)
+            .with_code(codes::P_MISSING_PATH)
+            .into());
+    }
 
     let root_manifest = state.visit_pproj(fs, &root_canon);
     if !state.errors.is_empty() {
-        return Err(state.errors);
+        return Err(state.errors.into());
     }
 
     let name = root_manifest.map(|m| m.name).unwrap_or_default();
 
     Ok(ResolvedProject {
         name,
-        root_pproj: Some(root_canon),
+        root_file: Some(root_canon),
+        manifest: None,
+        warnings: Vec::new(),
         p_files: state.p_files,
         rust_foreign_files: state.rust_foreign_files,
         ignored_foreign_files: state.ignored_foreign_files,
@@ -128,7 +231,7 @@ pub fn discover_from_paths(
     fs: &dyn ProjectFs,
     paths: &[String],
     opts: &LoadOptions,
-) -> Result<ResolvedProject, Vec<Diagnostic>> {
+) -> Result<ResolvedProject, LoadError> {
     let mut state = LoaderState::new(opts);
     for raw in paths {
         if is_legacy_foreign_path(raw) {
@@ -141,11 +244,13 @@ pub fn discover_from_paths(
         }
     }
     if !state.errors.is_empty() {
-        return Err(state.errors);
+        return Err(state.errors.into());
     }
     Ok(ResolvedProject {
         name: "Default".to_string(),
-        root_pproj: None,
+        root_file: None,
+        manifest: None,
+        warnings: Vec::new(),
         p_files: state.p_files,
         rust_foreign_files: state.rust_foreign_files,
         ignored_foreign_files: state.ignored_foreign_files,
@@ -184,6 +289,57 @@ impl<'a> LoaderState<'a> {
             included_projects: Vec::new(),
             errors: Vec::new(),
         }
+    }
+
+    /// Loads the project of a `p.toml`: all files in its folders. Nobody has to list them.
+    fn load_toml(mut self, fs: &dyn ProjectFs, path: String) -> Result<ResolvedProject, LoadError> {
+        let manifest = read_manifest(fs, &path)?;
+        let dir = parent_dir(&path).unwrap_or(".");
+        let Some(name) = &manifest.file.name else {
+            let text = format!("'{path}' only lists other projects");
+            let error = Diagnostic::bare_error(text).with_code(codes::P_MISSING_PATH);
+            let help = "check them all with `p check --all`, or name the folder of one of them";
+            return Err(error.with_help(help).into());
+        };
+        for folder in SOURCE_FOLDERS.iter().chain([&FOREIGN_FOLDER]) {
+            let folder = join_lexical(dir, folder);
+            if fs.is_dir(&folder) {
+                self.collect_entry(fs, &folder, true);
+            }
+        }
+        if !self.errors.is_empty() {
+            return Err(self.errors.into());
+        }
+        let folders = "src/, spec/ or test/";
+        let mut outside = fs.read_dir(dir).unwrap_or_default();
+        outside.retain(|p| has_ext_ignore_case(p, ".p") && !is_hidden_basename(p) && !fs.is_dir(p));
+        outside.sort();
+        if self.p_files.is_empty() {
+            let text = format!("the project '{}' has no .p file in {folders}", name.text);
+            let error = Diagnostic::bare_error(text).with_code(codes::P_MISSING_PATH);
+            return Err(match outside.first() {
+                Some(file) => error.with_help(format!("move '{}' there", basename(file))),
+                None => error,
+            }
+            .into());
+        }
+        let warnings = (outside.iter())
+            .map(|file| {
+                let text =
+                    format!("'{file}' is not in {folders}, so it does not belong to the project");
+                Diagnostic::bare_warning(text).with_code(codes::P_FILE_OUTSIDE)
+            })
+            .collect();
+        Ok(ResolvedProject {
+            name: name.text.clone(),
+            root_file: Some(path),
+            manifest: Some(manifest),
+            warnings,
+            p_files: self.p_files,
+            rust_foreign_files: self.rust_foreign_files,
+            ignored_foreign_files: self.ignored_foreign_files,
+            included_projects: Vec::new(),
+        })
     }
 
     fn visit_pproj(&mut self, fs: &dyn ProjectFs, canon_pproj: &str) -> Option<ProjectManifest> {
@@ -338,6 +494,32 @@ impl<'a> LoaderState<'a> {
                 .with_help("pass --ignore-foreign-files to compile the P model without legacy .cs/.java files, or migrate the foreign code to Rust"),
             );
         }
+    }
+}
+
+/// Reads the `p.toml` that `path` stands for: the file, or its folder. `None` for anything else.
+pub fn load_manifest(fs: &dyn ProjectFs, path: &str) -> Result<Option<Manifest>, LoadError> {
+    let file = match fs.is_dir(path) {
+        true => join_lexical(path, PROJECT_FILE),
+        false => path.to_string(),
+    };
+    let is_there = basename(&file) == PROJECT_FILE && fs.exists(&file);
+    is_there.then(|| read_manifest(fs, &file)).transpose()
+}
+
+fn read_manifest(fs: &dyn ProjectFs, path: &str) -> Result<Manifest, LoadError> {
+    let text = fs.read_to_string(path).map_err(|e| {
+        let text = format!("failed to read '{path}': {e}");
+        Diagnostic::bare_error(text).with_code(codes::P_MISSING_PATH)
+    })?;
+    let mut source_map = SourceMap::new();
+    let id = source_map.add_file(path, text.as_str());
+    match ProjectFile::parse(id, &text) {
+        Ok(file) => Ok(Manifest { file, source_map }),
+        Err(diagnostics) => Err(LoadError {
+            diagnostics,
+            source_map,
+        }),
     }
 }
 
@@ -625,7 +807,9 @@ mod tests {
             "/proj/B.pproj",
             "<Project><ProjectName>B</ProjectName><IncludeProject>./A.pproj</IncludeProject></Project>",
         );
-        let errs = load_project(&fs, "/proj/A.pproj", &LoadOptions::default()).unwrap_err();
+        let errs = load_project(&fs, "/proj/A.pproj", &LoadOptions::default())
+            .unwrap_err()
+            .diagnostics;
         assert!(errs.iter().any(|e| e.code == Some(codes::P_INCLUDE_CYCLE)));
     }
 
@@ -640,7 +824,9 @@ mod tests {
         fs.add_file("/app/PSrc/._Main.p", "appledouble garbage");
         fs.add_file("/app/PSrc/Helper.cs", "class Helper {}");
 
-        let errs = load_project(&fs, "/app/App.pproj", &LoadOptions::default()).unwrap_err();
+        let errs = load_project(&fs, "/app/App.pproj", &LoadOptions::default())
+            .unwrap_err()
+            .diagnostics;
         assert!(
             errs.iter()
                 .any(|e| e.code == Some(codes::P_UNSUPPORTED_FOREIGN))
@@ -724,7 +910,9 @@ mod tests {
             "<Project><ProjectName>Bad</ProjectName><InputFiles><PFile>./README.txt</PFile></InputFiles></Project>",
         );
         fs.add_file("/app/README.txt", "not a p file");
-        let errs = load_project(&fs, "/app/Bad.pproj", &LoadOptions::default()).unwrap_err();
+        let errs = load_project(&fs, "/app/Bad.pproj", &LoadOptions::default())
+            .unwrap_err()
+            .diagnostics;
         assert!(
             errs.iter()
                 .any(|e| e.message.contains("unrecognized project input file")),

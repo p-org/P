@@ -12,12 +12,14 @@ use p_checker::{
     ReductionWithoutEffect, StateKeyMode, Strategy, TimelineRepr, Verdict, exit_code_for,
 };
 use p_diag::Severity;
+use p_project::find_workspace;
 use p_vm::ForeignRegistry;
 use p_vm::compile::compile_program;
 use serde::Serialize;
 
 use crate::compile::{CompileOptions, compile};
-use crate::host::Host;
+use crate::host::{Host, HostProjectFs};
+use crate::project::{ProjectSettings, Refused, settings};
 use crate::report::{
     render_check_json, render_check_text, render_legacy_outputs_with_strategy,
     render_mermaid_sequence, render_ndjson_final, render_ndjson_progress, sanitize_mermaid_label,
@@ -27,6 +29,14 @@ use crate::report::{
 #[derive(Debug, Clone)]
 pub struct CheckCliOptions {
     pub compile: CompileOptions,
+    /// The table `[check.name]` of the project's `p.toml` to use.
+    pub profile: Option<String>,
+    /// All projects that a `p.toml` lists.
+    pub all: bool,
+    /// The name of the project, if it has a `p.toml`. No option sets it.
+    pub project: Option<String>,
+    /// See [`CheckReport::replay_options`].
+    pub replay_options: String,
     pub list_tests: bool,
     pub test_case: Option<String>,
     pub mode: String,
@@ -45,6 +55,10 @@ impl Default for CheckCliOptions {
     fn default() -> Self {
         Self {
             compile: CompileOptions::default(),
+            profile: None,
+            all: false,
+            project: None,
+            replay_options: String::new(),
             list_tests: false,
             test_case: None,
             mode: "bugfinding".to_string(),
@@ -82,33 +96,101 @@ struct MutationReportJson {
     report: MutationReport,
 }
 
+const MODES: [&str; 8] = [
+    "bugfinding",
+    "pex",
+    "explicit",
+    "dfs",
+    "bfs",
+    "iddfs",
+    "auto",
+    "feedbackpct",
+];
+
+/// The options that are on or off. `--no-name` switches one off that the `p.toml` switches on, or
+/// that is on without being asked for.
+const SWITCHES: [&str; 8] = [
+    "dpor",
+    "exact-state",
+    "invariants",
+    "liveness",
+    "scalarset",
+    "shrink",
+    "strict-lints",
+    "symmetry",
+];
+
+/// Those that make an exhaustive search smaller.
+const REDUCTIONS: [&str; 3] = ["dpor", "symmetry", "scalarset"];
+
+/// `--name` or `--no-name` for one of [`SWITCHES`].
+fn switch(arg: &str) -> Option<(&str, bool)> {
+    let name = arg.strip_prefix("--")?;
+    let (name, on) = match name.strip_prefix("no-") {
+        Some(name) => (name, false),
+        None => (name, true),
+    };
+    SWITCHES.contains(&name).then_some((name, on))
+}
+
+impl CheckCliOptions {
+    fn set_switch(&mut self, name: &str, on: bool) {
+        match name {
+            "dpor" => self.explicit.enable_dpor = on,
+            "exact-state" => {
+                self.explicit.state_key_mode = match on {
+                    true => StateKeyMode::ExactBytes,
+                    false => ExplicitConfig::default().state_key_mode,
+                }
+            }
+            "invariants" => {
+                self.config.invariants = on;
+                self.explicit.invariants = on;
+            }
+            "liveness" => self.explicit.check_liveness = on,
+            "scalarset" => self.explicit.enable_scalarset = on,
+            "shrink" => {
+                self.config.shrink_bug_trace = on;
+                self.explicit.shrink_bug_trace = on;
+            }
+            "strict-lints" => {
+                self.config.fail_on_blocking_lints = on;
+                self.explicit.fail_on_blocking_lints = on;
+            }
+            "symmetry" => self.explicit.enable_symmetry = on,
+            _ => unreachable!("all names in SWITCHES are here"),
+        }
+    }
+}
+
 /// Parses CLI arguments for `p check`. Returns `Ok(None)` when `-h`/`--help` was requested.
 pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, String> {
     let mut opts = CheckCliOptions::default();
+    // Without one, a reduction of the exhaustive search asks for that search.
+    let mut mode: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
+        if let Some((name, on)) = switch(&args[i]) {
+            opts.set_switch(name, on);
+            if on && REDUCTIONS.contains(&name) && mode.as_deref() == Some("bugfinding") {
+                mode = None;
+            }
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "-h" | "--help" => return Ok(None),
-            "--pproj" | "-pp" => {
+            "--profile" => {
                 let val = args
                     .get(i + 1)
                     .filter(|v| !v.starts_with('-'))
-                    .ok_or_else(|| "--pproj requires a path argument".to_string())?;
-                opts.compile.pproj = Some(val.clone());
+                    .ok_or_else(|| "--profile requires a name".to_string())?;
+                opts.profile = Some(val.clone());
                 i += 2;
             }
-            "--pfiles" | "-pf" => {
+            "--all" => {
+                opts.all = true;
                 i += 1;
-                let before = opts.compile.pfiles.len();
-                while i < args.len() && !args[i].starts_with('-') {
-                    opts.compile.pfiles.push(args[i].clone());
-                    i += 1;
-                }
-                if opts.compile.pfiles.len() == before {
-                    return Err(
-                        "-pf/--pfiles requires at least one file or directory path".to_string()
-                    );
-                }
             }
             "--list-tests" => {
                 opts.list_tests = true;
@@ -185,69 +267,16 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                     .get(i + 1)
                     .ok_or_else(|| "--mode requires a mode name".to_string())?;
                 let lower = val.to_ascii_lowercase();
-                match lower.as_str() {
-                    "bugfinding" | "feedbackpct" => {}
-                    "pex" | "explicit" | "dfs" => {
-                        opts.explicit.mode = ExplicitMode::Dfs;
-                    }
-                    "bfs" => {
-                        opts.explicit.mode = ExplicitMode::Bfs;
-                    }
-                    "iddfs" => {
-                        opts.explicit.mode = ExplicitMode::Iddfs;
-                    }
-                    "auto" => {
-                        opts.explicit.mode = ExplicitMode::Auto;
-                    }
-                    _ => {
-                        return Err(format!(
-                            "unsupported --mode '{val}' (supported: bugfinding, pex, bfs, iddfs, auto, feedbackpct)"
-                        ));
-                    }
+                if !MODES.contains(&lower.as_str()) {
+                    return Err(format!(
+                        "unsupported --mode '{val}' (supported: bugfinding, pex, bfs, iddfs, auto, feedbackpct)"
+                    ));
                 }
-                opts.mode = lower;
+                mode = Some(lower);
                 i += 2;
             }
-            "--bfs" => {
-                opts.mode = "bfs".to_string();
-                opts.explicit.mode = ExplicitMode::Bfs;
-                i += 1;
-            }
-            "--iddfs" => {
-                opts.mode = "iddfs".to_string();
-                opts.explicit.mode = ExplicitMode::Iddfs;
-                i += 1;
-            }
-            "--exact-state" => {
-                opts.explicit.state_key_mode = StateKeyMode::ExactBytes;
-                i += 1;
-            }
-            "--no-liveness" => {
-                opts.explicit.check_liveness = false;
-                i += 1;
-            }
-            "--dpor" => {
-                opts.explicit.enable_dpor = true;
-                if opts.mode == "bugfinding" {
-                    opts.mode = "pex".to_string();
-                    opts.explicit.mode = ExplicitMode::Dfs;
-                }
-                i += 1;
-            }
-            "--symmetry" => {
-                opts.explicit.enable_symmetry = true;
-                if opts.mode == "bugfinding" {
-                    opts.mode = "pex".to_string();
-                    opts.explicit.mode = ExplicitMode::Dfs;
-                }
-                i += 1;
-            }
-            "--scalarset" => {
-                opts.explicit.enable_scalarset = true;
-                if opts.mode == "bugfinding" {
-                    opts.mode = "pex".to_string();
-                    opts.explicit.mode = ExplicitMode::Dfs;
-                }
+            "--bfs" | "--iddfs" => {
+                mode = Some(args[i][2..].to_string());
                 i += 1;
             }
             "--default-buffer" => {
@@ -293,7 +322,7 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 i += 2;
             }
             "--sch-feedbackpct" => {
-                opts.mode = "feedbackpct".to_string();
+                mode = Some("feedbackpct".to_string());
                 if let Some(next) = args.get(i + 1)
                     && let Ok(d) = next.parse::<usize>()
                 {
@@ -309,11 +338,6 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 })?;
                 opts.feedback_pct.timeline_repr = parse_timeline_repr(val)?;
                 i += 2;
-            }
-            "--invariants" => {
-                opts.config.invariants = true;
-                opts.explicit.invariants = true;
-                i += 1;
             }
             "--mutation" => {
                 opts.mutation = true;
@@ -383,33 +407,32 @@ pub fn parse_check_args(args: &[String]) -> Result<Option<CheckCliOptions>, Stri
                 opts.out_dir = Some(val.clone());
                 i += 2;
             }
-            "--strict-lints" => {
-                opts.config.fail_on_blocking_lints = true;
-                opts.explicit.fail_on_blocking_lints = true;
-                i += 1;
-            }
-            "--no-shrink" => {
-                opts.config.shrink_bug_trace = false;
-                opts.explicit.shrink_bug_trace = false;
-                i += 1;
-            }
             "--ignore-foreign-files" => {
                 opts.compile.ignore_foreign_files = true;
                 i += 1;
             }
-            other if other.ends_with(".pproj") => {
-                opts.compile.pproj = Some(other.to_string());
-                i += 1;
-            }
-            other if other.ends_with(".p") => {
-                opts.compile.pfiles.push(other.to_string());
-                i += 1;
-            }
             other => {
-                return Err(format!("unrecognized option '{other}'"));
+                if !opts.compile.take_project_arg(args, &mut i)? {
+                    return Err(format!("unrecognized option '{other}'"));
+                }
             }
         }
     }
+    let reduces = &opts.explicit;
+    let reduces = reduces.enable_dpor || reduces.enable_symmetry || reduces.enable_scalarset;
+    opts.mode = match mode {
+        // It runs one schedule again, whatever found it.
+        _ if matches!(opts.config.strategy, Strategy::Replay { .. }) => "bugfinding".to_string(),
+        Some(mode) => mode,
+        None if reduces => "pex".to_string(),
+        None => "bugfinding".to_string(),
+    };
+    opts.explicit.mode = match opts.mode.as_str() {
+        "bfs" => ExplicitMode::Bfs,
+        "iddfs" => ExplicitMode::Iddfs,
+        "auto" => ExplicitMode::Auto,
+        _ => ExplicitMode::Dfs,
+    };
 
     if opts.json && opts.ndjson {
         return Err("--json and --ndjson are mutually exclusive".to_string());
@@ -472,11 +495,18 @@ fn parse_timeline_repr(raw: &str) -> Result<TimelineRepr, String> {
 }
 
 const CHECK_HELP: &str = "\
-Usage: p check [OPTIONS] [PROJECT.pproj | FILE.p...]
+Usage: p check [OPTIONS] [PROJECT | FILE.p...]
+
+PROJECT is a folder with a p.toml, or a .pproj file. Without one, p looks for a p.toml in the current
+folder and then in the folders above it. The tables `[check]` and `[check.<name>]` of a p.toml set the
+options that have a long name, such as `max-steps = 500` or `invariants = true`; an option of the
+command line wins.
 
 Options:
-  --pproj, -pp <path>            Path to .pproj project file
-  --pfiles, -pf <files...>       Explicit list of .p source files
+  --project, --pproj, -pp <path> The project
+  --pfiles, -pf <files...>       Single .p files, or folders with such files
+  --profile <name>               Use the settings in `[check.<name>]`, too
+  --all                          Check all projects that the table `[workspace]` of a p.toml lists
   --list-tests                   List all compiled test cases and exit
   -tc, --testcase <name>         Test case to check (default: all); the name of a parametric test selects all its variants
   -s, --schedules, -i <N>        Number of schedules to explore (default: 100)
@@ -522,6 +552,8 @@ Options:
   -o, --outdir <dir>             Output directory for legacy/scenario coverage artifacts
   --strict-lints                 Fail when blocking static lints (L0100+) are present
   --no-shrink                    Disable post-bug counterexample trace shrinking
+  --no-<name>                    Switch off --invariants, --dpor, --symmetry, --scalarset, --exact-state or --strict-lints
+                                 of the p.toml
   --ignore-foreign-files         Ignore non-P foreign files listed in .pproj
   -h, --help                     Show this help text
 
@@ -549,6 +581,22 @@ Foreign Rust options:
   --foreign-cache-dir <dir>      Override isolated XDG foreign build cache directory
 ";
 
+/// What checking one project gave.
+struct Checked {
+    exit_code: i32,
+    /// For the one JSON document. `None` if the command printed something else.
+    reports: Option<Vec<CheckReport>>,
+}
+
+impl Checked {
+    fn ended(exit_code: i32) -> Self {
+        Self {
+            exit_code,
+            reports: None,
+        }
+    }
+}
+
 /// Runs `p check` purely over `host`, returning exit code `0` (pass), `1` (bug/compile error),
 /// `2` (CLI usage error) or `3` (no bug, but the check did not finish or checked nothing; see
 /// `EXIT_INCONCLUSIVE`).
@@ -559,27 +607,226 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             host.write_stdout(CHECK_HELP);
             return 0;
         }
-        Err(msg) => {
-            host.write_stderr(&format!("error: {msg}\n"));
-            return 2;
+        Err(msg) => return usage_error(host, &msg),
+    };
+    let checked = if opts.all {
+        check_all(args, &opts, host)
+    } else {
+        match in_project(args, &opts, host) {
+            Ok(opts) => check_project(&opts, host),
+            Err(refused) => refuse(host, &opts, refused),
         }
     };
+    if opts.json
+        && let Some(reports) = checked.reports
+    {
+        host.write_stdout(&format!("{}\n", render_check_json(reports)));
+    }
+    checked.exit_code
+}
 
+fn usage_error(host: &mut dyn Host, text: &str) -> i32 {
+    host.write_stderr(&format!("error: {text}\n"));
+    2
+}
+
+/// `args` with the settings of the project's `p.toml` in front of them, so that `args` win. Reports
+/// a mistake and returns the exit code.
+pub fn with_project_settings(args: &[String], host: &mut dyn Host) -> Result<Vec<String>, i32> {
+    let opts = match parse_check_args(args) {
+        Ok(Some(opts)) => opts,
+        Ok(None) => return Ok(args.to_vec()),
+        Err(text) => return Err(usage_error(host, &text)),
+    };
+    match settings(host, &opts) {
+        Ok(ProjectSettings { args: first, .. }) => Ok([&first, args].concat()),
+        Err(refused) => {
+            let checked = refuse(host, &opts, refused);
+            if opts.json
+                && let Some(reports) = checked.reports
+            {
+                host.write_stdout(&format!("{}\n", render_check_json(reports)));
+            }
+            Err(checked.exit_code)
+        }
+    }
+}
+
+/// The options for the project that `opts` name: its settings, and then `args`.
+fn in_project(
+    args: &[String],
+    opts: &CheckCliOptions,
+    host: &dyn Host,
+) -> Result<CheckCliOptions, Refused> {
+    let ProjectSettings {
+        project,
+        args: first,
+    } = settings(host, opts)?;
+    let parse = |args: &[String]| {
+        let parsed = parse_check_args(args).map_err(Refused::Usage)?;
+        Ok(parsed.expect("no setting and no option before it asked for help"))
+    };
+    let mut together = parse(&[&first, args].concat())?;
+    let defaults = parse(&first)?;
+
+    // A replay has to say what differs from the plain command in this project.
+    let mut options = String::new();
+    if let Some(profile) = &opts.profile {
+        options += &format!("--profile {profile} ");
+    }
+    if together.config.default_buffer != defaults.config.default_buffer {
+        options += &format!(
+            "--default-buffer {} ",
+            together.config.default_buffer.name()
+        );
+    }
+    match (defaults.config.invariants, together.config.invariants) {
+        (false, true) => options += "--invariants ",
+        (true, false) => options += "--no-invariants ",
+        _ => {}
+    }
+    together.replay_options = options;
+    together.project = project;
+    Ok(together)
+}
+
+/// Says why nothing was checked.
+fn refuse(host: &mut dyn Host, opts: &CheckCliOptions, refused: Refused) -> Checked {
+    match refused {
+        Refused::Usage(text) => Checked::ended(usage_error(host, &text)),
+        Refused::Project(failed) => not_run(host, opts, &failed.source_map, &failed.diagnostics),
+    }
+}
+
+/// Checks all projects of a workspace.
+fn check_all(args: &[String], all: &CheckCliOptions, host: &mut dyn Host) -> Checked {
+    let for_one = [
+        ("a list of .p files", !all.compile.pfiles.is_empty()),
+        ("-tc", all.test_case.is_some()),
+        ("--list-tests", all.list_tests),
+        ("--mutation", all.mutation),
+        ("--legacy-output", all.legacy_output),
+        ("--outdir", all.out_dir.is_some()),
+    ];
+    if let Some((option, _)) = for_one.iter().find(|(_, given)| *given) {
+        let text = format!("{option} is for one project, so it does not work with --all");
+        return Checked::ended(usage_error(host, &text));
+    }
+    let workspace = find_workspace(&HostProjectFs(host), all.compile.pproj.as_deref());
+    let files = match workspace {
+        Ok(workspace) => workspace.projects,
+        Err(failed) => return refuse(host, all, Refused::Project(failed)),
+    };
+
+    // A mistake in a later `p.toml` should not show up after an hour.
+    let (mut projects, mut refused): (Vec<CheckCliOptions>, Vec<Checked>) = Default::default();
+    for file in files {
+        let mut one = all.clone();
+        one.compile.pproj = Some(file.clone());
+        match in_project(args, &one, host) {
+            Ok(mut opts) => {
+                opts.compile.pproj = Some(file.clone());
+                let same_name = |other: &&CheckCliOptions| other.project == opts.project;
+                if let (Some(name), Some(other)) = (&opts.project, projects.iter().find(same_name))
+                {
+                    let other = other.compile.pproj.as_deref().unwrap_or_default();
+                    let text =
+                        format!("two projects have the name '{name}': '{other}' and '{file}'");
+                    let error = p_diag::Diagnostic::bare_error(text)
+                        .with_code(p_diag::codes::P_INVALID_TOML);
+                    refused.push(refuse(host, &one, Refused::Project(error.into())));
+                }
+                projects.push(opts);
+            }
+            Err(why) => refused.push(refuse(host, &one, why)),
+        }
+    }
+    if !refused.is_empty() {
+        return together(refused);
+    }
+
+    let (mut results, mut ended) = (Vec::new(), Vec::new());
+    for opts in &projects {
+        let name = opts.project.as_ref().or(opts.compile.pproj.as_ref());
+        let name = name.cloned().unwrap_or_default();
+        if opts.mermaid {
+            host.write_stdout(&format!("# {name}\n\n"));
+        } else if !opts.json && !opts.ndjson {
+            host.write_stdout(&format!("Project {name}\n"));
+        }
+        let mut checked = check_project(opts, host);
+        if checked.exit_code == 2 {
+            // Its settings do not fit its tests. The command itself is right.
+            checked.exit_code = 1;
+        }
+        if !(opts.json || opts.ndjson || opts.mermaid) {
+            host.write_stdout("\n");
+        }
+        ended.push((name, checked.exit_code));
+        results.push(checked);
+    }
+    if !(all.json || all.ndjson || all.mermaid) {
+        host.write_stdout(&format!("{}\n", summary(&ended)));
+    }
+    together(results)
+}
+
+/// One line for the exit codes of all projects.
+fn summary(ended: &[(String, i32)]) -> String {
+    let with = |wanted: i32| -> Vec<&str> {
+        let names = ended.iter().filter(|(_, code)| *code == wanted);
+        names.map(|(name, _)| name.as_str()).collect()
+    };
+    let mut line = format!("Projects: {} passed", with(0).len());
+    for (what, code) in [("failed", 1), ("inconclusive", 3)] {
+        let names = with(code);
+        if !names.is_empty() {
+            line += &format!(", {} {what} ({})", names.len(), names.join(", "));
+        }
+    }
+    line
+}
+
+/// A project that failed counts more than one that is only inconclusive.
+fn together(results: Vec<Checked>) -> Checked {
+    let codes = results.iter().map(|checked| checked.exit_code);
+    let exit_code = codes.filter(|code| *code != 0).min().unwrap_or(0);
+    let reports = results.into_iter().filter_map(|checked| checked.reports);
+    Checked {
+        exit_code,
+        reports: Some(reports.flatten().collect()),
+    }
+}
+
+/// Runs the command for one project or for single files.
+fn check_project(opts: &CheckCliOptions, host: &mut dyn Host) -> Checked {
     // 1. Compile P project -> Core P IR.
     let compiled = compile(host, &opts.compile);
     if !compiled.ok || compiled.core_ir.is_none() {
-        emit_compile_failure(host, &opts, &compiled.source_map, &compiled.diagnostics);
-        return 1;
+        return not_run(host, opts, &compiled.source_map, &compiled.diagnostics);
     }
     let core = compiled.core_ir.as_ref().unwrap();
+    // The tests in such a file do not run, and no report says so.
+    let outside = |d: &&p_diag::Diagnostic| d.code == Some(p_diag::codes::P_FILE_OUTSIDE);
+    for warning in compiled.diagnostics.iter().filter(outside) {
+        host.write_stderr(&warning.render_pretty(&compiled.source_map));
+    }
+    let foreign = compiled.project.iter().flat_map(|p| &p.rust_foreign_files);
+    if opts.all
+        && !opts.compile.ignore_foreign_files
+        && let Some(file) = foreign.into_iter().next()
+    {
+        let error = p_diag::Diagnostic::bare_error(format!(
+            "the project has Rust code ('{file}'), which --all does not run"
+        ));
+        let help = "check this project on its own, with --allow-foreign";
+        return not_run(host, opts, &compiled.source_map, &[error.with_help(help)]);
+    }
 
     // 2. Compile Core P IR -> immutable bytecode `Arc<Code>`.
     let code = match compile_program(core) {
         Ok(c) => c,
-        Err(diags) => {
-            emit_compile_failure(host, &opts, &compiled.source_map, &diags);
-            return 1;
-        }
+        Err(diags) => return not_run(host, opts, &compiled.source_map, &diags),
     };
 
     // 3. Handle `--list-tests`.
@@ -600,40 +847,27 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 host.write_stdout(&format!("{name}\n"));
             }
         }
-        return 0;
+        return Checked::ended(0);
     }
 
     // 4. Select plan(s) to check.
     let selected_indices = match select_plans(&code, opts.test_case.as_deref()) {
         Ok(indices) => indices,
         Err(msg) => {
-            if opts.json || opts.ndjson {
-                let report = CheckReport::not_run(
-                    opts.test_case.clone().unwrap_or_default(),
-                    opts.mode.clone(),
-                    vec![p_diag::Diagnostic::bare_error(msg.clone()).to_json(&compiled.source_map)],
-                );
-                if opts.ndjson {
-                    host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
-                } else {
-                    host.write_stdout(&format!("{}\n", render_check_json(vec![report])));
-                }
-            } else {
-                host.write_stderr(&format!("error: {msg}\n"));
-            }
-            return 1;
+            let error = p_diag::Diagnostic::bare_error(msg);
+            return not_run(host, opts, &compiled.source_map, &[error]);
         }
     };
 
     if selected_indices.is_empty() {
         let mut report = CheckReport::no_tests(opts.mode.clone());
+        report.project = opts.project.clone();
         report.not_evaluated = NotEvaluated::of(core);
-        emit_report(host, &opts, &report, None, false);
-        let exit_code = exit_code_for([&report]);
-        if opts.json {
-            host.write_stdout(&format!("{}\n", render_check_json(vec![report])));
-        }
-        return exit_code;
+        emit_report(host, opts, &report, None, false);
+        return Checked {
+            exit_code: exit_code_for([&report]),
+            reports: Some(vec![report]),
+        };
     }
 
     // Mutation testing asks which changes of the model the specs notice, and a test that expects a
@@ -652,7 +886,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         });
         if selected_indices.is_empty() {
             host.write_stderr("error: no test is left for mutation testing\n");
-            return 2;
+            return Checked::ended(2);
         }
     } else if opts.mode == "feedbackpct" {
         let own = |i: &&usize| {
@@ -665,13 +899,13 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                  with --mode feedbackpct; use bugfinding, pex, bfs, iddfs or auto\n",
                 core.plans[i].name
             ));
-            return 2;
+            return Checked::ended(2);
         }
     }
 
     // 5. Run selected verification engine on each selected plan.
     let registry = Arc::new(ForeignRegistry::new());
-    let several = selected_indices.len() > 1;
+    let several = opts.all || selected_indices.len() > 1;
     let not_run = runnable_plans(&code).count() - selected_indices.len();
     // The traces of the last reports, which wait for the other tests: a later test may reach or
     // check what one of them did not.
@@ -719,7 +953,8 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 let mut report =
                     CheckReport::not_run(tc_name, "feedbackpct", lint_out.json_diagnostics);
                 report.not_evaluated = NotEvaluated::of(core);
-                emit_report(host, &opts, &report, None, several);
+                report.project = opts.project.clone();
+                emit_report(host, opts, &report, None, several);
                 reports.push(report);
                 continue;
             }
@@ -738,21 +973,23 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                     .unwrap_or_else(|_| "{}".to_string());
                 if let Err(e) = host.write_file(&path, &scen_json) {
                     host.write_stderr(&format!("error: failed to write '{path}': {e}\n"));
-                    return 1;
+                    return Checked::ended(1);
                 }
             }
             let mut report = match fb.to_check_report() {
                 Ok(r) => r,
                 Err(e) => {
                     host.write_stderr(&format!("error: failed to build check report: {e}\n"));
-                    return 1;
+                    return Checked::ended(1);
                 }
             };
+            report.project = opts.project.clone();
+            report.replay_options = opts.replay_options.clone();
             report.lints = lint_out.json_diagnostics;
             report.not_evaluated = NotEvaluated::of(core);
             report.reductions_without_effect = reductions_for_random(&opts.explicit);
             report.apply_expect_bug(opts.explicit.expect_bug);
-            emit_report(host, &opts, &report, fb.first_bug_trace.as_ref(), several);
+            emit_report(host, opts, &report, fb.first_bug_trace.as_ref(), several);
             if !(opts.ndjson || opts.json || opts.mermaid) {
                 host.write_stdout(&format!(
                     "Fest scenario coverage: {} scenario(s), {} distinct timeline(s)\n",
@@ -779,7 +1016,10 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             _ => {
                 let mut bf_out = if opts.ndjson {
                     let mut progress_cb = |ev: ProgressEvent| {
-                        host.write_stdout(&format!("{}\n", render_ndjson_progress(&ev)));
+                        host.write_stdout(&format!(
+                            "{}\n",
+                            render_ndjson_progress(&ev, opts.project.as_deref())
+                        ));
                     };
                     BugFindingEngine::check_with_context(
                         Arc::clone(&code),
@@ -807,7 +1047,8 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             }
         };
 
-        outcome.report.with_invariants = opts.config.invariants;
+        outcome.report.project = opts.project.clone();
+        outcome.report.replay_options = opts.replay_options.clone();
         // The report of a test that expects a violation says that nothing else was checked.
         if !opts.config.invariants && outcome.report.expected_violation.is_none() {
             outcome.report.not_evaluated = NotEvaluated::of(core);
@@ -835,17 +1076,17 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             );
             if let Err(e) = host.write_file(&txt_path, &legacy.txt) {
                 host.write_stderr(&format!("error: failed to write '{txt_path}': {e}\n"));
-                return 1;
+                return Checked::ended(1);
             }
             if let Err(e) = host.write_file(&trace_json_path, &legacy.trace_json) {
                 host.write_stderr(&format!(
                     "error: failed to write '{trace_json_path}': {e}\n"
                 ));
-                return 1;
+                return Checked::ended(1);
             }
             if let Err(e) = host.write_file(&cov_path, &legacy.coverage_txt) {
                 host.write_stderr(&format!("error: failed to write '{cov_path}': {e}\n"));
-                return 1;
+                return Checked::ended(1);
             }
         }
 
@@ -854,7 +1095,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             waiting.push(outcome.trace);
         } else {
             let trace = outcome.trace.as_ref();
-            emit_report(host, &opts, &outcome.report, trace, several);
+            emit_report(host, opts, &outcome.report, trace, several);
         }
         reports.push(outcome.report);
     }
@@ -865,7 +1106,7 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         }
         let printed = reports.len() - waiting.len();
         for (report, trace) in reports[printed..].iter().zip(&waiting) {
-            emit_report(host, &opts, report, trace.as_ref(), several);
+            emit_report(host, opts, report, trace.as_ref(), several);
         }
     }
 
@@ -881,14 +1122,13 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
                 .expect("MutationRunJson serialization failed");
             host.write_stdout(&format!("{json}\n"));
         }
-        return i32::from(!ok);
+        return Checked::ended(i32::from(!ok));
     }
 
-    let exit_code = exit_code_for(&reports);
-    if opts.json {
-        host.write_stdout(&format!("{}\n", render_check_json(reports)));
+    Checked {
+        exit_code: exit_code_for(&reports),
+        reports: Some(reports),
     }
-    exit_code
 }
 
 /// Prints the report of one test in the selected view. `--json` prints nothing here: its single
@@ -980,30 +1220,29 @@ pub fn select_plans(
     Ok(variants)
 }
 
-fn emit_compile_failure(
+/// The result if nothing could be checked, for the reasons in `diagnostics`.
+fn not_run(
     host: &mut dyn Host,
     opts: &CheckCliOptions,
     sm: &p_span::SourceMap,
     diagnostics: &[p_diag::Diagnostic],
-) {
-    if opts.json || opts.ndjson {
-        let json_diags = diagnostics.iter().map(|d| d.to_json(sm)).collect();
-        let report = CheckReport::not_run(
-            opts.test_case.clone().unwrap_or_default(),
-            opts.mode.clone(),
-            json_diags,
-        );
-        if opts.ndjson {
-            host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
-        } else {
-            host.write_stdout(&format!("{}\n", render_check_json(vec![report])));
-        }
-    } else {
+) -> Checked {
+    let json_diags = diagnostics.iter().map(|d| d.to_json(sm)).collect();
+    let test_case = opts.test_case.clone().unwrap_or_default();
+    let mut report = CheckReport::not_run(test_case, opts.mode.clone(), json_diags);
+    report.project = opts.project.clone();
+    if opts.ndjson {
+        host.write_stdout(&format!("{}\n", render_ndjson_final(&report)));
+    } else if !opts.json {
         for d in diagnostics {
             if d.severity == Severity::Error || d.severity == Severity::Warning {
                 host.write_stderr(&d.render_pretty(sm));
             }
         }
+    }
+    Checked {
+        exit_code: 1,
+        reports: Some(vec![report]),
     }
 }
 

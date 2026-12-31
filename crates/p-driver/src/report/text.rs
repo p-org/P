@@ -99,16 +99,8 @@ pub fn render_check_text(report: &CheckReport, trace: Option<&ExecutionTrace>) -
             bug.shrunk_steps, bug.original_steps
         );
         if let Some(spec) = &report.replay {
-            let buffer = match report.default_buffer.as_str() {
-                "queue" => String::new(),
-                kind => format!("--default-buffer {kind} "),
-            };
-            let invariants = if report.with_invariants {
-                "--invariants "
-            } else {
-                ""
-            };
-            let _ = writeln!(out, "  Replay:   {buffer}{invariants}--strategy {spec}");
+            let options = &report.replay_options;
+            let _ = writeln!(out, "  Replay:   {options}--strategy {spec}");
         }
         if let Some(path) = &bug.full_trace_path {
             let _ = writeln!(out, "  Saved to: {path}");

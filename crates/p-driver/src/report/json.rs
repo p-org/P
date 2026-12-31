@@ -15,6 +15,8 @@ struct NdjsonProgressLine<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<&'a str>,
     #[serde(flatten)]
     progress: &'a ProgressEvent,
 }
@@ -27,11 +29,13 @@ struct NdjsonResultLine<'a> {
     report: &'a CheckReport,
 }
 
-/// Renders a single-line NDJSON progress update (`"type": "progress"`).
-pub fn render_ndjson_progress(event: &ProgressEvent) -> String {
+/// Renders a single-line NDJSON progress update (`"type": "progress"`). `project` is the name of a
+/// project with a `p.toml`.
+pub fn render_ndjson_progress(event: &ProgressEvent, project: Option<&str>) -> String {
     let line = NdjsonProgressLine {
         kind: "progress",
         schema_version: CHECK_SCHEMA_VERSION,
+        project,
         progress: event,
     };
     serde_json::to_string(&line).expect("ProgressEvent NDJSON serialization cannot fail")

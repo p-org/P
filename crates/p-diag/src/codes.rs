@@ -19,6 +19,10 @@ pub const P_INVALID_XML: &str = "P0001";
 pub const P_MISSING_PATH: &str = "P0002";
 pub const P_INCLUDE_CYCLE: &str = "P0003";
 pub const P_UNSUPPORTED_FOREIGN: &str = "P0004";
+/// A `p.toml` that is not TOML, or has an unknown key or a wrong value.
+pub const P_INVALID_TOML: &str = "P0005";
+/// A `.p` file next to `p.toml`, outside of the folders of the project.
+pub const P_FILE_OUTSIDE: &str = "P0006";
 
 // ---- E0100–E0149: p-sema (Name resolution & declarations) ----
 pub const E_DUP_DECL: &str = "E0101";

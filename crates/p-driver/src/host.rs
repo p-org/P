@@ -47,6 +47,8 @@ impl ProjectFs for HostProjectFs<'_> {
 pub struct MemHost {
     pub files: BTreeMap<String, String>,
     pub dirs: BTreeSet<String>,
+    /// The current folder. Empty: relative paths stay as they are.
+    pub cwd: String,
     pub stdout: String,
     pub stderr: String,
 }
@@ -56,8 +58,16 @@ impl MemHost {
         Self::default()
     }
 
+    /// The path from the current folder.
+    fn normalize_path(&self, path: &str) -> String {
+        match self.cwd.is_empty() || path.starts_with('/') {
+            true => normalize_path(path),
+            false => normalize_path(&format!("{}/{path}", self.cwd)),
+        }
+    }
+
     pub fn add_file(&mut self, path: &str, content: impl Into<String>) {
-        let norm = normalize_path(path);
+        let norm = self.normalize_path(path);
         let mut cur = parent_of(&norm);
         while let Some(d) = cur {
             if d.is_empty() {
@@ -75,7 +85,7 @@ impl MemHost {
 
 impl Host for MemHost {
     fn read_to_string(&self, path: &str) -> Result<String, String> {
-        let norm = normalize_path(path);
+        let norm = self.normalize_path(path);
         self.files
             .get(&norm)
             .cloned()
@@ -83,17 +93,17 @@ impl Host for MemHost {
     }
 
     fn exists(&self, path: &str) -> bool {
-        let norm = normalize_path(path);
+        let norm = self.normalize_path(path);
         self.files.contains_key(&norm) || self.dirs.contains(&norm)
     }
 
     fn is_dir(&self, path: &str) -> bool {
-        let norm = normalize_path(path);
+        let norm = self.normalize_path(path);
         self.dirs.contains(&norm)
     }
 
     fn read_dir(&self, dir: &str) -> Result<Vec<String>, String> {
-        let norm = normalize_path(dir);
+        let norm = self.normalize_path(dir);
         if !self.dirs.contains(&norm) {
             return Err(format!("not a directory: {norm}"));
         }
@@ -115,7 +125,7 @@ impl Host for MemHost {
     }
 
     fn canonicalize(&self, path: &str) -> Result<String, String> {
-        Ok(normalize_path(path))
+        Ok(self.normalize_path(path))
     }
 
     fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String> {

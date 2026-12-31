@@ -1,0 +1,10 @@
+[project]
+name = "NAME"
+
+# The settings of `p check` are its options with a long name.
+[check]
+schedules = 1000
+
+# Added to them by `p check --profile ci`.
+[check.ci]
+schedules = 10000

@@ -8,7 +8,7 @@ P is a state-machine modeling language for specifying and checking distributed s
 
 - PRs target `p4-rust`, not `master`. `master` holds the legacy P 3.x code and is only a reference: read it with `git show origin/master:<path>` (e.g. `Src/PCompiler/CompilerCore/Parser/PParser.g4`) rather than switching branches.
 - Clean-room means no code copied from other P implementations, and no .NET, Java, Maven or ANTLR dependencies.
-- Design docs live in `Docs/p4-rust/`: `PHASE_STATUS.md` (current state, update it when closing a milestone), `IMPLEMENTATION_PLAN.md`, `ARCHITECTURAL_REEVALUATION.md`, `TEST_STRATEGY.md`, `ERROR_CODES.md`.
+- Design docs live in `Docs/p4-rust/`: `PHASE_STATUS.md` (current state, update it when closing a milestone), `IMPLEMENTATION_PLAN.md`, `ARCHITECTURAL_REEVALUATION.md`, `TEST_STRATEGY.md`, `ERROR_CODES.md`, `PROJECTS.md`.
 
 ## Commands
 
@@ -34,7 +34,8 @@ Running the CLI on a model:
 
 ```bash
 cargo run -p p-cli -- compile --json --pproj Tutorial/1_ClientServer/ClientServer.pproj
-cargo run -p p-cli -- compile -pf Tst/ui/<file>.p      # a loose .p file, no .pproj needed
+cargo run -p p-cli -- compile -pf Tst/ui/<file>.p      # a loose .p file, no project needed
+cargo run -p p-cli -- new /tmp/lock                    # a small project with a p.toml (Docs/p4-rust/PROJECTS.md)
 cargo run -p p-cli -- check --pproj Tutorial/1_ClientServer/ClientServer.pproj --list-tests
 cargo run -p p-cli -- check --pproj Tutorial/1_ClientServer/ClientServer.pproj -tc tcSingleClient -s 100
 cargo run -p p-cli -- check --help                     # strategies, --mode pex, --dpor, --default-buffer bag, ...
@@ -67,7 +68,7 @@ Some tests shell out to `rustc` and `cargo` (generated-Rust conformance, the cra
 Everything flows through one pipeline with **Core P IR as the hourglass waist**. The frontend stages are in `p_driver::compile` (`crates/p-driver/src/compile.rs`):
 
 ```text
-p-project   .pproj XML / -pf file discovery          (depends only on p-span, p-diag, roxmltree; never p-syntax)
+p-project   p.toml, .pproj and -pf file discovery    (depends only on p-span, p-diag, roxmltree, toml; never p-syntax)
 p-syntax    lossless lexer + error-recovering parser -> AST; also the formatter (`format_p`)
 p-sema      typed arena HIR + SemanticIndex; type, module-algebra and verification checks
 p-ir        lower to CoreProgram: flattened per-test SystemPlans, the only thing backends see

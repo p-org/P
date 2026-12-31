@@ -47,6 +47,8 @@ pub enum LogItem {
     Unreadable(UnreadableLine),
     /// This many OpenTelemetry records that do not carry a P event.
     NotEvents(usize),
+    /// The name of a field that lines of the log have and that was ignored.
+    IgnoredField(String),
 }
 
 impl LogEvent {

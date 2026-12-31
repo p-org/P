@@ -30,9 +30,8 @@ pub const OBSERVE_SCHEMA_VERSION: u32 = 2;
 
 /// Canonical runtime event record ingested by `PObserve` (wire-compatible with `p-emit` JSONL).
 ///
-/// A field that is not one of these is an error: it may be a misspelled `timestamp_ns` or `key`.
+/// [`parse_line`] says what happens to other fields of a line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EventRecord {
     /// Event timestamp in nanoseconds (used by the windowed k-way sequencer for unsorted streams).
     #[serde(default, skip_serializing_if = "Option::is_none")]

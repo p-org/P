@@ -13,7 +13,7 @@
 //! - Uses `std::thread::scope` and bounded batched `mpsc::sync_channel` queues with
 //!   `#![forbid(unsafe_code)]` and zero OS I/O.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
@@ -261,6 +261,7 @@ pub(crate) struct RunState {
     stop: AtomicBool,
     next_index: AtomicUsize,
     pub(crate) not_events: AtomicUsize,
+    pub(crate) ignored_fields: Mutex<BTreeSet<String>>,
     pub(crate) unreadable: Mutex<Unreadable>,
     fail_fast: Mutex<FailFast>,
 }
@@ -327,6 +328,10 @@ impl RunState {
             }
             LogItem::NotEvents(n) => {
                 self.not_events.fetch_add(n, Ordering::Relaxed);
+                None
+            }
+            LogItem::IgnoredField(name) => {
+                self.ignored_fields.lock().unwrap().insert(name);
                 None
             }
         }

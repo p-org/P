@@ -224,7 +224,7 @@ impl MergeCursor {
                 let (_, host, seq) = event.sort_key();
                 Some((host, seq))
             }
-            LogItem::Unreadable(_) | LogItem::NotEvents(_) => None,
+            LogItem::Unreadable(_) | LogItem::NotEvents(_) | LogItem::IgnoredField(_) => None,
         };
         (self.ts, host, self.stream_idx)
     }
@@ -309,7 +309,7 @@ where
                 stream.last_ts = event.record.timestamp_ns.or(stream.last_ts);
             }
             LogItem::Unreadable(line) => line.after_ts = stream.last_ts,
-            LogItem::NotEvents(_) => {}
+            LogItem::NotEvents(_) | LogItem::IgnoredField(_) => {}
         }
         self.heap.push(Reverse(MergeCursor {
             ts: stream.last_ts.unwrap_or(0),

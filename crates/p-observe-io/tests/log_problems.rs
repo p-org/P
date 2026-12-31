@@ -104,6 +104,8 @@ const RELEASE_1: &str =
     r#"{"timestamp_ns":2,"seq":1,"event":"eRelease","payload":{"client":1,"lock":7}}"#;
 const GRANT_2: &str =
     r#"{"timestamp_ns":2,"seq":0,"event":"eGrant","payload":{"client":2,"lock":7}}"#;
+const GRANT_3: &str =
+    r#"{"timestamp_ns":3,"seq":0,"event":"eGrant","payload":{"client":3,"lock":7}}"#;
 
 #[test]
 fn hosts_with_equal_timestamps_are_not_ordered_by_their_counters() {
@@ -217,11 +219,38 @@ fn lines_that_cannot_be_read_do_not_hide_the_rest_of_the_log() {
     let report = dir.observe(&[&after], &config);
     expect(&report, Inconclusive, &[UnreadableLine]);
     assert_eq!(report.unconfirmed.len(), 1);
+}
 
-    // A misspelt field of the record itself is not dropped either.
-    let misspelt = GRANT_1.replace("timestamp_ns", "timestamp");
-    let report = dir.observe(&[&misspelt], &config);
+#[test]
+fn a_field_with_another_name_is_a_problem_only_if_it_may_hide_ours() {
+    let dir = Dir::new("fields");
+    let config = ObserveIoConfig::default();
+    let log = format!("{GRANT_1}\n{RELEASE_1}\n");
+
+    let misnamed = log.replace("timestamp_ns", "timestamp");
+    let report = dir.observe(&[&misnamed], &config);
     expect(&report, Inconclusive, &[NothingChecked, UnreadableLine]);
+    let problem = &report.problems[1];
+    assert_eq!((problem.line, problem.count), (Some(1), 2));
+    assert!(
+        problem
+            .message
+            .ends_with("host0.jsonl:1: unknown field `timestamp`: did you mean `timestamp_ns`?"),
+        "{}",
+        problem.message
+    );
+
+    // What a logger adds to every line does not matter, and is mentioned once.
+    let with_extras = |line: &str| {
+        let extras = r#"{"level":"info","host_ip":"10.0.0.1","time":"12:00","#;
+        line.replace(r#"{"timestamp_ns""#, &format!("{extras}\"timestamp_ns\""))
+    };
+    let report = dir.observe(&[&with_extras(&log), &with_extras(GRANT_3)], &config);
+    expect(&report, Pass, &[]);
+    assert_eq!(
+        report.notes,
+        ["fields that are not part of an event record were ignored: `host_ip`, `level`, `time`"]
+    );
 }
 
 #[test]

@@ -96,6 +96,14 @@ pub(crate) fn report(
             "{not_events} OpenTelemetry record(s) without a p.event skipped"
         ));
     }
+    let ignored_fields = std::mem::take(&mut *state.ignored_fields.lock().unwrap());
+    if !ignored_fields.is_empty() {
+        let names: Vec<String> = ignored_fields.iter().map(|f| format!("`{f}`")).collect();
+        found.notes.push(format!(
+            "fields that are not part of an event record were ignored: {}",
+            names.join(", ")
+        ));
+    }
     if !compare && partitions > 1 {
         found.notes.push(format!(
             "each of the {partitions} keys was checked on its own (--per-key): a violation that \

@@ -4,6 +4,7 @@
 //! All filesystem, stdin, and network socket operations live strictly in this crate while
 //! `p-observe-core` and `p-driver` remain 100% pure and zero-I/O.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -300,6 +301,8 @@ struct ItemReader<R: BufRead> {
     format: WireFormat,
     input: Arc<Input>,
     line_num: usize,
+    /// The ignored fields that have been reported, as most lines have the same ones.
+    ignored_fields: HashSet<String>,
 }
 
 impl<R: BufRead> ItemReader<R> {
@@ -309,6 +312,7 @@ impl<R: BufRead> ItemReader<R> {
             format: config.format.into(),
             input,
             line_num: 0,
+            ignored_fields: HashSet::new(),
         }
     }
 
@@ -340,6 +344,11 @@ impl<R: BufRead> ItemReader<R> {
         let mut items: Vec<LogItem> = events.collect();
         if parsed.not_events > 0 {
             items.push(LogItem::NotEvents(parsed.not_events));
+        }
+        for name in parsed.ignored_fields {
+            if self.ignored_fields.insert(name.clone()) {
+                items.push(LogItem::IgnoredField(name));
+            }
         }
         Ok(ItemRead::Items(items))
     }

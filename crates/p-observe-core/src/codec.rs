@@ -3,6 +3,10 @@
 //! Zero OS I/O: operates strictly on in-memory `&str` lines and produces canonical
 //! [`EventRecord`] values.
 
+use std::collections::BTreeMap;
+
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::EventRecord;
@@ -25,6 +29,8 @@ pub struct ParsedLine {
     pub events: Vec<EventRecord>,
     /// Number of OpenTelemetry records that do not carry a P event.
     pub not_events: usize,
+    /// Fields next to `event` that are none of ours and were ignored.
+    pub ignored_fields: Vec<String>,
 }
 
 impl ParsedLine {
@@ -36,14 +42,118 @@ impl ParsedLine {
     }
 }
 
+/// The fields of an [`EventRecord`], and whatever else a logger adds to a line.
+#[derive(Deserialize)]
+struct JsonlLine {
+    timestamp_ns: Option<u64>,
+    seq: Option<u64>,
+    key: Option<String>,
+    event: String,
+    /// `null` is the payload of an event without one, so it is not the same as no payload.
+    #[serde(default, deserialize_with = "some_value")]
+    payload: Option<Value>,
+    source: Option<String>,
+    #[serde(flatten)]
+    others: BTreeMap<String, IgnoredAny>,
+}
+
+fn some_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// The fields that a line may leave out, so that a wrong name for one would go unnoticed, and other
+/// names that loggers use for them. The names are written as [`letters`] returns them.
+const OPTIONAL_FIELDS: [(&str, &[&str]); 5] = [
+    (
+        "timestamp_ns",
+        &["timestamp", "ts", "tsns", "time", "timens"],
+    ),
+    ("seq", &["sequence", "sequencenumber", "seqno", "seqnum"]),
+    ("key", &["partition", "partitionkey"]),
+    ("source", &["host", "hostname", "node", "nodeid"]),
+    ("payload", &["args", "data", "body"]),
+];
+
+/// The name without case and punctuation: `partition_key` and `partitionKey` are the same.
+fn letters(name: &str) -> String {
+    let chars = name.chars().filter(|c| c.is_alphanumeric());
+    chars.flat_map(char::to_lowercase).collect()
+}
+
+/// The field of a record that an unknown `name` probably stands for.
+fn field_meant_by(name: &str) -> Option<&'static str> {
+    let name = letters(name);
+    let (field, _) = OPTIONAL_FIELDS.into_iter().find(|(field, other_names)| {
+        let field = letters(field);
+        name == field || other_names.contains(&&*name) || one_typo_apart(&name, &field)
+    })?;
+    Some(field)
+}
+
+/// Whether one letter that is missing, added or wrong, or two that are swapped, turn `name` into
+/// `field`. A wrong letter does not count in a short name: `req` is not a misspelled `seq`.
+fn one_typo_apart(name: &str, field: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (name.chars().collect(), field.chars().collect());
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[start..], &b[start..]);
+    let same_end = a.iter().rev().zip(b.iter().rev());
+    let end = same_end.take_while(|(x, y)| x == y).count();
+    match (&a[..a.len() - end], &b[..b.len() - end]) {
+        ([], [_]) | ([_], []) => true,
+        ([_], [_]) => field.len() > 3,
+        ([w, x], [y, z]) => w == z && x == y,
+        _ => false,
+    }
+}
+
+impl JsonlLine {
+    /// Fails if another field probably holds what one of ours is missing. The names of all others
+    /// are returned next to the record.
+    fn into_record(self) -> Result<(EventRecord, Vec<String>), String> {
+        let absent = |field: &str| match field {
+            "timestamp_ns" => self.timestamp_ns.is_none(),
+            "seq" => self.seq.is_none(),
+            "key" => self.key.is_none(),
+            "source" => self.source.is_none(),
+            _ => self.payload.is_none(),
+        };
+        let mut misnamed = Vec::new();
+        let mut ignored = Vec::new();
+        for name in self.others.into_keys() {
+            match field_meant_by(&name).filter(|field| absent(field)) {
+                Some(field) => {
+                    misnamed.push(format!("unknown field `{name}`: did you mean `{field}`?"));
+                }
+                None => ignored.push(name),
+            }
+        }
+        if !misnamed.is_empty() {
+            return Err(misnamed.join(" "));
+        }
+        let record = EventRecord {
+            timestamp_ns: self.timestamp_ns,
+            seq: self.seq,
+            key: self.key,
+            event: self.event,
+            payload: self.payload.unwrap_or_default(),
+            source: self.source,
+        };
+        Ok((record, ignored))
+    }
+}
+
+fn parse_fields(line: &str) -> Result<JsonlLine, String> {
+    serde_json::from_str(line).map_err(|e| format!("failed to parse JSONL EventRecord: {e}"))
+}
+
 /// Parses a single canonical `EventRecord` JSONL line.
 pub fn parse_jsonl_line(line: &str) -> Result<EventRecord, String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Err("empty JSONL line".to_string());
     }
-    serde_json::from_str::<EventRecord>(trimmed)
-        .map_err(|e| format!("failed to parse JSONL EventRecord: {e}"))
+    let (record, _) = parse_fields(trimmed)?.into_record()?;
+    Ok(record)
 }
 
 /// Parses a single line according to [`WireFormat`], returning zero or more [`EventRecord`]s.
@@ -54,6 +164,10 @@ pub fn parse_event_line(line: &str, format: WireFormat) -> Result<Vec<EventRecor
 }
 
 /// Parses a single line according to [`WireFormat`]. A blank line holds nothing.
+///
+/// A JSONL line may have fields that are not those of an [`EventRecord`]. It is an error if one of
+/// them looks like a field that the line leaves out, such as `timestamp` without `timestamp_ns`.
+/// Others are listed in [`ParsedLine::ignored_fields`].
 pub fn parse_line(line: &str, format: WireFormat) -> Result<ParsedLine, String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -61,19 +175,26 @@ pub fn parse_line(line: &str, format: WireFormat) -> Result<ParsedLine, String> 
     }
     let canonical = match format {
         WireFormat::Otel => None,
-        WireFormat::Jsonl | WireFormat::Auto => Some(parse_jsonl_line(trimmed)),
+        WireFormat::Jsonl | WireFormat::Auto => Some(parse_fields(trimmed)),
     };
     match canonical {
-        Some(Ok(event)) => Ok(ParsedLine {
-            events: vec![event],
-            not_events: 0,
-        }),
+        Some(Ok(fields))
+            if format == WireFormat::Jsonl
+                || !looks_like_otel(|name| name == "event" || fields.others.contains_key(name)) =>
+        {
+            let (event, ignored_fields) = fields.into_record()?;
+            Ok(ParsedLine {
+                events: vec![event],
+                not_events: 0,
+                ignored_fields,
+            })
+        }
         Some(Err(e)) if format == WireFormat::Jsonl => Err(e),
         not_canonical => {
             let val: Value = serde_json::from_str(trimmed)
                 .map_err(|e| format!("failed to parse JSON line: {e}"))?;
             match not_canonical {
-                Some(Err(e)) if !looks_like_otel(&val) => Err(e),
+                Some(Err(e)) if !looks_like_otel(|name| val.get(name).is_some()) => Err(e),
                 _ => extract_otel_value(&val),
             }
         }
@@ -93,20 +214,19 @@ pub fn parse_otel_log_line(line: &str) -> Result<Vec<EventRecord>, String> {
     parse_event_line(line, WireFormat::Otel)
 }
 
-fn looks_like_otel(val: &Value) -> bool {
-    let Some(obj) = val.as_object() else {
-        return false;
-    };
-    obj.contains_key("resourceLogs")
-        || obj.contains_key("resourceSpans")
-        || obj.contains_key("scopeLogs")
-        || obj.contains_key("scopeSpans")
-        || obj.contains_key("logRecords")
-        || obj.contains_key("spans")
-        || obj.contains_key("p.event")
-        || obj.contains_key("timeUnixNano")
-        || obj.contains_key("startTimeUnixNano")
-        || (obj.contains_key("attributes") && !obj.contains_key("event"))
+fn looks_like_otel(has_field: impl Fn(&str) -> bool) -> bool {
+    const OTEL_FIELDS: [&str; 9] = [
+        "resourceLogs",
+        "resourceSpans",
+        "scopeLogs",
+        "scopeSpans",
+        "logRecords",
+        "spans",
+        "p.event",
+        "timeUnixNano",
+        "startTimeUnixNano",
+    ];
+    OTEL_FIELDS.into_iter().any(&has_field) || (has_field("attributes") && !has_field("event"))
 }
 
 fn require_array<'a>(
@@ -351,7 +471,11 @@ fn extract_otel_record_object(
     let mut has_p_attribute = false;
     for name in attrs.keys().filter(|name| name.starts_with("p.")) {
         if !P_ATTRIBUTES.contains(&name.as_str()) {
-            return Err(format!("unknown attribute '{name}' in OTel record"));
+            let help = match field_meant_by(&name[2..]) {
+                Some(field) => format!(": did you mean 'p.{field}'?"),
+                None => String::new(),
+            };
+            return Err(format!("unknown attribute '{name}' in OTel record{help}"));
         }
         has_p_attribute = true;
     }
@@ -713,6 +837,17 @@ mod tests {
         ] {
             assert!(flat(attrs).is_err(), "accepted {attrs}");
         }
+        // The prefix claims to be ours, so this holds whatever the name and the other attributes.
+        for (attrs, help) in [
+            (
+                r#""p.event":"eA","p.key":"a","p.partition":"b""#,
+                ": did you mean 'p.key'?",
+            ),
+            (r#""p.event":"eA","p.level":"info""#, ""),
+        ] {
+            let err = flat(attrs).unwrap_err();
+            assert!(err.ends_with(&format!("in OTel record{help}")), "{err}");
+        }
         assert!(
             parse_line(
                 r#"{"timeUnixNano":"soon","attributes":{"p.event":"eA"}}"#,
@@ -735,10 +870,122 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fields_of_a_jsonl_line_are_errors() {
-        for format in [WireFormat::Jsonl, WireFormat::Auto] {
-            let err = parse_line(r#"{"timestamp":5,"event":"eA"}"#, format).unwrap_err();
-            assert!(err.contains("unknown field `timestamp`"), "{err}");
+    fn a_field_that_stands_for_one_of_ours_is_an_error() {
+        for (name, field) in [
+            ("timestamp", "timestamp_ns"),
+            ("@timestamp", "timestamp_ns"),
+            ("timestamp_ms", "timestamp_ns"),
+            ("timestampNs", "timestamp_ns"),
+            ("timestmap_ns", "timestamp_ns"),
+            ("ts", "timestamp_ns"),
+            ("sequence", "seq"),
+            ("seq_no", "seq"),
+            ("sqe", "seq"),
+            ("partitionKey", "key"),
+            ("keys", "key"),
+            ("Key", "key"),
+            ("hostname", "source"),
+            ("node", "source"),
+            ("sorce", "source"),
+            ("data", "payload"),
+            ("paylaod", "payload"),
+            ("payloads", "payload"),
+        ] {
+            // It hides our field if that is missing, or `null` where that means the same.
+            let line = |rest: &str| format!(r#"{{"event":"eA","{name}":5{rest}}}"#);
+            let mut hidden = vec![line("")];
+            if field != "payload" {
+                hidden.push(line(&format!(r#","{field}":null"#)));
+            }
+            for line in hidden {
+                for format in [WireFormat::Jsonl, WireFormat::Auto] {
+                    let err = parse_line(&line, format).unwrap_err();
+                    let expected = format!("unknown field `{name}`: did you mean `{field}`?");
+                    assert_eq!(err, expected);
+                }
+            }
+            // It does not if the line has our field as well.
+            let value = match field {
+                "timestamp_ns" | "seq" => "5",
+                "payload" => "null",
+                _ => r#""a""#,
+            };
+            let line = line(&format!(r#","{field}":{value}"#));
+            let parsed = parse_line(&line, WireFormat::Auto).unwrap();
+            assert_eq!(parsed.ignored_fields, [name], "{line}");
+            assert_eq!(parsed.events.len(), 1);
+        }
+
+        let err = parse_line(
+            r#"{"event":"eA","ts":5,"level":"info","host":"a"}"#,
+            WireFormat::Auto,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "unknown field `host`: did you mean `source`? \
+             unknown field `ts`: did you mean `timestamp_ns`?"
+        );
+    }
+
+    #[test]
+    fn other_fields_of_a_logger_are_ignored() {
+        // None of our optional fields is in these lines.
+        for name in [
+            "level",
+            "host_ip",
+            "msg",
+            "message",
+            "logger",
+            "thread",
+            "pid",
+            "req",
+            "res",
+            "sev",
+            "severity",
+            "trace_id",
+            "span_id",
+            "service",
+            "version",
+            "env",
+            "caller",
+            "file",
+            "line",
+            "function",
+            "tags",
+            "user",
+            "request_id",
+            "method",
+            "path",
+            "status",
+            "error",
+            "type",
+            "id",
+            "resource",
+            "source_ip",
+            "timezone",
+            "course",
+        ] {
+            let line = format!(r#"{{"event":"eA","{name}":{{"x":[1]}}}}"#);
+            for format in [WireFormat::Jsonl, WireFormat::Auto] {
+                let parsed = parse_line(&line, format).unwrap();
+                assert_eq!(parsed.ignored_fields, [name]);
+                assert_eq!(
+                    parsed.events,
+                    [parse_jsonl_line(r#"{"event":"eA"}"#).unwrap()]
+                );
+            }
+        }
+        // That says nothing about a field that is there twice or has the wrong type.
+        for line in [
+            r#"{"level":"info","event":"eA","key":"a","key":"b"}"#,
+            r#"{"level":"info","event":"eA","seq":"1"}"#,
+            r#"{"level":"info"}"#,
+        ] {
+            assert!(
+                parse_line(line, WireFormat::Auto).is_err(),
+                "accepted {line}"
+            );
         }
     }
 }

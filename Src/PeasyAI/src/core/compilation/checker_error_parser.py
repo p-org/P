@@ -67,7 +67,10 @@ def describe_inconclusive(data: Any) -> Optional[str]:
     if data["verdict"] == "no_tests":
         return "Nothing was checked: the model declares no `test`."
     if data["verdict"] == "invariants_not_checked":
-        missing = [p for p in _properties(data, "not_checked") if p.get("kind") in ("invariant", "reachable")]
+        missing = [
+            p for p in _properties(data, "not_checked")
+            if p.get("kind") in ("invariant", "reachable") and not p.get("checked_by")
+        ]
         names = "; ".join(f"{_name_property(p)}: {p.get('reason')}" for p in missing)
         return f"The check is inconclusive: no bug was found, but some declarations were not checked [{names}]."
     if data["verdict"] == "not_reached":
@@ -100,7 +103,11 @@ def describe_unchecked(data: Any) -> List[str]:
         f"--{unused.get('reduction')} had no effect: {unused.get('reason')}."
         for unused in data.get("reductions_without_effect") or []
     )
-    notes.extend(f"{_name_property(p)} was not checked: {p.get('reason')}." for p in _properties(data, "not_checked"))
+    notes.extend(
+        f"{_name_property(p)} was not checked: {p.get('reason')}."
+        for p in _properties(data, "not_checked")
+        if not p.get("checked_by")
+    )
     notes.extend(
         f"{_name_property(p)} was left out in {p['states_left_out']} state(s), because evaluating it there takes too long."
         for p in _properties(data, "held", "not_reached")

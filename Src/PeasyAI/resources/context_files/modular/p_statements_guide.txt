@@ -494,7 +494,7 @@ fun WaitForTime(timer: Timer, time: int)
 1. A `switch` has no fall-through and no `break`, as described in <about_switch_statement></about_switch_statement> tags.
 2. The 'with' keyword is VALID ONLY in event handlers, as described in <about_event_handler_with_goto></about_event_handler_with_goto> tags, and in a changed copy of a named tuple, `r with (field = value)`.
 3. A constant is declared at the top level, `const N: int = 3;`, not in a machine or a function.
-4. 'is' operator is NOT supported in the P language.
+4. `is` is allowed only in an `invariant`, `init-condition`, `axiom` or `reachable`, and in a `pure` function that they call: `m is Taken` (state), `m is Lock` (kind of machine), `e is eGo` (event). It is NOT allowed in code that runs; compare events there with `==`.
 5. 'self' keyword is NOT supported in the P language.
 6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack, slice, indexOf (seq), add, remove, union, intersect, difference, isSubsetOf (set), sum, min, max (seq and set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). push(), length() and other library functions of other programming languages are NOT supported in P.
 7. to string is NOT supported in P. Use format to make a string.

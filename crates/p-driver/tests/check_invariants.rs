@@ -315,6 +315,217 @@ fn a_reachable_and_other_verdicts() {
     assert!((host.stdout).contains("A bug was expected (--expect-bug), but none was found."));
 }
 
+/// `early` and `late` check only `Other`, `both` checks both specs, and nothing checks `Unused`.
+const SPECS: &str = "
+event eGo: int;
+machine Main { entry { announce eGo, 1; announce eGo, 2; } }
+spec Sum observes eGo { var n: int; on eGo do (x: int) { n += x; } }
+spec Other observes eGo { ignore eGo; }
+spec Unused observes eGo { var n: int; ignore eGo; }
+pure sum(): int = Sum.n;
+test early { system { Main }; main Main; check Other; }
+test both { system { Main }; main Main; check Sum, Other; }
+test late { system { Main }; main Main; check Other; }
+";
+
+/// The exit code and, for each test, the verdict and the line about the declaration `name`.
+fn check_specs(property: &str, name: &str, options: &[&str]) -> (i32, Vec<(String, String)>) {
+    let src = format!("{SPECS} {property}");
+    let (rc, host) = check(&src, &[&["--invariants"], options].concat());
+    let mut tests: Vec<(String, String)> = Vec::new();
+    for line in host.stdout.lines() {
+        if let Some((verdict, _)) = line.strip_prefix('[').and_then(|l| l.split_once(" (mode")) {
+            tests.push((verdict.replace(']', ""), String::new()));
+        } else if let Some((_, line)) = line.split_once(&format!(" {name}: ")) {
+            let line = line.replace("evaluated 20 times", "evaluated");
+            let last = &mut tests.last_mut().unwrap().1;
+            if last.is_empty() {
+                *last = line.replace("evaluated once", "evaluated");
+            }
+        }
+    }
+    (rc, tests)
+}
+
+fn lines(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    let own = |s: &str| s.to_string();
+    (expected.iter()).map(|(a, b)| (own(a), own(b))).collect()
+}
+
+#[test]
+fn an_invariant_about_a_spec_is_checked_by_the_tests_with_that_spec() {
+    let not_here = |test: &str| {
+        format!(
+            "not checked here: it reads spec `Sum`, which test `{test}` does not check; test \
+             `both` checks it"
+        )
+    };
+    let (early, late) = (not_here("early"), not_here("late"));
+    for mode in ["bugfinding", "pex", "auto"] {
+        // The second one reads the spec inside a function.
+        for holds in ["Sum.n == 3", "sum() <= 3"] {
+            let holds = format!("invariant total: {holds};");
+            let (rc, tests) = check_specs(&holds, "total", &["--mode", mode]);
+            let expected = [
+                ("PASS early", early.as_str()),
+                ("PASS both", "held, evaluated"),
+                ("PASS late", late.as_str()),
+            ];
+            let mut held = lines(&expected);
+            held[1].1.clone_from(&tests[1].1);
+            assert!(tests[1].1.starts_with("held, evaluated"), "{tests:?}");
+            assert_eq!((rc, tests), (0, held), "{mode}");
+        }
+
+        let violated = "invariant total: Sum.n < 3;";
+        let (rc, tests) = check_specs(violated, "total", &["--mode", mode]);
+        assert_eq!(rc, 1);
+        assert_eq!(tests[0], lines(&[("PASS early", &early)])[0], "{mode}");
+        assert_eq!(tests[1].0, "FAIL both");
+        assert!(tests[1].1.starts_with("VIOLATED"), "{tests:?}");
+        assert_eq!(tests[2], lines(&[("PASS late", &late)])[0], "{mode}");
+    }
+}
+
+#[test]
+fn an_invariant_about_a_spec_that_no_test_checks_is_not_checked() {
+    let no_test = "invariant total: Unused.n == 0;";
+    let (rc, tests) = check_specs(no_test, "total", &[]);
+    assert_eq!(rc, 3);
+    let line =
+        |test| format!("not checked: it reads spec `Unused`, which test `{test}` does not check");
+    let (early, both, late) = (line("early"), line("both"), line("late"));
+    let expected = [
+        ("INVARIANTS NOT CHECKED early", early.as_str()),
+        ("INVARIANTS NOT CHECKED both", both.as_str()),
+        ("INVARIANTS NOT CHECKED late", late.as_str()),
+    ];
+    assert_eq!(tests, lines(&expected));
+
+    // The tests that were not run may check it.
+    let holds = "invariant total: Sum.n == 3;";
+    let (rc, tests) = check_specs(holds, "total", &["-tc", "late"]);
+    let expected = [(
+        "INVARIANTS NOT CHECKED late",
+        "not checked: it reads spec `Sum`, which test `late` does not check; 2 other test(s) were \
+         not run",
+    )];
+    assert_eq!((rc, tests), (3, lines(&expected)));
+    let (rc, tests) = check_specs(holds, "total", &["-tc", "both"]);
+    assert_eq!((rc, tests[0].0.as_str()), (0, "PASS both"));
+
+    // For any other reason, they could not check it either.
+    let open = "invariant total: forall (k: int) :: k + 1 > k;";
+    let (rc, tests) = check_specs(open, "total", &["-tc", "late"]);
+    assert_eq!((rc, tests.len()), (3, 1));
+    assert!(tests[0].1.contains("`k` can have"), "{tests:?}");
+    assert!(!tests[0].1.contains("not run"), "{tests:?}");
+}
+
+/// A test that can evaluate an invariant has to do so, even if another test did.
+#[test]
+fn an_invariant_that_a_test_leaves_out_for_another_reason_is_not_checked() {
+    let src = "
+        event eGo;
+        machine N { ignore eGo; }
+        machine Main(machines: int) {
+            entry { announce eGo; for (i in 0 ..< machines) { new N(); } }
+        }
+        spec S observes eGo { var n: int; on eGo do { n += 1; } }
+        test large { system { Main, N }; main Main(13); check S; }
+        test other { system { Main, N }; main Main(1); }
+        test small { system { Main, N }; main Main(1); check S; }
+        invariant sets: forall (s: set[N]) :: s.size() <= S.n;";
+    let (rc, host) = check(src, &["--invariants", "--json", "--mode", "pex"]);
+    let run: Value = serde_json::from_str(&host.stdout).unwrap();
+    let all: Vec<_> = (run["reports"].as_array().unwrap().iter())
+        .map(|r| {
+            let p = &r["properties"][0];
+            (&r["verdict"], &p["status"], &p["checked_by"])
+        })
+        .collect();
+    let (left_out, held) = (json!("not_checked"), json!("held"));
+    let (not_checked, pass) = (json!("invariants_not_checked"), json!("pass"));
+    let (none, small) = (json!(null), json!("small"));
+    assert_eq!(
+        all,
+        [
+            (&not_checked, &left_out, &none),
+            (&pass, &left_out, &small),
+            (&pass, &held, &none),
+        ]
+    );
+    assert_eq!(rc, 3);
+}
+
+#[test]
+fn the_json_report_names_the_test_that_checked_an_invariant() {
+    let src = format!("{SPECS} invariant total: Sum.n == 3; init-condition Sum.n == 0;");
+    let (rc, host) = check(&src, &["--invariants", "--json"]);
+    assert_eq!(rc, 0);
+    let run: Value = serde_json::from_str(&host.stdout).unwrap();
+    let property = |test: usize, at: usize| {
+        let mut p = run["reports"][test]["properties"][at].clone();
+        p.as_object_mut().unwrap().remove("span");
+        p
+    };
+    let reason = |test| format!("it reads spec `Sum`, which test `{test}` does not check");
+    assert_eq!(
+        property(2, 0),
+        json!({"name": "total", "kind": "invariant", "status": "not_checked", "evaluations": 0,
+               "reason": reason("late"), "checked_by": "both"})
+    );
+    assert_eq!(
+        property(0, 1),
+        json!({"name": "init-condition 1", "kind": "init_condition", "status": "not_checked",
+               "evaluations": 0, "reason": reason("early"), "checked_by": "both"})
+    );
+    assert!(property(1, 0).get("checked_by").is_none());
+}
+
+#[test]
+fn a_reachable_about_a_spec_is_checked_by_the_tests_with_that_spec() {
+    let (rc, tests) = check_specs("reachable total: Sum.n == 3;", "total", &[]);
+    let not_here = "not checked here: it reads spec `Sum`, which test `late` does not check; test \
+                    `both` checks it";
+    assert_eq!(rc, 0);
+    assert!(tests[1].1.starts_with("reached"), "{tests:?}");
+    assert_eq!(tests[2], lines(&[("PASS late", not_here)])[0]);
+
+    // The test that can evaluate it does not reach it.
+    let (rc, tests) = check_specs("reachable total: Sum.n == 4;", "total", &["--mode", "pex"]);
+    assert_eq!(rc, 1);
+    assert_eq!(tests[1].0, "NOT REACHED both");
+    assert_eq!(tests[2], lines(&[("PASS late", not_here)])[0]);
+
+    // A test that reaches it says more than one that only evaluated it.
+    let src = "
+        event eGo: int;
+        machine Main(x: int) { entry { announce eGo, x; } }
+        spec Last observes eGo { var x: int; on eGo do (y: int) { x = y; } }
+        spec Other observes eGo { ignore eGo; }
+        test without { system { Main }; main Main(2); check Other; }
+        test one { system { Main }; main Main(1); check Last; }
+        test two { system { Main }; main Main(2); check Last; }
+        reachable at_two: Last.x == 2;";
+    let (rc, host) = check(src, &["--invariants", "--json"]);
+    let run: Value = serde_json::from_str(&host.stdout).unwrap();
+    let property = |test: usize| &run["reports"][test]["properties"][0];
+    assert_eq!(rc, 0);
+    assert_eq!(property(0)["checked_by"], "two");
+    assert_eq!(property(1)["reached_by"], "two");
+}
+
+#[test]
+fn an_expected_bug_is_missing_after_another_test_checked_the_invariant() {
+    let holds = "invariant total: Sum.n == 3;";
+    let (rc, tests) = check_specs(holds, "total", &["--expect-bug"]);
+    assert_eq!(rc, 1);
+    assert_eq!(tests[0].0, "FAIL early", "{tests:?}");
+    let (rc, _) = check_specs(holds, "total", &["--expect-bug", "-tc", "early"]);
+    assert_eq!(rc, 3);
+}
+
 #[test]
 fn modes_that_cannot_evaluate_invariants_say_so() {
     let (rc, host) = check(COUNTER, &["--invariants", "--mode", "feedbackpct"]);

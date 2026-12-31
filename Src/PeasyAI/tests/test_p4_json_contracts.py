@@ -154,6 +154,7 @@ class TestFrozenFixtures:
         assert [(p["name"], p["status"], p["evaluations"]) for p in bug.to_dict()["properties"]] == [
             ("quiet", "violated", 1),
             ("two", "not_reached", 1),
+            ("total", "held", 1),
         ]
 
         assert not_checked.inconclusive and not not_checked.ok
@@ -164,13 +165,17 @@ class TestFrozenFixtures:
             "invariant small was left out in 3 state(s), because evaluating it there takes too long.",
         ]
         reason = describe_inconclusive(raw["tcNotChecked"])
-        # An axiom that cannot be evaluated does not make the check inconclusive.
-        assert "[invariant waiting: it only" in reason and "axiom" not in reason
+        # An axiom that cannot be evaluated does not make the check inconclusive, and neither does an
+        # invariant that another test checked.
+        assert "[invariant waiting: it only" in reason and "axiom" not in reason and "total" not in reason
 
         assert not_reached.inconclusive and not not_reached.ok
         reason = describe_inconclusive(raw["tcNotReached"])
         assert "[reachable two: random testing does not see every state" in reason
         assert "reachable one" not in reason
+        total = next(p for p in not_reached.to_dict()["properties"] if p["name"] == "total")
+        assert (total["status"], total["checked_by"]) == ("not_checked", "tcBug")
+        assert not_reached.unchecked == []
 
     @pytest.mark.parametrize("version", [1, 2])
     def test_old_check_reports_on_disk_are_still_read(self, version):
@@ -685,10 +690,12 @@ machine Main(until: int) {
   var n: int = 0;
   start state S { entry { send this, eGo; } on eGo do { n += 1; if (n < until) { send this, eGo; } } }
 }
+spec Sum observes eGo { var total: int = 0; start state S { on eGo do { total += 1; } } }
 invariant small: forall (m: Main) :: m.n < 3;
+invariant counted: forall (m: Main) :: m.n <= Sum.total;
 reachable two: exists (m: Main) :: m.n == 2;
 test tcOne { system { Main }; main Main(1); }
-test tcTwo { system { Main }; main Main(2); }
+test tcTwo { system { Main }; main Main(2); check Sum; }
 test tcThree { system { Main }; main Main(3); }
 """,
             encoding="utf-8",
@@ -713,7 +720,7 @@ test tcThree { system { Main }; main Main(3); }
 
         # Without the option nothing is evaluated, and the response says so.
         assert without["success"] is True and "properties" not in without
-        assert "1 `invariant`, 1 `reachable` declaration(s) were not evaluated" in without["unchecked"]["tcOne"][0]
+        assert "2 `invariant`, 1 `reachable` declaration(s) were not evaluated" in without["unchecked"]["tcOne"][0]
 
         # One test is enough for a `reachable`, so `tcOne` passes.
         assert everything["test_results"] == {"tcOne": True, "tcTwo": True, "tcThree": False}
@@ -721,11 +728,14 @@ test tcThree { system { Main }; main Main(3); }
             test: {p["name"]: p["status"] for p in properties}
             for test, properties in everything["properties"].items()
         }
-        assert results["tcOne"] == {"small": "held", "two": "not_reached"}
-        assert results["tcTwo"] == {"small": "held", "two": "reached"}
+        assert results["tcOne"] == {"small": "held", "counted": "not_checked", "two": "not_reached"}
+        assert results["tcTwo"] == {"small": "held", "counted": "held", "two": "reached"}
         assert results["tcThree"]["small"] == "violated"
         two = next(p for p in everything["properties"]["tcOne"] if p["name"] == "two")
         assert two["reached_by"] == "tcTwo"
+        # `tcOne` does not check the spec that `counted` reads. `tcTwo` does.
+        counted = next(p for p in everything["properties"]["tcOne"] if p["name"] == "counted")
+        assert counted["checked_by"] == "tcTwo" and "tcOne" not in everything["unchecked"]
         bug = everything["bugs"]["tcThree"]
         assert bug["category"] == "invariant_violation"
         assert bug["property"]["name"] == "small"

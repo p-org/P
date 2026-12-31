@@ -99,7 +99,15 @@ impl Properties {
         for (name, kind, span, body) in all {
             // A name order that only an unchecked property looks at does not matter.
             let by_name = lower.by_name;
-            match lower.property(body) {
+            let missing = lower.missing_spec(body, &mut BTreeSet::new());
+            let needs_other_test = missing.is_some();
+            let ready = missing.map_or(Ok(()), |spec| {
+                Err(format!(
+                    "it reads spec `{}`, which test `{}` does not check",
+                    core.machines[spec.0 as usize].name, code.plans[plan_idx].name
+                ))
+            });
+            match ready.and_then(|()| lower.property(body)) {
                 Ok(mut body) => {
                     // A state that satisfies it is found like one that breaks an invariant.
                     if kind == PropertyKind::Reachable {
@@ -120,6 +128,7 @@ impl Properties {
                         kind,
                         span,
                         reason,
+                        needs_other_test,
                     });
                 }
             }
@@ -160,6 +169,7 @@ impl Properties {
                     kind: property.kind,
                     span: property.span,
                     reason,
+                    needs_other_test: false,
                 }),
             }
         }
@@ -324,21 +334,32 @@ impl Lower<'_> {
         Ok(slot)
     }
 
-    /// Checks that the variables of `spec` have values in this test.
-    fn attached(&self, spec: MachineId) -> Result<u32, Reason> {
+    /// A spec that `e` reads, also inside functions, and that this test does not check.
+    fn missing_spec(&self, e: &HirExpr, seen: &mut BTreeSet<PureId>) -> Option<MachineId> {
+        if let HirExprKind::SpecRef(spec) = e.kind
+            && self.core.machines[spec.0 as usize].kind != MachineKind::Machine
+            && !(self.code.plans[self.plan_idx].monitors.iter()).any(|m| m.machine_id == spec.0)
+        {
+            return Some(spec);
+        }
+        if let HirExprKind::PureCall { pure, .. } = &e.kind
+            && seen.insert(*pure)
+            && let Some(body) = &self.core.pures[pure.0 as usize].body
+            && let Some(spec) = self.missing_spec(body, seen)
+        {
+            return Some(spec);
+        }
+        (e.children().into_iter()).find_map(|part| self.missing_spec(part, seen))
+    }
+
+    /// The spec with this name, which has to be one.
+    fn spec(&self, spec: MachineId) -> Result<u32, Reason> {
         let machine = &self.core.machines[spec.0 as usize];
         if machine.kind == MachineKind::Machine {
             return Err(format!(
                 "it uses the machine `{0}` as if there were exactly one; write \
                  `forall (m: {0}) :: ..`",
                 machine.name
-            ));
-        }
-        let plan = &self.code.plans[self.plan_idx];
-        if !plan.monitors.iter().any(|m| m.machine_id == spec.0) {
-            return Err(format!(
-                "it reads spec `{}`, which test `{}` does not check",
-                machine.name, plan.name
             ));
         }
         Ok(spec.0)
@@ -457,7 +478,7 @@ impl Lower<'_> {
             }
             HirExprKind::MachineFieldAccess { base, machine, var } => {
                 if let HirExprKind::SpecRef(spec) = base.kind {
-                    let spec = self.attached(spec)?;
+                    let spec = self.spec(spec)?;
                     let field = self.field(*machine, *var)?;
                     Ex::SpecField { spec, field }
                 } else {
@@ -559,7 +580,7 @@ impl Lower<'_> {
                 IsTarget::Machine(id) => Ex::IsKind(self.boxed(expr, frame)?, id.0),
                 IsTarget::State(id, state) => {
                     if let HirExprKind::SpecRef(spec) = expr.kind {
-                        Ex::SpecInState(self.attached(spec)?, state.0)
+                        Ex::SpecInState(self.spec(spec)?, state.0)
                     } else {
                         Ex::InState(self.boxed(expr, frame)?, id.0, state.0)
                     }
@@ -606,7 +627,7 @@ impl Lower<'_> {
                 }))
             }
             HirExprKind::SpecRef(id) => {
-                self.attached(*id)?;
+                self.spec(*id)?;
                 return Err(format!(
                     "it uses spec `{}` as a value; only its variables and states can be read",
                     self.core.machines[id.0 as usize].name

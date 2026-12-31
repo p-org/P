@@ -2,6 +2,7 @@
 //! evaluation itself is in [`p_vm::property`].
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use p_diag::JsonSpan;
@@ -63,6 +64,13 @@ pub struct PropertyReport {
     /// For a `reachable` that is not reached here: another test of the same command that does.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reached_by: Option<String>,
+    /// For a declaration that is not checked here because this test does not check a spec that it
+    /// reads: another test of the same command that evaluated it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub checked_by: Option<String>,
+    /// It is not checked here for that reason.
+    #[serde(skip)]
+    pub needs_other_test: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub span: Option<JsonSpan>,
 }
@@ -116,12 +124,18 @@ impl PropertyReport {
     /// without a body are normal, and say nothing about the runs.
     pub fn is_missing(&self) -> bool {
         self.status == PropertyStatus::NotChecked
+            && self.checked_by.is_none()
             && matches!(self.kind.as_str(), "invariant" | "reachable")
     }
 
     /// Whether this makes the check fail: no test got to a state that satisfies the `reachable`.
     pub fn is_unreached(&self) -> bool {
         self.status == PropertyStatus::NotReached && self.reached_by.is_none()
+    }
+
+    /// Whether the result of another test can change what this one means.
+    fn waits_for_other_tests(&self) -> bool {
+        self.is_unreached() || (self.needs_other_test && self.checked_by.is_none())
     }
 
     /// One line for the text report, such as `invariant Agree: held, evaluated 12 times`.
@@ -147,7 +161,10 @@ impl PropertyReport {
             }
             PropertyStatus::NotChecked => {
                 let reason = self.reason.as_deref().unwrap_or("no reason is known");
-                format!("not checked: {reason}")
+                match &self.checked_by {
+                    Some(test) => format!("not checked here: {reason}; test `{test}` checks it"),
+                    None => format!("not checked: {reason}"),
+                }
             }
         };
         // `axiom 2` stands for an axiom without a name.
@@ -221,23 +238,44 @@ pub(crate) fn add_reports(to: &mut [PropertyReport], more: &[PropertyReport]) {
     }
 }
 
-/// A top-level `reachable` has to be reached by some test, not by every one. Takes the reports of
-/// all tests of one command, of which the model has `not_run` more.
-pub fn combine_reachables(reports: &mut [CheckReport], not_run: usize) {
-    let reached: Vec<(String, String)> = (reports.iter())
-        .flat_map(|r| r.properties.iter().map(move |p| (r, p)))
-        .filter(|(_, p)| p.status == PropertyStatus::Reached)
-        .map(|(r, p)| (p.name.clone(), r.test_case.clone()))
-        .collect();
+impl CheckReport {
+    /// Whether [`combine_tests`] can change this report.
+    pub fn waits_for_other_tests(&self) -> bool {
+        (self.properties.iter()).any(PropertyReport::waits_for_other_tests)
+    }
+}
+
+/// Some test has to reach a `reachable`, and some test has to check an invariant that reads a spec,
+/// but not every test. Takes the reports of all tests of one command, of which the model has
+/// `not_run` more.
+pub fn combine_tests(reports: &mut [CheckReport], not_run: usize) {
+    let (mut reached, mut evaluated) = (BTreeMap::new(), BTreeMap::new());
+    for (test, p) in (reports.iter()).flat_map(|r| r.properties.iter().map(|p| (&r.test_case, p))) {
+        if p.status == PropertyStatus::Reached {
+            reached
+                .entry(p.name.clone())
+                .or_insert_with(|| test.clone());
+        }
+        if p.status != PropertyStatus::NotChecked {
+            evaluated
+                .entry(p.name.clone())
+                .or_insert_with(|| test.clone());
+        }
+    }
     for report in reports {
-        for p in report.properties.iter_mut().filter(|p| p.is_unreached()) {
-            p.reached_by =
-                (reached.iter().find(|(name, _)| *name == p.name)).map(|(_, test)| test.clone());
-            if let (None, Some(reason), 1..) = (&p.reached_by, &mut p.reason, not_run) {
+        for p in (report.properties.iter_mut()).filter(|p| p.waits_for_other_tests()) {
+            let by = if p.is_unreached() {
+                p.reached_by = reached.get(&p.name).cloned();
+                &p.reached_by
+            } else {
+                p.checked_by = reached.get(&p.name).or(evaluated.get(&p.name)).cloned();
+                &p.checked_by
+            };
+            if let (None, Some(reason), 1..) = (by, &mut p.reason, not_run) {
                 reason.push_str(&format!("; {not_run} other test(s) were not run"));
             }
         }
-        report.forget_unreached();
+        report.judge_properties_again();
     }
 }
 
@@ -262,6 +300,8 @@ pub(crate) fn property_reports(
             reason,
             failure,
             reached_by: None,
+            checked_by: None,
+            needs_other_test: false,
             span: span_to_json(span, sm),
         };
         let never = match kind {
@@ -280,15 +320,10 @@ pub(crate) fn property_reports(
         report(&p.name, p.kind, p.span, watch.counts(i), None, failure)
     });
     let unchecked = (properties.unchecked().iter()).map(|p| {
-        let reason = Some(p.reason.clone());
-        report(
-            &p.name,
-            p.kind,
-            p.span,
-            PropertyCounts::default(),
-            reason,
-            None,
-        )
+        let (reason, counts) = (Some(p.reason.clone()), PropertyCounts::default());
+        let (at, mut report) = report(&p.name, p.kind, p.span, counts, reason, None);
+        report.needs_other_test = p.needs_other_test;
+        (at, report)
     });
     let mut all: Vec<_> = checked.chain(unchecked).collect();
     all.sort_by_key(|(start, _)| *start);

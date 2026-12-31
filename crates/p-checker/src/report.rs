@@ -16,7 +16,8 @@ use crate::properties::{PropertyReport, ViolatedProperty};
 /// test, which is also what an NDJSON result line holds, got the verdict `no_tests` and the
 /// optional fields `not_evaluated`, `specs_without_events` and `reductions_without_effect`. Later
 /// it got `default_buffer`, and `mode` no longer ends in `-bag`. Later still it got `properties`,
-/// `bug.property`, the verdict `invariants_not_checked` and the bug categories for `--invariants`.
+/// `bug.property`, the verdict `invariants_not_checked` and the bug categories for `--invariants`,
+/// then the verdict `not_reached`, and in `properties` the fields `reached_by` and `checked_by`.
 ///
 /// Version 2 added `verdict`, `limits`, `exploration` and `liveness`, made `coverage` nullable,
 /// and leaves out `schedules_explored` for exhaustive searches, which have no schedules.
@@ -108,8 +109,8 @@ pub enum Verdict {
     Incomplete,
     /// No bug, but every run was discarded by a false `assume`, so nothing was checked.
     AllRunsDiscarded,
-    /// No bug, but `--invariants` was given and some invariant was not checked;
-    /// [`CheckReport::properties`] says which and why.
+    /// No bug, but `--invariants` was given and some invariant was not checked, by this test or by
+    /// one that can; [`CheckReport::properties`] says which and why.
     InvariantsNotChecked,
     /// No bug, but the check got to no state that satisfies some `reachable`.
     /// [`CheckReport::properties`] says how much that means: random testing does not see every
@@ -526,9 +527,12 @@ impl CheckReport {
         }
     }
 
-    /// Decides again after other tests were found to reach what this one does not.
-    pub(crate) fn forget_unreached(&mut self) {
-        if self.verdict == Verdict::NotReached {
+    /// Decides again after other tests were found to reach or check what this one does not.
+    pub(crate) fn judge_properties_again(&mut self) {
+        if matches!(
+            self.verdict,
+            Verdict::NotReached | Verdict::InvariantsNotChecked
+        ) {
             self.verdict = self.verdict_on_properties();
             self.ok = self.verdict == Verdict::Pass;
         }

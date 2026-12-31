@@ -72,6 +72,8 @@ pub struct UncheckedProperty {
     pub kind: PropertyKind,
     pub span: Span,
     pub reason: String,
+    /// It reads a spec that this test does not check, so another test may evaluate it.
+    pub needs_other_test: bool,
 }
 
 /// The declarations of a model, prepared for one test.

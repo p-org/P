@@ -34,7 +34,7 @@ Global invariants are properties that should hold true throughout the execution 
 
 `p check --invariants` evaluates every invariant in each state that a test gets to and in which no handler is running. No proof is needed. A violation is a bug with a trace, and the report names the values that break the invariant. This is a quick way to find a wrong invariant before you try to prove it.
 
-The report says how often each invariant was evaluated. One that was never evaluated is no pass: the report then says why.
+The report says how often each invariant was evaluated. One that was never evaluated is no pass: the report then says why. An invariant that reads a spec, such as `Progress.pending == 0`, can only be evaluated in the tests that check this spec. It is enough if one test of the command does.
 
 ## Reachable States
 

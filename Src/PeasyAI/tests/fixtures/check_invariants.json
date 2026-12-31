@@ -42,6 +42,19 @@
             "end_line": 12,
             "end_col": 45
           }
+        },
+        {
+          "name": "total",
+          "kind": "invariant",
+          "status": "held",
+          "evaluations": 1,
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 15,
+            "col": 1,
+            "end_line": 15,
+            "end_col": 35
+          }
         }
       ],
       "bugs_found": 1,
@@ -148,6 +161,21 @@
             "end_line": 13,
             "end_col": 40
           }
+        },
+        {
+          "name": "total",
+          "kind": "invariant",
+          "status": "not_checked",
+          "evaluations": 0,
+          "reason": "it reads spec `Sum`, which test `tcNotChecked` does not check",
+          "checked_by": "tcBug",
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 15,
+            "col": 1,
+            "end_line": 15,
+            "end_col": 35
+          }
         }
       ],
       "bugs_found": 0,
@@ -202,6 +230,21 @@
             "col": 1,
             "end_line": 12,
             "end_col": 45
+          }
+        },
+        {
+          "name": "total",
+          "kind": "invariant",
+          "status": "not_checked",
+          "evaluations": 0,
+          "reason": "it reads spec `Sum`, which test `tcNotReached` does not check",
+          "checked_by": "tcBug",
+          "span": {
+            "file": "PSpec/Spec.p",
+            "line": 15,
+            "col": 1,
+            "end_line": 15,
+            "end_col": 35
           }
         }
       ],

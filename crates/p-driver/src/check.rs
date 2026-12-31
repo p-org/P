@@ -5,7 +5,7 @@ use std::sync::Arc;
 use p_checker::explicit::auto::{MutationReport, run_mutation_check};
 use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
-use p_checker::properties::combine_reachables;
+use p_checker::properties::combine_tests;
 use p_checker::{
     BufferKind, BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport,
     ExecutionTrace, ExplicitConfig, ExplicitMode, NotEvaluated, ProgressEvent,
@@ -635,9 +635,9 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     let registry = Arc::new(ForeignRegistry::new());
     let several = selected_indices.len() > 1;
     let not_run = runnable_plans(&code).count() - selected_indices.len();
-    // What one test does not reach, a later one may, so the results wait for all tests.
-    let print_at_end = opts.config.invariants && !core.verif.reachables.is_empty();
-    let mut traces: Vec<Option<ExecutionTrace>> = Vec::new();
+    // The traces of the last reports, which wait for the other tests: a later test may reach or
+    // check what one of them did not.
+    let mut waiting: Vec<Option<ExecutionTrace>> = Vec::new();
     let mut mutation_reports: Vec<MutationReportJson> = Vec::new();
     let mut reports: Vec<CheckReport> = Vec::new();
 
@@ -810,17 +810,21 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         }
 
         // 7. Render selected primary view to stdout.
-        if print_at_end {
-            traces.push(outcome.trace);
+        if !waiting.is_empty() || outcome.report.waits_for_other_tests() {
+            waiting.push(outcome.trace);
         } else {
             let trace = outcome.trace.as_ref();
             emit_report(host, &opts, &outcome.report, trace, several);
         }
         reports.push(outcome.report);
     }
-    if print_at_end {
-        combine_reachables(&mut reports, not_run);
-        for (report, trace) in reports.iter().zip(&traces) {
+    if !waiting.is_empty() {
+        combine_tests(&mut reports, not_run);
+        for report in &mut reports {
+            report.apply_expect_bug(opts.explicit.expect_bug);
+        }
+        let printed = reports.len() - waiting.len();
+        for (report, trace) in reports[printed..].iter().zip(&waiting) {
             emit_report(host, &opts, report, trace.as_ref(), several);
         }
     }

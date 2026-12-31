@@ -322,6 +322,19 @@ fn not_covered_declarations(core: &CoreProgram) -> Vec<NotCovered> {
             });
         }
     }
+    if let Some(first) = core.verif.inits.first() {
+        let which = match core.verif.inits.len() {
+            1 => "the init condition says".to_string(),
+            n => format!("the {n} init conditions say"),
+        };
+        out.push(NotCovered {
+            what: format!(
+                "runs that do not start as {which}; 'p check' does not tell whether a test starts that way"
+            ),
+            span: first.span,
+            blocks_pass: false,
+        });
+    }
     let never: Vec<_> = (occurs::never_occurring(core).into_iter())
         .filter_map(|e| core.events.get(e.0 as usize))
         .collect();

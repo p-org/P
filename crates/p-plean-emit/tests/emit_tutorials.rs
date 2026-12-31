@@ -887,6 +887,17 @@ invariant w: W.n == 0;
     assert!(!spec_state.not_covered[0].blocks_pass);
     assert!(spec_state.not_covered[0].what.contains("('w')"));
 
+    let one_node = emit_with_diagnostics(
+        "event e;
+machine M { start state S { entry { send this, e; } ignore e; } }
+init-condition forall (a: M, b: M) :: a == b;
+",
+    );
+    assert!(
+        (one_node.not_covered.iter())
+            .any(|n| !n.blocks_pass && n.what.contains("the init condition says"))
+    );
+
     let looping_spec = emit_with_diagnostics(
         "event e;
 spec W observes e { var n: int; start state S { on e do { while (n < 3) { n = n + 1; } } } }

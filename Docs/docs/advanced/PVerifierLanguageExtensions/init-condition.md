@@ -19,7 +19,7 @@ Initialization conditions let us constrain the kinds of systems that we consider
 
 A machine variable that no `init-condition` mentions starts with the default value of its type, as in every P program. A variable that one mentions starts with any value that the conditions allow.
 
-The proof covers only systems that start this way. `p check` does not evaluate init conditions, so a test can create a system that the proof says nothing about: with `init-condition forall (a: Node, b: Node) :: a == b;`, for example, and a test that creates two nodes, `p verify` can pass while `p check` finds a bug. The report of `p verify` reminds you of this.
+The proof covers only systems that start this way. A test can create a system that the proof says nothing about: with `init-condition forall (a: Node, b: Node) :: a == b;`, for example, and a test that creates two nodes, `p verify` can pass while `p check` finds a bug. `p check --invariants` finds such a test: it evaluates each `init-condition` and each `axiom` when the setup of the test ends.
 
 === "Init Condition Examples"
 

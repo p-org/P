@@ -362,9 +362,19 @@ fn not_covered_declarations(core: &CoreProgram) -> Vec<NotCovered> {
         };
         out.push(NotCovered {
             what: format!(
-                "runs that do not start as {which}; 'p check' does not tell whether a test starts that way"
+                "runs that do not start as {which}; 'p check --invariants' tells whether a test starts that way"
             ),
             span: first.span,
+            blocks_pass: false,
+        });
+    }
+    for r in &core.verif.reachables {
+        out.push(NotCovered {
+            what: format!(
+                "that some run gets to a state as in reachable '{}'; 'p check --invariants' looks for one",
+                r.name
+            ),
+            span: r.span,
             blocks_pass: false,
         });
     }

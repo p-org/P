@@ -201,6 +201,120 @@ fn an_axiom_is_evaluated_for_each_variant_of_a_test() {
     );
 }
 
+/// Test `one` reaches 1, `two` reaches 2, and no test reaches 3.
+const THREE_VALUES: &str = "
+param limit: int;
+machine Main { var x: int; start state S { entry { x = limit; } } }
+test param (limit in [1]) one [main=Main]: { Main };
+test param (limit in [2]) two [main=Main]: { Main };
+";
+
+#[test]
+fn some_test_has_to_reach_a_reachable() {
+    let some = "reachable at_one: exists (m: Main) :: m.x == 1;
+                reachable at_two: exists (m: Main) :: m.x == 2;";
+    let none = "reachable at_three: exists (m: Main) :: m.x == 3;";
+    let run = |extra: &str, options: &[&str]| {
+        let options = [&["--invariants"], options].concat();
+        check(&format!("{THREE_VALUES} {extra}"), &options)
+    };
+    for (mode, times) in [("pex", "once"), ("bugfinding", "20 times")] {
+        // Each test reaches one, and together they reach both.
+        let (rc, host) = run(some, &["--mode", mode]);
+        assert_eq!(rc, 0, "{}", host.stdout);
+        assert_eq!(host.stdout.matches("[PASS]").count(), 2, "{}", host.stdout);
+        let line = format!("  - reachable at_two: not reached here, evaluated {times}: test `two");
+        assert!(host.stdout.contains(&line), "{}", host.stdout);
+
+        let (rc, host) = run(&format!("{some} {none}"), &["--mode", mode]);
+        assert_eq!(rc, 1);
+        assert_eq!(host.stdout.matches("[NOT REACHED]").count(), 2);
+        let note = "  The check got to no state that satisfies the `reachable` `at_three`, so this is not a pass.";
+        assert_eq!(host.stdout.matches(note).count(), 2, "{}", host.stdout);
+    }
+    // How much it means depends on the mode, and on the tests that were left out.
+    let line = |options: &[&str]| {
+        let (rc, host) = run(none, options);
+        assert_eq!(rc, 1);
+        let line = host.stdout.lines().find(|l| l.contains("at_three: "));
+        line.expect("a line for it").trim().to_string()
+    };
+    assert_eq!(
+        line(&["--mode", "pex"]),
+        "- reachable at_three: NOT REACHED, evaluated once: every state was explored, so this \
+         test never gets there"
+    );
+    assert_eq!(
+        line(&["-tc", "one"]),
+        "- reachable at_three: NOT REACHED, evaluated 20 times: random testing does not see \
+         every state, so more schedules may get there; 1 other test(s) were not run"
+    );
+}
+
+#[test]
+fn the_json_report_tells_what_is_reached() {
+    let src = format!("{THREE_VALUES} reachable at_two: exists (m: Main) :: m.x == 2;");
+    let status = |options: &[&str]| {
+        let (rc, host) = check(&src, &[&["--invariants", "--json"], options].concat());
+        let run: Value = serde_json::from_str(&host.stdout).unwrap();
+        assert_eq!(run["ok"], rc == 0);
+        let all: Vec<_> = (run["reports"].as_array().unwrap().iter())
+            .map(|r| {
+                let mut p = r["properties"][0].clone();
+                p.as_object_mut().unwrap().remove("span");
+                (r["verdict"].clone(), p)
+            })
+            .collect();
+        (rc, all)
+    };
+    let (rc, all) = status(&["--mode", "pex"]);
+    let two = all[1].1["name"].clone();
+    assert_eq!((rc, &two), (0, &json!("at_two")));
+    assert_eq!(all[0].0, "pass");
+    assert_eq!(all[0].1["status"], "not_reached");
+    assert!(all[0].1["reached_by"].as_str().unwrap().starts_with("two"));
+    assert_eq!(
+        all[1],
+        (
+            json!("pass"),
+            json!({"name": "at_two", "kind": "reachable", "status": "reached", "evaluations": 1})
+        )
+    );
+    let (rc, all) = status(&["--mode", "pex", "-tc", "one"]);
+    assert_eq!((rc, &all[0].0), (1, &json!("not_reached")));
+    assert!(all[0].1.get("reached_by").is_none());
+
+    // Without the option, the report says that nothing was looked at.
+    let (_, host) = check(&src, &["--json", "-tc", "one"]);
+    let run: Value = serde_json::from_str(&host.stdout).unwrap();
+    assert_eq!(run["reports"][0]["not_evaluated"]["reachables"], 1);
+}
+
+#[test]
+fn a_reachable_and_other_verdicts() {
+    let far = "
+        machine Main { var x: int; start state S {
+            entry { goto S; } exit { x = x + 1; }
+        } }
+        test tc [main=Main]: { Main };
+        reachable far: exists (m: Main) :: m.x == 1000000;
+        reachable near: exists (m: Main) :: m.x == 3;";
+    // The search stops at a limit, so it cannot say that the state is not reachable.
+    let options = ["--invariants", "--mode", "pex", "--max-states", "20"];
+    let (rc, host) = check(far, &options);
+    assert_eq!(rc, 3, "{}", host.stdout);
+    assert!(host.stdout.starts_with("[INCOMPLETE]"));
+    assert!((host.stdout).contains("reachable far: NOT REACHED"));
+    assert!((host.stdout).contains(": the check did not finish"));
+    assert!((host.stdout).contains("reachable near: reached"));
+
+    // `--expect-bug` wants a bug, and a state that is not reached is none.
+    let src = format!("{THREE_VALUES} reachable at_three: exists (m: Main) :: m.x == 3;");
+    let (rc, host) = check(&src, &["--invariants", "--expect-bug"]);
+    assert_eq!(rc, 1);
+    assert!((host.stdout).contains("A bug was expected (--expect-bug), but none was found."));
+}
+
 #[test]
 fn modes_that_cannot_evaluate_invariants_say_so() {
     let (rc, host) = check(COUNTER, &["--invariants", "--mode", "feedbackpct"]);

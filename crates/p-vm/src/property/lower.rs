@@ -90,21 +90,29 @@ impl Properties {
         });
         let invariants = (verif.invariants.iter())
             .map(|i| (i.name.clone(), PropertyKind::Invariant, i.span, &i.body));
+        let reachables = (verif.reachables.iter())
+            .map(|r| (r.name.clone(), PropertyKind::Reachable, r.span, &r.body));
         let all: Vec<(SmolStr, PropertyKind, Span, &HirExpr)> =
-            axioms.chain(inits).chain(invariants).collect();
+            (axioms.chain(inits).chain(invariants).chain(reachables)).collect();
 
         let mut lowered = Vec::new();
         for (name, kind, span, body) in all {
             // A name order that only an unchecked property looks at does not matter.
             let by_name = lower.by_name;
             match lower.property(body) {
-                Ok(body) => lowered.push(Property {
-                    name,
-                    kind,
-                    span,
-                    specs: Vec::new(),
-                    body,
-                }),
+                Ok(mut body) => {
+                    // A state that satisfies it is found like one that breaks an invariant.
+                    if kind == PropertyKind::Reachable {
+                        body.ex = Ex::Not(Box::new(body.ex));
+                    }
+                    lowered.push(Property {
+                        name,
+                        kind,
+                        span,
+                        specs: Vec::new(),
+                        body,
+                    });
+                }
                 Err(reason) => {
                     lower.by_name = by_name;
                     out.unchecked.push(UncheckedProperty {

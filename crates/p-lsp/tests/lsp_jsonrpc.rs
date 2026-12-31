@@ -3119,3 +3119,110 @@ machine Worker {
     assert!(offers_it(&results[0]), "{}", results[0]);
     assert!(!offers_it(&results[1]), "{}", results[1]);
 }
+
+#[test]
+fn reachable_has_a_symbol_hover_completion_and_rename() {
+    let uri = "file:///virtual/p_lsp_reachable/model.p";
+    let src = "\
+machine M { var x: int; start state S { } }
+reachable first: exists (m: M) :: m.x == 1;
+reachable second: exists (m: M) :: m.x == 2;
+";
+    let at = |needle: &str, plus: u32| {
+        let (line, character) = pos_of(src, needle);
+        json!({ "line": line, "character": character + plus })
+    };
+    let request = |id: i64, method: &str, position: Option<Value>, new_name: Option<&str>| {
+        let mut params = json!({
+            "textDocument": { "uri": uri },
+            "context": { "includeDeclaration": true }
+        });
+        if let Some(position) = position {
+            params["position"] = position;
+        }
+        if let Some(name) = new_name {
+            params["newName"] = json!(name);
+        }
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    };
+    let name = Some(at("first:", 1));
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_reachable", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "p", "version": 1, "text": src } }
+        }),
+        request(2, "textDocument/documentSymbol", None, None),
+        request(3, "textDocument/hover", name.clone(), None),
+        request(4, "textDocument/rename", name.clone(), Some("third")),
+        request(5, "textDocument/rename", name, Some("second")),
+        // A field that only a `reachable` uses.
+        request(6, "textDocument/references", Some(at("x: int", 0)), None),
+        request(
+            7,
+            "textDocument/completion",
+            Some(at("reachable second", 3)),
+            None,
+        ),
+        json!({ "jsonrpc": "2.0", "id": 8, "method": "shutdown" }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+    let result = |id| &find_response(&responses, id)["result"];
+
+    let symbols: Vec<_> = (result(2).as_array().unwrap().iter())
+        .map(|s| (s["name"].as_str().unwrap(), s["detail"].as_str().unwrap()))
+        .collect();
+    assert!(symbols.contains(&("first", "reachable")), "{symbols:?}");
+    assert!(result(3).to_string().contains("reachable first"));
+    assert!(result(4).to_string().contains("third"));
+    let error = &find_response(&responses, 5)["error"]["message"];
+    assert!(
+        error
+            .to_string()
+            .contains("reachable 'second' already exists")
+    );
+    assert!(result(6).as_array().unwrap().len() >= 2, "{}", result(6));
+    assert!(result(7).to_string().contains("\"reachable\""));
+}
+
+#[test]
+fn names_inside_the_values_of_a_property_are_known() {
+    let uri = "file:///virtual/p_lsp_ask/values.p";
+    let src = "\
+const LIMIT = 2;
+machine M { var x: int; var r: (n: int, up: int); start state S { } }
+reachable both: exists (m: M) ::
+    if (m.x == LIMIT) (exists (other: M) :: other.r with (n = m.x) == m.r) else f\"{m.x}\" == \"1\";
+";
+    let all = json!({
+        "position": position(src, "x: int"), "context": { "includeDeclaration": true }
+    });
+    let rename = |of, to| json!({ "position": position(src, of), "newName": to });
+    let results = ask(
+        uri,
+        src,
+        &[
+            (
+                "textDocument/hover",
+                json!({ "position": position(src, "LIMIT)") }),
+            ),
+            ("textDocument/references", all),
+            ("textDocument/rename", rename("LIMIT)", "MOST")),
+            ("textDocument/rename", rename("m: M", "n")),
+            ("textDocument/rename", rename("m: M", "other")),
+            ("textDocument/rename", rename("other: M", "m")),
+        ],
+    );
+    assert!(results[0].to_string().contains("const LIMIT: int = 2;"));
+    assert_eq!(results[1].as_array().unwrap().len(), 4, "{}", results[1]);
+    let edits = |result: &Value| result["changes"][uri].as_array().map_or(0, Vec::len);
+    let counts: Vec<usize> = results[2..].iter().map(edits).collect();
+    assert_eq!(counts, [2, 5, 0, 0], "{results:?}");
+}

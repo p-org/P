@@ -414,6 +414,10 @@ fn render_symbol_hover(prog: &Program, sym: SymbolRef) -> String {
                 .unwrap_or_default();
             format_md_block(&format!("implementation {}{main_str}", imp.name), &[])
         }
+        SymbolRef::Reachable(id) => {
+            let name = &prog.verif.reachables[id.0 as usize].name;
+            format_md_block(&format!("reachable {name}"), &[])
+        }
         SymbolRef::Invariant(inv_id) => {
             let inv = &prog.verif.invariants[inv_id.0 as usize];
             let mut extra = Vec::new();
@@ -879,6 +883,11 @@ fn check_rename_conflict(prog: &Program, sym: SymbolRef, new_name: &str) -> Resu
                 ));
             }
         }
+        SymbolRef::Reachable(id) => {
+            if (prog.verif.reachables.iter()).any(|r| r.id != id && r.name == new_name) {
+                return Err(format!("reachable '{new_name}' already exists"));
+            }
+        }
         SymbolRef::Group(id) => {
             if prog
                 .verif
@@ -1327,6 +1336,7 @@ fn check_global_value_capture_in_inner_scopes(
         .map(|i| &i.body)
         .chain(prog.verif.axioms.iter().map(|a| &a.body))
         .chain(prog.verif.inits.iter().map(|i| &i.body))
+        .chain(prog.verif.reachables.iter().map(|r| &r.body))
     {
         if expr_references_sym(e, sym) {
             let mut qvars = Vec::new();
@@ -1400,6 +1410,7 @@ fn check_quant_binder_rename_conflict(
         .map(|i| &i.body)
         .chain(prog.verif.axioms.iter().map(|a| &a.body))
         .chain(prog.verif.inits.iter().map(|i| &i.body))
+        .chain(prog.verif.reachables.iter().map(|r| &r.body))
     {
         let mut qvars = Vec::new();
         collect_expr_quant_binders(e, &mut qvars);
@@ -1423,6 +1434,7 @@ fn verif_exprs_reference_sym(prog: &Program, sym: SymbolRef) -> bool {
         .map(|i| &i.body)
         .chain(prog.verif.axioms.iter().map(|a| &a.body))
         .chain(prog.verif.inits.iter().map(|i| &i.body))
+        .chain(prog.verif.reachables.iter().map(|r| &r.body))
         .any(|e| expr_references_sym(e, sym))
 }
 
@@ -1690,6 +1702,7 @@ fn symbol_name(prog: &Program, sym: SymbolRef) -> Option<&str> {
         SymbolRef::Test(id) => prog.tests[id.0 as usize].name.as_str(),
         SymbolRef::Impl(id) => prog.impls[id.0 as usize].name.as_str(),
         SymbolRef::Invariant(id) => prog.verif.invariants[id.0 as usize].name.as_str(),
+        SymbolRef::Reachable(id) => prog.verif.reachables[id.0 as usize].name.as_str(),
         SymbolRef::Group(id) => prog.verif.groups[id.0 as usize].name.as_str(),
     })
 }
@@ -1934,7 +1947,9 @@ fn find_enclosing_scope_at(sf: &SourceFile, offset: u32, prog: &Program) -> Encl
                 }
                 return scope;
             }
-            TopDecl::Invariant(inv) if span_contains(inv.span, offset) => {
+            TopDecl::Invariant(inv) | TopDecl::Reachable(inv)
+                if span_contains(inv.span, offset) =>
+            {
                 scope.in_verif_top_decl = true;
                 return scope;
             }
@@ -2828,11 +2843,15 @@ pub fn document_symbols(snap: &AnalysisSnapshot, uri: &str) -> Vec<DocumentSymbo
                     }
                 }
             }
-            TopDecl::Invariant(inv) => {
+            TopDecl::Invariant(inv) | TopDecl::Reachable(inv) => {
+                let kind = match decl {
+                    TopDecl::Reachable(_) => "reachable",
+                    _ => "invariant",
+                };
                 if let Some(sym) = make_doc_symbol(
                     sf,
                     inv.name.as_str(),
-                    Some("invariant".to_string()),
+                    Some(kind.to_string()),
                     symbol_kind::PROPERTY,
                     inv.span,
                     inv.name.span,
@@ -3106,6 +3125,7 @@ const P_KEYWORDS: &[&str] = &[
     "print",
     "pure",
     "raise",
+    "reachable",
     "receive",
     "receives",
     "replace",

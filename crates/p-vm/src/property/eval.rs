@@ -9,7 +9,9 @@ use p_ir::p_sema::{BinOp, CastKind};
 use smol_str::SmolStr;
 
 use super::record::Place;
-use super::{Binder, Domain, Ex, Plan, Properties, Property, Quant, Range, Violation, explain};
+use super::{
+    Binder, Domain, Ex, Plan, Properties, Property, PropertyKind, Quant, Range, Violation, explain,
+};
 use crate::builtins::{self, compare_ordered};
 use crate::meta::{MachineInstanceId, VmError};
 use crate::runtime::{MachineInstance, MonitorInstance, Runtime, format_p_string};
@@ -57,6 +59,8 @@ pub(super) fn evaluate<'a>(
             values,
         })
     };
+    // One combination that satisfies a `reachable` is enough, whatever the others do.
+    let one_is_enough = property.kind == PropertyKind::Reachable;
     let mut verdict = Verdict::Holds;
     let mut cases = 0;
     for instances in instances_of(rt, &property.specs) {
@@ -72,6 +76,14 @@ pub(super) fn evaluate<'a>(
                 break;
             }
         };
+        if one_is_enough {
+            let satisfied = failure.is_none();
+            verdict = violated(failure, Vec::new());
+            if satisfied {
+                break;
+            }
+            continue;
+        }
         let values = explain::why(&mut eval, body, &mut env);
         verdict = violated(failure, values);
         break;

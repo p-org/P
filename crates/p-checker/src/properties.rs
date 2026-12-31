@@ -1,5 +1,5 @@
-//! Invariants, init conditions and axioms in `p check` (`--invariants`). The evaluation itself is
-//! in [`p_vm::property`].
+//! Invariants, init conditions, axioms and `reachable` in `p check` (`--invariants`). The
+//! evaluation itself is in [`p_vm::property`].
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use crate::bugfinding::prng::mix64;
 use crate::explicit::ExplicitConfig;
 use crate::quality::shrink::{RunEnd, classify_vm_error};
 use crate::quality::trace_convert::span_to_json;
-use crate::report::{BugCategory, ReductionWithoutEffect};
+use crate::report::{BugCategory, CheckReport, ReductionWithoutEffect};
 
 /// Steps to spend on finishing the paused handlers of one state.
 const MAX_FINISHING_STEPS: usize = 1_000;
@@ -33,13 +33,17 @@ pub enum PropertyStatus {
     Violated,
     /// Never evaluated, or not in every state in which it should have been.
     NotChecked,
+    /// For a `reachable`: some state satisfies it.
+    Reached,
+    /// For a `reachable`: no state of this test did. `reason` says how much that means.
+    NotReached,
 }
 
-/// The result for one `invariant`, `init-condition` or `axiom`.
+/// The result for one `invariant`, `init-condition`, `axiom` or `reachable`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PropertyReport {
     pub name: String,
-    /// `invariant`, `init_condition` or `axiom`.
+    /// `invariant`, `init_condition`, `axiom` or `reachable`.
     pub kind: String,
     pub status: PropertyStatus,
     /// How often it was evaluated. The same state can count more than once.
@@ -50,9 +54,15 @@ pub struct PropertyReport {
     /// Evaluations that left out a machine with a field that had no value yet.
     #[serde(skip_serializing_if = "is_zero", default)]
     pub evaluations_without_some_machine: u64,
-    /// Why it was not checked.
+    /// Why it was not checked, or not reached.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reason: Option<String>,
+    /// For a `reachable`: the error because of which it had no value in some state.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub failure: Option<String>,
+    /// For a `reachable` that is not reached here: another test of the same command that does.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reached_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub span: Option<JsonSpan>,
 }
@@ -82,6 +92,7 @@ fn kind_name(kind: PropertyKind) -> &'static str {
         PropertyKind::Invariant => "invariant",
         PropertyKind::InitCondition => "init_condition",
         PropertyKind::Axiom => "axiom",
+        PropertyKind::Reachable => "reachable",
     }
 }
 
@@ -103,8 +114,14 @@ impl From<&Violation> for ViolatedProperty {
 impl PropertyReport {
     /// Whether this leaves the check without a verdict. Axioms and init conditions about functions
     /// without a body are normal, and say nothing about the runs.
-    pub fn is_missing_invariant(&self) -> bool {
-        self.kind == "invariant" && self.status == PropertyStatus::NotChecked
+    pub fn is_missing(&self) -> bool {
+        self.status == PropertyStatus::NotChecked
+            && matches!(self.kind.as_str(), "invariant" | "reachable")
+    }
+
+    /// Whether this makes the check fail: no test got to a state that satisfies the `reachable`.
+    pub fn is_unreached(&self) -> bool {
+        self.status == PropertyStatus::NotReached && self.reached_by.is_none()
     }
 
     /// One line for the text report, such as `invariant Agree: held, evaluated 12 times`.
@@ -116,6 +133,18 @@ impl PropertyReport {
         let result = match self.status {
             PropertyStatus::Held => format!("held, evaluated {times}"),
             PropertyStatus::Violated => format!("VIOLATED, evaluated {times}"),
+            PropertyStatus::Reached => format!("reached, evaluated {times}"),
+            PropertyStatus::NotReached => {
+                let (title, why) = match &self.reached_by {
+                    Some(test) => ("not reached here", format!("test `{test}` reaches it")),
+                    None => ("NOT REACHED", self.reason.clone().unwrap_or_default()),
+                };
+                let mut line = format!("{title}, evaluated {times}: {why}");
+                if let Some(failure) = &self.failure {
+                    line.push_str(&format!("; in some state it had no value: {failure}"));
+                }
+                line
+            }
             PropertyStatus::NotChecked => {
                 let reason = self.reason.as_deref().unwrap_or("no reason is known");
                 format!("not checked: {reason}")
@@ -142,13 +171,19 @@ impl PropertyReport {
         line
     }
 
-    /// `all_states` means that the check claims to have seen every state.
-    fn settle(&mut self, violated: bool, all_states: bool, never: &str) {
+    /// `found` is a state in which an invariant is false or a `reachable` is true. `all_states`
+    /// means that the check claims to have seen every state.
+    fn settle(&mut self, found: bool, all_states: bool, never: &str) {
         let missed = all_states && self.states_left_out > 0;
-        self.status = if violated {
+        let reachable = self.kind == "reachable";
+        self.status = if found && reachable {
+            PropertyStatus::Reached
+        } else if found {
             PropertyStatus::Violated
         } else if self.reason.is_some() || self.evaluations == 0 || missed {
             PropertyStatus::NotChecked
+        } else if reachable {
+            PropertyStatus::NotReached
         } else {
             PropertyStatus::Held
         };
@@ -166,13 +201,16 @@ impl PropertyReport {
         self.evaluations += other.evaluations;
         self.states_left_out += other.states_left_out;
         self.evaluations_without_some_machine += other.evaluations_without_some_machine;
-        let violated = [self.status, other.status].contains(&PropertyStatus::Violated);
+        self.failure = self.failure.take().or_else(|| other.failure.clone());
+        let found = [self.status, other.status]
+            .iter()
+            .any(|s| matches!(s, PropertyStatus::Violated | PropertyStatus::Reached));
         // Unlike the others, this reason does not depend on the runs.
         if self.evaluations > 0 {
             self.reason = None;
         }
         let never = self.reason.take().unwrap_or_default();
-        self.settle(violated, false, &never);
+        self.settle(found, false, &never);
     }
 }
 
@@ -180,6 +218,26 @@ impl PropertyReport {
 pub(crate) fn add_reports(to: &mut [PropertyReport], more: &[PropertyReport]) {
     for (a, b) in to.iter_mut().zip(more) {
         a.add(b);
+    }
+}
+
+/// A top-level `reachable` has to be reached by some test, not by every one. Takes the reports of
+/// all tests of one command, of which the model has `not_run` more.
+pub fn combine_reachables(reports: &mut [CheckReport], not_run: usize) {
+    let reached: Vec<(String, String)> = (reports.iter())
+        .flat_map(|r| r.properties.iter().map(move |p| (r, p)))
+        .filter(|(_, p)| p.status == PropertyStatus::Reached)
+        .map(|(r, p)| (p.name.clone(), r.test_case.clone()))
+        .collect();
+    for report in reports {
+        for p in report.properties.iter_mut().filter(|p| p.is_unreached()) {
+            p.reached_by =
+                (reached.iter().find(|(name, _)| *name == p.name)).map(|(_, test)| test.clone());
+            if let (None, Some(reason), 1..) = (&p.reached_by, &mut p.reason, not_run) {
+                reason.push_str(&format!("; {not_run} other test(s) were not run"));
+            }
+        }
+        report.forget_unreached();
     }
 }
 
@@ -193,7 +251,7 @@ pub(crate) fn property_reports(
         return Vec::new();
     };
     let properties = watch.properties();
-    let report = |name: &str, kind, span: Span, counts: PropertyCounts, reason| {
+    let report = |name: &str, kind, span: Span, counts: PropertyCounts, reason, failure| {
         let mut report = PropertyReport {
             name: name.to_string(),
             kind: kind_name(kind).to_string(),
@@ -202,22 +260,35 @@ pub(crate) fn property_reports(
             states_left_out: counts.left_out,
             evaluations_without_some_machine: counts.without_some_machine,
             reason,
+            failure,
+            reached_by: None,
             span: span_to_json(span, sm),
         };
         let never = match kind {
-            PropertyKind::Invariant => "no run got to a state between handlers after the setup",
+            PropertyKind::Invariant | PropertyKind::Reachable => {
+                "no run got to a state between handlers after the setup"
+            }
             PropertyKind::InitCondition | PropertyKind::Axiom => {
                 "no run got to the end of the setup"
             }
         };
-        report.settle(counts.violated, all_states, never);
+        report.settle(counts.violated || counts.reached, all_states, never);
         (span.start, report)
     };
-    let checked = (properties.list().iter().enumerate())
-        .map(|(i, p)| report(&p.name, p.kind, p.span, watch.counts(i), None));
+    let checked = (properties.list().iter().enumerate()).map(|(i, p)| {
+        let failure = watch.failure(i).map(str::to_string);
+        report(&p.name, p.kind, p.span, watch.counts(i), None, failure)
+    });
     let unchecked = (properties.unchecked().iter()).map(|p| {
         let reason = Some(p.reason.clone());
-        report(&p.name, p.kind, p.span, PropertyCounts::default(), reason)
+        report(
+            &p.name,
+            p.kind,
+            p.span,
+            PropertyCounts::default(),
+            reason,
+            None,
+        )
     });
     let mut all: Vec<_> = checked.chain(unchecked).collect();
     all.sort_by_key(|(start, _)| *start);
@@ -254,12 +325,12 @@ pub(crate) fn drop_unsafe_reductions<'a>(
             reason: reason.to_string(),
         });
     };
-    if config.enable_dpor && properties.has_invariants() {
+    if config.enable_dpor && properties.look_at_every_state() {
         used.to_mut().enable_dpor = false;
         drop(
             "dpor",
-            "it is switched off with `--invariants`, because it skips states that an invariant \
-             has to see",
+            "it is switched off with `--invariants`, because it skips states that an `invariant` \
+             or a `reachable` has to see",
         );
     }
     if config.enable_scalarset && properties.depends_on_machine_names() {
@@ -317,7 +388,7 @@ pub(crate) fn finish_paused_handlers(
     seed: u64,
 ) -> Option<LateBug> {
     let watch = rt.config().properties.as_ref()?;
-    if !watch.properties().has_invariants() || rt.in_setup() {
+    if !watch.properties().look_at_every_state() {
         return None;
     }
     let mut paused = 0;

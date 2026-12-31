@@ -469,7 +469,8 @@ impl<'a> Formatter<'a> {
             TopDecl::Implementation(d) => self.format_impl_decl(d),
             TopDecl::GlobalParam(d) => self.format_global_param(d),
             TopDecl::Const(d) => self.format_const(d),
-            TopDecl::Invariant(d) => self.format_invariant(d),
+            TopDecl::Invariant(d) => self.format_named_property("invariant", d),
+            TopDecl::Reachable(d) => self.format_named_property("reachable", d),
             TopDecl::InvariantGroup(d) => self.format_invariant_group(d),
             TopDecl::Axiom(d) => self.format_axiom(d),
             TopDecl::InitCondition(d) => self.format_init_condition(d),
@@ -3615,10 +3616,12 @@ impl<'a> Formatter<'a> {
 
     // ---- Verification / PLean Declarations ----
 
-    fn format_invariant(&mut self, d: &InvariantDecl) {
+    fn format_named_property(&mut self, keyword: &str, d: &InvariantDecl) {
         self.write_indent();
-        self.out.push_str("invariant ");
-        self.flush_inline_comments(d.name.span.start, Some(d.span.start + 9), true, false);
+        self.out.push_str(keyword);
+        self.out.push(' ');
+        let keyword_end = d.span.start + keyword.len() as u32;
+        self.flush_inline_comments(d.name.span.start, Some(keyword_end), true, false);
         self.out.push_str(d.name.as_str());
         let colon = self
             .find_token_in_range(TokenKind::Colon, d.name.span.end, d.body.span().start)
@@ -3670,7 +3673,7 @@ impl<'a> Formatter<'a> {
                 .get(i + 1)
                 .map_or(rbrace_start, |ni| ni.span.start);
             self.prepare_item(inv.span.start, prev_end, false, i > 0);
-            self.format_invariant(inv);
+            self.format_named_property("invariant", inv);
             let itrail = self.flush_trailing_same_line_comments(inv.span.end, next_start, false);
             self.out.push('\n');
             prev_end = Some(itrail.unwrap_or(inv.span.end));
@@ -4080,6 +4083,7 @@ fn top_decl_span(decl: &TopDecl) -> Span {
         TopDecl::InvariantGroup(d) => d.span,
         TopDecl::Axiom(d) => d.span,
         TopDecl::InitCondition(d) => d.span,
+        TopDecl::Reachable(d) => d.span,
         TopDecl::ProofBlock(d) => d.span,
         TopDecl::Error(sp) => *sp,
     }

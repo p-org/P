@@ -1,5 +1,5 @@
-//! Evaluates `invariant`, `init-condition` and `axiom` declarations on the states of a run
-//! (`Docs/p4-rust/SEMANTICS.md`, section 6), for `p check --invariants`.
+//! Evaluates `invariant`, `init-condition`, `axiom` and `reachable` declarations on the states of
+//! a run (`Docs/p4-rust/SEMANTICS.md`, section 6), for `p check --invariants`.
 //!
 //! [`Properties::compile`] turns the declarations of a model into [`Ex`] trees for one test and
 //! names those that cannot be checked. A [`Runtime`] whose
@@ -13,8 +13,8 @@ mod range;
 mod record;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use p_ir::p_sema::hir::CollectionOp;
 use p_ir::p_sema::ty::PType;
@@ -38,6 +38,8 @@ pub enum PropertyKind {
     InitCondition,
     /// A fact about constants and pure functions.
     Axiom,
+    /// Holds in some state in which invariants are evaluated.
+    Reachable,
 }
 
 impl PropertyKind {
@@ -47,6 +49,7 @@ impl PropertyKind {
             Self::Invariant => "invariant",
             Self::InitCondition => "init-condition",
             Self::Axiom => "axiom",
+            Self::Reachable => "reachable",
         }
     }
 }
@@ -300,9 +303,9 @@ impl Properties {
         self.by_name
     }
 
-    /// There is an invariant to evaluate in the states between handlers.
-    pub fn has_invariants(&self) -> bool {
-        (self.list.iter()).any(|p| p.kind == PropertyKind::Invariant)
+    /// There is something to evaluate in every state between handlers.
+    pub fn look_at_every_state(&self) -> bool {
+        self.list.iter().any(Property::looks_at_every_state)
     }
 
     /// Without the properties that `keep` rejects. Runs with the result take the same steps.
@@ -330,7 +333,10 @@ pub struct PropertyCounts {
     pub left_out: u64,
     /// Evaluations that left out a machine, because a field that the property reads had no value.
     pub without_some_machine: u64,
+    /// It was false, or had no value.
     pub violated: bool,
+    /// For a `reachable`: it was true.
+    pub reached: bool,
 }
 
 #[derive(Debug, Default)]
@@ -339,6 +345,9 @@ struct Counter {
     left_out: AtomicU64,
     without_some_machine: AtomicU64,
     violated: AtomicBool,
+    reached: AtomicBool,
+    /// For a `reachable`: why it had no value in some state.
+    failure: OnceLock<String>,
 }
 
 /// The properties to evaluate during a check, with a count for each. Clones of a
@@ -411,7 +420,13 @@ impl PropertyWatch {
             left_out: c.left_out.load(Ordering::Relaxed),
             without_some_machine: c.without_some_machine.load(Ordering::Relaxed),
             violated: c.violated.load(Ordering::Relaxed),
+            reached: c.reached.load(Ordering::Relaxed),
         }
+    }
+
+    /// Why the `reachable` at `index` had no value in some state.
+    pub fn failure(&self, index: usize) -> Option<&str> {
+        self.counters[index].failure.get().map(String::as_str)
     }
 }
 
@@ -433,6 +448,7 @@ fn title(kind: PropertyKind, name: &str) -> String {
         PropertyKind::Invariant => "Invariant",
         PropertyKind::InitCondition => "Init-condition",
         PropertyKind::Axiom => "Axiom",
+        PropertyKind::Reachable => "Reachable",
     };
     match name.split_once(' ') {
         Some((_, number)) => format!("{kind} {number}"),
@@ -441,6 +457,10 @@ fn title(kind: PropertyKind, name: &str) -> String {
 }
 
 impl Property {
+    fn looks_at_every_state(&self) -> bool {
+        matches!(self.kind, PropertyKind::Invariant | PropertyKind::Reachable)
+    }
+
     /// Whether `message` is that of a [`Violation`] of this property.
     pub fn is_named_by(&self, message: &str) -> bool {
         (message.strip_prefix(title(self.kind, &self.name).as_str()))
@@ -505,13 +525,10 @@ impl Runtime {
 
     /// Evaluates the invariants if this is a state in which they have to hold.
     pub(crate) fn check_invariants(&mut self) -> Result<(), VmError> {
-        if self.config.properties.is_none()
-            || self.in_setup
-            || self.machines_in_a_segment().next().is_some()
-        {
+        if self.config.properties.is_none() || self.machines_in_a_segment().next().is_some() {
             return Ok(());
         }
-        self.evaluate(&[PropertyKind::Invariant])
+        self.evaluate(&[PropertyKind::Invariant, PropertyKind::Reachable])
     }
 
     fn evaluate(&mut self, kinds: &[PropertyKind]) -> Result<(), VmError> {
@@ -526,6 +543,12 @@ impl Runtime {
             let all = watch.properties.list.iter().zip(&watch.counters);
             for (i, (property, counter)) in all.enumerate() {
                 if property.kind != kind {
+                    continue;
+                }
+                // In random testing, going on keeps a run independent of the others.
+                if matches!(watch.evaluate_in, States::All)
+                    && counter.reached.load(Ordering::Relaxed)
+                {
                     continue;
                 }
                 let sampling = match watch.evaluate_in {
@@ -552,6 +575,14 @@ impl Runtime {
                     eval::Verdict::Holds => {
                         count(&counter.evaluated);
                     }
+                    // Its negation is what was evaluated; see `Properties::compile`.
+                    eval::Verdict::Violated(found) if kind == PropertyKind::Reachable => {
+                        count(&counter.evaluated);
+                        match found.failure {
+                            None => counter.reached.store(true, Ordering::Relaxed),
+                            Some(why) => drop(counter.failure.set(why)),
+                        }
+                    }
                     eval::Verdict::Violated(violation) => {
                         count(&counter.evaluated);
                         counter.violated.store(true, Ordering::Relaxed);
@@ -573,13 +604,13 @@ impl Runtime {
             return true;
         };
         let due = (watch.properties.list.iter().enumerate())
-            .filter(|(_, p)| p.kind == PropertyKind::Invariant)
+            .filter(|(_, p)| p.looks_at_every_state())
             .any(|(i, _)| self.credit.get(i).is_none_or(|c| c + CREDIT_PER_STATE > 0));
         if due || !matches!(watch.evaluate_in, States::Affordable) {
             return false;
         }
         // This only counts, because none is due.
-        let _ = self.evaluate(&[PropertyKind::Invariant]);
+        let _ = self.evaluate(&[PropertyKind::Invariant, PropertyKind::Reachable]);
         true
     }
 

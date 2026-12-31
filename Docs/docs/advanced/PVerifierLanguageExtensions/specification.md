@@ -30,6 +30,27 @@ Global invariants are properties that should hold true throughout the execution 
     invariant safety: forall (p1: Participant) :: p1 is Accepted ==> (forall (p2: Participant) :: preference(p2));
     ```
 
+### Invariants in tests
+
+`p check --invariants` evaluates every invariant in each state that a test gets to and in which no handler is running. No proof is needed. A violation is a bug with a trace, and the report names the values that break the invariant. This is a quick way to find a wrong invariant before you try to prove it.
+
+The report says how often each invariant was evaluated. One that was never evaluated is no pass: the report then says why.
+
+## Reachable States
+
+A `reachable` declaration says that the system can get to a state that satisfies a condition. An invariant cannot say this: `P ==> Q` is also true if `P` never happens.
+
+**Syntax:** `reachable name: expression;`
+
+`p check --invariants` looks for such a state, and fails if no test gets to one. The report says whether the search saw every state, or whether random testing only did not get there. `p verify` does not use the declaration.
+
+=== "Reachable States"
+
+    ``` java
+    // Some transaction gets committed
+    reachable some_commit: exists (c: Coordinator) :: c is Committed;
+    ```
+
 ## Loop Invariants
 
 Loop invariants are properties that should hold true during the execution of loops.

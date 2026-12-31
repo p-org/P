@@ -1011,6 +1011,22 @@ init-condition forall (a: M, b: M) :: a == b;
             .any(|n| !n.blocks_pass && n.what.contains("the init condition says"))
     );
 
+    // A proof says what always holds, so it cannot say that something happens.
+    let one = "event e;
+machine M { start state S { entry { send this, e; } ignore e; } }
+invariant fine: forall (m: M) :: m is S;
+";
+    let with_reachable = emit_with_diagnostics(&format!(
+        "{one}reachable started: exists (x: e) :: sent x;\n"
+    ));
+    assert_eq!(
+        with_reachable.protocol_lean,
+        emit_with_diagnostics(one).protocol_lean
+    );
+    assert_eq!(with_reachable.not_covered.len(), 1);
+    assert!(!with_reachable.not_covered[0].blocks_pass);
+    assert!((with_reachable.not_covered[0].what).contains("reachable 'started'"));
+
     let looping_spec = emit_with_diagnostics(
         "event e;
 spec W observes e { var n: int; start state S { on e do { while (n < 3) { n = n + 1; } } } }

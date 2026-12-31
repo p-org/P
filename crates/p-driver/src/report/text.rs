@@ -155,6 +155,7 @@ pub(crate) fn status_label(report: &CheckReport) -> &'static str {
         _ if report.ok => "PASS",
         Verdict::Incomplete => "INCOMPLETE",
         Verdict::InvariantsNotChecked => "INVARIANTS NOT CHECKED",
+        Verdict::NotReached => "NOT REACHED",
         Verdict::AllRunsDiscarded | Verdict::NoTests => "NOTHING CHECKED",
         _ => "FAIL",
     }

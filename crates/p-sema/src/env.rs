@@ -38,6 +38,7 @@ pub struct AstIndex {
     pub group_asts: Vec<(usize, usize)>,
     pub axiom_asts: Vec<(usize, usize)>,
     pub init_asts: Vec<(usize, usize)>,
+    pub reachable_asts: Vec<(usize, usize)>,
     pub proof_asts: Vec<(usize, usize)>,
     pub machine_asts: FxHashMap<MachineId, (usize, usize)>,
 }
@@ -129,6 +130,7 @@ pub fn collect_declarations(
     let mut type_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     let mut value_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     let mut fun_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
+    let mut reachable_ns: FxHashMap<SmolStr, Span> = FxHashMap::default();
     value_ns.insert(SmolStr::new_static("null"), Span::DUMMY);
     value_ns.insert(SmolStr::new_static("halt"), Span::DUMMY);
 
@@ -486,6 +488,11 @@ pub fn collect_declarations(
                 TopDecl::InvariantGroup(_) => ast_index.group_asts.push((file_idx, decl_idx)),
                 TopDecl::Axiom(_) => ast_index.axiom_asts.push((file_idx, decl_idx)),
                 TopDecl::InitCondition(_) => ast_index.init_asts.push((file_idx, decl_idx)),
+                TopDecl::Reachable(r) => {
+                    if check_dup(&mut reachable_ns, &r.name, "reachable", diag)? {
+                        ast_index.reachable_asts.push((file_idx, decl_idx));
+                    }
+                }
                 TopDecl::ProofBlock(_) => ast_index.proof_asts.push((file_idx, decl_idx)),
                 TopDecl::Error(_) => {}
             }

@@ -228,6 +228,7 @@ pub struct VerifMeta {
     pub groups: Vec<hir::HirInvariantGroup>,
     pub axioms: Vec<hir::HirAxiom>,
     pub inits: Vec<hir::HirInitCondition>,
+    pub reachables: Vec<hir::HirReachable>,
     pub proofs: Vec<hir::HirProofBlock>,
     /// Verifiable-subset `foreach` spans with loop invariants (consumed by Wave 2B `p-lint` `W0101`).
     pub verifiable_foreach_spans: Vec<Span>,
@@ -390,6 +391,7 @@ pub fn lower(program: &Program, opts: &LowerOptions) -> (CoreProgram, Diagnostic
             groups: program.verif.groups.clone(),
             axioms: program.verif.axioms.clone(),
             inits: program.verif.inits.clone(),
+            reachables: program.verif.reachables.clone(),
             proofs: program.verif.proofs.clone(),
             verifiable_foreach_spans: program.verif.verifiable_foreach_spans.clone(),
         },
@@ -1334,6 +1336,9 @@ fn compute_unhashed_mask(core: &CoreProgram) -> UnhashedMask {
     }
     for ic in &core.verif.inits {
         collect_reads_expr(&ic.body, &mut read_vars);
+    }
+    for r in &core.verif.reachables {
+        collect_reads_expr(&r.body, &mut read_vars);
     }
 
     let machine_fields_unhashed = core

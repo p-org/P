@@ -8,8 +8,10 @@ use std::sync::Arc;
 
 use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::explicit::{ExplicitConfig, ExplicitMode};
-use p_checker::{BugCategory, Verdict};
+use p_checker::{BugCategory, PropertyStatus, Verdict};
 use p_ir::CoreProgram;
+use p_ir::p_sema::ReachableId;
+use p_ir::p_sema::hir::HirReachable;
 use p_test_harness::generator::{SplitMix64, fuzz_case_counts};
 use p_test_harness::property_generator::{
     F, Messages, ModelSize, Oracle, Truth, equal_ones_before, generate_formula, generate_model,
@@ -56,6 +58,19 @@ impl Case {
         let name = format!("inv{i}");
         core.verif.invariants.retain(|inv| inv.name == name);
         assert_eq!(core.verif.invariants.len(), 1);
+        core
+    }
+
+    /// The model with one formula, as a `reachable`.
+    fn only_to_reach(&self, i: usize) -> CoreProgram {
+        let mut core = self.only(i);
+        let formula = core.verif.invariants.remove(0);
+        core.verif.reachables = vec![HirReachable {
+            id: ReachableId(0),
+            name: formula.name,
+            body: formula.body,
+            span: formula.span,
+        }];
         core
     }
 }
@@ -190,17 +205,18 @@ fn compare_on_one_run(case: &Case, i: usize, rng: &mut SplitMix64, seen: &mut Se
 #[test]
 fn exhaustive_search_finds_exactly_the_false_invariants() {
     let (mut models, mut skipped, mut violated, mut held) = (0, 0, 0, 0);
+    let (mut reached, mut not_reached) = (0, 0);
     for seed in 0..fuzz_case_counts().0 as u64 / 2 {
         let mut rng = SplitMix64::new(0x2f_0000 + seed);
         let size = ModelSize { nodes: 2, fuel: 1 };
         let case = case(&mut rng, size, 12);
-        let Some((wrong, unknown)) = explore(&case) else {
+        let Some(found) = explore(&case) else {
             skipped += 1;
             continue;
         };
         models += 1;
         for i in 0..case.formulas.len() {
-            if unknown.contains(&i) {
+            if found.unknown.contains(&i) {
                 continue;
             }
             for (mode, scalarset, symmetry) in [
@@ -226,10 +242,11 @@ fn exhaustive_search_finds_exactly_the_false_invariants() {
                 if report.verdict == Verdict::InvariantsNotChecked {
                     break;
                 }
-                let found = report.bug.as_ref().map(|bug| bug.category);
-                let expected = (wrong.contains(&i)).then_some(BugCategory::InvariantViolation);
+                let bug = report.bug.as_ref().map(|bug| bug.category);
+                let expected =
+                    (found.wrong.contains(&i)).then_some(BugCategory::InvariantViolation);
                 assert_eq!(
-                    found,
+                    bug,
                     expected,
                     "{mode:?}, scalarset {scalarset}, symmetry {symmetry}, {:?}\n{}\n{}",
                     report.verdict,
@@ -241,21 +258,57 @@ fn exhaustive_search_finds_exactly_the_false_invariants() {
                 } else {
                     &mut held
                 }) += 1;
+
+                // Once is enough: the evaluation is the same as for an invariant.
+                if !scalarset {
+                    continue;
+                }
+                let core = case.only_to_reach(i);
+                let registry = Arc::new(ForeignRegistry::new());
+                let out = ExplicitEngine::run(&core, Arc::clone(&case.code), 0, registry, &config);
+                let report = out.check.report;
+                let (status, verdict) = if found.right.contains(&i) {
+                    reached += 1;
+                    (PropertyStatus::Reached, Verdict::Pass)
+                } else {
+                    not_reached += 1;
+                    (PropertyStatus::NotReached, Verdict::NotReached)
+                };
+                assert_eq!(
+                    (report.properties[0].status, report.verdict),
+                    (status, verdict),
+                    "{mode:?}, scalarset {scalarset}, symmetry {symmetry}\n{}\n{}",
+                    case.source,
+                    case.formulas[i].source(),
+                );
             }
         }
     }
     println!("{models} models ({skipped} too large): {violated} found, {held} held");
+    println!("as `reachable`: {reached} reached, {not_reached} not");
     assert!(models * 4 > skipped, "too few models are small enough");
     assert!(violated * 5 > held && held * 5 > violated);
+    assert!(reached > 20 && not_reached > 20);
+}
+
+/// What all runs of a model together say about its formulas.
+#[derive(Default)]
+struct Found {
+    /// False, or without a value, in some state.
+    wrong: BTreeSet<usize>,
+    /// True in some state, for one choice of the instances of the specs.
+    right: BTreeSet<usize>,
+    /// The evaluator could not decide, or it takes too long.
+    unknown: BTreeSet<usize>,
 }
 
 /// Follows every run, without noticing when two of them meet. `None` if there are too many.
-/// The result are the formulas that are false somewhere, and those that it cannot decide.
-fn explore(case: &Case) -> Option<(BTreeSet<usize>, BTreeSet<usize>)> {
+fn explore(case: &Case) -> Option<Found> {
     // Nothing is evaluated, but all orders of the messages are tried.
     let nothing = Properties::compile(&case.core, &case.code, 0).only(|_| false);
     let root = start(&case.code, PropertyWatch::new(Arc::new(nothing)));
-    let (mut wrong, mut unknown) = (BTreeSet::new(), BTreeSet::new());
+    let mut found = Found::default();
+    let mut tried = vec![0; case.formulas.len()];
     let mut open = vec![(root, Messages::default())];
     let mut steps = 0;
     while let Some((rt, messages)) = open.pop() {
@@ -272,22 +325,27 @@ fn explore(case: &Case) -> Option<(BTreeSet<usize>, BTreeSet<usize>)> {
             if is_between_handlers(&next) {
                 let mut oracle = Oracle::new(&next, &messages);
                 for (i, f) in case.formulas.iter().enumerate() {
-                    if wrong.contains(&i) {
+                    let decided = found.wrong.contains(&i) && found.right.contains(&i);
+                    if decided || found.unknown.contains(&i) {
                         continue;
                     }
-                    match oracle.evaluate(f) {
-                        Truth::True => {}
-                        Truth::False | Truth::Error => {
-                            wrong.insert(i);
-                        }
-                        Truth::Unknown => {
-                            unknown.insert(i);
-                        }
+                    let (all, some) = oracle.evaluate_both_ways(f);
+                    if some {
+                        found.right.insert(i);
+                    }
+                    match all {
+                        Truth::True => false,
+                        Truth::False | Truth::Error => found.wrong.insert(i),
+                        Truth::Unknown => found.unknown.insert(i),
+                    };
+                    tried[i] += oracle.tried();
+                    if tried[i] > 500_000 {
+                        found.unknown.insert(i);
                     }
                 }
             }
             open.push((next, messages));
         }
     }
-    Some((wrong, unknown))
+    Some(found)
 }

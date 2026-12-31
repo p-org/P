@@ -5,6 +5,7 @@ use std::sync::Arc;
 use p_checker::explicit::auto::{MutationReport, run_mutation_check};
 use p_checker::explicit::engine::ExplicitEngine;
 use p_checker::fest::steering::{FeedbackPctConfig, FeedbackPctEngine};
+use p_checker::properties::combine_reachables;
 use p_checker::{
     BufferKind, BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, CheckOutcome, CheckReport,
     ExecutionTrace, ExplicitConfig, ExplicitMode, NotEvaluated, ProgressEvent,
@@ -502,9 +503,10 @@ Options:
   --expect-bug                   Succeed only if a bug is found
   --sch-feedbackpct [d]          Run Fest feedback-guided PCT scenario coverage
   --timeline <repr>              pairwise | kgram[:k] | causal | hybrid (default: hybrid)
-  --invariants                   Also evaluate each `invariant` in every state in which no handler is running, and each
-                                 `init-condition` and `axiom` when the main machine has created the system; the report
-                                 says how often, and names those that cannot be checked (switches --dpor off)
+  --invariants                   Also evaluate each `invariant` in every state in which no handler is running, look for
+                                 such a state that satisfies each `reachable`, and evaluate each `init-condition` and
+                                 `axiom` when the main machine has created the system; the report says how often, and
+                                 names those that cannot be checked (switches --dpor off)
   --mutation                     Run bytecode mutation testing on the selected plan
   --timeout <secs>               Maximum checking duration in seconds
   --max-queue-size <N>           Bound per-machine inbox queue length; runs that need more are cut (incomplete)
@@ -523,14 +525,15 @@ Options:
 
 Exit codes:
   0  pass (with --expect-bug: a bug was found)
-  1  bug found, expected bug not found, or compile error
+  1  bug found, expected bug not found, compile error, or no test that ran got to a state that
+     satisfies some `reachable` (NOT REACHED, only with --invariants)
   2  command-line usage error
   3  no bug, but no pass either: the check stopped at a limit (INCOMPLETE), every run was
      discarded by a false `assume`, the model declares no test (NOTHING CHECKED), or some
      invariant was not checked (INVARIANTS NOT CHECKED, only with --invariants)
 
-Without --invariants, `p check` does not evaluate `invariant`, `init-condition` and `axiom`, and
-says so if the model has any. `p verify` uses them in proofs.
+Without --invariants, `p check` does not evaluate `invariant`, `init-condition`, `axiom` and
+`reachable`, and says so if the model has any. `p verify` uses the first three in proofs.
 
 A model without a `test` is checked only if it has a machine `Main` without a parameter. That
 check starts with this machine, includes every machine and spec, and is called `Default`.
@@ -631,6 +634,10 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
     // 5. Run selected verification engine on each selected plan.
     let registry = Arc::new(ForeignRegistry::new());
     let several = selected_indices.len() > 1;
+    let not_run = runnable_plans(&code).count() - selected_indices.len();
+    // What one test does not reach, a later one may, so the results wait for all tests.
+    let print_at_end = opts.config.invariants && !core.verif.reachables.is_empty();
+    let mut traces: Vec<Option<ExecutionTrace>> = Vec::new();
     let mut mutation_reports: Vec<MutationReportJson> = Vec::new();
     let mut reports: Vec<CheckReport> = Vec::new();
 
@@ -803,15 +810,19 @@ pub fn run_check_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         }
 
         // 7. Render selected primary view to stdout.
-        emit_report(
-            host,
-            &opts,
-            &outcome.report,
-            outcome.trace.as_ref(),
-            several,
-        );
-
+        if print_at_end {
+            traces.push(outcome.trace);
+        } else {
+            let trace = outcome.trace.as_ref();
+            emit_report(host, &opts, &outcome.report, trace, several);
+        }
         reports.push(outcome.report);
+    }
+    if print_at_end {
+        combine_reachables(&mut reports, not_run);
+        for (report, trace) in reports.iter().zip(&traces) {
+            emit_report(host, &opts, report, trace.as_ref(), several);
+        }
     }
 
     if opts.mutation {
@@ -958,6 +969,7 @@ fn mermaid_note(report: &CheckReport) -> String {
         Verdict::Pass => "passed",
         Verdict::Incomplete => "did not finish",
         Verdict::InvariantsNotChecked => "did not check every invariant",
+        Verdict::NotReached => "did not reach every `reachable`",
         Verdict::AllRunsDiscarded | Verdict::NoTests => "checked nothing",
         Verdict::Bug | Verdict::ExpectedBugNotFound | Verdict::NotRun => "failed",
     };

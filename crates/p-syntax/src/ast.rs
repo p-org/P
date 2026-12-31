@@ -73,6 +73,8 @@ pub enum TopDecl {
     InvariantGroup(InvariantGroupDecl),
     Axiom(AxiomDecl),
     InitCondition(InitConditionDecl),
+    /// `reachable name: e;`
+    Reachable(InvariantDecl),
     ProofBlock(ProofBlockDecl),
     Error(Span),
 }

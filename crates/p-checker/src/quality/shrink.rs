@@ -69,6 +69,7 @@ pub fn classify_vm_error(err: &VmError) -> RunEnd {
             PropertyKind::Invariant => BugCategory::InvariantViolation,
             PropertyKind::InitCondition => BugCategory::InitConditionViolation,
             PropertyKind::Axiom => BugCategory::AxiomViolation,
+            PropertyKind::Reachable => unreachable!("a run never fails on a `reachable`"),
         }),
     }
 }

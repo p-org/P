@@ -41,6 +41,7 @@ define_id!(InvariantId);
 define_id!(GroupId);
 define_id!(AxiomId);
 define_id!(InitId);
+define_id!(ReachableId);
 define_id!(ProofId);
 
 /// Well-known built-in `null` and `halt` event IDs (always indices 0 and 1).
@@ -890,6 +891,7 @@ pub struct HirVerif {
     pub groups: Vec<HirInvariantGroup>,
     pub axioms: Vec<HirAxiom>,
     pub inits: Vec<HirInitCondition>,
+    pub reachables: Vec<HirReachable>,
     pub proofs: Vec<HirProofBlock>,
     /// Recorded for Wave 2B `p-lint` (exclusive owner of `W0101`).
     pub verifiable_foreach_spans: Vec<Span>,
@@ -924,6 +926,15 @@ pub struct HirAxiom {
 #[derive(Debug, Clone)]
 pub struct HirInitCondition {
     pub id: InitId,
+    pub body: HirExpr,
+    pub span: Span,
+}
+
+/// `reachable name: e;`: some state between handlers satisfies `e`.
+#[derive(Debug, Clone)]
+pub struct HirReachable {
+    pub id: ReachableId,
+    pub name: SmolStr,
     pub body: HirExpr,
     pub span: Span,
 }

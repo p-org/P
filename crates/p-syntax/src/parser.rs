@@ -351,6 +351,8 @@ impl<'a> Parser<'a> {
             || self.at_init_condition_start()
             || self.at_spec_group()
             || self.at_const()
+            // Not a reserved word, so this can also be the name of something in a broken line.
+            || (self.at_ident_text("reachable") && Self::is_ident_kind(self.peek_at(1).kind))
     }
 
     fn at_const(&self) -> bool {
@@ -465,6 +467,10 @@ impl<'a> Parser<'a> {
         }
         if self.at_ident_text("const") {
             return self.parse_const().map(TopDecl::Const);
+        }
+        if self.at_ident_text("reachable") {
+            let start = self.bump().span;
+            return self.parse_named_property(start).map(TopDecl::Reachable);
         }
         match self.peek_kind() {
             Type => self.parse_typedef().map(TopDecl::TypeDef),
@@ -3492,6 +3498,11 @@ impl<'a> Parser<'a> {
 
     fn parse_invariant(&mut self) -> Result<InvariantDecl, ()> {
         let start = self.expect(TokenKind::Invariant)?.span;
+        self.parse_named_property(start)
+    }
+
+    /// The rest of `invariant name: e;` or `reachable name: e;`.
+    fn parse_named_property(&mut self, start: Span) -> Result<InvariantDecl, ()> {
         let name = self.expect_ident()?;
         self.expect(TokenKind::Colon)?;
         let body = self.parse_expr()?;

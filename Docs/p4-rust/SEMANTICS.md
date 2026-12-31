@@ -99,6 +99,10 @@ If a segment fails, a checker that skips switches may report that failure instea
   - Partial-order reduction is off, because it skips states. `--scalarset` stays on unless an invariant depends on the order of machines, as in `keys(m)[0]`.
   - A random run has few states between handlers. After each segment, the checker finishes the other paused handlers on a copy of the state and evaluates there. If this finds a bug, the trace has these steps too. An invariant that takes long is left out in some states of a long random run, and the report says in how many.
   - An invariant that could not be evaluated, or never was, is `not checked`. The check is then no pass.
+- **6.7 `reachable name: e;`** says that some state in which invariants are evaluated satisfies `e`. It shows that a model does something, which no invariant can. A state in which `e` has no value does not satisfy it. If `e` reads a spec that the test checks several times, one instance is enough, or one combination if it reads several specs.
+  - `p check --invariants` looks for such a state. One test of the command has to get there, not each. If none does, the check fails.
+  - An exhaustive search that finishes has seen every state, so the test cannot get there. Random testing has not, so more schedules may. If a search stops at a limit, the result stays open. The report says which of these it is.
+  - A proof says nothing about it, and `p verify` reports that.
 
 ## 7. Faults
 

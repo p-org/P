@@ -1075,7 +1075,8 @@ fn verify_outcome_matches(
     match expected {
         ExpectVerdict::Incomplete(_)
         | ExpectVerdict::Discarded
-        | ExpectVerdict::InvariantsNotChecked => {
+        | ExpectVerdict::InvariantsNotChecked
+        | ExpectVerdict::NotReached => {
             let as_expected = match expected {
                 ExpectVerdict::Incomplete(limit) => {
                     report.verdict == Verdict::Incomplete
@@ -1084,6 +1085,7 @@ fn verify_outcome_matches(
                 ExpectVerdict::InvariantsNotChecked => {
                     report.verdict == Verdict::InvariantsNotChecked
                 }
+                ExpectVerdict::NotReached => report.verdict == Verdict::NotReached,
                 _ => report.verdict == Verdict::AllRunsDiscarded,
             };
             if !as_expected || report.ok {

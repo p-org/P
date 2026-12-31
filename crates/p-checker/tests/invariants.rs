@@ -6,15 +6,18 @@ use std::sync::Arc;
 
 use p_checker::explicit::auto::run_mutation_check;
 use p_checker::explicit::engine::ExplicitEngine;
+use p_checker::explicit::scalarset::{ScalarsetConfig, ScalarsetSymmetry};
 use p_checker::{
     BugCategory, BugFindingEngine, CheckConfig, CheckOutcome, CheckReport, ExplicitConfig,
     ExplicitMode, ExplicitOutcome, PropertyReport, PropertyStatus, Strategy, Verdict,
 };
 use p_ir::{CoreProgram, LowerOptions};
 use p_span::SourceMap;
-use p_vm::ForeignRegistry;
 use p_vm::code::Code;
 use p_vm::compile::compile_program;
+use p_vm::property::{Properties, PropertyWatch};
+use p_vm::runtime::{Runtime, RuntimeConfig};
+use p_vm::{ForeignRegistry, MachineInstanceId, StepAction, VmError, VmStepper};
 
 struct Model {
     core: CoreProgram,
@@ -102,6 +105,18 @@ fn partial_order_reduction_is_switched_off() {
         assert_eq!(bug.category, BugCategory::InvariantViolation);
         assert_eq!(switched_off(&out), ["dpor"]);
         assert_eq!(out.stats.dpor_pruned_actions, 0);
+
+        // Some state has to satisfy the negation, and nothing else is to be evaluated.
+        let model = self::model(&format!(
+            "{INDEPENDENT} reachable order: exists (a: A, b: B) :: !({invariant});"
+        ));
+        let out = model.search(ExplicitConfig {
+            enable_dpor: true,
+            ..with_invariants()
+        });
+        assert_eq!(out.check.report.verdict, Verdict::Pass, "{invariant}");
+        assert_eq!(switched_off(&out), ["dpor"]);
+        assert_eq!(out.stats.dpor_pruned_actions, 0);
     }
 }
 
@@ -133,6 +148,65 @@ const WORKERS: &str = "
     }
     test tc [main=Main]: { Main, W };
 ";
+
+/// Two states that differ only in which of two equal machines did something in the past.
+#[test]
+fn machine_symmetry_covers_what_is_remembered() {
+    // The lost message has its sender as payload.
+    let lost = "
+        event eHi: N; event eOver: Sink;
+        machine Sink { start state S { entry (m: Main) { send m, eOver, this; raise halt; } } }
+        machine N {
+            var sink: Sink;
+            start state S { entry (s: Sink) { sink = s; } on null do { send sink, eHi, this; } }
+        }
+        machine Main { start state S {
+            entry { new Sink(this); }
+            on eOver do (s: Sink) { new N(s); new N(s); }
+        } }
+        invariant from_n: forall (e: eHi) :: e.payload is N;
+        test tc [main=Main]: { Main, N, Sink };";
+    same_for_both_machines(lost, &[0, 1, 0], [2, 3], 1);
+    // One of them took a message.
+    let taken = "
+        event eHi;
+        machine N { start state S { entry { } on null do { send this, eHi; } on eHi do { } } }
+        machine Main { start state S { entry { new N(); new N(); } } }
+        invariant to_n: forall (e: eHi, n: N) :: received e && e targets n ==> n is S;
+        test tc [main=Main]: { Main, N };";
+    same_for_both_machines(taken, &[0], [1, 2], 2);
+}
+
+/// Lets the machines of `setup` run, then both `equal` ones. After that, `times` more segments of
+/// the first or of the second have to give the same state, up to symmetry.
+fn same_for_both_machines(src: &str, setup: &[u32], equal: [u32; 2], times: usize) {
+    let model = model(src);
+    let properties = Properties::compile(&model.core, &model.code, 0);
+    let config = RuntimeConfig {
+        properties: Some(PropertyWatch::new(Arc::new(properties))),
+        ..RuntimeConfig::default()
+    };
+    let registry = Arc::new(ForeignRegistry::new());
+    let mut rt = Runtime::new_with_config(Arc::clone(&model.code), 0, registry, config).unwrap();
+    let run = |rt: &mut Runtime, actor: u32| {
+        let action = StepAction::RunActor(MachineInstanceId(actor));
+        rt.step(action).unwrap();
+        while rt.machines_in_a_segment().next().is_some() {
+            rt.step(action).unwrap();
+        }
+    };
+    for actor in setup.iter().chain(&equal) {
+        run(&mut rt, *actor);
+    }
+    let symmetry = ScalarsetSymmetry::analyze(&model.code, 0, &ScalarsetConfig::default());
+    let key = |actor: u32, times| {
+        let mut rt = rt.clone();
+        (0..times).for_each(|_| run(&mut rt, actor));
+        symmetry.canonical_state_bytes(&rt)
+    };
+    assert_eq!(key(equal[0], times), key(equal[1], times), "{src}");
+    assert_ne!(key(equal[0], times), key(equal[0], 0), "{src}");
+}
 
 #[test]
 fn machine_symmetry_needs_an_invariant_that_does_not_order_machines() {
@@ -329,6 +403,34 @@ fn a_bug_after_a_long_run_is_replayed_and_named() {
 }
 
 #[test]
+fn a_replay_evaluates_the_invariants_in_its_last_state() {
+    let model = long_run(3000, "b.payload < 150");
+    let properties = Arc::new(Properties::compile(&model.core, &model.code, 0));
+    // The model has a single run. This is the step after which the violation is found.
+    let found_after = |properties, replay: Option<usize>| {
+        let mut config = RuntimeConfig {
+            properties: Some(properties),
+            ..RuntimeConfig::default()
+        };
+        if let Some(steps) = replay {
+            config = config.for_replay(steps);
+        }
+        let registry = Arc::new(ForeignRegistry::new());
+        let mut rt = Runtime::new_with_config(Arc::clone(&model.code), 0, registry, config)
+            .expect("the test starts");
+        (1..=replay.unwrap_or(1000)).find(|_| {
+            let action = rt.enabled_actions()[0];
+            matches!(rt.step(action), Err(VmError::PropertyViolated(_)))
+        })
+    };
+    let first = found_after(PropertyWatch::new(Arc::clone(&properties)), None).unwrap();
+    let sampled = found_after(PropertyWatch::sampling(Arc::clone(&properties)), None).unwrap();
+    assert!(first < sampled, "{first} {sampled}");
+    let sampling = PropertyWatch::sampling(properties);
+    assert_eq!(found_after(sampling, Some(first)), Some(first));
+}
+
+#[test]
 fn an_expensive_invariant_that_is_false_is_replayed_and_shrunk() {
     let out = long_run(3000, "b.payload < 300").random(&CheckConfig {
         schedules: 1,
@@ -345,9 +447,9 @@ fn an_expensive_invariant_that_is_false_is_replayed_and_shrunk() {
 }
 
 /// Handlers that are paused nearly all the time, so that a random run has few states between
-/// them. `once` is false only between two messages.
+/// them. The door is open for one step only.
 const BUSY: &str = "
-    event eTick; event eNoise;
+    event eTick; event eNoise; event eClose;
     machine N { var x: int; start state S {
         entry { send this, eTick; }
         on eTick do {
@@ -358,26 +460,39 @@ const BUSY: &str = "
         }
         ignore eNoise;
     } }
+    machine Door { var open: bool; var ticks: int; start state S {
+        entry { send this, eTick; }
+        on eTick do {
+            ticks = ticks + 1;
+            if (ticks < 10) { send this, eTick; } else { send this, eClose; open = true; }
+        }
+        on eClose do { open = false; }
+    } }
     spec Noise observes eNoise { start state S { ignore eNoise; } }
     machine Main { start state S { entry {
-        var i: int; while (i < 8) { new N(); i = i + 1; }
+        var i: int; while (i < 12) { new N(); i = i + 1; } new Door();
     } } }
-    test tc [main=Main]: assert Noise in { Main, N };
+    test tc [main=Main]: assert Noise in { Main, N, Door };
 ";
 
 #[test]
 fn random_testing_finishes_paused_handlers_and_its_trace_can_be_repeated() {
     let model = model(&format!(
-        "{BUSY} invariant once: forall (n: N) :: n.x <= 1;"
+        "{BUSY} invariant closed: forall (d: Door) :: !d.open;"
     ));
     let config = |strategy, shrink| CheckConfig {
-        schedules: 5,
-        max_steps: 400,
+        schedules: 1,
+        max_steps: 300,
         strategy,
         invariants: true,
         shrink_bug_trace: shrink,
         ..CheckConfig::default()
     };
+    for seed in 1..6 {
+        let config = config(Strategy::Random, false);
+        let out = model.random(&CheckConfig { seed, ..config });
+        assert_eq!(out.report.verdict, Verdict::Bug, "seed {seed}");
+    }
     let out = model.random(&config(Strategy::Random, false));
     let bug = out.report.bug.as_ref().expect("the invariant is false");
     assert_eq!(bug.category, BugCategory::InvariantViolation);
@@ -394,7 +509,7 @@ fn random_testing_finishes_paused_handlers_and_its_trace_can_be_repeated() {
     let shrunk = model.random(&config(Strategy::Random, true));
     let shrunk = shrunk.report.bug.expect("the same bug");
     assert!(shrunk.shrunk_steps < bug.original_steps);
-    assert!(shrunk.message.contains("'once' is false"));
+    assert!(shrunk.message.contains("'closed' is false"));
 }
 
 #[test]
@@ -475,4 +590,75 @@ fn an_invariant_can_catch_a_mutant() {
     };
     assert_eq!(killed(false), 0);
     assert!(killed(true) > 0);
+}
+
+#[test]
+fn a_reachable_can_catch_a_mutant() {
+    let killed = |value: i32| {
+        let model = model(&format!(
+            "event eGo: int;
+             machine Main {{ var x: int; start state S {{
+                 entry {{ send this, eGo, 2; }}
+                 on eGo do (n: int) {{ if (n > 1) {{ x = 1; }} }}
+             }} }}
+             reachable done: exists (m: Main) :: m.x == {value};
+             test tc [main=Main]: {{ Main }};"
+        ));
+        let config = ExplicitConfig {
+            invariants: true,
+            ..ExplicitConfig::default()
+        };
+        let registry = Arc::new(ForeignRegistry::new());
+        let code = Arc::clone(&model.code);
+        let report = run_mutation_check(&model.core, code, 0, registry, &config, None);
+        (report.killed, report.total_mutants)
+    };
+    let (caught, all) = killed(1);
+    assert!(caught > 0, "{caught} of {all}");
+    // The original does not get there either, so no mutant is to blame.
+    assert_eq!(killed(5).0, 0);
+}
+
+/// While a bug is shrunk, only the invariant that it breaks is looked at. Otherwise the step of `G`
+/// would have to stay, because without it `guarded` is false first.
+#[test]
+fn shrinking_looks_only_at_the_invariant_of_the_bug() {
+    let model = model(
+        "event eGo;
+         machine G { var up: bool; start state S { on eGo do { up = true; } } }
+         machine X { var x: int; start state S { on eGo do { x = 1; } } }
+         machine Main { start state S { entry {
+             var g: G; var x: X; g = new G(); x = new X(); send g, eGo; send x, eGo;
+         } } }
+         invariant guarded: forall (g: G, x: X) :: x.x == 1 ==> g.up;
+         invariant zero: forall (x: X) :: x.x == 0;
+         test tc [main=Main]: { Main, G, X };",
+    );
+    let mut seen = 0;
+    for seed in 0..20 {
+        let bug = |shrink| {
+            let out = model.random(&CheckConfig {
+                seed,
+                schedules: 1,
+                strategy: Strategy::Random,
+                invariants: true,
+                shrink_bug_trace: shrink,
+                ..CheckConfig::default()
+            });
+            out.report.bug.expect("one of them is false")
+        };
+        let shrunk = bug(true);
+        if !shrunk.message.contains("'zero'") {
+            continue;
+        }
+        seen += 1;
+        assert!(
+            shrunk.shrunk_steps < bug(false).original_steps,
+            "seed {seed}"
+        );
+        let of_g = (shrunk.shrunk_trace_summary.iter())
+            .any(|step| step.machine == "G(1)" && step.kind == "dequeue");
+        assert!(!of_g, "seed {seed}: {:?}", shrunk.shrunk_trace_summary);
+    }
+    assert!(seen > 0);
 }

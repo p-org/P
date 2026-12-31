@@ -25,7 +25,7 @@ use crate::explicit::engine::{
 };
 use crate::explicit::{ExplicitConfig, ExplicitMode, ExplicitOutcome, NoReduction, Reduction};
 use crate::limits::LimitKind;
-use crate::properties::add_reports;
+use crate::properties::{PropertyStatus, add_reports};
 use crate::quality::coverage::CoverageAggregator;
 use crate::report::{CheckReport, Exploration, Verdict};
 
@@ -572,6 +572,19 @@ pub fn run_mutation_check(
     mutant_cfg.expect_bug = false;
     mutant_cfg.shrink_bug_trace = false;
 
+    // What this test reaches without a mutation. Another test may have to reach the rest.
+    let reached: Vec<String> = if config.invariants && !core.verif.reachables.is_empty() {
+        let registry = Arc::clone(&registry);
+        let original =
+            ExplicitEngine::run(core, Arc::clone(&code), plan_idx, registry, &mutant_cfg);
+        (original.check.report.properties.into_iter())
+            .filter(|p| p.status == PropertyStatus::Reached)
+            .map(|p| p.name)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut killed = 0usize;
     let mut surviving_mutants = Vec::new();
 
@@ -589,7 +602,15 @@ pub fn run_mutation_check(
         );
 
         // A mutant that only makes the search stop at a limit was not caught by a spec.
-        if outcome.check.report.verdict == Verdict::Bug {
+        let report = &outcome.check.report;
+        let caught = match report.verdict {
+            Verdict::Bug => true,
+            Verdict::NotReached => {
+                (report.properties.iter()).any(|p| p.is_unreached() && reached.contains(&p.name))
+            }
+            _ => false,
+        };
+        if caught {
             killed += 1;
         } else {
             let fun = &code.funs[cand.func_idx];

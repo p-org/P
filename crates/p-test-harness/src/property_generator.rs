@@ -1034,6 +1034,9 @@ pub enum Truth {
     Unknown,
 }
 
+/// After so many values the evaluation of a formula is given up.
+const VALUES_TO_TRY: usize = 20_000;
+
 pub struct Oracle<'a> {
     machines: Vec<Node>,
     messages: &'a Messages,
@@ -1043,6 +1046,7 @@ pub struct Oracle<'a> {
     pures: Vec<Pure>,
     /// How many values may still be tried.
     left: usize,
+    tried: usize,
 }
 
 struct Node {
@@ -1095,30 +1099,51 @@ impl<'a> Oracle<'a> {
             chosen: [0, 0],
             pures: pures(),
             left: 0,
+            tried: 0,
         }
     }
 
-    /// The invariant has to hold for each `W` together with each `C`. If it does not, the result is
-    /// that for the first two for which it does not.
-    pub fn evaluate(&mut self, f: &F) -> Truth {
+    /// The result for each `W` together with each `C`, up to the first one that is unknown.
+    fn evaluate_for_each(&mut self, f: &F) -> Vec<Truth> {
         let copies = |of: &str| -> Vec<usize> {
             (0..self.specs.len())
                 .filter(|&i| self.specs[i].kind == of)
                 .collect()
         };
-        let mut result = Truth::True;
+        let mut results = Vec::new();
+        self.tried = 0;
         let (ws, cs) = (copies("W"), copies("C"));
         for w in ws {
             for &c in &cs {
                 self.chosen = [w, c];
-                match self.evaluate_for_chosen(f) {
-                    Truth::Unknown => return Truth::Unknown,
-                    found if result == Truth::True => result = found,
-                    _ => {}
+                results.push(self.evaluate_for_chosen(f));
+                self.tried += VALUES_TO_TRY - self.left;
+                if results.last() == Some(&Truth::Unknown) {
+                    return results;
                 }
             }
         }
-        result
+        results
+    }
+
+    /// An invariant has to hold for each `W` together with each `C`. If it does not, the result is
+    /// that for the first two for which it does not.
+    pub fn evaluate(&mut self, f: &F) -> Truth {
+        self.evaluate_both_ways(f).0
+    }
+
+    /// The result of `f` as an invariant, and whether it is true for some `W` together with some
+    /// `C`, which is enough for a `reachable`.
+    pub fn evaluate_both_ways(&mut self, f: &F) -> (Truth, bool) {
+        let results = self.evaluate_for_each(f);
+        let some = results.contains(&Truth::True);
+        let not_true = results.iter().find(|r| **r != Truth::True);
+        let all = if results.contains(&Truth::Unknown) {
+            Truth::Unknown
+        } else {
+            not_true.copied().unwrap_or(Truth::True)
+        };
+        (all, some)
     }
 
     fn spec(&self, name: &str) -> &Node {
@@ -1126,13 +1151,18 @@ impl<'a> Oracle<'a> {
     }
 
     fn evaluate_for_chosen(&mut self, f: &F) -> Truth {
-        self.left = 20_000;
+        self.left = VALUES_TO_TRY;
         match self.value(f, &mut Vec::new()) {
             Ok(V::Bool(true)) => Truth::True,
             Ok(V::Bool(false)) => Truth::False,
             Ok(other) => panic!("a formula has the value {other:?}"),
             Err(truth) => truth,
         }
+    }
+
+    /// How many values the last evaluation tried.
+    pub fn tried(&self) -> usize {
+        self.tried
     }
 
     fn truth(&mut self, f: &F, env: &mut Env) -> Result<bool, Truth> {

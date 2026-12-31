@@ -149,6 +149,8 @@ pub enum ExpectVerdict {
     Discarded,
     /// No bug, but some invariant was not checked.
     InvariantsNotChecked,
+    /// No bug, but the check got to no state that satisfies some `reachable`.
+    NotReached,
 }
 
 impl ExpectVerdict {
@@ -166,6 +168,9 @@ impl ExpectVerdict {
         if s.eq_ignore_ascii_case("invariants-not-checked") {
             return Ok(Self::InvariantsNotChecked);
         }
+        if s.eq_ignore_ascii_case("not-reached") {
+            return Ok(Self::NotReached);
+        }
         if let Some(rest) = s
             .strip_prefix("incomplete(")
             .and_then(|r| r.strip_suffix(')'))
@@ -175,7 +180,7 @@ impl ExpectVerdict {
                 .ok_or_else(|| format!("unknown limit '{rest}' in `incomplete(..)`"));
         }
         Err(format!(
-            "invalid expectation '{s}' (expected `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)`, `discarded` or `invariants-not-checked`)"
+            "invalid expectation '{s}' (expected `pass`, `bug(<BugCategory>)`, `incomplete(<limit>)`, `discarded`, `invariants-not-checked` or `not-reached`)"
         ))
     }
 }

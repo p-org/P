@@ -743,6 +743,33 @@ pub enum CollectionOp {
     /// `k, v, l, w`. All of them are evaluated before the map is built, which fails if two keys
     /// are equal.
     Literal,
+    /// `s + t` for two sequences
+    Concat,
+    /// `s.slice(from, to)`: a copy without the elements before `from` and from `to` on. It fails
+    /// unless `0 <= from <= to <= s.size()`.
+    Slice,
+    /// `s.indexOf(x)`: the first place of `x`, as an option
+    IndexOf,
+    /// `c.sum()`, which is 0 for an empty sequence or set
+    Sum,
+    /// `c.min()`, which fails if there are no elements
+    Least,
+    /// `c.max()`, which fails if there are no elements
+    Greatest,
+    /// `a.union(b)`
+    Union,
+    /// `a.intersect(b)`
+    Intersect,
+    /// `a.difference(b)`
+    Difference,
+    /// `a.isSubsetOf(b)`
+    IsSubset,
+    /// `min(a, b)`: `b` if it is smaller, and `a` otherwise
+    Min,
+    /// `max(a, b)`: `b` if it is greater, and `a` otherwise
+    Max,
+    /// `abs(x)`
+    Abs,
     /// `r with (f = x)`: a copy of `r` where the field at this place is `x`. Several fields are
     /// several of these, one inside the other.
     With(usize),

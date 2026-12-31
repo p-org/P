@@ -1365,6 +1365,29 @@ fn a_machine_that_comes_out_of_an_option_still_tells_workers_apart() {
             "var n = last.value(); assert n != all[1] && last != none;",
             None,
         ),
+        (
+            "var ws = {all[1]}.union({all[2]}); for (w in ws) { }",
+            in_order,
+        ),
+        (
+            "var s = [all[1]] + [all[2]]; for (w in {s.slice(0, 1)}) { }",
+            in_order,
+        ),
+        // The same in a function, where nothing else has held a machine.
+        (
+            "f({all[1]}, {all[2]}); }
+            fun f(s: set[Worker], t: set[Worker]) { for (w in s.union(t)) { }",
+            in_order,
+        ),
+        (
+            "f([all[1]], [all[2]]); }
+            fun f(s: seq[Worker], t: seq[Worker]) { var u = s + t; for (x in {u}) { }",
+            in_order,
+        ),
+        (
+            "var s = [all[1]] + [all[2]]; assert s.indexOf(all[2]) == 1;",
+            None,
+        ),
     ] {
         assert_eq!(why_workers_differ(&main(steps)), expected, "{steps}");
     }

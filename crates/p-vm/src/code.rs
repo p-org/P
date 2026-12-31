@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use p_ir::BufferKind;
-use p_ir::p_sema::hir::{EventId, FunRole};
+use p_ir::p_sema::hir::{CollectionOp, EventId, FunRole};
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{MachineKind, Temperature};
 use p_span::Span;
@@ -170,6 +170,8 @@ pub enum Instr {
     Values(Reg, Reg),
     /// `regs[dst] = Value::Int(regs[coll].container_len() as i64)`
     Sizeof(Reg, Reg),
+    /// `regs[dst] = op(regs[args_base .. args_base + args_count])`, an operation of the library
+    BuiltIn(Reg, CollectionOp, u16, u16),
     /// `regs[dst] = format(template_str_id, regs[args_base .. args_base + args_count])`
     Format(Reg, StrId, u16, u16),
 

@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use p_ir::CoreProgram;
+use p_ir::p_sema::hir::CollectionOp;
 use p_ir::p_sema::ty::PType;
 use p_ir::p_sema::{MachineKind, Temperature};
 use p_vm::code::{CODE_EVENT_NULL, Code, CodeConst, FuncId, Instr, Pc, Reg, StateActionCode};
@@ -1640,6 +1641,11 @@ impl VmMonitor {
                         let len = frame.regs[coll as usize].container_len()?;
                         frame.regs[dst as usize] = MonValue::Int(len as i64);
                     }
+                    Instr::BuiltIn(dst, op, base, count) => {
+                        let args = &frame.regs[base as usize..(base + count) as usize];
+                        let value = built_in(op, args, &self.strings)?;
+                        frame.regs[dst as usize] = value;
+                    }
                     Instr::Format(dst, tmpl_id, base, count) => {
                         let start = base as usize;
                         let end = start + count as usize;
@@ -2520,6 +2526,97 @@ impl Monitor for VmMonitor {
 // ---------------------------------------------------------------------------
 // Helpers matching `p_vm::runtime` semantics 1:1
 // ---------------------------------------------------------------------------
+
+/// The operations of the library. `p-vm` has its own version, and tests compare the two.
+fn built_in(
+    op: CollectionOp,
+    args: &[MonValue],
+    strings: &StringInterner,
+) -> Result<MonValue, String> {
+    use MonValue::{Float, Int, Seq, Set};
+    let is = |x: &MonValue, y: &MonValue, order| {
+        Ok::<bool, String>(compare_ordered(x, y, strings)? == Some(order))
+    };
+    Ok(match (op, args) {
+        (CollectionOp::Concat, [Seq(s), Seq(t)]) => {
+            MonValue::seq(s.iter().chain(t.iter()).cloned().collect())
+        }
+        (CollectionOp::Slice, [Seq(s), Int(from), Int(to)]) => {
+            let range = usize::try_from(*from).ok().zip(usize::try_from(*to).ok());
+            match range.and_then(|(from, to)| s.get(from..to)) {
+                Some(part) => MonValue::seq(part.to_vec()),
+                None => {
+                    let size = s.len();
+                    return Err(format!(
+                        "slice({from}, {to}) of a sequence with {size} elements"
+                    ));
+                }
+            }
+        }
+        (CollectionOp::IndexOf, [Seq(s), x]) => {
+            let mut places = (0..).zip(s.iter()).filter(|(_, y)| *y == x);
+            places.next().map_or(MonValue::Null, |(at, _)| Int(at))
+        }
+        (CollectionOp::Sum, [Seq(all) | Set(all), Int(_)]) => {
+            let mut sum = 0_i64;
+            for x in all.iter() {
+                let Int(x) = x else {
+                    return Err("cannot add this value".into());
+                };
+                sum = sum.wrapping_add(*x);
+            }
+            Int(sum)
+        }
+        (CollectionOp::Sum, [Seq(all) | Set(all), Float(_)]) => {
+            let mut sum = 0.0_f64;
+            for x in all.iter() {
+                let Float(x) = x else {
+                    return Err("cannot add this value".into());
+                };
+                sum += f64::from_bits(*x);
+            }
+            MonValue::float(sum)
+        }
+        (CollectionOp::Least | CollectionOp::Greatest, [c @ (Seq(all) | Set(all))]) => {
+            let better = match op {
+                CollectionOp::Least => Ordering::Less,
+                _ => Ordering::Greater,
+            };
+            let mut all = all.iter();
+            let Some(mut best) = all.next() else {
+                let what = match c {
+                    Set(_) => "set",
+                    _ => "sequence",
+                };
+                return Err(format!("the {what} is empty"));
+            };
+            for x in all {
+                if is(x, best, better)? {
+                    best = x;
+                }
+            }
+            best.clone()
+        }
+        (CollectionOp::Union, [Set(a), Set(b)]) => {
+            MonValue::set_from_iter(a.iter().chain(b.iter()).cloned(), strings)
+        }
+        (CollectionOp::Intersect, [Set(a), Set(b)]) => {
+            MonValue::set_from_iter(a.iter().filter(|x| b.contains(x)).cloned(), strings)
+        }
+        (CollectionOp::Difference, [Set(a), Set(b)]) => {
+            MonValue::set_from_iter(a.iter().filter(|x| !b.contains(x)).cloned(), strings)
+        }
+        (CollectionOp::IsSubset, [Set(a), Set(b)]) => {
+            MonValue::Bool(a.iter().all(|x| b.contains(x)))
+        }
+        (CollectionOp::Min, [a, b]) if is(b, a, Ordering::Less)? => b.clone(),
+        (CollectionOp::Max, [a, b]) if is(b, a, Ordering::Greater)? => b.clone(),
+        (CollectionOp::Min | CollectionOp::Max, [a, _]) => a.clone(),
+        (CollectionOp::Abs, [Int(n)]) => Int(n.wrapping_abs()),
+        (CollectionOp::Abs, [Float(x)]) => MonValue::float(f64::from_bits(*x).abs()),
+        _ => return Err(format!("{op:?} cannot be applied to these values")),
+    })
+}
 
 fn compare_ordered(
     lhs: &MonValue,

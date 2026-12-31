@@ -366,7 +366,31 @@ fn constant_value(mut e: HirExpr) -> Result<HirExpr, NotConstant> {
                 _ => HirExprKind::Error,
             }
         }
-        HirExprKind::Collection { op, args } => HirExprKind::Collection {
+        HirExprKind::Collection {
+            op: CollectionOp::Concat,
+            args,
+        } => {
+            let mut joined = Vec::new();
+            for part in all(args)? {
+                match part.kind {
+                    HirExprKind::Collection { args, .. } => joined.extend(args),
+                    // An empty one.
+                    HirExprKind::Default(_) => {}
+                    kind => {
+                        e.kind = kind;
+                        return Ok(e);
+                    }
+                }
+            }
+            HirExprKind::Collection {
+                op: CollectionOp::Literal,
+                args: joined,
+            }
+        }
+        HirExprKind::Collection {
+            op: op @ (CollectionOp::Literal | CollectionOp::Some),
+            args,
+        } => HirExprKind::Collection {
             op,
             args: all(args)?,
         },

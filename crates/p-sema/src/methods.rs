@@ -9,7 +9,7 @@ use crate::check::{BodyChecker, err_expr};
 use crate::desugar::{binary, block, can_repeat, find_var, has_call, int, place_is_ghost, read};
 use crate::hir::{CollectionOp, HirExpr, HirExprKind, HirLValue, HirLValueKind, HirStmt, VarId};
 use crate::options::invalid_option;
-use crate::ty::{PType, format_type};
+use crate::ty::{PType, format_type, is_assignable_from};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -33,8 +33,13 @@ const SEQ: &[Method] = &[
     ("first", 0, Value),
     ("last", 0, Value),
     ("contains", 1, Value),
+    ("indexOf", 1, Value),
+    ("slice", 2, Value),
     ("size", 0, Value),
     ("isEmpty", 0, Value),
+    ("sum", 0, Value),
+    ("min", 0, Value),
+    ("max", 0, Value),
 ];
 const SET: &[Method] = &[
     ("add", 1, Change),
@@ -42,6 +47,13 @@ const SET: &[Method] = &[
     ("contains", 1, Value),
     ("size", 0, Value),
     ("isEmpty", 0, Value),
+    ("union", 1, Value),
+    ("intersect", 1, Value),
+    ("difference", 1, Value),
+    ("isSubsetOf", 1, Value),
+    ("sum", 0, Value),
+    ("min", 0, Value),
+    ("max", 0, Value),
 ];
 const MAP: &[Method] = &[
     ("get", 1, Value),
@@ -169,6 +181,60 @@ impl BodyChecker<'_> {
             ("getOr", PType::Option(t)) => {
                 let other = self.check_expr_as(&args[0], &t)?;
                 once(CollectionOp::ValueOr, vec![base, other], *t)
+            }
+            ("indexOf", PType::Seq(t)) => {
+                let x = self.check_expr_as(&args[0], &t)?;
+                let ty = PType::Option(Box::new(PType::Int));
+                once(CollectionOp::IndexOf, vec![base, x], ty)
+            }
+            ("slice", ty @ PType::Seq(_)) => {
+                let from = self.check_expr_as(&args[0], &PType::Int)?;
+                let to = self.check_expr_as(&args[1], &PType::Int)?;
+                once(CollectionOp::Slice, vec![base, from, to], ty)
+            }
+            ("union" | "intersect" | "difference" | "isSubsetOf", ty) => {
+                let other = self.check_expr_as(&args[0], &ty)?;
+                let (op, ty) = match name {
+                    "union" => (CollectionOp::Union, ty),
+                    "intersect" => (CollectionOp::Intersect, ty),
+                    "difference" => (CollectionOp::Difference, ty),
+                    _ => (CollectionOp::IsSubset, PType::Bool),
+                };
+                once(op, vec![base, other], ty)
+            }
+            ("sum" | "min" | "max", PType::Seq(t) | PType::Set(t)) => {
+                let works = match &*t {
+                    PType::Error => return Ok(err_expr(span)),
+                    PType::Int | PType::Float => true,
+                    PType::String => name != "sum",
+                    _ => false,
+                };
+                if !works {
+                    let text = format!("'{name}' does not work on '{}'", self.show(&base.ty));
+                    self.report_method(method.span, text, None)?;
+                    return Ok(err_expr(span));
+                }
+                if name != "sum" && self.verif_mode {
+                    let text = format!(
+                        "'{name}' fails if there are no elements, so it cannot be used here"
+                    );
+                    let bound = match name {
+                        "min" => "limit <= x",
+                        _ => "x <= limit",
+                    };
+                    let ty = self.show(&t);
+                    let help = format!(
+                        "say what holds for each element: 'forall (x: {ty}) :: x in c ==> {bound}'"
+                    );
+                    self.report_method(method.span, text, Some(help))?;
+                    return Ok(err_expr(span));
+                }
+                let op = match name {
+                    "sum" => CollectionOp::Sum,
+                    "min" => CollectionOp::Least,
+                    _ => CollectionOp::Greatest,
+                };
+                once(op, vec![base], *t)
             }
             ("keys", PType::Map(k, _)) => once(CollectionOp::KeySet, vec![base], PType::Set(k)),
             ("values", PType::Map(_, v)) => HirExpr {
@@ -383,6 +449,103 @@ impl BodyChecker<'_> {
         Ok(block(out, span))
     }
 
+    /// `min(a, b)`, `max(a, b)` and `abs(x)`, unless the model declares a function of that name.
+    pub(crate) fn built_in_function(
+        &mut self,
+        name: &Ident,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<HirExpr>, StrictAbort> {
+        let op = match name.as_str() {
+            "min" => CollectionOp::Min,
+            "max" => CollectionOp::Max,
+            "abs" => CollectionOp::Abs,
+            _ => return Ok(None),
+        };
+        let is_declared = self.prog.pure_by_name.contains_key(&name.name);
+        if is_declared || self.lookup_fun(name).is_some() {
+            return Ok(None);
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.check_expr(arg)?);
+        }
+        if values.iter().any(|v| v.ty.is_error()) {
+            return Ok(Some(err_expr(span)));
+        }
+        let name = name.as_str();
+        let (fits, count) = match op {
+            CollectionOp::Abs => (values.len() == 1, "1 argument"),
+            _ => (values.len() >= 2, "2 arguments or more"),
+        };
+        if !fits {
+            let found = values.len();
+            let text = format!("'{name}' takes {count}, found {found}");
+            let mut error = Diagnostic::error(span, text).with_code(codes::E_ARITY_MISMATCH);
+            if let [only] = values.as_slice()
+                && matches!(only.ty, PType::Seq(_) | PType::Set(_))
+            {
+                let help = format!("for the elements of a collection, write 'c.{name}()'");
+                error = error.with_help(help);
+            }
+            self.diag.report(error)?;
+            return Ok(Some(err_expr(span)));
+        }
+        let ty = values[0].ty.clone();
+        for value in &values {
+            let works = match value.ty {
+                PType::Int | PType::Float => true,
+                PType::String => op != CollectionOp::Abs,
+                _ => false,
+            };
+            let text = if !works {
+                format!("'{name}' does not work on '{}'", self.show(&value.ty))
+            } else if value.ty != ty {
+                let (first, other) = (self.show(&ty), self.show(&value.ty));
+                format!("'{name}' needs values of one type, found '{first}' and '{other}'")
+            } else {
+                continue;
+            };
+            let error = Diagnostic::error(value.span, text).with_code(codes::E_TYPE_MISMATCH);
+            self.diag.report(error)?;
+            return Ok(Some(err_expr(span)));
+        }
+        let node = |args| HirExpr {
+            kind: HirExprKind::Collection { op, args },
+            ty: ty.clone(),
+            span,
+        };
+        let mut values = values.into_iter();
+        let first = values.next().map(|v| match op {
+            CollectionOp::Abs => node(vec![v]),
+            _ => v,
+        });
+        Ok(first.map(|first| values.fold(first, |so_far, v| node(vec![so_far, v]))))
+    }
+
+    /// `s + t`, if both are sequences and one of them could hold the elements of the other.
+    pub(crate) fn concat(&self, s: &HirExpr, t: &HirExpr, span: Span) -> Option<HirExpr> {
+        let ty = match (&s.ty, &t.ty) {
+            (a @ PType::Seq(_), b @ PType::Seq(_)) => [(a, b), (b, a)]
+                .into_iter()
+                .find(|(all, some)| is_assignable_from(all, some, self.prog))
+                .map(|(all, _)| all.clone())?,
+            _ => return None,
+        };
+        Some(HirExpr {
+            ty,
+            kind: HirExprKind::Collection {
+                op: CollectionOp::Concat,
+                args: vec![s.clone(), t.clone()],
+            },
+            span,
+        })
+    }
+
+    fn show(&self, ty: &PType) -> String {
+        format_type(ty, self.prog)
+    }
+
     /// Checks `e`, which must be a `ty`.
     fn check_expr_as(&mut self, e: &Expr, ty: &PType) -> Result<HirExpr, StrictAbort> {
         let checked = self.check_expr_with(e, Some(ty))?;
@@ -455,9 +618,31 @@ impl BodyChecker<'_> {
     }
 }
 
+pub(crate) const FOUND_HELP: &str =
+    "it gives 'none' for a missing element: write 's.indexOf(x) == none', or 'x in s'";
+
+pub(crate) fn is_index_of(e: &HirExpr) -> bool {
+    let op = CollectionOp::IndexOf;
+    matches!(&e.kind, HirExprKind::Collection { op: found, .. } if *found == op)
+}
+
+/// Whether `place` is an `indexOf` and `number` is below 0: in other languages, -1 stands for an
+/// element that is not there.
+pub(crate) fn no_place(place: &HirExpr, number: &HirExpr) -> bool {
+    match &number.kind {
+        HirExprKind::Collection { args, .. } if args.len() == 1 => no_place(place, &args[0]),
+        HirExprKind::Unary { expr, .. } => {
+            is_index_of(place) && matches!(expr.kind, HirExprKind::Int(1..))
+        }
+        HirExprKind::Int(n) => is_index_of(place) && *n < 0,
+        _ => false,
+    }
+}
+
 /// The method that other languages call `name`.
 fn usual_name(ty: &PType, name: &str) -> Option<&'static str> {
     let is_seq = matches!(ty, PType::Seq(_));
+    let is_set = matches!(ty, PType::Set(_));
     let is_map = matches!(ty, PType::Map(..));
     if matches!(ty, PType::Option(_)) {
         return Some(match name {
@@ -480,6 +665,21 @@ fn usual_name(ty: &PType, name: &str) -> Option<&'static str> {
         "length" | "len" | "count" | "sizeof" => "c.size()",
         "empty" | "is_empty" => "c.isEmpty()",
         "has" | "containsKey" | "includes" => "c.contains(x)",
+        "concat" | "extend" | "addAll" | "appendAll" if is_seq => "s + t",
+        "sublist" | "subList" | "subseq" | "subsequence" | "take" | "drop" if is_seq => {
+            "s.slice(from, to)"
+        }
+        "index" | "find" | "findIndex" | "position" | "firstIndexOf" if is_seq => "s.indexOf(x)",
+        "addAll" | "extend" | "unionWith" | "merge" if is_set => "a.union(b)",
+        "intersection" | "intersectWith" | "retainAll" | "inter" if is_set => "a.intersect(b)",
+        "minus" | "subtract" | "except" | "without" | "diff" | "removeAll" if is_set => {
+            "a.difference(b)"
+        }
+        "isSubset" | "issubset" | "subsetOf" | "is_subset" if is_set => "a.isSubsetOf(b)",
+        "containsAll" | "isSuperset" | "isSupersetOf" | "issuperset" if is_set => "b.isSubsetOf(a)",
+        "minimum" | "least" | "smallest" if !is_map => "c.min()",
+        "maximum" | "greatest" | "largest" if !is_map => "c.max()",
+        "total" if !is_map => "c.sum()",
         _ => return None,
     })
 }

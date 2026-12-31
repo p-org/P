@@ -167,7 +167,14 @@ Collections have methods. Prefer them to the older operators `+=`, `-=`, `sizeof
 4. all: c.contains(x), c.size(), c.isEmpty()
 
 A method that changes the collection is a statement and gives no value. popFront and popBack remove an element and give it: write them as the whole right side of an assignment.
-first, last, popFront and popBack fail on an empty sequence. There are no other methods.
+first, last, popFront and popBack fail on an empty sequence.
+These methods give a new value and change nothing:
+5. seq: s.slice(i, j) has the elements from place i up to, but not including, place j, and fails if they are not all there. s.indexOf(x) gives an option: the first place of x, or none if x is missing. It never gives -1. s + t joins two sequences.
+6. set: a.union(b), a.intersect(b), a.difference(b), a.isSubsetOf(b)
+7. seq and set of int or float: c.sum(). Of int, float or string: c.min() and c.max(), which fail if c is empty.
+There are no other methods.
+
+min(a, b), max(a, b) and abs(x) are built-in functions. min and max take two or more values.
 
 Here is an example of the methods:
 <collection_methods_example>
@@ -184,6 +191,11 @@ while (!log.isEmpty()) {
   if (!ids.contains(next)) { ids.add(next); }
 }
 assert ids.size() == 2;
+var log2 = [5, 3] + [8];
+if (var place = log2.indexOf(3)) { log2.removeAt(place); }
+assert log2.slice(0, 1) == [5] && log2.sum() == 13;
+assert ids.union({7}).max() == 7 && ids.isSubsetOf(ids.union({7}));
+assert max(log2.size(), 1) == 2;
 </collection_methods_example>
 
 Here is an INCORRECT example of the methods:

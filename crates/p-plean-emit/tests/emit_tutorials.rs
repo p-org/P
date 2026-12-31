@@ -1362,3 +1362,119 @@ fn options_stop_a_proof_where_they_stop_a_run() {
         assert!(lean.contains(text), "{lean}");
     }
 }
+
+#[test]
+fn the_library_in_lean() {
+    let src = |fields: &str, steps: &str| {
+        format!(
+            "event e;
+            machine Main {{
+                var s: seq[int]; var t: seq[int]; var a: set[int]; var b: set[int];
+                var n: int; var x: float; var ok: bool; var place: option[int];
+                {fields}
+                entry {{ send this, e; {steps} }}
+                ignore e;
+            }}
+            test tc {{ system {{ Main }}; main Main; }}"
+        )
+    };
+    for (step, expected) in [
+        ("s = s + t;", "s = ((s) ++ (t))"),
+        ("s = s + [n];", "s = ((s) ++ (__arg_0))"),
+        (
+            "s = s.slice(1, n);",
+            "assert ((0 : Int) ≤ (1) ∧ (1) ≤ (n) ∧ (n) ≤ Int.ofNat (s).length)\n\
+             s = (((s).drop ((1) : Int).toNat).take (((n) - (1)) : Int).toNat)",
+        ),
+        (
+            "place = s.indexOf(n);",
+            "place = (((s).idxOf? (n)).map Int.ofNat)",
+        ),
+        ("a = a.union(b);", "a = (PSet.union (a) (b))"),
+        ("a = a.intersect(b);", "a = (PSet.inter (a) (b))"),
+        ("a = a.difference(b);", "a = (PSet.sdiff (a) (b))"),
+        (
+            "ok = a.isSubsetOf(b);",
+            "ok = (decide (∀ elem__of_subset ∈ (a).support, elem__of_subset ∈ (b)))",
+        ),
+        ("n = s.sum();", "n = ((s).sum)"),
+        ("n = a.sum();", "n = ((a).support.sum)"),
+        (
+            "n = s.min();",
+            "assert (Int.ofNat (s).length > 0)\nn = (((s).min?).getD 0)",
+        ),
+        (
+            "n = a.max();",
+            "assert (Int.ofNat (a).card > 0)\nn = (((a).support.max?).getD 0)",
+        ),
+        ("n = min(n, 3);", "n = (if (3) < (n) then (3) else (n))"),
+        ("n = max(n, 3);", "n = (if (n) < (3) then (3) else (n))"),
+        ("n = abs(n);", "n = (if (n) < 0 then (- (n)) else (n))"),
+        // What can fail stays, also where nothing uses the value.
+        ("print f\"{s.max()}\";", "assert (Int.ofNat (s).length > 0)"),
+        ("print f\"{a.min()}\";", "assert (Int.ofNat (a).card > 0)"),
+        (
+            "print f\"{s.slice(0, n).size()}\";",
+            "assert ((0 : Int) ≤ (0) ∧ (0) ≤ (n) ∧ (n) ≤ Int.ofNat (s).length)",
+        ),
+    ] {
+        let emitted = emit_with_diagnostics(&src("", step));
+        assert!(error_messages(&emitted).is_empty(), "{step}");
+        let lines: Vec<&str> = emitted.protocol_lean.lines().map(str::trim).collect();
+        assert!(
+            lines.join("\n").contains(expected),
+            "{step}\n{}",
+            lines.join("\n")
+        );
+    }
+
+    let by_history = "by the order in which they were filled";
+    let deep = "var all: seq[set[int]];";
+    for (fields, step, expected) in [
+        (deep, "place = all.indexOf(a);", by_history),
+        (
+            "var words: seq[string]; var word: string;",
+            "word = words.min();",
+            "'min' and 'max' of a collection only for 'int'",
+        ),
+        (
+            "var times: set[float];",
+            "x = times.sum();",
+            "the elements of a set have another order in Lean",
+        ),
+    ] {
+        let emitted = emit_with_diagnostics(&src(fields, step));
+        let errors = error_messages(&emitted);
+        assert!(
+            errors.len() == 1 && errors[0].contains(expected),
+            "{step}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn the_library_in_a_spec_and_an_invariant_in_lean() {
+    let emitted = emit_with_diagnostics(
+        "event eIds: seq[int];
+        spec Top observes eIds {
+            var top: int;
+            on eIds do (s) { top = max(s.max(), s.slice(1, top).sum()); }
+        }
+        machine Main {
+            var a: set[int];
+            entry { send this, eIds, [1]; }
+            ignore eIds;
+        }
+        invariant sub: forall (m: Main) :: m.a.isSubsetOf(m.a.union({1}));
+        test tc { system { Main }; main Main; check Top; }",
+    );
+    assert!(error_messages(&emitted).is_empty());
+    let lean = &emitted.protocol_lean;
+    for text in [
+        "(Int.ofNat (p').length > 0)",
+        "((0 : Int) ≤ (1) ∧ (1) ≤ (ghost.Top.top) ∧ (ghost.Top.top) ≤ Int.ofNat (p').length)",
+        "(∀ elem__of_subset, elem__of_subset ∈ (m.a) → elem__of_subset ∈ ((PSet.union (m.a)",
+    ] {
+        assert!(lean.contains(text), "{text}\n{lean}");
+    }
+}

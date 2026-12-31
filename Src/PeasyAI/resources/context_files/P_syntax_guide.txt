@@ -242,7 +242,14 @@ Collections have methods. Prefer them to the older operators `+=`, `-=`, `sizeof
 4. all: c.contains(x), c.size(), c.isEmpty()
 
 A method that changes the collection is a statement and gives no value. popFront and popBack remove an element and give it: write them as the whole right side of an assignment.
-first, last, popFront and popBack fail on an empty sequence. There are no other methods.
+first, last, popFront and popBack fail on an empty sequence.
+These methods give a new value and change nothing:
+5. seq: s.slice(i, j) has the elements from place i up to, but not including, place j, and fails if they are not all there. s.indexOf(x) gives an option: the first place of x, or none if x is missing. It never gives -1. s + t joins two sequences.
+6. set: a.union(b), a.intersect(b), a.difference(b), a.isSubsetOf(b)
+7. seq and set of int or float: c.sum(). Of int, float or string: c.min() and c.max(), which fail if c is empty.
+There are no other methods.
+
+min(a, b), max(a, b) and abs(x) are built-in functions. min and max take two or more values.
 
 Here is an example of the methods:
 <collection_methods_example>
@@ -259,6 +266,11 @@ while (!log.isEmpty()) {
   if (!ids.contains(next)) { ids.add(next); }
 }
 assert ids.size() == 2;
+var log2 = [5, 3] + [8];
+if (var place = log2.indexOf(3)) { log2.removeAt(place); }
+assert log2.slice(0, 1) == [5] && log2.sum() == 13;
+assert ids.union({7}).max() == 7 && ids.isSubsetOf(ids.union({7}));
+assert max(log2.size(), 1) == 2;
 </collection_methods_example>
 
 Here is an INCORRECT example of the methods:
@@ -1500,11 +1512,11 @@ fun WaitForTime(timer: Timer, time: int)
 
 <additional_instructions>
 1. A `switch` has no fall-through and no `break`, as described in <about_switch_statement></about_switch_statement> tags.
-2. Usage of 'with' keyword is VALID ONLY in the syntax of event handlers as described in <about_event_handler_with_goto></about_event_handler_with_goto> tags.
+2. The 'with' keyword is VALID ONLY in event handlers, as described in <about_event_handler_with_goto></about_event_handler_with_goto> tags, and in a changed copy of a named tuple, `r with (field = value)`.
 3. A constant is declared at the top level, `const N: int = 3;`, not in a machine or a function.
 4. 'is' operator is NOT supported in the P language.
 5. 'self' keyword is NOT supported in the P language.
-6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack (seq), add, remove (set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). indexOf(), push() and other library functions of other programming languages are NOT supported in P.
+6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack, slice, indexOf (seq), add, remove, union, intersect, difference, isSubsetOf (set), sum, min, max (seq and set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). push(), length() and other library functions of other programming languages are NOT supported in P.
 7. to string is NOT supported in P. Use format to make a string.
 
 Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:

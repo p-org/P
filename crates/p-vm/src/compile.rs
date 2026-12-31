@@ -15,6 +15,7 @@ use p_span::Span;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
+use crate::builtins::is_built_in;
 use crate::code::{
     CODE_EVENT_HALT, CODE_EVENT_NULL, Code, CodeAction, CodeConst, CodeEnum, CodeEvent, CodeField,
     CodeFun, CodeGlobalParam, CodeInterface, CodeMachine, CodePlan, CodePlanMonitor, CodeState,
@@ -1787,6 +1788,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         expr: &HirExpr,
     ) -> Result<Reg, ()> {
         let span = expr.span;
+        if op == CollectionOp::Sum {
+            let zero = HirExpr {
+                kind: HirExprKind::Default(expr.ty.clone()),
+                ty: expr.ty.clone(),
+                span,
+            };
+            let args = [args[0].clone(), zero];
+            return self.compile_built_in(op, &args, span);
+        }
+        if is_built_in(op) {
+            return self.compile_built_in(op, args, span);
+        }
         let mut regs = Vec::with_capacity(args.len());
         for arg in args {
             regs.push(self.compile_expr(arg)?);
@@ -1900,6 +1913,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 return Err(());
             }
         }
+        Ok(dst)
+    }
+
+    fn compile_built_in(
+        &mut self,
+        op: CollectionOp,
+        args: &[HirExpr],
+        span: Span,
+    ) -> Result<Reg, ()> {
+        let (base, count) = self.compile_args_contig(args, span)?;
+        let dst = self.alloc_reg(span)?;
+        self.emit(Instr::BuiltIn(dst, op, base, count), span);
         Ok(dst)
     }
 

@@ -46,6 +46,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use p_ir::p_sema::hir::CollectionOp;
 use p_ir::p_sema::ty::PType;
 use p_vm::code::{Code, CodeConst, Instr, RecvCaseCode, Reg, StateActionCode};
 use p_vm::runtime::{
@@ -1282,6 +1283,24 @@ fn analyze_symmetry_breaking_ops(code: &Code, plan_idx: usize) -> RejectionTable
                                 local_changed |= r.merge(&combined);
                             }
                         }
+                        // The other operations give numbers and booleans, which are the same
+                        // however the machines are numbered.
+                        Instr::BuiltIn(
+                            dst,
+                            CollectionOp::Concat
+                            | CollectionOp::Slice
+                            | CollectionOp::Union
+                            | CollectionOp::Intersect
+                            | CollectionOp::Difference,
+                            base,
+                            count,
+                        ) => {
+                            let mut combined = RegTaint::default();
+                            for at in base..base + count {
+                                combined.merge(&regs[at as usize]);
+                            }
+                            local_changed |= regs[dst as usize].merge(&combined);
+                        }
                         Instr::TupleGet(dst, tup, _) => {
                             let tup_t = regs.get(tup as usize).cloned().unwrap_or_default();
                             if let Some(r) = regs.get_mut(dst as usize) {
@@ -1653,6 +1672,7 @@ fn instr_written_reg(instr: &Instr) -> Option<Reg> {
         | Instr::Values(d, _)
         | Instr::Sizeof(d, _)
         | Instr::Format(d, _, _, _)
+        | Instr::BuiltIn(d, _, _, _)
         | Instr::Call(d, _, _, _)
         | Instr::Create(d, _, _)
         | Instr::Nondet(d, _)
@@ -1732,6 +1752,7 @@ fn collect_instr_reads(instr: &Instr, out: &mut Vec<Reg>) {
         Instr::MakeTuple(_, base, count)
         | Instr::MakeNamedTuple { base, count, .. }
         | Instr::Format(_, _, base, count)
+        | Instr::BuiltIn(_, _, base, count)
         | Instr::Call(_, _, base, count) => {
             for offset in 0..count {
                 out.push(base + offset);

@@ -684,6 +684,11 @@ impl Gen {
                 return format!("{place}.getOr({})", self.typed(t, depth - 1));
             }
         }
+        if self.chance(12)
+            && let Some(e) = self.library(ty, depth - 1)
+        {
+            return e;
+        }
         // An element of a collection. This can fail, so it is rare.
         if self.chance(1) {
             let maps = self.places_where(
@@ -839,6 +844,93 @@ impl Gen {
             }
             _ => self.literal(ty, d),
         }
+    }
+
+    /// A call of a function or method of the library that gives a `ty`.
+    fn library(&mut self, ty: &Ty, d: usize) -> Option<String> {
+        let least = self.pick(&["min", "max"]).to_string();
+        let seq = |t: &Ty| Ty::Seq(Box::new(t.clone()));
+        let set = |t: &Ty| Ty::Set(Box::new(t.clone()));
+        match ty {
+            Ty::Int | Ty::Float | Ty::Str => {
+                let is_number = *ty != Ty::Str;
+                let mut all = self.places(&seq(ty), true);
+                all.extend(self.places(&set(ty), true));
+                if !all.is_empty() && self.chance(60) {
+                    let c = self.pick(&all).clone();
+                    if is_number && self.chance(50) {
+                        return Some(format!("{c}.sum()"));
+                    }
+                    // This can fail, so it is rare.
+                    if self.chance(5) {
+                        return Some(format!("{c}.{least}()"));
+                    }
+                    let other = self.literal(ty, 0);
+                    return Some(format!("(if ({c}.size() > 0) {c}.{least}() else {other})"));
+                }
+                if is_number && self.chance(25) {
+                    return Some(format!("abs({})", self.expr(ty, d)));
+                }
+                let n = 2 + self.rng.gen_range(2);
+                let values: Vec<String> = (0..n).map(|_| self.expr(ty, d)).collect();
+                Some(format!("{least}({})", values.join(", ")))
+            }
+            Ty::Bool => {
+                let sets = self.places_where(|t| matches!(t, Ty::Set(_)), false);
+                if sets.is_empty() {
+                    return None;
+                }
+                let (a, have) = self.pick(&sets).clone();
+                Some(format!("{a}.isSubsetOf({})", self.typed(&have, d)))
+            }
+            Ty::Opt(t) if **t == Ty::Int => {
+                let seqs = self.places_where(|t| matches!(t, Ty::Seq(_)), false);
+                if seqs.is_empty() {
+                    return None;
+                }
+                let (s, have) = self.pick(&seqs).clone();
+                let Ty::Seq(t) = &have else { unreachable!() };
+                Some(format!("{s}.indexOf({})", self.typed(t, d)))
+            }
+            Ty::Seq(_) => {
+                let places = self.places(ty, true);
+                if places.is_empty() {
+                    return None;
+                }
+                let (s, t) = (self.pick(&places).clone(), self.pick(&places).clone());
+                // These can fail, so they are rare.
+                if self.chance(4) {
+                    let (from, to) = (self.expr(&Ty::Int, d), self.expr(&Ty::Int, d));
+                    return Some(format!("{s}.slice({from}, {to})"));
+                }
+                let start = |s: &str| format!("{s}.slice(0, min({s}.size(), 2))");
+                Some(match self.rng.gen_range(4) {
+                    0 => format!("{s}.slice(min({s}.size(), 1), {s}.size())"),
+                    1 => format!("({} + {})", start(&s), self.typed_part(ty, d)),
+                    2 => format!("({} + {})", self.typed_part(ty, d), start(&s)),
+                    // `s + t` alone could double the length each time.
+                    _ => format!("({} + {})", start(&s), start(&t)),
+                })
+            }
+            Ty::Set(_) => {
+                let places = self.places(ty, true);
+                if places.is_empty() {
+                    return None;
+                }
+                let a = self.pick(&places).clone();
+                let op = self.pick(&["union", "intersect", "difference"]).to_string();
+                Some(format!("{a}.{op}({})", self.typed(ty, d)))
+            }
+            _ => None,
+        }
+    }
+
+    /// A short sequence that is written out.
+    fn typed_part(&mut self, ty: &Ty, d: usize) -> String {
+        let Ty::Seq(t) = ty else { unreachable!() };
+        let n = self.rng.gen_range(3);
+        let parts: Vec<String> = (0..n).map(|_| self.typed(t, d.saturating_sub(1))).collect();
+        format!("[{}]", parts.join(", "))
     }
 
     /// An expression whose static type is `ty`, and not one that `ty` accepts.

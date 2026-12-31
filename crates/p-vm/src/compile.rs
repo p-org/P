@@ -1746,6 +1746,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let end = self.current_pc();
                 self.patch_jump(missing, end);
             }
+            (CollectionOp::With(place), &[record, value]) => {
+                self.emit(Instr::Move(dst, record), span);
+                self.emit(Instr::TupleSet(dst, place as u16, value), span);
+            }
             (CollectionOp::Contains, &[all, x]) => {
                 self.emit(Instr::In(dst, x, all), span);
             }
@@ -2075,6 +2079,24 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 };
                 Ok(dst)
             }
+            HirExprKind::If(parts) => {
+                let [cond, then, other] = &parts[..] else {
+                    unreachable!("an `if` has three parts");
+                };
+                let dst = self.alloc_reg(span)?;
+                let c_reg = self.compile_expr(cond)?;
+                let to_other = self.emit(Instr::JumpIfFalse(c_reg, 0), span);
+                let t_reg = self.compile_expr(then)?;
+                self.emit(Instr::Move(dst, t_reg), span);
+                let to_end = self.emit(Instr::Jump(0), span);
+                let start = self.current_pc();
+                self.patch_jump(to_other, start);
+                let o_reg = self.compile_expr(other)?;
+                self.emit(Instr::Move(dst, o_reg), span);
+                let end = self.current_pc();
+                self.patch_jump(to_end, end);
+                Ok(dst)
+            }
             HirExprKind::Binary { op, lhs, rhs } => match op {
                 // Short-circuit `&&`
                 BinOp::And => {
@@ -2250,6 +2272,7 @@ fn contains_verif_only_expr(expr: &HirExpr, verif_only_pures: &FxHashSet<PureId>
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. } => es
             .iter()

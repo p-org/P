@@ -2168,7 +2168,7 @@ impl<'a> Parser<'a> {
             if min_bp <= 100
                 && matches!(
                     self.peek_kind(),
-                    TokenKind::Dot | TokenKind::LBrack | TokenKind::Is
+                    TokenKind::Dot | TokenKind::LBrack | TokenKind::Is | TokenKind::With
                 )
             {
                 lhs = self.parse_postfix_step(lhs)?;
@@ -2307,6 +2307,21 @@ impl<'a> Parser<'a> {
                     expr: Box::new(lhs),
                     kind,
                     span,
+                })
+            }
+            TokenKind::With => {
+                self.bump();
+                if !self.at(TokenKind::LParen) {
+                    let text = "write the new values in parentheses: `with (field = value)`";
+                    self.error(self.peek().span, text);
+                    return Err(());
+                }
+                self.bump();
+                let (fields, end) = self.parse_named_values()?;
+                Ok(Expr::With {
+                    span: lhs.span().merge(end),
+                    base: Box::new(lhs),
+                    fields,
                 })
             }
             _ => Ok(lhs),
@@ -2590,6 +2605,11 @@ impl<'a> Parser<'a> {
             Format => {
                 let start = self.bump().span;
                 self.expect(LParen)?;
+                if self.at(FStringLit) || self.at(FStringOpen) {
+                    let text = "`f\"...\"` already has its values; write it without `format`";
+                    self.error(self.peek().span, text);
+                    return Err(());
+                }
                 let tmpl_tok = self.expect(StringLit)?;
                 let template = unescape_string(self.slice(tmpl_tok.span));
                 let args = if self.eat(Comma).is_some() {
@@ -2601,9 +2621,12 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Format {
                     template,
                     args,
+                    is_fstring: false,
                     span: start.merge(end),
                 })
             }
+            FStringLit | FStringOpen => self.parse_fstring(),
+            If => self.parse_if_expr(),
             Keys => {
                 let start = self.bump().span;
                 self.expect(LParen)?;
@@ -2759,8 +2782,78 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The tokens of `f"a {x} b"` become the template `a {0} b` and the value `x`.
+    #[inline(never)]
+    fn parse_fstring(&mut self) -> Result<Expr, ()> {
+        let first = self.bump();
+        let whole = self.slice(first.span);
+        let (mut template, mut args) = (String::new(), Vec::new());
+        let mut last = first;
+        if first.kind == TokenKind::FStringLit {
+            template = unescape(whole.get(2..whole.len() - 1).unwrap_or_default());
+        }
+        while matches!(last.kind, TokenKind::FStringOpen | TokenKind::FStringMiddle) {
+            let text = self.slice(last.span);
+            let from = if args.is_empty() { 2 } else { 1 };
+            template += &unescape(&text[from..text.len() - 1]);
+            template += &format!("{{{}}}", args.len());
+            args.push(self.parse_expr()?);
+            if !matches!(
+                self.peek_kind(),
+                TokenKind::FStringMiddle | TokenKind::FStringClose
+            ) {
+                let tok = self.peek();
+                let text = match tok.kind {
+                    TokenKind::Colon => "a value in a string has no format after it".to_string(),
+                    other => format!("expected '}}', found {}", other.describe()),
+                };
+                self.error(tok.span, text);
+                return Err(());
+            }
+            last = self.bump();
+        }
+        if last.kind == TokenKind::FStringClose {
+            let text = self.slice(last.span);
+            template += &unescape(&text[1..text.len() - 1]);
+        }
+        Ok(Expr::Format {
+            template,
+            args,
+            is_fstring: true,
+            span: first.span.merge(last.span),
+        })
+    }
+
+    /// `if (c) a else b`, where `b` goes as far as possible.
+    #[inline(never)]
+    fn parse_if_expr(&mut self) -> Result<Expr, ()> {
+        let start = self.bump().span;
+        self.expect(TokenKind::LParen)?;
+        let cond = self.parse_expr()?;
+        self.expect(TokenKind::RParen)?;
+        let then = self.parse_expr()?;
+        if self.eat(TokenKind::Else).is_none() {
+            let text = "an `if` that gives a value needs an `else`";
+            self.error(self.peek().span, text);
+            return Err(());
+        }
+        let other = self.parse_expr()?;
+        Ok(Expr::If {
+            span: start.merge(other.span()),
+            cond: Box::new(cond),
+            then: Box::new(then),
+            other: Box::new(other),
+        })
+    }
+
     #[inline(never)]
     fn parse_named_tuple_expr(&mut self, start: Span) -> Result<Expr, ()> {
+        let (fields, end) = self.parse_named_values()?;
+        Ok(Expr::NamedTuple(fields, start.merge(end)))
+    }
+
+    /// `a = 1, b = 2)`, and where the `)` is.
+    fn parse_named_values(&mut self) -> Result<(Vec<(Ident, Expr)>, Span), ()> {
         let mut fields = Vec::new();
         loop {
             let fname = self.expect_field_name()?;
@@ -2772,7 +2865,7 @@ impl<'a> Parser<'a> {
             }
         }
         let end = self.expect(TokenKind::RParen)?.span;
-        Ok(Expr::NamedTuple(fields, start.merge(end)))
+        Ok((fields, end))
     }
 
     #[inline(never)]
@@ -3654,6 +3747,10 @@ fn unescape_string(raw: &str) -> String {
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(raw);
+    unescape(inner)
+}
+
+fn unescape(inner: &str) -> String {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {

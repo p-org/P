@@ -152,6 +152,7 @@ fn expr_has_prop_subexpr(e: &HirExpr, prop_pures: &BTreeSet<PureId>) -> bool {
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. } => {
             es.iter().any(|a| expr_has_prop_subexpr(a, prop_pures))
@@ -222,6 +223,7 @@ fn collect_pure_callees(e: &HirExpr, out: &mut BTreeSet<PureId>) {
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. } => {
             for a in es {
@@ -288,6 +290,7 @@ pub(crate) fn expr_uses_global_world_in_loop(e: &HirExpr) -> bool {
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_uses_global_world_in_loop),
@@ -330,6 +333,7 @@ pub(crate) fn expr_uses_world_state(core: &CoreProgram, e: &HirExpr) -> bool {
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {
@@ -381,6 +385,7 @@ fn expr_calls_any_pure(e: &HirExpr, pures: &BTreeSet<PureId>) -> bool {
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. } => es.iter().any(|a| expr_calls_any_pure(a, pures)),
         HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_calls_any_pure(x, pures)),
@@ -447,6 +452,7 @@ fn collect_spec_refs_expr(e: &HirExpr, out: &mut BTreeSet<MachineId>) {
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. }
         | HirExprKind::PureCall { args: es, .. } => {
@@ -778,6 +784,11 @@ impl<'a> SpecExprCtx<'a> {
                     .map(|a| self.expand_inlined_pures_in_expr(a))
                     .collect(),
             ),
+            HirExprKind::If(es) => HirExprKind::If(
+                es.iter()
+                    .map(|a| self.expand_inlined_pures_in_expr(a))
+                    .collect(),
+            ),
             HirExprKind::Collection { op, args } => HirExprKind::Collection {
                 op: *op,
                 args: args
@@ -976,6 +987,7 @@ impl<'a> SpecExprCtx<'a> {
                 op: UnaryOp::Not,
                 expr,
             } => self.is_inherently_prop(expr),
+            HirExprKind::If(es) => es[1..].iter().any(|e| self.is_inherently_prop(e)),
             _ => false,
         }
     }
@@ -1016,6 +1028,13 @@ impl<'a> SpecExprCtx<'a> {
                     op: BinOp::Eq | BinOp::Ne,
                     ..
                 } => return self.emit_val(e),
+                HirExprKind::If(es) => {
+                    let (cond, then) = (self.emit_prop(&es[0]), self.emit_bool_val(&es[1]));
+                    return format!(
+                        "(if {cond} then {then} else {})",
+                        self.emit_bool_val(&es[2])
+                    );
+                }
                 _ => {}
             }
         }
@@ -1075,6 +1094,10 @@ impl<'a> SpecExprCtx<'a> {
                 BinOp::Precedes => format!("({} ≺ {})", self.emit_val(lhs), self.emit_val(rhs)),
                 _ => format!("({} = true)", self.emit_val(e)),
             },
+            HirExprKind::If(es) => {
+                let [cond, then, other] = [&es[0], &es[1], &es[2]].map(|e| self.emit_prop(e));
+                format!("(({cond} → {then}) ∧ (¬ ({cond}) → {other}))")
+            }
             HirExprKind::Inflight(inner) => {
                 format!("(inflight {} {})", self.emit_val(inner), self.state_var())
             }
@@ -1408,6 +1431,11 @@ impl<'a> SpecExprCtx<'a> {
     }
 
     fn emit_collection(&mut self, op: CollectionOp, args: &[HirExpr], ty: &PType) -> String {
+        if let Some((field, field_ty)) = changed_field(op, ty) {
+            let record = self.emit_ref_expected(&args[0], Some(ty));
+            let value = self.emit_ref_expected(&args[1], Some(field_ty));
+            return format!("{{ {record} with {field} := {value} }}");
+        }
         if op == CollectionOp::Literal {
             let parts = (args.iter().zip(part_types(ty).iter().cycle()))
                 .map(|(e, ty)| self.emit_ref_expected(e, Some(ty)))
@@ -1625,6 +1653,13 @@ impl<'a> SpecExprCtx<'a> {
             }
             HirExprKind::Keys(inner) => format!("({}).keySet.support", self.emit_val(inner)),
             HirExprKind::Values(inner) => format!("({}).values", self.emit_val(inner)),
+            HirExprKind::If(es) => {
+                let cond = self.emit_prop(&es[0]);
+                let ty = self.types.format_ptype(self.core, &e.ty, false);
+                let [then, other] =
+                    [&es[1], &es[2]].map(|x| self.emit_ref_expected(x, Some(&e.ty)));
+                format!("(if {cond} then {then} else {other} : {ty})")
+            }
             HirExprKind::Collection { op, args } => self.emit_collection(*op, args, &e.ty),
             HirExprKind::Sizeof(inner) => match &inner.ty {
                 PType::Seq(_) => format!("(Int.ofNat ({}).length)", self.emit_val(inner)),
@@ -1743,7 +1778,19 @@ fn expr_contains_extensional_eq(e: &HirExpr) -> bool {
             expr_contains_extensional_eq(lhs) || expr_contains_extensional_eq(rhs)
         }
         HirExprKind::Unary { expr, .. } => expr_contains_extensional_eq(expr),
+        HirExprKind::If(es) => es.iter().any(expr_contains_extensional_eq),
         _ => false,
+    }
+}
+
+/// The name and the type of the field that `with` gives a new value.
+fn changed_field(op: CollectionOp, record: &PType) -> Option<(String, &PType)> {
+    match (op, record) {
+        (CollectionOp::With(place), PType::NamedTuple(fields)) => {
+            let (name, ty) = &fields[place];
+            Some((sanitize_ident(name), ty))
+        }
+        _ => None,
     }
 }
 
@@ -2012,7 +2059,43 @@ impl<'a> HandlerExprCtx<'a> {
         self.emit_val_expected(e, None)
     }
 
+    /// `if (c) a else b`. The statements that only one of the values needs run only for that one.
+    fn emit_if(&mut self, parts: &[HirExpr], ty: &PType) -> String {
+        let cond = self.emit_prop(&parts[0]);
+        let before = std::mem::take(&mut self.hoisted);
+        let mut value = |e: &HirExpr| {
+            let value = match ty {
+                PType::Bool => self.emit_bool(e),
+                _ => self.emit_val_expected(e, Some(ty)),
+            };
+            (std::mem::take(&mut self.hoisted), value)
+        };
+        let (then, other) = (value(&parts[1]), value(&parts[2]));
+        self.hoisted = before;
+        let ty = self.types.format_ptype(self.core, ty, false);
+        if then.0.is_empty() && other.0.is_empty() {
+            return format!("(if {cond} then {} else {} : {ty})", then.1, other.1);
+        }
+        let tmp = self.fresh_tmp("if");
+        self.hoisted
+            .push(format!("let {tmp} : {ty} ← if {cond} then do"));
+        for (end, (needed, value)) in [("  else do", then), ("", other)] {
+            self.hoisted
+                .extend(needed.into_iter().map(|line| format!("    {line}")));
+            self.hoisted.push(format!("    pure ({value})"));
+            if !end.is_empty() {
+                self.hoisted.push(end.to_string());
+            }
+        }
+        tmp
+    }
+
     fn emit_collection(&mut self, op: CollectionOp, args: &[HirExpr], ty: &PType) -> String {
+        if let Some((field, field_ty)) = changed_field(op, ty) {
+            let record = self.emit_val_expected(&args[0], Some(ty));
+            let value = self.emit_val_expected(&args[1], Some(field_ty));
+            return format!("{{ {record} with {field} := {value} }}");
+        }
         if op == CollectionOp::Literal {
             let types = part_types(ty);
             let mut parts = Vec::with_capacity(args.len());
@@ -2233,6 +2316,7 @@ impl<'a> HandlerExprCtx<'a> {
             }
             HirExprKind::Keys(inner) => format!("({}).keySet.support", self.emit_val(inner)),
             HirExprKind::Values(inner) => format!("({}).values", self.emit_val(inner)),
+            HirExprKind::If(parts) => self.emit_if(parts, &e.ty),
             HirExprKind::Collection { op, args } => self.emit_collection(*op, args, &e.ty),
             HirExprKind::Sizeof(inner) => match &inner.ty {
                 PType::Seq(_) => format!("(Int.ofNat ({}).length)", self.emit_val(inner)),
@@ -2622,6 +2706,7 @@ fn subst_hir_expr(expr: &HirExpr, map: &BTreeMap<VarId, HirExpr>) -> HirExpr {
         HirExprKind::Tuple(es) => {
             HirExprKind::Tuple(es.iter().map(|a| subst_hir_expr(a, map)).collect())
         }
+        HirExprKind::If(es) => HirExprKind::If(es.iter().map(|a| subst_hir_expr(a, map)).collect()),
         HirExprKind::Collection { op, args } => HirExprKind::Collection {
             op: *op,
             args: args.iter().map(|a| subst_hir_expr(a, map)).collect(),

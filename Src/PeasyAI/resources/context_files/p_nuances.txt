@@ -21,7 +21,7 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
 12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
 13. The `ignore` statement must list the event names: `ignore eventList;`.
-14. Formatted strings use a specific syntax: `format("formatString {0} {1}", arg1, arg2)`.
+14. Text with values is written `f"id {req.id} of {names.size()}"`. `{{` is a brace.
 15. A named tuple with one field is written `(reqId = 10)`, and a tuple without names `(10,)`.
 16. User defined types are assigned values using named tuples as detailed in <create_named_tuple_value></create_named_tuple_value> tags.
 17. Do NOT access functions contained inside of other machines.

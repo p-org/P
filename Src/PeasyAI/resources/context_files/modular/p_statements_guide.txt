@@ -86,7 +86,7 @@ format ("requestId {0} is not in the requests set = {1}", requestId, allRequests
 <about_print_statement>
 Print statements can be used for writing or printing log messages into the error traces (especially for debugging purposes).
 Syntax:: print expr;
-expr must be a string. Use format to print other values.
+expr must be a string. Use an f-string to print other values: `print f"{x}";`.
 The print statement must have an expression of type string.
 
 Here is an example of print statement that prints "Hello World!" in the execution trace log:
@@ -97,7 +97,7 @@ print "Hello World!";
 Here is an example of print statement that prints formatted string message "Hello World to You!!" in the execution trace log:
 <print_formatted_string_example>
 x = "You";
-print format("Hello World to {0}!!", x);
+print f"Hello World to {x}!!";
 </print_formatted_string_example>
 </about_print_statement>
 
@@ -120,7 +120,7 @@ Here is an example of while loop iterating over collection:
 i = 0;
 while (i < sizeof(s))
 {
-    print format("{0}", s[i]);
+    print f"{s[i]}";
     i = i + 1;
 }
 </while_iterating_over_collection_example>
@@ -147,6 +147,14 @@ else
     x = x + 1;
 }
 </if_else_statement_example>
+
+`if` can also give a value. Then it always has an `else`, and there is no `c ? a : b`.
+Syntax:: if (expr) value else value
+<if_value_example>
+fun Larger(a: int, b: int): int {
+  return if (a > b) a else b;
+}
+</if_value_example>
 </about_if_then_else_statement>
 
 <about_switch_statement>
@@ -244,8 +252,8 @@ var b: seq[string];
 b += (0, "b");
 a = b; // copy value
 a += (1, "a");
-print format("{0}", a); // will print ["b", "a"]
-print format("{0}", b); // will print ["b"]
+print f"{a}"; // will print [b, a]
+print f"{b}"; // will print [b]
 </assignment_example>
 
 Here is another example of assignment:
@@ -485,7 +493,7 @@ Here is a non-exhaustive list of the P syntax rules that you should strictly adh
 11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
 12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
 13. The `ignore` statement must list the event names: `ignore eventList;`.
-14. Formatted strings use a specific syntax: `format("formatString {0} {1}", arg1, arg2)`.
+14. Text with values is written `f"id {req.id} of {names.size()}"`. `{{` is a brace.
 15. A named tuple with one field is written `(reqId = 10)`, and a tuple without names `(10,)`.
 16. User defined types are assigned values using named tuples as detailed in <create_named_tuple_value></create_named_tuple_value> tags.
 17. Do NOT access functions contained inside of other machines.

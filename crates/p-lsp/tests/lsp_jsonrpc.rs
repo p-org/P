@@ -1711,6 +1711,93 @@ test tcA(n: int in [N, 9]) where (n > N) { system { M }; main M; }
     assert_eq!(details("const").len(), 1);
 }
 
+#[test]
+fn values_in_strings_ifs_and_with_have_hover_definition_and_rename() {
+    let uri = "file:///virtual/p_lsp_values/sample.p";
+    let text = "\
+type tReq = (id: int, name: string);
+machine M {
+    var req: tReq;
+    entry {
+        var count = 3;
+        req = if (count > 1) req with (id = count) else req;
+        print f\"é {count + 1} of {if (count > 2) req.id else Twice(count)} {{count}}\";
+    }
+    fun Twice(n: int): int { return n * 2; }
+}
+";
+    let ask = |id: i64, method: &str, (line, character): (u32, u32), new_name: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": format!("textDocument/{method}"),
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "newName": new_name
+            }
+        })
+    };
+    let at = |needle: &str| pos_of(text, needle);
+    let after = |before: &str, needle: &str| {
+        let (line, character) = pos_of(text, &format!("{before}{needle}"));
+        (line, character + before.encode_utf16().count() as u32)
+    };
+    let responses = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": "file:///virtual/p_lsp_values", "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument":
+                { "uri": uri, "languageId": "p", "version": 1, "text": text } }
+        }),
+        ask(2, "hover", at("count + 1"), ""),
+        ask(3, "hover", after("with (", "id = "), ""),
+        ask(4, "definition", at("Twice(count)"), ""),
+        ask(5, "rename", at("count = 3"), "total"),
+        json!({ "jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    ]);
+    let result = |id| &find_response(&responses, id)["result"];
+    for (id, shown) in [
+        (2, "```p\nvar count: int\n```\n\nlocal variable"),
+        (3, "```p\nint\n```"),
+    ] {
+        assert_eq!(result(id)["contents"]["value"], shown, "{id}");
+    }
+    let (line, character) = at("Twice(n: int)");
+    assert_eq!(
+        result(4)["range"]["start"],
+        json!({ "line": line, "character": character })
+    );
+    let mut places: Vec<(u64, u64)> = (result(5)["changes"][uri].as_array().unwrap().iter())
+        .map(|e| {
+            let start = &e["range"]["start"];
+            (
+                start["line"].as_u64().unwrap(),
+                start["character"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    places.sort_unstable();
+    let expected = [
+        at("count = 3"),
+        after("if (", "count > 1"),
+        after("id = ", "count)"),
+        at("count + 1"),
+        after("if (", "count > 2"),
+        after("Twice(", "count)"),
+    ];
+    let expected = expected.map(|(l, c)| (u64::from(l), u64::from(c)));
+    assert_eq!(places, expected);
+}
+
 fn escape_ptr(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")
 }

@@ -557,6 +557,73 @@ test tcA(n: int in [1, N]) {
 }
 
 #[test]
+fn formats_if_values_with_and_fstrings() {
+    let src = r#"
+machine M{entry{
+x=if(x>1)2 else 3+4;
+x=(if (x>1) 2 else 3)+4+(if(y)1 else 2);
+x=-(if(y)1 else 2);
+x=(if(y)r else s).x;
+x=if(a)if(b)1 else 2 else if(c)3 else 4;
+r=r with(x=1,y=[1,2,],);
+r=(r with (x=1))with(y=z);
+x=(if(y)r else s with(x=1));
+r=(if(y)r else s)with(x=1);
+x=-r.x; y=!(r with(x=1)).b;
+print f"a {x+1} b {r . x} {{c}} \" \n é {if(x>1)"m\"{" else "one"}";
+print f"{ {1,2} }{x in{1}}{ {1:f"{ x }"} }";
+print f""; print f"{x}";
+x=/* a */ if /* b */ ( /* c */ x>1 /* d */ ) /* e */ 1 /* f */ else /* g */ 2 /* h */;
+r=r /* a */ with /* b */ ( /* c */ x /* d */ = /* e */ 1 /* f */ ) /* g */;
+x=if(y) // one
+1
+// two
+else 2; // three
+r=r with( // one
+x=1, // two
+y=2 // three
+);
+if(if(y)true else false){}
+assert (if(y)true else false)&&y&&if(y)true else false,f"x {x}";
+}}
+"#;
+    let expected = r#"machine M {
+    entry {
+        x = if (x > 1) 2 else 3 + 4;
+        x = (if (x > 1) 2 else 3) + 4 + (if (y) 1 else 2);
+        x = -(if (y) 1 else 2);
+        x = (if (y) r else s).x;
+        x = if (a) if (b) 1 else 2 else if (c) 3 else 4;
+        r = r with (x = 1, y = [1, 2]);
+        r = r with (x = 1) with (y = z);
+        x = if (y) r else s with (x = 1);
+        r = (if (y) r else s) with (x = 1);
+        x = -r.x;
+        y = !r with (x = 1).b;
+        print f"a {x + 1} b {r.x} {{c}} \" \n é {if (x > 1) "m\"{" else "one"}";
+        print f"{ {1, 2} }{x in {1}}{ {1: f"{x}"} }";
+        print f"";
+        print f"{x}";
+        x = /* a */ if (/* b */ /* c */ x > 1 /* d */) /* e */ 1 /* f */ else /* g */ 2 /* h */;
+        r = r /* a */ /* b */ with (/* c */ x /* d */ = /* e */ 1 /* f */) /* g */;
+        x = if (y) // one
+            1
+            // two
+            else 2; // three
+        r = r with ( // one
+            x = 1, // two
+            y = 2 // three
+        );
+        if (if (y) true else false) {}
+        assert (if (y) true else false) && y && (if (y) true else false), f"x {x}";
+    }
+}
+"#;
+    let formatted = assert_format_invariants("value_forms", src, &FormatOptions::default());
+    assert_eq!(formatted, expected);
+}
+
+#[test]
 fn formats_module_algebra_strings_and_floats() {
     let src = r#"
 event eA;

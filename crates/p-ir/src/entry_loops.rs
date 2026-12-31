@@ -231,6 +231,14 @@ impl<'a> Flow<'a> {
                     true
                 }
             }
+            HirExprKind::If(parts) => {
+                let (cond, values) = parts.split_at(1);
+                // Only one of the two values is computed.
+                self.exprs(cond) && {
+                    let goes_on: Vec<bool> = values.iter().map(|v| self.expr(v)).collect();
+                    goes_on.contains(&true)
+                }
+            }
             HirExprKind::Binary { lhs, rhs, .. }
             | HirExprKind::Index {
                 base: lhs,

@@ -226,6 +226,7 @@ fn expr_uses_ghost_or_verif_inner(
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::New { args: es, .. }
         | HirExprKind::Call { args: es, .. } => es
             .iter()
@@ -259,6 +260,7 @@ pub(crate) fn expr_has_effects(expr: &HirExpr) -> bool {
         HirExprKind::Tuple(es)
         | HirExprKind::Format { args: es, .. }
         | HirExprKind::Collection { args: es, .. }
+        | HirExprKind::If(es)
         | HirExprKind::PureCall { args: es, .. } => es.iter().any(expr_has_effects),
         HirExprKind::NamedTuple(fs) => fs.iter().any(|(_, e)| expr_has_effects(e)),
         _ => false,
@@ -1111,6 +1113,12 @@ fn emit_expr_inner(ctx: &mut EmitCtx<'_>, expr: &HirExpr, expected_ty: Option<&P
             format!("(({code}).len() as i64)")
         }
         HirExprKind::Collection { op, args } => emit_collection(ctx, *op, args, &expr.ty),
+        HirExprKind::If(parts) => {
+            let cond = emit_expr(ctx, &parts[0], None);
+            let then = emit_expr(ctx, &parts[1], Some(&expr.ty));
+            let other = emit_expr(ctx, &parts[2], Some(&expr.ty));
+            format!("(if {cond} {{ {then} }} else {{ {other} }})")
+        }
         HirExprKind::Default(ty) => ctx.reg.default_expr(ty, ctx.qualify_types),
         HirExprKind::New { interface, args } => {
             let new = emit_new_machine(ctx, *interface, args);
@@ -1255,8 +1263,10 @@ fn emit_collection(
     args: &[HirExpr],
     ty: &PType,
 ) -> String {
-    if op == CollectionOp::Literal {
-        return emit_literal(ctx, args, ty);
+    match op {
+        CollectionOp::Literal => return emit_literal(ctx, args, ty),
+        CollectionOp::With(place) => return emit_with(ctx, args, place, ty),
+        _ => {}
     }
     let err = ctx.step_err();
     let key_ty = match args.first().map(|a| &a.ty) {
@@ -1290,6 +1300,24 @@ fn emit_collection(
         _ => unreachable!("semantic analysis checks the number of arguments"),
     };
     format!("{{ {lets}{value} }}")
+}
+
+/// `args` holds the record and the new value of the field at `place`.
+fn emit_with(ctx: &mut EmitCtx<'_>, args: &[HirExpr], place: usize, ty: &PType) -> String {
+    let field_ty = match ty {
+        PType::NamedTuple(fields) => fields.get(place).map(|(_, t)| t),
+        _ => None,
+    };
+    let name = (ctx.reg.named_tuple_def(ty))
+        .and_then(|def| def.fields.get(place))
+        .map(|(_, name, _)| name.clone())
+        .unwrap_or_default();
+    let (record, value) = (ctx.next_tmp("r"), ctx.next_tmp("c"));
+    let base = emit_expr(ctx, &args[0], Some(ty));
+    let new = emit_expr(ctx, &args[1], field_ty);
+    format!(
+        "{{ let mut {record} = {base}; let {value} = {new}; {record}.{name} = {value}; {record} }}"
+    )
 }
 
 fn emit_literal(ctx: &mut EmitCtx<'_>, args: &[HirExpr], ty: &PType) -> String {

@@ -231,6 +231,7 @@ impl Search<'_> {
             }
             HirExprKind::Quant { body, .. } => self.expr(body),
             HirExprKind::Format { args, .. }
+            | HirExprKind::If(args)
             | HirExprKind::Collection { args, .. }
             | HirExprKind::Tuple(args) => {
                 args.iter().for_each(|a| self.expr(a));

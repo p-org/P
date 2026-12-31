@@ -23,6 +23,7 @@ use crate::index::SymbolRef;
 use crate::literals::has_literal;
 use crate::methods::Pop;
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
+use crate::values::plain_text;
 
 /// Runs Pass 2A: per-machine structural validation (`start` state, handler arity, payload matching,
 /// static/foreign handler prohibition).
@@ -2450,7 +2451,25 @@ impl<'a> BodyChecker<'a> {
             Expr::Format {
                 template,
                 args,
+                is_fstring: true,
                 span,
+            } if args.is_empty() => Ok(HirExpr {
+                kind: HirExprKind::String(plain_text(template)),
+                ty: PType::String,
+                span: *span,
+            }),
+            Expr::If {
+                cond,
+                then,
+                other,
+                span,
+            } => self.check_if_expr([cond, then, other], expected, *span),
+            Expr::With { base, fields, span } => self.check_with(base, fields, expected, *span),
+            Expr::Format {
+                template,
+                args,
+                span,
+                ..
             } => {
                 let mut hargs = Vec::with_capacity(args.len());
                 for a in args {
@@ -3967,6 +3986,15 @@ impl<'a> BodyChecker<'a> {
             | Expr::New { args: es, .. }
             | Expr::Call { args: es, .. } => es.iter().any(|e| self.expr_uses_verif_syntax(e)),
             Expr::NamedTuple(fs, _) => fs.iter().any(|(_, e)| self.expr_uses_verif_syntax(e)),
+            Expr::With { base, fields, .. } => {
+                self.expr_uses_verif_syntax(base)
+                    || fields.iter().any(|(_, e)| self.expr_uses_verif_syntax(e))
+            }
+            Expr::If {
+                cond, then, other, ..
+            } => [cond, then, other]
+                .into_iter()
+                .any(|e| self.expr_uses_verif_syntax(e)),
             Expr::Map(pairs, _) => pairs
                 .iter()
                 .any(|(k, v)| self.expr_uses_verif_syntax(k) || self.expr_uses_verif_syntax(v)),
@@ -4256,9 +4284,9 @@ fn only_reads(e: &HirExpr) -> bool {
         | HirExprKind::Cast { expr: e, .. } => only_reads(e),
         HirExprKind::Index { base, index } => only_reads(base) && only_reads(index),
         HirExprKind::Binary { lhs, rhs, .. } => only_reads(lhs) && only_reads(rhs),
-        HirExprKind::Tuple(es) | HirExprKind::Collection { args: es, .. } => {
-            es.iter().all(only_reads)
-        }
+        HirExprKind::Tuple(es)
+        | HirExprKind::If(es)
+        | HirExprKind::Collection { args: es, .. } => es.iter().all(only_reads),
         HirExprKind::NamedTuple(es) => es.iter().all(|(_, e)| only_reads(e)),
         _ => false,
     }

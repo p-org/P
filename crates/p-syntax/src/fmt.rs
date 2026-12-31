@@ -2561,6 +2561,8 @@ impl<'a> Formatter<'a> {
     fn format_expr(&mut self, expr: &Expr, parent_min_bp: u8, allow_open_binder: bool) {
         let needs_parens = match expr {
             Expr::Quant { .. } | Expr::NewSends { .. } => !allow_open_binder,
+            // `a + (if (c) 1 else 2)` is clearer, even where nothing follows.
+            Expr::If { .. } => parent_min_bp > 0 || !allow_open_binder,
             _ => expr_bp(expr) < parent_min_bp,
         };
 
@@ -2586,9 +2588,56 @@ impl<'a> Formatter<'a> {
             Expr::Null(_) => self.out.push_str("null"),
             Expr::String(s, _) => self.write_escaped_string(s),
             Expr::Format {
+                is_fstring: true,
+                args,
+                span,
+                ..
+            } => self.format_fstring(args, *span),
+            Expr::If {
+                cond,
+                then,
+                other,
+                span,
+            } => {
+                self.out.push_str("if (");
+                self.flush_inline_comments(cond.span().start, Some(span.start + 2), true, false);
+                self.format_expr(cond, 0, true);
+                let (cond_end, then_end) = (cond.span().end, then.span().end);
+                let paren = self
+                    .find_token_in_range(TokenKind::RParen, cond_end, then.span().start)
+                    .map_or(cond_end, |t| t.span.end);
+                self.flush_inline_comments(paren, Some(cond_end), false, true);
+                self.out.push_str(") ");
+                self.flush_inline_comments(then.span().start, Some(paren), true, false);
+                self.format_expr(then, 0, true);
+                let word = self
+                    .find_token_in_range(TokenKind::Else, then_end, other.span().start)
+                    .map_or(then_end, |t| t.span.end);
+                self.flush_inline_comments(word, Some(then_end), false, false);
+                self.push_space_unless_line_indent();
+                self.out.push_str("else ");
+                self.flush_inline_comments(other.span().start, Some(word), true, false);
+                self.format_expr(other, 0, allow_open_binder);
+            }
+            Expr::With { base, fields, span } => {
+                self.format_expr(base, 100, false);
+                let paren = (fields.first())
+                    .and_then(|(f, _)| {
+                        self.find_token_in_range(TokenKind::LParen, base.span().end, f.span.start)
+                    })
+                    .map_or(base.span().end, |t| t.span.end);
+                self.flush_inline_comments(paren, Some(base.span().end), false, false);
+                self.push_space_unless_line_indent();
+                self.out.push_str("with (");
+                let prev_end = self.format_named_values(fields, paren);
+                self.flush_inline_comments(span.end, Some(prev_end), false, true);
+                self.out.push(')');
+            }
+            Expr::Format {
                 template,
                 args,
                 span,
+                ..
             } => {
                 self.out.push_str("format(");
                 let tmpl_tok = self
@@ -2648,34 +2697,8 @@ impl<'a> Formatter<'a> {
             }
             Expr::NamedTuple(fields, sp) => {
                 self.out.push('(');
-                let mut prev_end = Some(sp.start + 1);
-                for (i, (fname, val)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        let comma = prev_end.and_then(|pe| {
-                            self.find_token_in_range(TokenKind::Comma, pe, fname.span.start)
-                                .map(|t| t.span)
-                        });
-                        if let Some(c) = comma {
-                            self.flush_inline_comments(c.start, prev_end, false, false);
-                            prev_end = Some(c.end);
-                        }
-                        self.out.push_str(", ");
-                    }
-                    self.flush_inline_comments(fname.span.start, prev_end, true, false);
-                    self.out.push_str(fname.as_str());
-                    let eq = self
-                        .find_token_in_range(TokenKind::Eq, fname.span.end, val.span().start)
-                        .map(|t| t.span);
-                    if let Some(eqs) = eq {
-                        self.flush_inline_comments(eqs.start, Some(fname.span.end), false, false);
-                    }
-                    self.push_space_unless_line_indent();
-                    self.out.push_str("= ");
-                    self.flush_inline_comments(val.span().start, eq.map(|s| s.end), true, false);
-                    self.format_expr(val, 0, true);
-                    prev_end = Some(val.span().end);
-                }
-                self.flush_inline_comments(sp.end, prev_end, false, true);
+                let prev_end = self.format_named_values(fields, sp.start + 1);
+                self.flush_inline_comments(sp.end, Some(prev_end), false, true);
                 self.out.push(')');
             }
             Expr::FieldAccess { base, field, .. } => {
@@ -3843,6 +3866,67 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    /// The text of an f-string stays as it is, and the values in it are formatted.
+    fn format_fstring(&mut self, args: &[Expr], span: Span) {
+        let mut pos = span.start;
+        for arg in args {
+            let kinds = [TokenKind::FStringOpen, TokenKind::FStringMiddle];
+            let text = (kinds.into_iter())
+                .find_map(|kind| self.find_token_in_range(kind, pos, arg.span().start));
+            if let Some(text) = text {
+                let raw = self.slice(text.span).to_string();
+                self.out.push_str(&raw);
+            }
+            // `{{` would be a brace in the text.
+            let value = self.out.len();
+            self.format_expr(arg, 0, true);
+            if self.out[value..].starts_with('{') {
+                self.out.insert(value, ' ');
+                self.out.push(' ');
+            }
+            pos = arg.span().end;
+        }
+        let kind = match args.is_empty() {
+            true => TokenKind::FStringLit,
+            false => TokenKind::FStringClose,
+        };
+        if let Some(text) = self.find_token_in_range(kind, pos, span.end) {
+            let raw = self.slice(text.span).to_string();
+            self.out.push_str(&raw);
+        }
+    }
+
+    /// `a = 1, b = 2`. Gives the end of the last value.
+    fn format_named_values(&mut self, fields: &[(Ident, Expr)], start_after: u32) -> u32 {
+        let mut prev_end = start_after;
+        for (i, (fname, val)) in fields.iter().enumerate() {
+            if i > 0 {
+                let comma = self
+                    .find_token_in_range(TokenKind::Comma, prev_end, fname.span.start)
+                    .map(|t| t.span);
+                if let Some(c) = comma {
+                    self.flush_inline_comments(c.start, Some(prev_end), false, false);
+                    prev_end = c.end;
+                }
+                self.out.push_str(", ");
+            }
+            self.flush_inline_comments(fname.span.start, Some(prev_end), true, false);
+            self.out.push_str(fname.as_str());
+            let eq = self
+                .find_token_in_range(TokenKind::Eq, fname.span.end, val.span().start)
+                .map(|t| t.span);
+            if let Some(eqs) = eq {
+                self.flush_inline_comments(eqs.start, Some(fname.span.end), false, false);
+            }
+            self.push_space_unless_line_indent();
+            self.out.push_str("= ");
+            self.flush_inline_comments(val.span().start, eq.map(|s| s.end), true, false);
+            self.format_expr(val, 0, true);
+            prev_end = val.span().end;
+        }
+        prev_end
+    }
+
     fn format_binary(
         &mut self,
         op: BinOp,
@@ -4085,8 +4169,9 @@ fn expr_bp(expr: &Expr) -> u8 {
         | Expr::MethodCall { .. }
         | Expr::TupleAccess { .. }
         | Expr::Index { .. }
+        | Expr::With { .. }
         | Expr::Is { .. } => 100,
-        Expr::Quant { .. } | Expr::NewSends { .. } => 0,
+        Expr::Quant { .. } | Expr::NewSends { .. } | Expr::If { .. } => 0,
         _ => 110,
     }
 }
@@ -4098,6 +4183,7 @@ fn expr_ends_with_received(expr: &Expr) -> bool {
         | Expr::Inflight(expr, _)
         | Expr::Sent(expr, _)
         | Expr::NewSends { body: expr, .. }
+        | Expr::If { other: expr, .. }
         | Expr::Quant { body: expr, .. } => expr_ends_with_received(expr),
         Expr::Binary { rhs, .. } => expr_ends_with_received(rhs),
         Expr::Targets { target, .. } => expr_ends_with_received(target),

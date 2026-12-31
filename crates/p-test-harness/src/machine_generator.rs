@@ -419,6 +419,10 @@ impl Gen {
         }
         let n = self.rng.gen_range(depth.min(2) + 1);
         let d = depth.saturating_sub(1);
+        if depth > 0 && self.chance(20) {
+            let (cond, then) = (self.expr(&Ty::Bool, 1), self.typed(ty, d));
+            return format!("(if ({cond}) {then} else {})", self.typed(ty, d));
+        }
         match ty {
             Ty::Seq(t) => {
                 let parts: Vec<String> = (0..n).map(|_| self.typed(t, d)).collect();
@@ -448,6 +452,11 @@ impl Gen {
                 format!("({})", parts.join(", "))
             }
             Ty::Named(fs) => {
+                let records = self.places(ty, true);
+                if !records.is_empty() && self.chance(60) {
+                    let record = self.pick(&records).clone();
+                    return self.with(record, fs, d);
+                }
                 let parts: Vec<String> = fs
                     .iter()
                     .map(|(n, t)| format!("{n} = {}", self.typed(t, d)))
@@ -456,6 +465,17 @@ impl Gen {
             }
             _ => self.expr(ty, depth),
         }
+    }
+
+    /// `record` with new values for some of its fields, in any order.
+    fn with(&mut self, record: String, fields: &[(&'static str, Ty)], depth: usize) -> String {
+        let first = self.rng.gen_range(fields.len());
+        let n = 1 + self.rng.gen_range(fields.len());
+        let parts: Vec<String> = (0..n)
+            .map(|i| &fields[(first + i) % fields.len()])
+            .map(|(name, ty)| format!("{name} = {}", self.typed(ty, depth)))
+            .collect();
+        format!("({record} with ({}))", parts.join(", "))
     }
 
     /// Paths to values of type `ty` that are always there: a variable, or a tuple field in one.
@@ -648,6 +668,11 @@ impl Gen {
             }
         }
         let d = depth - 1;
+        // Both values have the same type, as nothing else may say which one is meant.
+        if !ty.has_subtypes() && self.chance(8) {
+            let (cond, then) = (self.expr(&Ty::Bool, d), self.expr(ty, d));
+            return format!("(if ({cond}) {then} else {})", self.expr(ty, d));
+        }
         match ty {
             Ty::Bool => self.bool_expr(d),
             // The call changes the field on its left.
@@ -703,7 +728,12 @@ impl Gen {
                     format!("({lhs} + {rhs})")
                 } else {
                     let (a, b) = (self.format_arg(d), self.format_arg(d));
-                    format!("format(\"{{0}}|{{1}}\", {a}, {b})")
+                    if self.chance(50) {
+                        // `{{` is a brace in the text, so a value never comes right after a `{`.
+                        format!("f\"{{{{ {{ {a} }}|{{ {b} }}\"")
+                    } else {
+                        format!("format(\"{{0}}|{{1}}\", {a}, {b})")
+                    }
                 }
             }
             Ty::Color => {
@@ -844,7 +874,9 @@ impl Gen {
                     return self.literal(&Ty::Bool, 0);
                 };
                 let mut rhs = self.typed(&ty, d);
-                if self.chance(50) {
+                // On the left, nothing says yet that both sides of an `if` can be an `any`.
+                let needs_type = ty.has_subtypes() && rhs.contains("(if (");
+                if self.chance(50) && !needs_type {
                     std::mem::swap(&mut lhs, &mut rhs);
                 }
                 format!("({lhs} {} {rhs})", self.pick(&["==", "!="]))

@@ -328,7 +328,7 @@ fn program(model: &Model, forbidden: Option<&[i64]>) -> String {
         annotation(model.collector)
     );
     let check = forbidden.map_or(String::new(), |log| {
-        let mut same = format!("sizeof(log) == {}", log.len());
+        let mut same = format!("log.size() == {}", log.len());
         for (i, n) in log.iter().enumerate() {
             let _ = write!(same, " && log[{i}] == {n}");
         }
@@ -337,7 +337,7 @@ fn program(model: &Model, forbidden: Option<&[i64]>) -> String {
     for e in 0..EVENTS {
         let _ = writeln!(
             out,
-            "    on e{e} do (n: int) {{ log += (sizeof(log), {} + n); {check}}}",
+            "    on e{e} do (n: int) {{ log.append({} + n); {check}}}",
             10 * e
         );
     }
@@ -371,7 +371,7 @@ fn program(model: &Model, forbidden: Option<&[i64]>) -> String {
                 };
             }
             if let Some(body) = &state.idle {
-                let _ = writeln!(out, "    on null do {{ {}goto S2; }}", text(body));
+                let _ = writeln!(out, "    on idle do {{ {}goto S2; }}", text(body));
             }
             for (i, action) in state.actions.iter().enumerate() {
                 let fair = if action.fair { "fair " } else { "" };
@@ -387,9 +387,9 @@ fn program(model: &Model, forbidden: Option<&[i64]>) -> String {
         }
         let _ = writeln!(out, "  state S2 {{ ignore {all}; }}\n}}");
     }
-    let mut boot = "peers += (0, new C()); ".to_string();
-    for (i, kind) in model.workers.iter().enumerate() {
-        let _ = write!(boot, "peers += ({}, new W{kind}()); ", i + 1);
+    let mut boot = "peers.append(new C()); ".to_string();
+    for kind in &model.workers {
+        let _ = write!(boot, "peers.append(new W{kind}()); ");
     }
     for i in 1..=model.workers.len() {
         let _ = write!(boot, "send peers[{i}], eInit, peers; ");
@@ -911,7 +911,7 @@ machine Main {{
     {action} down when n > 9 {{ n = n - 10; announce eDone; }}
   }}
 }}
-test tc [main=Main]: assert Ends in {{ Main }};
+test tc {{ system {{ Main }}; main Main; check Ends; }}
 "
         )
     };
@@ -1055,7 +1055,7 @@ fn pool(seed: u64, forbidden: Option<&[i64]>) -> (String, BufferKind) {
     };
     let workers = 2 + usize::from(rng.gen_bool(1, 5));
     let check = forbidden.map_or(String::new(), |log| {
-        let mut same = format!("sizeof(log) == {}", log.len());
+        let mut same = format!("log.size() == {}", log.len());
         for (i, n) in log.iter().enumerate() {
             let _ = write!(same, " && log[{i}] == {n}");
         }
@@ -1067,12 +1067,12 @@ event eOne: Request; event eTwo: Request; event eAnswer: int; event eLog: int;
 event eSent; event eStart;
 machine C{} {{
   var log: seq[int];
-  start state S {{ on eLog do (n: int) {{ log += (sizeof(log), n); {check} }} }}
+  start state S {{ on eLog do (n: int) {{ log.append(n); {check} }} }}
 }}
-machine Hub{} {{
-  var c: machine; var last: machine; var known: set[machine];
+machine Hub(c: machine){} {{
+  var last: machine; var known: set[machine];
   start state First {{
-    entry (x: machine) {{ c = x; }}
+    entry {{ }}
     {first}
   }}
   state Second {{
@@ -1081,14 +1081,14 @@ machine Hub{} {{
     on eTwo do (m: Request) {{ {on_two} }}
   }}
 }}
-machine Worker{} {{
-  var c: machine; var x: int;
+machine Worker(first: machine, c: machine, boss: machine){} {{
+  var x: int;
   start state S {{
-    entry (arg: (hub: machine, c: machine, boss: machine)) {{
+    entry {{
       var hub: machine;
-      hub = arg.hub; c = arg.c;
+      hub = first;
       {entry}
-      send arg.boss, eSent;
+      send boss, eSent;
     }}
     on eAnswer do (n: int) {{ {on_answer} }}
   }}
@@ -1099,7 +1099,7 @@ machine Main {{
     entry {{
       var c: machine; var i: int;
       c = new C(); hub = new Hub(c);
-      while (i < {workers}) {{ new Worker((hub = hub, c = c, boss = this)); i = i + 1; }}
+      while (i < {workers}) {{ new Worker(hub, c, this); i = i + 1; }}
     }}
     on eSent do {{ ready = ready + 1; if (ready == {workers}) {{ send hub, eStart; }} }}
   }}

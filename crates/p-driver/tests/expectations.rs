@@ -547,7 +547,7 @@ test tcNot { system { Counter }; main Driver(1); expect violation small; }";
 fn the_list_of_other_bugs_is_short() {
     let src = "
 event e;
-machine D { start state S { entry { var x = choose(9); assert x > 8, format(\"bug {0}\", x); } } }
+machine D { start state S { entry { var x = choose(9); assert x > 8, f\"bug {x}\"; } } }
 invariant never: forall (d: D) :: true;
 test tc { system { D }; main D; expect violation never; }";
     for mode in ["pex", "bfs", "bugfinding"] {
@@ -584,7 +584,7 @@ fn a_bug_at_the_start_or_the_end_of_a_run_is_another_bug() {
     let src = "
 event e;
 machine Early { start state S { entry { assert false, \"early\"; } } }
-machine Stuck { start state S { entry { receive { case e: { } } } } }
+machine Stuck { start state S { entry { receive { case e { } } } } }
 machine Loud { start state S { entry { send this, e; } ignore e; } }
 spec Bad observes e { start state S { entry { assert false, \"bad\"; } ignore e; } }
 spec Good observes e { start state S { ignore e; } }

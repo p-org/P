@@ -70,18 +70,17 @@ fn source(seed: u64, probe: usize) -> String {
     } else {
         actors
     };
-    let (_, test) = (model.source.split_once("test tcGen [main=Main]: ")).expect("one test");
-    let machines = test.split_once("{ Main, ").expect("the machines").1;
-    let machines = machines.split_once(" }").expect("the end of them").0;
-    let own = (test.strip_prefix("assert "))
-        .map(|rest| format!("check {};", rest.split_once(' ').expect("a name").0));
-    let (before, after) = match seed % 2 {
-        0 => (own.unwrap_or_default(), String::new()),
-        _ => (String::new(), own.unwrap_or_default()),
+    let (_, test) = (model.source.split_once("test tcGen { ")).expect("one test");
+    let (setup, own) = test.split_once("main Main;").expect("the main machine");
+    let own = own.split_once('}').expect("the end of the test").0;
+    let (before, after) = if seed.is_multiple_of(2) {
+        (own, "")
+    } else {
+        ("", own)
     };
     format!(
-        "{}\nspec Probe {spec}\ntest tcProbe {{ system {{ {machines} }}; main Main; {before} \
-         check Probe; {after} expect violation Probe; }}\n",
+        "{}\nspec Probe {spec}\ntest tcProbe {{ {setup} main Main; {before} check Probe; {after} \
+         expect violation Probe; }}\n",
         model.source
     )
 }

@@ -317,10 +317,10 @@ Proof {
 fn formats_plean_verification_and_ghost_constructs() {
     let src = r#"
 ghost event eGhost: option[int];
-paxiom quorum_nonempty: forall (x: int) :: x > 0 ==> x >= 1;
-axiom true;
-init-holds forall (n: Node) :: stateOf(n) == 0;
-init-condition true;
+axiom quorum_nonempty: forall (x: int) :: x > 0 ==> x >= 1;
+axiom trivial: true;
+init forall (n: Node) :: n is Idle;
+init true;
 pure inc(x: int): int = x + 1;
 pure uninterpreted(x: int): bool;
 
@@ -336,7 +336,6 @@ machine Node {
     start state Idle {
         entry {
             var i: int;
-            var p: Node;
             while (i < 5)
                 invariant bound: i <= 5;
                 done_with i >= 5;
@@ -346,12 +345,12 @@ machine Node {
                 ghost announce eGhost, default(option[int]);
                 i = i + 1;
             }
-            foreach (p in peers)
-                invariant ok: new_sends e => inflight e;
+            for (p in peers)
+                invariant ok: forall new (e: event) :: inflight e;
             {
                 receive {
-                    case eGhost: (v: option[int]) {
-                        print format("val={0}", v);
+                    case eGhost (v: option[int]) {
+                        print f"val={v}";
                     }
                 }
             }
@@ -359,29 +358,29 @@ machine Node {
     }
 }
 
-Lemma helper {
-    invariant causal: forall (p: eGhost, q: eGhost) :: received(q) ==> p ≺ q && p <~ q;
+lemma helper {
+    invariant causal: forall (p: eGhost, q: eGhost) :: received(q) ==> p before q && !(q before p);
     invariant waits: forall (p: eGhost) :: unsent p ==> !unsent(p) || sent p;
 }
 
-Theorem safety {
+theorem safety {
     invariant s1: forall new (a: Node, b: Node) :: a == b || a != b;
 }
 
-Proof MainProof {
+proof MainProof {
     prove * using helper except s1;
     prove default using *;
 }
 "#;
     let formatted = assert_format_invariants("plean", src, &FormatOptions::default());
     assert!(formatted.contains("ghost event eGhost: option[int];"));
-    assert!(formatted.contains("paxiom quorum_nonempty:"));
-    assert!(formatted.contains("axiom true;"));
-    assert!(formatted.contains("init-holds forall (n: Node) :: stateOf(n) == 0;"));
-    assert!(formatted.contains("init-condition true;"));
+    assert!(formatted.contains("axiom quorum_nonempty:"));
+    assert!(formatted.contains("axiom trivial: true;"));
+    assert!(formatted.contains("init forall (n: Node) :: n is Idle;"));
+    assert!(formatted.contains("init true;"));
     assert!(formatted.contains("done_with i >= 5;"));
     assert!(formatted.contains("decreasing 5 - i;"));
-    assert!(formatted.contains("p ≺ q && p <~ q"));
+    assert!(formatted.contains("p before q && !(q before p)"));
     assert!(formatted.contains("unsent p ==> !unsent p || sent p;"));
 }
 
@@ -539,7 +538,7 @@ switch(c){case Color.RED{} default{}}
 on eA ,eB do( x ){ }
 };
 machine Other{
-start state S{ on eC goto S with(y){ }; on eD do(z:int){ receive{ case eA(w){ } case eB:(v){} ; } }; ignore eA; };
+start state S{ on eC goto S with(y){ }; on eD do(z:int){ receive{ case eA(w){ } case eB(v){} ; } }; ignore eA; };
 };
 test tcA(n:int in[ 1,N ]){system{M};main M;};
 "#;
@@ -579,7 +578,7 @@ machine Other {
         on eD do (z: int) {
             receive {
                 case eA (w) {}
-                case eB: (v) {}
+                case eB (v) {}
             }
         }
         ignore eA;
@@ -764,7 +763,8 @@ enum Status {
     ERR = -1
 }
 enum ShortEnum { A, B, C }
-param N, K: int;
+const N: int;
+const K: int;
 
 fun foreignFn(x: int): int creates IWorker;
 fun contractWithComments(x: int) // header comment
@@ -786,7 +786,7 @@ machine Interleaved sends eB; receives eA; sends; {
         ignore eA;
         on eA do OnEA;
         on eB goto Next;
-        on null goto Next with OnTransition;
+        on idle goto Next with OnTransition;
         on halt goto Next with (v: int) {
             ;
         }
@@ -800,11 +800,11 @@ machine Interleaved sends eB; receives eA; sends; {
             2;
         x = 1 /* c1 */ + /* c2 */ 2;
         m[0] = default(set[int]);
-        s += (0, x);
-        m[0] += (x);
-        m -= 0;
+        s.insert(0, x);
+        m[0].add(x);
+        m.remove(0);
         if (x > 0) {
-            x = sizeof(keys(m)) + sizeof(values(m));
+            x = m.size() + m.values().size();
         }
         // comment before else
         else if (x == 0) {
@@ -850,10 +850,15 @@ scenario Scen observes eA, eB {
     cold state Done {}
 }
 
-test param (N in [1, 2], K in [true, false]) assume (N > 0) (2 wise) tcWise [main=Interleaved]:
-    assert Scen in main Interleaved in { Interleaved };
+test tcWise (n: int in [1,2],k: int in [3, 4]) where (n > 0) cover 2 {
+  system { Interleaved }; main Interleaved; check Scen;
+  define N = n; define K = k; }
 
-test param (N in [1, 2]) pairwise tcPair [main=Interleaved]: { Interleaved };
+test tcPair(N_value: int in [1, 2]) cover 2 {
+  system { Interleaved };
+  main Interleaved;
+  define N = N_value;
+}
 "#;
     let formatted = assert_format_invariants("adversarial", src, &FormatOptions::default());
     assert!(formatted.contains("type tAlias = /* rhs type */ int;"));
@@ -862,8 +867,10 @@ test param (N in [1, 2]) pairwise tcPair [main=Interleaved]: { Interleaved };
     assert!(formatted.contains("machine Interleaved sends eB; receives eA; sends; {"));
     assert!(formatted.contains("on eA do OnEA;"));
     assert!(formatted.contains("on eB goto Next;"));
-    assert!(formatted.contains("on null goto Next with OnTransition;"));
-    assert!(formatted.contains("test param (N in [1, 2], K in [true, false]) assume (N > 0) (2 wise) tcWise [main = Interleaved]:"));
+    assert!(formatted.contains("on idle goto Next with OnTransition;"));
+    assert!(formatted.contains(
+        "test tcWise(n: int in [1, 2], k: int in [3, 4]) where n > 0 cover 2 {\n    system { Interleaved };\n"
+    ));
 }
 
 #[test]

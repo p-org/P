@@ -61,8 +61,8 @@ mod tests {
         let mut sm = SourceMap::new();
         let src = r#"
 ghost event eGhost: option[int];
-paxiom quorum_nonempty: true;
-init-holds forall (n: Node) :: stateOf(n) == 0;
+axiom quorum_nonempty: true;
+init forall (n: Node) :: n is Idle;
 machine Node {
   ghost var log: seq[int];
   start state Idle {
@@ -79,8 +79,8 @@ machine Node {
     }
   }
 }
-Theorem safety {
-  invariant causal: forall (p: ePing, q: ePong) :: received(q) ==> p ≺ q && p <~ q;
+theorem safety {
+  invariant causal: forall (p: ePing, q: ePong) :: received(q) ==> p before q && !(q before p);
 }
 "#;
         let fid = sm.add_file("plean_ext.p", src);
@@ -195,11 +195,11 @@ machine M {
   }
 }
 module forall = { M };
-paxiom forall: true;
-Theorem safety {
-  invariant causal: forall (p: ePing, q: ePong) :: received q && received(p) ==> p ≺ q;
+axiom forall: true;
+theorem safety {
+  invariant causal: forall (p: ePing, q: ePong) :: received q && received(p) ==> p before q;
 }
-Proof exists {
+proof exists {
   prove safety;
 }
 "#;
@@ -307,13 +307,13 @@ machine M {
     }
 
     #[test]
-    fn syx2_test_assume_received_parses_and_formats_idempotently() {
-        let src = r#"param received: bool;
+    fn syx2_test_where_received_parses_and_formats_idempotently() {
+        let src = r#"const received: bool;
 machine M {
     start state S {}
 }
-test param (received in [true, false]) assume (received) tc [main = M]: { M };
-test param (received in [true, false]) assume received tc2 [main = M]: { M };
+test tc(r: bool in [true, false]) where (received) { system { M }; main M; define received = r; }
+test tc2(received: bool in [true, false]) where received { system { M }; main M; }
 "#;
         let mut sm = SourceMap::new();
         let fid = sm.add_file("syx2.p", src);
@@ -321,8 +321,8 @@ test param (received in [true, false]) assume received tc2 [main = M]: { M };
         assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
         let fmt1 = format_p(src, &FormatOptions::default()).expect("format_p pass 1");
         assert!(
-            fmt1.contains("assume (received) tc"),
-            "expected parens kept around assume (received), got:\n{fmt1}"
+            fmt1.contains("test tc(r: bool in [true, false]) where received {"),
+            "got:\n{fmt1}"
         );
         let reparsed = parse(fid, &fmt1);
         assert!(
@@ -383,10 +383,9 @@ invariant t3: forall (e: eA, m: seq[N]) :: !e targets m[0];
     }
 
     #[test]
-    fn syx4_contextual_forall_exists_received_stateof_and_twise_assume() {
+    fn syx4_contextual_forall_exists_received_stateof_and_cover() {
         let mut sm = SourceMap::new();
         let src = r#"
-param x, y: bool;
 machine M {
   fun exists(): bool { return true; }
   fun forall(a: int): int { return a; }
@@ -404,12 +403,12 @@ machine M {
   }
 }
 invariant recv_field: forall (a: (f: event)) :: received (a).f;
-test param (x in [true, false], y in [true, false]) assume x && y (2 wise) tc [main = M]: { M };
+test tc(x: bool in [true, false], y: bool in [true, false]) where x && y cover 2 { system { M }; main M; }
 "#;
         let fid = sm.add_file("syx4.p", src);
         let out = parse(fid, src);
         assert!(out.errors.is_empty(), "unexpected errors: {:?}", out.errors);
-        let ast::TopDecl::Invariant(inv) = &out.file.decls[2] else {
+        let ast::TopDecl::Invariant(inv) = &out.file.decls[1] else {
             panic!("expected invariant");
         };
         let ast::Expr::Quant { body, .. } = &inv.body else {
@@ -422,7 +421,7 @@ test param (x in [true, false], y in [true, false]) assume x && y (2 wise) tc [m
             ),
             "expected received((a).f), got {body:?}"
         );
-        let ast::TopDecl::Test(td) = &out.file.decls[3] else {
+        let ast::TopDecl::Test(td) = &out.file.decls[2] else {
             panic!("expected test decl");
         };
         assert_eq!(td.twise, Some(ast::TWise::Wise(2)));
@@ -433,9 +432,9 @@ test param (x in [true, false], y in [true, false]) assume x && y (2 wise) tc [m
     fn syx5_contextual_ghost_paxiom_and_init_holds_subtraction() {
         let mut sm = SourceMap::new();
         let src = r#"
-paxiom ax1: true;
-init-holds true;
-init-condition true;
+axiom ax1: true;
+init true;
+init true;
 ghost event eG;
 machine M {
   var ghost: int;

@@ -387,13 +387,13 @@ machine Server {
     }
 }
 
-init-condition forall (sv: Server) :: !sv.ready;
+init forall (sv: Server) :: !sv.ready;
 
-Theorem props {
+theorem props {
     invariant ev_kind: forall (e: event, m: machine) :: e is ePing && e targets m ==> m is Server;
     invariant st_kind: forall (sv: Server) :: sv is Active ==> sv.ready;
 }
-Proof {
+proof {
     prove props;
     prove default;
 }
@@ -502,7 +502,7 @@ machine Server {
     var expected: set[machine];
     start state Serve {
         on eReq do (r: (src: Client)) {
-            seen += (r.src);
+            seen.add(r.src);
             if (seen == expected) {
                 send r.src, eResp, (ok = true,);
             }
@@ -518,7 +518,7 @@ machine Client {
             new Server();
             send srv, eReq, (src = this,);
             receive {
-                case eResp: (p: (ok: bool)) {
+                case eResp (p: (ok: bool)) {
                     assert p.ok;
                 }
             }
@@ -752,7 +752,7 @@ fn error_messages(emitted: &EmittedLean) -> Vec<&str> {
 
 const TWO_INVARIANTS: &str = "machine M { var n: int; start state S { } }
 invariant a: forall (m: M) :: m.n == 0;
-Lemma L { invariant b: forall (m: M) :: m.n < 5; }
+lemma L { invariant b: forall (m: M) :: m.n < 5; }
 ";
 
 #[test]
@@ -760,7 +760,7 @@ fn a_state_without_a_name_gets_one_that_lean_accepts() {
     let emitted = emit_with_diagnostics(
         "event eA;
         machine Main { var n: int; entry { n = 1; } on eA do { n = 2; } }
-        test tc [main=Main]: { Main };",
+        test tc { system { Main }; main Main; }",
     );
     let errors = error_messages(&emitted);
     assert!(errors.is_empty(), "{errors:?}");
@@ -784,7 +784,7 @@ fn parameters_are_set_when_the_machine_is_created_and_start_with_any_value() {
                 start state S {{ entry {{ var i: int; {create} }} ignore e; }}
             }}
             invariant z: forall (m: Node) :: m.n == 0;
-            test tc [main=Main]: {{ Main, Node }};"
+            test tc {{ system {{ Main, Node }}; main Main; }}"
         )
     };
     let emitted = emit_with_diagnostics(&src("new Node(all = all, id = 3, next = other);"));
@@ -809,12 +809,12 @@ fn parameters_are_set_when_the_machine_is_created_and_start_with_any_value() {
 
 #[test]
 fn a_new_machine_starts_with_the_values_of_its_fields() {
-    let src = |fields: &str, create: &str| {
+    let src = |params: &str, fields: &str, create: &str| {
         format!(
             "event e;
-            machine Node {{
+            machine Node{params} {{
                 {fields}
-                start state S {{ entry (n: int) {{ }} ignore e; }}
+                start state S {{ entry {{ }} ignore e; }}
             }}
             machine Main {{
                 start state S {{ entry {{ var i: int; {create} }} ignore e; }}
@@ -824,11 +824,11 @@ fn a_new_machine_starts_with_the_values_of_its_fields() {
         )
     };
     let with_value = "var n: int = 1; var other: int; var row: (a: int, b: bool);";
-    let state = "{ (PLean.MachineState.fresh Node.start_st (Node.start_garg (7)) : \
+    let state = "{ (PLean.MachineState.fresh Node.start_st Protocol.G.none : \
                  PLean.MachineState Protocol.S Protocol.E Protocol.F Protocol.G Protocol.W) with \
-                 fields := { (default : Protocol.F) with Node_n := 1, ";
+                 fields := { (default : Protocol.F) with Node_first := 7, Node_n := 1, ";
     for create in ["new Node(7);", "var m = new Node(7);"] {
-        let emitted = emit_with_diagnostics(&src(with_value, create));
+        let emitted = emit_with_diagnostics(&src("(first: int)", with_value, create));
         assert!(error_messages(&emitted).is_empty(), "{emitted:?}");
         let lean = &emitted.protocol_lean;
         assert!(lean.contains(state), "{lean}");
@@ -837,12 +837,13 @@ fn a_new_machine_starts_with_the_values_of_its_fields() {
     }
 
     // Without values, `pnew` starts the machine in the same way.
-    let in_loop = "while (i < 3) { new Node(i); i = i + 1; }";
-    let plain = emit_with_diagnostics(&src("var n: int; var row: (a: int, b: bool);", in_loop));
+    let in_loop = "while (i < 3) { new Node(); i = i + 1; }";
+    let fields = "var n: int; var row: (a: int, b: bool);";
+    let plain = emit_with_diagnostics(&src("", fields, in_loop));
     assert!(error_messages(&plain).is_empty(), "{plain:?}");
-    assert!(plain.protocol_lean.contains("pnew Node, i"));
+    assert!(plain.protocol_lean.contains("pnew Node"));
     assert_eq!(
-        error_messages(&emit_with_diagnostics(&src(with_value, in_loop))),
+        error_messages(&emit_with_diagnostics(&src("", with_value, in_loop))),
         ["PLean cannot follow a machine with a value for a field created inside a loop"]
     );
 }
@@ -905,10 +906,10 @@ invariant q: forall (a: e) :: !(unsent a);
 #[test]
 fn repeated_prove_directives_merge_their_premises() {
     let src = "machine M { var n: int; start state S { } }
-Lemma A { invariant a: forall (m: M) :: m.n == 0; }
-Lemma B { invariant b: forall (m: M) :: m.n < 5; }
-Theorem T { invariant t: forall (m: M) :: m.n < 9; }
-Proof { prove T using A; prove A; prove B; prove T using B; }
+lemma A { invariant a: forall (m: M) :: m.n == 0; }
+lemma B { invariant b: forall (m: M) :: m.n < 5; }
+theorem T { invariant t: forall (m: M) :: m.n < 9; }
+proof { prove T using A; prove A; prove B; prove T using B; }
 ";
     let emitted = emit_with_diagnostics(src);
     assert!(emitted.protocol_lean.contains("prove T using A, B ;"));
@@ -947,7 +948,7 @@ fun ask() { send s, eAsk; } }
 
     // A `receive` counts, and so does an event that a machine raises itself.
     let waits = "event a; event b;
-machine M { start state S { entry { receive { case a: { raise b; } } } on b do { } } }
+machine M { start state S { entry { receive { case a { raise b; } } } on b do { } } }
 ";
     assert_eq!(never(waits).len(), 1);
     assert!(never(waits)[0].contains("'a', 'b'"));
@@ -1001,7 +1002,7 @@ invariant w: W.n == 0;
     let one_node = emit_with_diagnostics(
         "event e;
 machine M { start state S { entry { send this, e; } ignore e; } }
-init-condition forall (a: M, b: M) :: a == b;
+init forall (a: M, b: M) :: a == b;
 ",
     );
     assert!(
@@ -1181,10 +1182,10 @@ fn a_map_literal_compares_its_keys() {
 fn fa4_emitter_soundness_regressions() {
     // 1. Division truncates and checks that the divisor is not 0, enum sorted by min value,
     //    `on e goto T with { if (cond) return; }` forwards entry payload, `foreach` mutated var
-    //    copies via `__iter_`, and global `param` lowers to `function`.
+    //    copies via `__iter_`, and a constant without a value lowers to `function`.
     let src_ok = r#"
 enum Priority { HIGH = 10, LOW = 1, MED = 5 }
-param LIMIT: int;
+const LIMIT: int;
 event eGo: int;
 
 machine Worker {
@@ -1227,7 +1228,9 @@ machine Worker {
         "global param must emit as uninterpreted function (H12):\n{lean}"
     );
     assert!(
-        lean.contains("assert ((LIMIT : Int) ≠ 0)") && lean.contains("if n ≥ 0 then"),
+        lean.contains("let __rhs_0 : Int := (LIMIT)")
+            && lean.contains("if n ≥ 0 then")
+            && lean.contains("assert ((__rhs_0 : Int) ≠ 0)"),
         "division must truncate and check for 0 (C1/C7):\n{lean}"
     );
     assert!(
@@ -1249,11 +1252,11 @@ machine M {
     start state S {
         entry {
             var inner: set[int];
-            nested += (inner);
+            nested.add(inner);
         }
-        on null do {}
+        on idle do {}
         on halt do {}
-        fair action retry when sizeof(nested) > 0 {}
+        fair action retry when nested.size() > 0 {}
     }
 }
 "#;
@@ -1293,7 +1296,7 @@ fn the_parameters_of_a_spec_are_unknown_constants_in_a_proof() {
             }}
             fun Limit(n: int): int {{ var i: int; while (i < n) {{ i = i + 1; }} return i; }}
             machine Driver(n: int) {{ entry {{ send this, eNumber, n; }} ignore eNumber; }}
-            init-condition AtMost.most == 7;
+            init AtMost.most == 7;
             invariant most: AtMost.most > 0;
             {tests}"
         )
@@ -1354,7 +1357,7 @@ fn a_proof_warns_about_invariants_of_a_spec_that_a_test_shows_less() {
             invariant field: Count.n >= 0;
             invariant function: counted() >= 0;
             invariant both: Other.n + Count.n >= 0;
-            Lemma group {{ invariant state_of: Count is On; }}
+            lemma group {{ invariant state_of: Count is On; }}
             invariant parameter: Count.most > 0;
             invariant no_spec: forall (d: Driver) :: d == d;
             {tests}"

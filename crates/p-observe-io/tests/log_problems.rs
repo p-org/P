@@ -27,12 +27,12 @@ spec OneHolder observes eGrant, eRelease {
   var holder: map[int, int];
   start state S {
     on eGrant do (g: (client: int, lock: int)) {
-      assert !(g.lock in holder), format("lock {0} granted twice", g.lock);
+      assert !(g.lock in holder), f"lock {g.lock} granted twice";
       holder[g.lock] = g.client;
     }
     on eRelease do (r: (client: int, lock: int)) {
       assert r.lock in holder && holder[r.lock] == r.client, "released by a stranger";
-      holder -= (r.lock);
+      holder.remove(r.lock);
     }
   }
 }

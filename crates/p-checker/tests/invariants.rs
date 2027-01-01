@@ -88,7 +88,7 @@ const INDEPENDENT: &str = "
     machine Main { start state S { entry {
         var a: A; var b: B; a = new A(); b = new B(); send a, eGo; send b, eGo;
     } } }
-    test tc [main=Main]: { Main, A, B };
+    test tc { system { Main, A, B }; main Main; }
 ";
 
 #[test]
@@ -146,7 +146,7 @@ const WORKERS: &str = "
             while (i < 3) { w = new W(); all[w] = i; send w, eGo, 1; send w, eGo, 2; i = i + 1; }
         } }
     }
-    test tc [main=Main]: { Main, W };
+    test tc { system { Main, W }; main Main; }
 ";
 
 /// Two states that differ only in which of two equal machines did something in the past.
@@ -155,25 +155,24 @@ fn machine_symmetry_covers_what_is_remembered() {
     // The lost message has its sender as payload.
     let lost = "
         event eHi: N; event eOver: Sink;
-        machine Sink { start state S { entry (m: Main) { send m, eOver, this; raise halt; } ignore eHi; } }
-        machine N {
-            var sink: Sink;
-            start state S { entry (s: Sink) { sink = s; } on null do { send sink, eHi, this; } }
+        machine Sink(m: Main) { start state S { entry { send m, eOver, this; raise halt; } ignore eHi; } }
+        machine N(sink: Sink) {
+            start state S { entry { } on idle do { send sink, eHi, this; } }
         }
         machine Main { start state S {
             entry { new Sink(this); }
             on eOver do (s: Sink) { new N(s); new N(s); }
         } }
         invariant from_n: forall (e: eHi) :: e.payload is N;
-        test tc [main=Main]: { Main, N, Sink };";
+        test tc { system { Main, N, Sink }; main Main; }";
     same_for_both_machines(lost, &[0, 1, 0], [2, 3], 1);
     // One of them took a message.
     let taken = "
         event eHi;
-        machine N { start state S { entry { } on null do { send this, eHi; } on eHi do { } } }
+        machine N { start state S { entry { } on idle do { send this, eHi; } on eHi do { } } }
         machine Main { start state S { entry { new N(); new N(); } } }
         invariant to_n: forall (e: eHi, n: N) :: received e && e targets n ==> n is S;
-        test tc [main=Main]: { Main, N };";
+        test tc { system { Main, N }; main Main; }";
     same_for_both_machines(taken, &[0], [1, 2], 2);
 }
 
@@ -343,13 +342,13 @@ fn the_past_is_part_of_the_state_only_if_an_invariant_asks_for_it() {
     let base = "
         event eMaybe; event eStop;
         machine N { start state S { ignore eMaybe; on eStop do { raise halt; } } }
-        machine A { start state S { entry (n: N) { send n, eMaybe; } } }
-        machine B { start state S { entry (n: N) { send n, eStop; } } }
+        machine A(n: N) { start state S { entry { send n, eMaybe; } } }
+        machine B(n: N) { start state S { entry { send n, eStop; } } }
         machine Main { start state S { entry {
             var n: N; n = new N(); new A(n); new B(n);
         } } }
-        test tc [main=Main]: { Main, N, A, B };
-        ";
+        test tc { system { Main, N, A, B }; main Main; }
+";
     let states = |invariant: &str| {
         let out = model(&format!("{base} {invariant}")).search(with_invariants());
         assert!(out.stats.limits.is_empty());
@@ -388,7 +387,7 @@ fn an_if_hides_a_message_only_if_no_part_can_be_false_or_fail() {
                     on eGo do {{ ready = true; xs = [1]; }}
                 }}
             }}
-            test tc [main=Main]: {{ Main }};
+            test tc {{ system {{ Main }}; main Main; }}
             invariant i: forall (p: Main, e: eGo) :: {invariant};"
         ))
         .search(with_invariants());
@@ -421,8 +420,8 @@ fn a_message_that_is_sent_forever_leaves_finitely_many_states() {
             entry { send this, ePing, 0; }
             on ePing do (n: int) { send this, ePing, 1 - n; }
         } }
-        test tc [main=Main]: { Main };
-        ";
+        test tc { system { Main }; main Main; }
+";
     let search = |invariant: &str| {
         model(&format!("{base} invariant i: {invariant};")).search(ExplicitConfig {
             max_states: 500,
@@ -448,9 +447,9 @@ fn long_run(limit: usize, pairs: &str) -> Model {
              on eTick do (n: int) {{ last = n; if (n < 3000) {{ send this, eTick, n + 1; }} }}
          }} }}
          machine Idle {{ start state S {{ }} }}
-         invariant pairs: forall (a: eTick, b: eTick) :: a <~ b ==> {pairs};
+         invariant pairs: forall (a: eTick, b: eTick) :: a before b ==> {pairs};
          invariant small: forall (m: Main) :: m.last <= {limit};
-         test tc [main=Main]: {{ Main }};"
+         test tc {{ system {{ Main }}; main Main; }}"
     ))
 }
 
@@ -578,7 +577,7 @@ const BUSY: &str = "
     machine Main { start state S { entry {
         var i: int; while (i < 12) { new N(); i = i + 1; } new Door();
     } } }
-    test tc [main=Main]: assert Noise in { Main, N, Door };
+    test tc { system { Main, N, Door }; main Main; check Noise; }
 ";
 
 #[test]
@@ -628,8 +627,8 @@ fn an_endless_handler_does_not_stop_random_testing() {
             var l: Loop; var n: N; l = new Loop(); n = new N(); send l, eGo; send n, eGo;
         } } }
         invariant zero: forall (n: N) :: n.x == 0;
-        test tc [main=Main]: { Main, Loop, N };
-    ";
+        test tc { system { Main, Loop, N }; main Main; }
+";
     let out = model(src).random(&CheckConfig {
         schedules: 10,
         max_steps: 300,
@@ -682,8 +681,8 @@ fn an_invariant_can_catch_a_mutant() {
             on eGo do (n: int) { if (n > 1) { x = 1; } }
         } }
         invariant zero: forall (m: Main) :: m.x == 0;
-        test tc [main=Main]: { Main };
-    ";
+        test tc { system { Main }; main Main; }
+";
     let model = model(src);
     let killed = |invariants| {
         let config = ExplicitConfig {
@@ -708,7 +707,7 @@ fn a_reachable_can_catch_a_mutant() {
                  on eGo do (n: int) {{ if (n > 1) {{ x = 1; }} }}
              }} }}
              reachable done: exists (m: Main) :: m.x == {value};
-             test tc [main=Main]: {{ Main }};"
+             test tc {{ system {{ Main }}; main Main; }}"
         ));
         let config = ExplicitConfig {
             invariants: true,
@@ -738,7 +737,7 @@ fn shrinking_looks_only_at_the_invariant_of_the_bug() {
          } } }
          invariant guarded: forall (g: G, x: X) :: x.x == 1 ==> g.up;
          invariant zero: forall (x: X) :: x.x == 0;
-         test tc [main=Main]: { Main, G, X };",
+         test tc { system { Main, G, X }; main Main; }",
     );
     let mut seen = 0;
     for seed in 0..20 {

@@ -229,9 +229,9 @@ impl F {
             F::Not(a) => format!("!({})", a.source()),
             F::Neg(a) => format!("(-{})", a.source()),
             F::Op(op, a, b) => format!("({} {op} {})", a.source(), b.source()),
-            F::Size(a) => format!("sizeof({})", a.source()),
-            F::Keys(a) => format!("keys({})", a.source()),
-            F::Values(a) => format!("values({})", a.source()),
+            F::Size(a) => format!("{}.size()", a.source()),
+            F::Keys(a) => format!("{}.keys()", a.source()),
+            F::Values(a) => format!("{}.values()", a.source()),
             F::At(a, b) => format!("{}[{}]", a.source(), b.source()),
             F::Method(name, of, args) => format!("{}.{name}({})", of.source(), list(args)),
             F::List(parts) => format!("[{}]", list(parts)),
@@ -369,8 +369,8 @@ pub fn generate_model(rng: &mut SplitMix64, size: ModelSize) -> String {
         out.push_str("  }\n");
     }
     out.push_str("}\nmachine Main {\n  var ns: seq[N];\n  start state S {\n    entry {\n");
-    for i in 0..size.nodes {
-        let _ = writeln!(out, "      ns += ({i}, new N({}, this));", rng.gen_range(3));
+    for _ in 0..size.nodes {
+        let _ = writeln!(out, "      ns.append(new N({}, this));", rng.gen_range(3));
     }
     let _ = writeln!(
         out,
@@ -393,7 +393,7 @@ pub fn generate_model(rng: &mut SplitMix64, size: ModelSize) -> String {
         };
     }
     // A spec may observe only what the model can send.
-    out.push_str("      if (sizeof(ns) == 0) { send this, eTick; }\n");
+    out.push_str("      if (ns.size() == 0) { send this, eTick; }\n");
     out.push_str(
         "    }\n    ignore eAsk, eNum, eTick;\n  }\n}\n\
          spec W(limit: int) observes eNum {\n  var total: int;\n  start state Low {\n    \
@@ -475,10 +475,10 @@ fn actions(rng: &mut SplitMix64, n: &str, who: &str, most: usize) -> String {
     for _ in 0..rng.gen_range(most + 1) {
         let text = match rng.gen_range(20) {
             0 | 1 => format!("x = bump(x, {n});"),
-            2 => format!("if (sizeof(xs) < 3) {{ xs += (sizeof(xs), {n}); }}"),
+            2 => format!("if (xs.size() < 3) {{ xs.append({n}); }}"),
             3 => format!("ms[x] = {n};"),
-            4 => format!("if ({n} in ms) {{ ms -= ({n}); }}"),
-            5 => format!("s += ({who});"),
+            4 => format!("if ({n} in ms) {{ ms.remove({n}); }}"),
+            5 => format!("s.add({who});"),
             6 | 7 => format!("peer = {who}; hasPeer = true;"),
             8 => "b = other(b);".to_string(),
             9 => format!(

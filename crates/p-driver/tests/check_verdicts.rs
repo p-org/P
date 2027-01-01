@@ -44,12 +44,12 @@ const RACE: &str = r#"
     machine Sink {
         var last: int;
         start state S {
-            on eMsg do (n: int) { assert n + last < 40, format ("sum {0}", n + last); last = n; }
+            on eMsg do (n: int) { assert n + last < 40, f"sum {n + last}"; last = n; }
         }
     }
-    machine Source {
+    machine Source(sink: Sink) {
         start state S {
-            entry (sink: Sink) {
+            entry {
                 var i: int;
                 while (i < 6) { send sink, eMsg, choose(24); i = i + 1; }
             }
@@ -288,7 +288,11 @@ const HOT_FOR: &str = r#"
             }
         }
     }
-    test tc [main=Main]: assert Reply in { Main };
+    test tc {
+      system { Main };
+      main Main;
+      check Reply;
+    }
 "#;
 
 #[test]

@@ -2598,7 +2598,7 @@ machine Worker {
             active = 1;
             writeOnly = 99;
             gCounter = gCounter + 1;
-            gHistory += (0, 42);
+            gHistory.insert(0, 42);
             assert active == 1;
             send this, eReal, active;
             ghost send this, eGhostAudit, gCounter;
@@ -2655,21 +2655,19 @@ machine Node {
 
     fun process(limit: int): int {
         var i: int;
-        var k: int;
-        var item: int;
         var rec: (items: seq[int], tags: set[int]);
         var ok: bool;
 
         rec = default((items: seq[int], tags: set[int]));
         table[0] = rec;
-        table[0].items += (0, 10);
-        table[0].items += (1, 20);
+        table[0].items.insert(0, 10);
+        table[0].items.insert(1, 20);
         table[0].items[1] = 25;
-        table[0].tags += (7);
-        table[0].tags -= 7;
+        table[0].tags.add(7);
+        table[0].tags.remove(7);
 
-        ok = (limit > 0) && (sizeof(table[0].items) == 2) || false;
-        assert ok, format("unexpected limit {0}", limit);
+        ok = (limit > 0) && (table[0].items.size() == 2) || false;
+        assert ok, f"unexpected limit {limit}";
 
         i = 0;
         while (i < limit) {
@@ -2683,8 +2681,8 @@ machine Node {
             total = total + i;
         }
 
-        foreach (k in table) {
-            foreach (item in table[k].items) {
+        for (k in table) {
+            for (item in table[k].items) {
                 if (item == 10) {
                     continue;
                 }
@@ -2704,7 +2702,7 @@ machine Node {
                 send this, ePing, res + picked;
             }
             receive {
-                case ePing: (v: int) {
+                case ePing (v: int) {
                     res = v;
                     goto Done, res;
                 }
@@ -2835,7 +2833,7 @@ machine Node {
 type tExt;
 fun ForeignOp(x: tExt): int;
 enum Color { Red = 2, Blue = 0, Green = 1 }
-param N: int;
+const N: int;
 event eNote: (int, Color);
 
 spec S observes eNote {
@@ -2859,17 +2857,21 @@ machine Main {
             f = n to float;
             a = n;
             n = a as int;
-            announce eNote, n, c;
+            announce eNote, (n, c);
             n = ForeignOp(ext);
             assume n >= 0;
-            print format("n={0}, f={1}", n, f);
+            print f"n={n}, f={f}";
             raise halt;
         }
     }
 }
 
-test param (N in [1, 3]) tc [main=Main]:
-    assert S in { Main };
+test tc(N_value: int in [1, 3]) {
+  system { Main };
+  main Main;
+  check S;
+  define N = N_value;
+}
 "#;
         let code = compile_p_sources(&[("features.p", src)]);
         // Enum default value is the minimum numeric value (`Blue = 0`), not the first declared (`Red = 2`).
@@ -2894,15 +2896,14 @@ test param (N in [1, 3]) tc [main=Main]:
             .expect("ForeignOp");
         assert!(foreign_fn.is_foreign);
 
-        // Entry emits LoadParam, CoerceTo, CastAs, Announce, Assume, Print, Raise, and MakeTuple (2-arg announce).
+        // Each place that reads the constant `N` uses the definition that the test gives.
+        let reads =
+            |f: &CodeFun| (f.instructions.iter()).any(|i| matches!(i, Instr::LoadParam(_, 0)));
+        assert_eq!(code.funs.iter().filter(|f| reads(f)).count(), 1);
+
+        // Entry emits CoerceTo, CastAs, Announce, Assume, Print, Raise, and MakeTuple (2-arg announce).
         let main = code.machine_by_name("Main").unwrap();
         let entry = &code.funs[main.states[0].entry.unwrap() as usize];
-        assert!(
-            entry
-                .instructions
-                .iter()
-                .any(|i| matches!(i, Instr::LoadParam(_, 0)))
-        );
         assert!(
             entry
                 .instructions

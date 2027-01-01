@@ -107,38 +107,37 @@ machine Worker {
             var s: set[int];
             var m: map[int, int];
             var q: seq[int];
-            var x: int;
 
             // Verifiable foreach over set mutating state -> W0101
-            foreach (x in s)
+            for (x in s)
                 invariant total >= 0;
             {
                 total = total + x;
             }
 
             // Verifiable foreach over map mutating state -> W0101
-            foreach (x in m)
+            for (x in m)
                 invariant total >= 0;
             {
                 total = total + m[x];
             }
 
             // Verifiable foreach over ordered seq -> OK (no W0101)
-            foreach (x in q)
+            for (x in q)
                 invariant total >= 0;
             {
                 total = total + x;
             }
 
             // Verifiable foreach over set with read-only body -> OK (no W0101)
-            foreach (x in s)
+            for (x in s)
                 invariant true;
             {
                 assert x >= 0;
             }
 
             // Non-verifiable foreach over set (no invariant) -> OK (no W0101)
-            foreach (x in s) {
+            for (x in s) {
                 total = total + x;
             }
         }
@@ -165,8 +164,7 @@ machine Worker {
     var acc: int;
 
     fun accumulate(s: set[int]) {
-        var x: int;
-        foreach (x in s)
+        for (x in s)
             invariant acc >= 0;
         {
             acc = acc + x;
@@ -222,7 +220,7 @@ machine Stepper {
     state Final {
         entry {
             receive {
-                case eGo: {
+                case eGo {
                     goto ViaReceive;
                 }
             }
@@ -489,32 +487,29 @@ fun globalUninitSend() {
     send gLocal, ePing;
 }
 
-machine Sender {
+machine Sender(initField: Worker) {
     var uninitField: Worker;
     var uninitIface: IWorker;
-    var initField: Worker;
     var recvBoundField: Worker;
 
     start state Init {
-        entry (paramWorker: Worker) {
+        entry {
             var uninitLocal: machine;
             var initLocal: Worker;
-            var peer: Worker;
             var peers: set[Worker];
 
-            initField = paramWorker;
             initLocal = new Worker();
 
             // Valid sends:
-            send paramWorker, ePing;
+            send initField, ePing;
             send initField, ePing;
             send initLocal, ePing;
             send this, eBind, initLocal;
-            foreach (peer in peers) {
+            for (peer in peers) {
                 send peer, ePing;
             }
             receive {
-                case eBind: (w: Worker) {
+                case eBind (w: Worker) {
                     recvBoundField = w;
                 }
             }
@@ -574,8 +569,8 @@ machine Worker {
             }
 
             receive {
-                case eUsed: {}
-                case eUnusedRecv: {}
+                case eUsed {}
+                case eUnusedRecv {}
             }
         }
     }
@@ -591,7 +586,10 @@ machine Driver {
     }
 }
 
-test T [main=Driver]: union { Driver }, { Worker };
+test T {
+  system union { Driver }, { Worker };
+  main Driver;
+}
 "#;
 
     let diags = lint_src(src);
@@ -611,7 +609,7 @@ event eTick;
 
 machine AutoTransition {
     start state S1 {
-        on null goto S2;
+        on idle goto S2;
     }
 
     state S2 {}
@@ -647,8 +645,7 @@ machine Mixed {
     start state Start {
         entry {
             var s: set[int];
-            var x: int;
-            foreach (x in s)
+            for (x in s)
                 invariant acc >= 0;
             {
                 acc = acc + x;
@@ -718,9 +715,9 @@ machine Main {
 event eReq;
 event eSelf;
 
-machine Main {
+machine Main(cfg: int) {
     start state Ready {
-        entry (cfg: int) {
+        entry {
             send this, eSelf;
         }
         on eSelf do {}
@@ -777,11 +774,11 @@ machine Worker receives ePing; {
     }
 }
 
-machine Sender {
+machine Sender(flag: bool) {
     var nullField: machine;
 
     start state Init {
-        entry (flag: bool) {
+        entry {
             var useBeforeInit: Worker;
             var nulledLocal: machine;
             var defaultLocal: Worker;
@@ -821,7 +818,7 @@ machine Sender {
             // 6. Outer local initialized before receive and used inside receive case -> OK
             beforeRecv = new Worker();
             receive {
-                case ePing: {
+                case ePing {
                     send beforeRecv, ePing;
                 }
             }
@@ -872,8 +869,8 @@ machine Flow {
             deadAfterAssert();
             deadAfterAssume();
             receive {
-                case eA: { return; }
-                case eB: { goto S2; }
+                case eA { return; }
+                case eB { goto S2; }
             }
             x = 3;
         }
@@ -906,8 +903,7 @@ machine Worker {
     start state S {
         entry {
             var s: set[int];
-            var x: int;
-            foreach (x in s) {
+            for (x in s) {
                 total = total + x;
             }
         }
@@ -1301,7 +1297,7 @@ fn l0104_leaves_out_what_may_be_null() {
                 var peer: machine;
                 start state S {{ entry {{ send peer, eGo; {entry} }} ignore eGo; }}
             }}
-            init-condition forall (m: Main) :: m.peer == m;"
+            init forall (m: Main) :: m.peer == m;"
         );
         lint_src(&src).len()
     };

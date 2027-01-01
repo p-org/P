@@ -137,9 +137,9 @@ impl PValueBuilder {
                     _ => &PType::Any,
                 };
                 let v = self.fresh(&format!("seq[{}]", p_type_syntax(core, ety)?));
-                for (i, item) in items.iter().enumerate() {
+                for item in items {
                     let e = self.build(core, item, ety)?;
-                    let _ = writeln!(self.stmts, "        {v} += ({i}, {e});");
+                    let _ = writeln!(self.stmts, "        {v}.append({e});");
                 }
                 v
             }
@@ -151,7 +151,7 @@ impl PValueBuilder {
                 let v = self.fresh(&format!("set[{}]", p_type_syntax(core, ety)?));
                 for item in items {
                     let e = self.build(core, item, ety)?;
-                    let _ = writeln!(self.stmts, "        {v} += ({e});");
+                    let _ = writeln!(self.stmts, "        {v}.add({e});");
                 }
                 v
             }
@@ -983,7 +983,7 @@ fn run_machine_in_vm(
     module_machines.push("__LockstepDriver".to_string());
     let _ = writeln!(
         wrapper,
-        "test __LockstepMachineTest [main=__LockstepDriver]: {{ {} }};",
+        "test __LockstepMachineTest {{ system {{ {} }}; main __LockstepDriver; }}",
         module_machines.join(", ")
     );
 
@@ -1146,7 +1146,7 @@ fn run_monitor_in_vm(
     if args.is_empty() {
         let _ = writeln!(
             wrapper,
-            "test __LockstepMonTest [main=__LockstepMonDriver]: assert {monitor_name} in {{ __LockstepMonDriver, __LockstepSink }};"
+            "test __LockstepMonTest {{\n    system {{ __LockstepMonDriver, __LockstepSink }};\n    main __LockstepMonDriver;\n    check {monitor_name};\n}}"
         );
     } else {
         let mut calls = Vec::with_capacity(args.len());

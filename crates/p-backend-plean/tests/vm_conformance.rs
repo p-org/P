@@ -96,9 +96,9 @@ machine Main {
 
   state Active {
     entry {
-      seen += (10);
-      seen += (20);
-      seen += (30);
+      seen.add(10);
+      seen.add(20);
+      seen.add(30);
       scores[10] = 100;
       scores[20] = 200;
       scores[30] = 300;
@@ -108,11 +108,11 @@ machine Main {
       send worker, eTask, 20;
       send worker, eTask, 30;
       receive {
-        case eAck: (v : int) {
+        case eAck (v : int) {
           sum = sum + v;
           ackCount = ackCount + 1;
-          seen -= (10);
-          scores -= (10);
+          seen.remove(10);
+          scores.remove(10);
         }
       }
       send ledger, eCommit, sum;
@@ -125,8 +125,8 @@ machine Main {
       sum = sum + v;
       ackCount = ackCount + 1;
       if (ackCount == 3) {
-        seen -= (20);
-        scores -= (20);
+        seen.remove(20);
+        scores.remove(20);
         send ledger, eCommit, sum;
       }
       if (ackCount == 5) {
@@ -141,15 +141,13 @@ machine Main {
   }
 }
 
-machine Worker {
-  var master : Main;
+machine Worker(master: Main) {
   var processed : int;
   var deferredVal : int;
   var tags : set[int];
 
   start state Init {
-    entry (m : Main) {
-      master = m;
+    entry {
       processed = 0;
       deferredVal = 0;
       send master, eReady, this;
@@ -163,7 +161,7 @@ machine Worker {
 
     on eTask do (x : int) {
       processed = processed + 1;
-      tags += (x);
+      tags.add(x);
       send master, eAck, x + 5;
       if (processed == 3) {
         goto Drain;
@@ -182,15 +180,13 @@ machine Worker {
   }
 }
 
-machine Ledger {
-  var master : Main;
+machine Ledger(master: Main) {
   var entries : map[int, int];
   var commits : int;
   var total : int;
 
   start state Start {
-    entry (m : Main) {
-      master = m;
+    entry {
       commits = 0;
       total = 0;
       send master, eLedgerReady, this;
@@ -212,7 +208,10 @@ machine Ledger {
   }
 }
 
-test tcLockstep [main=Main]: { Main, Worker, Ledger };
+test tcLockstep {
+  system { Main, Worker, Ledger };
+  main Main;
+}
 "#;
 
 /// Protocol 2: Strict FIFO message ordering (`eA(1)` then `eB(2)` then `eA(3)`).
@@ -249,15 +248,13 @@ machine Main {
   }
 }
 
-machine Receiver {
-  var sender : Main;
+machine Receiver(sender: Main) {
   var orderCode : int;
   var countA : int;
   var countB : int;
 
   start state Init {
-    entry (m : Main) {
-      sender = m;
+    entry {
       orderCode = 0;
       countA = 0;
       countB = 0;
@@ -279,7 +276,10 @@ machine Receiver {
   }
 }
 
-test tcFifo [main=Main]: { Main, Receiver };
+test tcFifo {
+  system { Main, Receiver };
+  main Main;
+}
 "#;
 
 /// Protocol 3: `choose(n)` with its upper bound included, boolean `choose()`, and `choose(0)`.
@@ -320,7 +320,10 @@ machine Main {
   }
 }
 
-test tcChoose [main=Main]: { Main };
+test tcChoose {
+  system { Main };
+  main Main;
+}
 "#;
 
 /// Protocol 3b (executable driver for `choose(n)` with its upper bound included, boolean
@@ -380,7 +383,10 @@ machine Main {
   }
 }
 
-test tcChooseDriver [main=Main]: { Main };
+test tcChooseDriver {
+  system { Main };
+  main Main;
+}
 "#;
 
 /// Protocol 4: Failing `assert (x < 0)` when `x = 1`, and unhandled event `eUnexpected`.
@@ -416,7 +422,10 @@ machine Main {
   }
 }
 
-test tcErrors [main=Main]: { Main };
+test tcErrors {
+  system { Main };
+  main Main;
+}
 "#;
 
 // ============================================================================

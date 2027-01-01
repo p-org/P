@@ -28,7 +28,7 @@ spec Rising observes eTimeout {
     var last: int;
     start state S {
         on eTimeout do (t: tTimeout) {
-            assert t.id > last, format(\"{0} after {1}\", t.id, last);
+            assert t.id > last, f\"{t.id} after {last}\";
             last = t.id;
         }
     }
@@ -50,7 +50,7 @@ machine Main {
             send new Timer(), eStart;
         }
         on common.eTimeout do (t: common.tTimeout) {
-            got += (0, t);
+            got.insert(0, t);
             assert t == (id = common.Next(2), why = common.ELAPSED);
             assert t.why != common.Reason.CANCELLED && ELAPSED == Reason.ELAPSED;
             assert common.double(t.id) == 6;
@@ -238,7 +238,7 @@ fn the_name_of_a_project_is_taken() {
         "machine M { var common: int; start state S { } }",
         "machine M { start state common { } }",
         "fun F(common: int) { }",
-        "fun F() { var common = 5; print format(\"{0}\", common); }",
+        "fun F() { var common = 5; print f\"{common}\"; }",
         "enum Color { common }",
     ] {
         assert_messages(&repository(COMMON, app), &[&taken("common")]);
@@ -280,7 +280,7 @@ event eStop;
 eventset Both = { eGo, eStop };
 pure limit(): int;
 const top: int;
-param size: int;
+const size: int;
 fun Next(n: int): int { return n + 1; }
 machine Worker { start state S { ignore eGo, eStop; } }
 module Parts = { Worker };
@@ -293,10 +293,10 @@ invariant good: true;
     let test = |rest: &str| format!("{}test t {{ {rest} }}\n", run(""));
     let system = |rest: &str| test(&format!("system {{ Main }}; main Main; {rest};"));
     for (app, name) in [
-        (run("print format(\"{0}\", Next(1));"), "Next"),
+        (run("print f\"{Next(1)}\";"), "Next"),
         (run("new Worker();"), "Worker"),
         (run("new IWorker(1);"), "IWorker"),
-        (run("print format(\"{0}\", size);"), "size"),
+        (run("print f\"{size}\";"), "size"),
         (test("system Parts; main Main;"), "Parts"),
         (test("system { Main }; main Worker;"), "Worker"),
         (test("system { Worker }; main Main;"), "Worker"),
@@ -595,7 +595,7 @@ test tc { system { common.M }; main Main; }
 /// The names in the condition of a test, where the test can have a parameter with such a name.
 #[test]
 fn the_parameters_of_a_test() {
-    let common = "param size: int;\nconst most = 2;\nfun Next(n: int): int { return n + 1; }\n";
+    let common = "const size: int;\nconst most = 2;\nfun Next(n: int): int { return n + 1; }\n";
     let tests = |rest: &str| {
         let app = format!("{rest}\nmachine Main {{ start state S {{ }} }}\n");
         let mut host = host(&repository(common, &app));
@@ -606,12 +606,12 @@ fn the_parameters_of_a_test() {
     let block = "{ system { Main }; main Main; }";
     let own = "import common.{Next};\ntest t(Next: int in [1, 2, 3]) where Next > common.most";
     assert_eq!(tests(&format!("{own} {block}")), ["t_Next_3"]);
-    let old = "test param (common.size in [1, 2, 3]) assume (!(common.size == 1 || \
-               common.size > common.most)) t [main=Main]: { Main };";
-    assert_eq!(tests(old), ["t_common.size_2"]);
-    let short = old.replace("common.", "");
+    let long = "test t(n: int in [1, 2, 3]) where !(n == 1 || n > common.most) \
+                { system { Main }; main Main; define common.size = n; }";
+    assert_eq!(tests(long), ["t_n_2"]);
+    let short = long.replace("common.", "");
     let short = format!("import common.{{size, most}};\n{short}");
-    assert_eq!(tests(&short), ["t_common.size_2"]);
+    assert_eq!(tests(&short), ["t_n_2"]);
     // The parameter also goes to the driver.
     let driver = "import common.{Next};\nmachine Driver(n: int) { start state S { entry { assert n == 3; } } }\n\
                   test t(Next: int in [2, 3]) where !(Next < 3) { system { Driver }; main Driver(Next); }";
@@ -626,8 +626,7 @@ fn the_parameters_of_a_test() {
     let taken = "import common.{size};\ntest t(size: int in [1]) { system { Main }; main Main; }";
     let app = format!("{taken}\nmachine Main {{ start state S {{ }} }}\n");
     let found = messages(&repository(common, &app));
-    let expected =
-        "E0101 [size] test parameter 'size' conflicts with global param of the same name";
+    let expected = "E0101 [size] test parameter 'size' has the same name as a constant";
     assert_eq!(found, [expected]);
 }
 

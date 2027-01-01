@@ -128,7 +128,10 @@ machine PQVerifier {
     }
 }
 
-test tcPQOrder [main = PQVerifier] : { PQVerifier };
+test tcPQOrder {
+  system { PQVerifier };
+  main PQVerifier;
+}
 "#;
 
     let harness =

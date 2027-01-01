@@ -15,6 +15,7 @@ p-project.workspace = true
 p-sema.workspace = true
 p-ir.workspace = true
 p-lint.workspace = true
+p-migrate.workspace = true
 p-vm.workspace = true
 p-checker.workspace = true
 p-rust-emit.workspace = true

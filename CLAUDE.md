@@ -4,11 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this branch is
 
-P is a state-machine modeling language for specifying and checking distributed systems. The `p4-rust` branch is **P 4.0**: a clean-room Rust rewrite (20-crate Cargo workspace at the repo root, Rust 1.88+, Edition 2024) that replaces the legacy .NET/Java toolchain (`PCompiler`, `PChecker`, `PEx`, `PObserve`, `PVerifier`). It ships as one binary, `p`.
+P is a state-machine modeling language for specifying and checking distributed systems. The `p4-rust` branch is **P 4.0**: a clean-room Rust rewrite (21-crate Cargo workspace at the repo root, Rust 1.88+, Edition 2024) that replaces the legacy .NET/Java toolchain (`PCompiler`, `PChecker`, `PEx`, `PObserve`, `PVerifier`). It ships as one binary, `p`.
 
 - PRs target `p4-rust`, not `master`. `master` holds the legacy P 3.x code and is only a reference: read it with `git show origin/master:<path>` (e.g. `Src/PCompiler/CompilerCore/Parser/PParser.g4`) rather than switching branches.
 - Clean-room means no code copied from other P implementations, and no .NET, Java, Maven or ANTLR dependencies.
-- Design docs live in `Docs/p4-rust/`: `PHASE_STATUS.md` (current state, update it when closing a milestone), `IMPLEMENTATION_PLAN.md`, `ARCHITECTURAL_REEVALUATION.md`, `TEST_STRATEGY.md`, `ERROR_CODES.md`, `PROJECTS.md`.
+- Design docs live in `Docs/p4-rust/`: `PHASE_STATUS.md` (current state, update it when closing a milestone), `MIGRATING.md` (old and new forms side by side), `IMPLEMENTATION_PLAN.md`, `ARCHITECTURAL_REEVALUATION.md`, `TEST_STRATEGY.md`, `ERROR_CODES.md`, `PROJECTS.md`.
 
 ## Commands
 
@@ -40,6 +40,7 @@ cargo run -p p-cli -- check --pproj Tutorial/1_ClientServer/ClientServer.pproj -
 cargo run -p p-cli -- check --pproj Tutorial/1_ClientServer/ClientServer.pproj -tc tcSingleClient -s 100
 cargo run -p p-cli -- check --help                     # strategies, --mode pex, --dpor, --default-buffer bag, ...
 cargo run -p p-cli -- fmt --check Tst/ui/contextual_forall_exists.p
+cargo run -p p-cli -- migrate --check -pf Tst/ui/<file>.p    # would the forms of P 3 in it change?
 ```
 
 Exit codes: `0` pass, `1` bug found or compile error, `2` CLI usage error, `3` inconclusive (`p check` did not explore enough to say, or `p observe` got a log that leaves the result open).
@@ -84,6 +85,7 @@ Backends all consume `CoreProgram`:
 - **`p-observe-core`** (pure engine) and **`p-observe-io`** (JSONL/OTel/stdin/TCP ingestion): runtime log monitoring by running spec monitors on `p-vm`. The verdict is `pass` only if every line was understood and the log fixes the order of the events that each spec observes; otherwise it is `inconclusive` (exit code 3). Compiled monitors must decode and judge logs alike (`observe_vm_vs_compiled` in `p-test-harness`). `p-emit` is the small standalone crate services use to emit those logs.
 - **`p-rust-emit`**: pure text emitter producing runtime-free Rust state machines and compiled monitors (`p export --rust`). Rust is the only codegen target; C, C# and Java codegen and foreign code are permanently dropped.
 - **`p-plean-emit`** (pure) and **`p-backend-plean`** (runs `lake`): emit `Protocol.lean` and run Lean verification (`p export --lean`, `p verify`). Specs become PLean `ghost` state, updated and checked by `observe` items each time an observed event leaves its sender's outbox (`specs.rs`). The emitted file must never contain `#gen_module M`, so users' companion proof files are not clobbered. `choose(n)` on an integer includes `n`, in P 4 and in PLean (P 3 excluded it).
+- **`p-migrate`** (`p migrate`): rewrites the forms of P 3 to those of P 4 as text edits, with the types from `p-sema`. It depends only on the frontend. `p-test-harness`'s `migrated_models` test migrates every model and compares what `p check` says before and after.
 - **`p-lsp`**: language server built on `SemanticIndex`, `p-lint` and the formatter. `p-foreign-abi`: Rust-only foreign functions and the `--allow-foreign` runner.
 
 `ghost` declarations stay in the IR flagged `is_ghost`: `p-plean-emit` lowers them, `p-vm` strips them.
@@ -96,7 +98,7 @@ Backends all consume `CoreProgram`:
 
 `enforces_crate_dag_and_forbid_unsafe_invariants` in `crates/p-driver/tests/regression_parity.rs` checks, via `cargo metadata`:
 
-- The workspace has exactly 20 crates. Adding or removing one means updating that test's count and its pure/OS crate lists.
+- The workspace has exactly 21 crates. Adding or removing one means updating that test's count and its pure/OS crate lists.
 - Pure crates (everything except `p-cli`, `p-backend-plean`, `p-observe-io`, `p-lsp`, `p-foreign-abi`, `p-test-harness`) never depend on the OS-facing ones, and lower layers never depend on higher ones.
 - Each crate declares `#![forbid(unsafe_code)]` itself (per crate, not workspace-wide).
 

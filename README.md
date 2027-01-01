@@ -11,7 +11,7 @@
 
 P is a state-machine-based programming language for formally modeling and specifying complex distributed systems. P allows programmers to model their system design as a collection of communicating state machines and provides automated reasoning backends to check that the system satisfies the desired correctness specifications.
 
-**P 4.0** (`p4-rust`) is a clean-room, single-binary Rust toolchain (**Rust 1.88+**, Edition 2024, `#![forbid(unsafe_code)]` across all 20 crates) with zero `.NET`, Java, or Maven dependencies.
+**P 4.0** (`p4-rust`) is a clean-room, single-binary Rust toolchain (**Rust 1.88+**, Edition 2024, `#![forbid(unsafe_code)]` across all 21 crates) with zero `.NET`, Java, or Maven dependencies.
 
 ## Quick Start
 
@@ -55,6 +55,7 @@ docker run --rm -v "$PWD":/workspace p p check -tc tcSingleClient -s 100
 | `p verify` | Deductive verification via external Lean 4 [`PLean`](https://github.com/p-org/PLean) (`--auto` or 3-layer companion `Verify.lean`, kernel-checked with `lake env leanchecker`). |
 | `p observe` | Massively parallel Rust `PObserve` runtime monitoring over JSONL / OpenTelemetry / `--stdin` / TCP streams using compiled Rust or `p-vm` monitors. A log that is not fully understood, or that leaves the result open, is `INCONCLUSIVE` (exit code 3), never a pass. |
 | `p fmt` | Lossless, comment-preserving, idempotent canonical P formatter (`--check` for CI, `--stdin` for pipes). |
+| `p migrate` | Rewrite a P 3 model to the syntax of P 4, in place, and list what a person has to decide (`--check` for CI). See [`MIGRATING.md`](Docs/p4-rust/MIGRATING.md). |
 | `p lsp` | Clean-room JSON-RPC 2.0 LSP 3.17 language server over stdio (live multi-error diagnostics, lint quick-fixes, hover, definition/references, workspace rename, formatting, completions). |
 | `p merge-scenario-coverage` | Aggregate per-test-case `*_scenario_coverage.json` Fest artifacts into a unified report. |
 

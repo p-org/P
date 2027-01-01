@@ -413,6 +413,21 @@ pub(crate) fn summarize(info: &mut ModuleInfo, prog: &Program) {
         .collect();
 }
 
+/// The events that `old` takes in some state and `new` in none.
+fn missing_events(prog: &Program, old: MachineId, new: MachineId) -> BTreeSet<EventId> {
+    let mut missing = taken_events(prog, old);
+    for event in taken_events(prog, new).into_iter().chain([EVENT_HALT]) {
+        missing.remove(&event);
+    }
+    missing
+}
+
+/// Whether `replace old with new in M` is allowed for two machines that `new -> old` can bind.
+pub fn can_replace(prog: &Program, old: MachineId, new: MachineId) -> bool {
+    let [gets, needs] = [old, new].map(|m| &prog.machines[m.0 as usize].payload);
+    is_same_type(needs, gets, prog) && missing_events(prog, old, new).is_empty()
+}
+
 /// `replace old with new in M`: machine `new` stands behind the name `old`.
 fn replace_machine(
     old: &Ident,
@@ -467,10 +482,7 @@ fn replace_machine(
         diag.report(Diagnostic::error(new.span, message).with_code(codes::E_MODULE_ERROR))?;
         return Ok(None);
     }
-    let mut missing = taken_events(prog, old_mid);
-    for event in taken_events(prog, new_mid).into_iter().chain([EVENT_HALT]) {
-        missing.remove(&event);
-    }
+    let missing = missing_events(prog, old_mid, new_mid);
     if !missing.is_empty() {
         let message = format!(
             "{cannot}: '{}' takes {}, and '{}' never does",

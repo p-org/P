@@ -51,6 +51,14 @@ invariant of_spec: forall (m: machine) :: m is Watching; //~ ERROR E0451: a valu
 //~ HELP it is a state of 'Server'; a variable
 invariant other: forall (s: Server) :: s is Idle; //~ ERROR E0451: unknown state or machine 'Idle' for 'Server'
 
+// The type of the variable says which machine it is, so the state stands alone.
+invariant long: forall (s: Server) :: s is Server.Busy; //~ ERROR E0451: unknown state or machine 'Server.Busy' for 'Server'
+//~ HELP write `is Busy`: the variable is a 'Server' already
+invariant long_typo: forall (s: Server) :: s is Server.Bussy; //~ ERROR E0451: unknown state or machine 'Server.Bussy' for 'Server'
+//~ HELP did you mean 'Busy'?
+invariant long_some: forall (m: machine) :: m is Server.Busy; //~ ERROR E0451: a value of type 'machine' cannot be 'Server.Busy'
+//~ HELP Busy is a state of 'Server'; a variable of type 'Server' can be asked for it
+
 test tc {
     system { Main, Client, Server };
     main Main;

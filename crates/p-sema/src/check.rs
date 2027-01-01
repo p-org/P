@@ -3617,18 +3617,27 @@ impl<'a> BodyChecker<'a> {
                                 .record_ref(SymbolRef::Machine(m2), kind.span);
                             crate::hir::IsTarget::Machine(m2)
                         } else {
-                            let m_name = self.prog.machines[mid.0 as usize].name.clone();
-                            self.diag.report(
-                                Diagnostic::error(
-                                    kind.span,
-                                    format!(
-                                        "unknown state or machine '{}' for '{}' in 'is' expression",
-                                        kind.as_str(),
-                                        m_name
-                                    ),
-                                )
-                                .with_code(codes::E_VERIF_TYPE),
-                            )?;
+                            let machine = &self.prog.machines[mid.0 as usize];
+                            let name = kind.as_str();
+                            let error = Diagnostic::error(
+                                kind.span,
+                                format!(
+                                    "unknown state or machine '{name}' for '{}' in 'is' expression",
+                                    machine.name
+                                ),
+                            )
+                            .with_code(codes::E_VERIF_TYPE);
+                            let states = machine.states.iter().map(|s| s.name.as_str());
+                            let state = name.rsplit_once('.').map_or(name, |(_, state)| state);
+                            self.diag
+                                .report(if machine.state_by_name.contains_key(state) {
+                                    error.with_help(format!(
+                                        "write `is {state}`: the variable is a '{}' already",
+                                        machine.name
+                                    ))
+                                } else {
+                                    crate::with_did_you_mean(error, state, states)
+                                })?;
                             crate::hir::IsTarget::Unresolved(kind.name.clone())
                         }
                     }
@@ -3655,15 +3664,19 @@ impl<'a> BodyChecker<'a> {
                                 format!("a value of type '{ty}' cannot be '{}'", kind.as_str()),
                             )
                             .with_code(codes::E_VERIF_TYPE);
+                            let name = kind.as_str();
+                            let state = name.rsplit_once('.').map_or(name, |(_, state)| state);
                             let has_state = |m: &&crate::hir::HirMachine| {
-                                m.state_by_name.contains_key(&kind.name)
+                                m.state_by_name.contains_key(state)
+                                    && (state == name || name == format!("{}.{state}", m.name))
                             };
                             let machines = self.prog.machines.iter().filter(|m| !m.is_monitor());
                             let names = machines.clone().map(|m| m.name.as_str());
                             self.diag
                                 .report(match machines.clone().find(has_state) {
                                     Some(m) => error.with_help(format!(
-                                        "it is a state of '{0}'; a variable of type '{0}' can be asked for it",
+                                        "{} is a state of '{1}'; a variable of type '{1}' can be asked for it",
+                                        if state == name { "it" } else { state },
                                         m.name
                                     )),
                                     None => crate::with_did_you_mean(error, kind.as_str(), names),

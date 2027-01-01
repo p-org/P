@@ -1,601 +1,178 @@
-Here is the P state machine guide:
-<P_state_machine_guide>
-A P program is a collection of concurrently executing state machines that communicate with each other by sending events (or messages) asynchronously.
-
-The underlying model of computation is similar to that of Gul Agha's Actor-model-of-computation. Here is a summary of the important semantic details of P State Machine:
-1. Each P state machine has an unbounded buffer for the messages sent to it. By default it is a FIFO queue; see <message_buffers> for the other kinds.
-2. Sends are asynchronous, i.e., executing a send operation send t,e,v; adds event e with payload value v to the buffer of the target machine t.
-3. Variables and functions declared within a machine are local, i.e., they are accessible ONLY from within that machine.
-4. Each state in a machine has an entry and an exit function associated with it. The entry function gets executed when the machine enters that state, and similarly, the exit function gets executed when the machine exits that state on an outgoing transition.
-5. After executing the entry function, a machine tries to dequeue an event from its input buffer or blocks if the buffer is empty. Upon dequeueing an event from its input queue, a machine executes the attached event handler which might transition the machine to a different state.
-6. DO NOT REFER to `module` when creating machine code
-7. A variable can be declared anywhere in a block, before its first use, with a type, a value or both: `var x: int;`, `var x = 5;`, `var x: int = 5;`. The value of a field of a machine must be a constant.
-8. Type consistency is strictly enforced - you cannot assign values of one type to variables of another type. Common issues include assigning integer IDs to machine reference variables, mixing machine references with primitive types, and function parameter/return type mismatches.
-
-
-Do NOT leave a machine empty.
-Do NOT access functions contained inside of other machines.
-
-
-<machine_file_example>
-```p
-// Machine definitions - no events/types/enums (they come from Enums_Types_Events.p)
-machine TaskManager {
-  var workers: seq[machine];  // receive from constructor or config event
-  var tasks: seq[Task];       // Task type comes from context
-
-  // Start state receives configuration via constructor payload
-  start state Init {
-    entry InitEntry;
-    on eNewTask goto Processing;
-  }
-
-  state Processing {
-    on eTask do HandleTask;
-    defer eNewTask;           // queue new tasks while busy
-    ignore eStatusRequest;    // drop status pings while processing
-  }
-
-  // Entry function receives the constructor payload
-  fun InitEntry(config: (workers: seq[machine])) {
-    workers = config.workers;
-  }
-
-  fun HandleTask(task: Task) {
-    // Implementation using contextual types and events
-  }
-}
-```
-
-Created by test driver as: `new TaskManager((workers = workerList,));`
-</machine_file_example>
-
-<state_machine_grammar>
-Here's the formal grammar for P State Machines:
-
-```
-# State Machine in P
-machineDecl : machine name machineBody
-
-# State Machine Body
-machineBody : LBRACE machineEntry* RBRACE;
-machineEntry
-  | varDecl
-  | funDecl
-  | stateDecl
-  ;
-
-# Variable Decl
-varDecl : var iden : type ;
-
-# State Declaration in P
-stateDecl : start? state name { stateBody* }
-
-# State Body
-stateBody:
-  | entry funName ;                   # StateEntryFunNamed
-  | exit funName;                     # StateExitFunNamed
-
-  ## Transition or Event Handlers in each state
-  | defer eventList ;                               # StateDeferHandler
-  | ignore eventList ;                              # StateIgnoreHandler
-  | on eventList do funName ;                       # OnEventDoHandler
-  | on eventList goto stateName ;                   # OnEventGotoState
-  | on eventList goto stateName with funName ;      # OnEventGotoStateWithNamedHandler
-  ;
-```
-</state_machine_grammar>
-
-<state_machine_declaration>
-A state machine in P is declared using the 'machine' keyword followed by the machine name and a body enclosed in curly braces.
-
-Syntax:: machine MachineName { machineBody }
-
-Example:
-```p
-machine TaskManager {
-  start state Init {}
-  // More declarations (variables, states, functions)
-}
-```
-
-The machine body can contain:
-1. Variable declarations
-2. State declarations
-3. Function declarations
-</state_machine_declaration>
-
-<about_variables_in_machine>
-A machine can define a set of local variables that are accessible only from within that machine.
-
-Syntax: `var iden : type ;`
-
-Where `iden` is the name of the variable and `type` is the variable datatype.
-
-Example:
-```p
-var server: BankServer;
-var accountId: int;
-var nextReqId: int;
-var currentBalance: int;
-```
-</about_variables_in_machine>
-
-<about_state_in_machine>
-A state can be declared in a machine with a name and a stateBody.
-Syntax:: start? state name { stateBody* }
-1. A single state in each machine should be marked as the start state to identify this state as the starting state on machine creation.
-2. A machine should contain at least the start state, or have its handlers directly in its body (see <machine_without_states>).
-3. Each state in the machine SHOULD have a UNIQUE name.
-
-State annotations:
-- start: The initial state when a machine is created
-- hot, cold: Only for the states of specification monitors, where they express liveness. A machine cannot have them.
-
-In every state of a machine, an event that the state neither handles nor defers nor ignores is an error.
-
-The state body can contain:
-1. Entry function declaration (optional)
-2. Exit function declaration (optional)
-3. Event handlers
-4. Defer statements
-5. Ignore statements
-
-Here is an example of a state machine with multiple states:
-<state_machine_example>
-machine TaskManager {
-  // Machine's local variables
-  var tasks: seq[Task];
-  var currentState: int;
-  
-  // Start state - executed when machine is created
-  start state Idle {
-    entry Idle_Entry;
-    
-    on eNewTask do HandleNewTask;
-    on eProcessTask goto Processing;
-  }
-  
-  state Processing {
-    entry Processing_Entry;
-    exit Processing_Exit;
-    
-    on eTaskComplete goto Idle;
-    on eTaskFailed do HandleFailure;
-    
-    // Defer these events until we're back in Idle state
-    defer eNewTask;
-    
-    // Ignore these events in this state
-    ignore eStatusRequest;
-  }
-  
-  // Entry/exit functions and event handlers
-  fun Idle_Entry() {
-    currentState = 0;
-  }
-  
-  fun Processing_Entry() {
-    currentState = 1;
-  }
-  
-  fun Processing_Exit() {
-    // Cleanup before leaving Processing state
-  }
-  
-  fun HandleNewTask(task: Task) {
-    tasks += (sizeof(tasks), task);
-  }
-  
-  fun HandleFailure() {
-    // Handle failure logic
-  }
-}
-</state_machine_example>
-</about_state_in_machine>
-
-<message_buffers>
-Each machine declares after its name which waiting message it can take next:
+# P machines
 
 ```p
-machine Disk [buffer = queue] { on eWrite do (n: int) { } }  // the oldest message (this is the default)
-machine Server [buffer = perSender] { on eRequest do { } }  // the oldest message of any one sender, like TCP connections
-machine Gossip [buffer = bag] { on eUpdate do (n: int) { } }  // any message: the network can reorder all of them
-```
-
-Choose the weakest order that the real network gives. A protocol that is meant to work over an unreliable network should use `bag`.
-A `spec` has no buffer: it sees each message as it is sent.
-</message_buffers>
-
-<actions>
-An action is a step that a machine takes on its own, not because of a message. It belongs to a state and may happen whenever the machine is in that state, is not running a handler, and the `when` condition holds.
-
-```p
-machine Client {
-  var server: machine;
-  var tries: int;
+machine Client(server: Server, id: int) [buffer = bag] {
+  var tries: int = 0;
 
   start state Asking {
-    entry (s: machine) {
-      server = s;
-      send server, eRequest, this;
-    }
+    entry { Ask(); }
 
-    // Must happen, if it stays possible: for timeouts and retries.
-    fair action retry when tries < 3 {
-      tries = tries + 1;
-      send server, eRequest, this;
+    on eResponse do (r) {
+      if (r.ok) { goto Done; }
+      Ask();
     }
-
-    // May happen at any moment, or never: for users and faults.
-    action giveUp {
-      goto Done;
-    }
-
-    on eResponse goto Done;
+    fair action timeout when tries < 3 { Ask(); }
   }
 
   state Done {
     ignore eResponse;
   }
+
+  fun Ask() {
+    tries += 1;
+    send server, eRequest, (from = this, id = id);
+  }
 }
 ```
 
-1. Use a `fair action` for a timeout. A separate timer machine is not needed.
-2. `when` is optional. It can only read the machine's own fields: no `$`, `choose`, `send`, `new` or assignment, also not in a function that it calls.
-3. An action has a name and no parameters. A machine cannot have actions outside a state, and a `spec` has none.
-4. If a machine waits in `receive` for something that only a plain action sends, `p check` reports a deadlock.
-</actions>
+A machine has parameters, a buffer, fields, states and functions. Only the parts that it needs are written.
 
-<machine_without_states>
-A machine or spec with only one state does not need a `state` block. Its handlers stand directly in the body:
+## Parameters and creation
 
 ```p
-machine Server {
-  var store: map[int, int];
+machine Worker(boss: machine, size: int) {
+  entry { send boss, eReady, size; }
+}
 
+machine Boss {
   entry {
-    store[0] = 7;
+    var first = new Worker(this, 3);               // in the order of the parameters
+    new Worker(boss = this, size = 4);             // or all of them by name
+    print f"{first}";
   }
-  on eRead do (r: (from: machine, key: int)) {
-    send r.from, eValue, store[r.key];
-  }
-  ignore eStop;
+  ignore eReady;
 }
 ```
 
-1. `entry`, `exit`, `on`, `defer` and `ignore` can be used like this, but not `action`.
-2. Do NOT mix this with `state` blocks in the same machine.
-3. A spec with `hot` or `cold` states needs its `state` blocks.
-</machine_without_states>
+1. All code of the machine can read a parameter, and nothing can assign to it. Use a field for a value that changes.
+2. A machine without parameters has no parentheses after its name, and is created with `new Boss()`.
+3. `new` gives a reference to the new machine. Its entry code runs later, in a step of its own.
 
-<machine_parameters>
-A machine can have parameters. They are fields that `new` sets and that never change:
+## Fields
+
+`var tries: int = 0;` or `var seen: set[int];`. The value has to be a constant. A field of a machine type has no default, so set it in the entry code or make it an `option`.
+
+Code of a machine uses its fields by name, without `this`. It can never read the fields of another machine: send a message and wait for the answer.
+
+## States and handlers
+
+A machine is in one state at a time. Exactly one state is the `start` state.
+
+| In a state | Meaning |
+|---|---|
+| `entry { ... }` | runs when the machine gets into the state |
+| `exit { ... }` | runs when it leaves the state |
+| `on eRequest do (r) { ... }` | the handler for a message; `r` is its payload |
+| `on eRequest do Handle;` | the same with a function of the machine |
+| `on eStop goto Done;` | changes the state |
+| `on eStop goto Done with (r) { ... }` | runs code on the way |
+| `on eRead, eWrite do { ... }` | one handler for several events |
+| `defer eWrite;` | leaves the message in the buffer until another state takes it |
+| `ignore eWrite;` | takes the message and drops it |
+| `on idle do { ... }` | runs when there is no message that the machine can take |
+| `action retry when tries < 3 { ... }` | a step without a message, see below |
 
 ```p
-machine Client(server: machine, id: int, retries: int) {
-  var tries: int;
+machine Lock {
+  var holder: option[machine] = none;
 
-  start state Asking {
-    entry {
-      send server, eRequest, (from = this, id = id);
+  start state Free {
+    entry { holder = none; }
+    on eAcquire do (client: machine) { goto Held, client; }
+  }
+
+  state Held {
+    entry (client: machine) {
+      holder = client;
+      send client, eGranted;
     }
-    on eBusy do {
-      tries = tries + 1;
-      assert tries <= retries;
+    on eRelease goto Free;
+    defer eAcquire;
+  }
+}
+```
+
+1. A message that the state neither handles, defers nor ignores is an error. So think of late messages: an answer can still arrive in the state after the one that waited for it.
+2. `goto Held, client;` gives a value to the entry code of the next state. The start state has no such value; use parameters of the machine.
+3. A handler takes no more than one parameter. Its type can be left out.
+4. `goto` and `raise` end the handler. Code after them does not run.
+
+A machine with a single state does not need a `state` block:
+
+```p
+machine Store {
+  var cells: map[int, int];
+
+  on eWrite do (w) { cells[w.key] = w.value; }
+  on eRead do (r) { send r.from, eValue, cells.get(r.key, 0); }
+}
+```
+
+## Actions: timeouts, users and faults
+
+An action is a step that the machine takes without a message. It can happen whenever the machine is in the state, runs no handler, and the `when` condition holds.
+
+```p
+machine Customer(shop: machine) {
+  var tries: int = 0;
+
+  start state Waiting {
+    entry { send shop, eOrder, this; }
+
+    // Happens sooner or later, if it stays possible. For timeouts and retries.
+    fair action retry when tries < 3 {
+      tries += 1;
+      send shop, eOrder, this;
     }
+
+    // May happen at any moment, or never. For users and faults.
+    action giveUp { goto Done; }
+
+    on eDelivered goto Done;
+  }
+
+  state Done { ignore eDelivered; }
+}
+```
+
+1. Use a `fair action` for a timeout instead of a timer machine.
+2. `when` can only read the machine: no `choose`, `$`, `send`, `new` or assignment.
+3. An action belongs to a state. A `spec` has none.
+4. Give an action that repeats a limit, or a test will not come to an end.
+
+## Crashes and lost messages
+
+There is nothing built in for these. Write them with an action and a field or a state:
+
+```p
+machine Node {
+  var saved: int = 0;      // survives a crash
+  var cache: int = 0;      // does not
+
+  start state Up {
+    on eUpdate do (n) { saved = n; cache = n; }
+    action crash { goto Down; }
+  }
+  state Down {
+    entry { cache = 0; }
+    ignore eUpdate;
+    fair action restart { goto Up; }
   }
 }
-
-machine Main {
-  start state Init {
-    entry {
-      var server: machine;
-      server = new Server();
-      new Client(server, 1, 3);                            // in the order of the parameters
-      new Client(server = server, id = 2, retries = 3);    // or with all their names
-    }
-  }
-}
 ```
 
-1. All code of the machine can read a parameter, but not assign to it. Use a `var` for a value that changes.
-2. The entry function of the start state takes no argument then, because the parameters already hold everything.
-3. Give each argument on its own: `new Client(server, 1, 3)`, NOT `new Client((server = server, id = 1, retries = 3))`. Name all of them or none.
-4. A machine without parameters is written without parentheses after its name: `machine Server { ... }`. It is created with `new Server()`.
-5. A `spec` can have parameters too. Both a spec and the main machine of a test get their arguments in a `test` block: `main Driver(3);` and `check AtMost(5);`.
-</machine_parameters>
+A message can get lost with `if ($) { send target, eUpdate, 1; }`.
 
-<about_named_functions_with_parameters>
-Functions in P state machines can take parameters, which is especially useful for event handlers that need to access payload data from events. These functions are defined using the standard function declaration syntax.
+## Buffers
 
-Syntax:
-```
-fun FunctionName(param1: Type1, param2: Type2, ...): ReturnType {
-  // Function body
-}
-```
+The annotation after the name says in which order a machine can take the messages that wait:
 
-Examples:
+| Annotation | The machine takes | Fits |
+|---|---|---|
+| `[buffer = bag]` | any message | a network that can reorder messages |
+| `[buffer = perSender]` | the oldest message of any sender | one TCP connection for each sender |
+| `[buffer = queue]` | the oldest message | a local queue |
 
-```p
-// Event handler function that takes a task parameter
-fun HandleNewTask(task: Task) {
-  print f"Processing task with id: {task.id}";
-  tasks += (sizeof(tasks), task);
-}
+Choose the weakest order that the real system gives. A protocol that should survive a network needs `bag`.
 
-// Event handler function that takes a withdrawal request parameter
-fun ProcessWithdrawRequest(req: tWithDrawReq) {
-  assert req.accountId in bankBalance,
-    f"Unknown accountId {req.accountId} in the withdraw request. Valid accountIds = {keys(bankBalance)}";
-  
-  // Process the withdrawal
-  if (bankBalance[req.accountId] >= req.amount) {
-    bankBalance[req.accountId] = bankBalance[req.accountId] - req.amount;
-    send req.source, eWithDrawResp, (status = WITHDRAW_SUCCESS, accountId = req.accountId, 
-                                   balance = bankBalance[req.accountId], rId = req.rId);
-  } else {
-    send req.source, eWithDrawResp, (status = WITHDRAW_ERROR, accountId = req.accountId, 
-                                   balance = bankBalance[req.accountId], rId = req.rId);
-  }
-}
-
-// Function that takes multiple parameters with different types
-fun TransferFunds(sourceAcct: int, destAcct: int, amount: int): bool {
-  if (sourceAcct in bankBalance && destAcct in bankBalance && bankBalance[sourceAcct] >= amount) {
-    bankBalance[sourceAcct] = bankBalance[sourceAcct] - amount;
-    bankBalance[destAcct] = bankBalance[destAcct] + amount;
-    return true;
-  }
-  return false;
-}
-```
-
-When these functions are used in event handlers, they receive the payload from the event:
-
-```p
-state WaitingForRequests {
-  // The ProcessWithdrawRequest function receives the payload from the eWithDrawReq event
-  on eWithDrawReq do ProcessWithdrawRequest;
-  
-  // Similarly with other event handlers
-  on eTransferFundsReq do HandleTransferRequest;
-}
-
-// This function will be called with the payload from the eTransferFundsReq event
-fun HandleTransferRequest(req: tTransferReq) {
-  var result: bool;
-  result = TransferFunds(req.sourceAcct, req.destAcct, req.amount);
-  send req.source, eTransferResp, (success = result, rId = req.rId);
-}
-```
-</about_named_functions_with_parameters>
-
-<about_entry_exit_functions>
-Entry and exit functions define behavior that executes when entering or exiting a state.
-
-Entry Function:
-- Executed automatically when a machine enters the state
-- Can optionally take parameters (useful for start states)
-- Defined using 'entry' keyword
-
-Syntax:
-```
-entry FunctionName;  // Reference to a separately defined function that can take one parameter
-```
-
-Exit Function:
-- Executed automatically when a machine exits the state
-- Defined using 'exit' keyword
-
-Syntax:
-```
-exit FunctionName;   // Reference to a separately defined function
-```
-
-Examples:
-```p
-// State with entry and exit function references
-state Processing {
-  entry ProcessingEntry;
-  exit ProcessingExit;
-}
-
-// Start state with parameterized entry function
-start state Init {
-  entry InitState;
-}
-
-// The entry function defined separately with parameters
-fun InitState(input: (serv: BankServer, accountId: int, balance: int)) {
-  server = input.serv;
-  currentBalance = input.balance;
-  accountId = input.accountId;
-}
-
-// Simple exit function
-fun ProcessingExit() {
-  // Cleanup code
-  pendingOperations = 0;
-}
-```
-
-Defining entry and exit functions for a state is optional. By default, each function is defined as a no-op function, i.e., `{ // nothing }`.
-</about_entry_exit_functions>
-
-<about_machine_creation>
-Machines can be created dynamically using the 'new' keyword. When creating a new machine, you can pass parameters to its start state's entry function:
-
-Syntax:: new MachineName(payload);
-The payload is a single value. Use a named tuple to pass several values.
-
-Example:
-```p
-var database: Database;
-
-// Create a new database machine and pass initialization parameters
-database = new Database((server = this, initialBalance = initialBalance));
-```
-
-The created machine starts executing from its start state, passing the provided parameters to the entry function.
-</about_machine_creation>
-
-<about_event_handler>
-1. An event handler defined for event E in state S describes what statements are executed when a machine dequeues event E in state S.
-2. An event handler is ALWAYS defined WITHIN a state where you expect the corresponding event to be handled.
-3. An event handler references a named function that can take parameters.
-
-Syntax:
-- To execute an event-handler function on receiving an event: on eNameList do funName;
-- To transition to another state: on eNameList goto stateName;
-- To call a function and transition: on eNameList goto stateName with funName;
-
-Examples of event handlers:
-<event_handler_example>
-state WaitForRelease {
-  // Call function without state change
-  on eRead do SendReadResponse;
-  
-  // Change state without function call
-  on eTimeout goto Error;
-  
-  // Call function and change state
-  on eReset goto Init with ResetSystem;
-}
-</event_handler_example>
-
-Event handlers with functions that take parameters:
-```p
-state WaitForWithdrawRequests {
-  // ProcessWithdrawRequest will receive the event payload
-  on eWithDrawReq do ProcessWithdrawRequest;
-  
-  // HandleErrorResponse will receive the error details
-  on eError goto ErrorState with HandleErrorResponse;
-}
-
-fun ProcessWithdrawRequest(req: tWithDrawReq) {
-  // Access the request parameters
-  var newBalance: int;
-  newBalance = bankBalance[req.accountId] - req.amount;
-
-  // Process the request
-  // ...
-}
-
-fun HandleErrorResponse(error: tErrorDetail) {
-  // Log the error before transitioning to ErrorState
-  LogError(error.code, error.message);
-}
-```
-
-Event handlers can also be grouped for multiple events:
-```p
-// Multiple events handled the same way
-on eTimeout, eError, eCancel goto CleanupState;
-```
-
-`on idle do { ... }` runs when there is no message that the machine can take. Use it for a timeout or a retry. In a `receive`, write `case idle { ... }`. `idle` is no event: it cannot be sent, deferred or ignored.
-<on_idle_example>
-state WaitForReply {
-  on eResp do { goto Done; }
-  on idle do { goto Retry; }
-}
-
-state Retry { }
-state Done { }
-</on_idle_example>
-</about_event_handler>
-
-<about_defer_statement>
-An event can be deferred in a state, which delays the processing of the event until the machine transitions to a state that doesn't defer it.
-
-Syntax:: defer eventList;
-
-<defer_statement_example>
-state Processing {
-  // Defer new requests until we're done processing
-  defer eNewRequest, eConfigChange;
-  
-  // Multiple events can be deferred with a comma-separated list
-  defer eOpenGroundsDoor, eCloseGroundsDoor, eEspressoButtonPressed;
-}
-</defer_statement_example>
-
-Deferred events remain in the machine's input queue but are skipped over until the machine enters a state where the event is not deferred. This is useful for maintaining event ordering while postponing specific events until the machine is ready to handle them.
-
-Important: Whenever a machine encounters a dequeue event, the machine goes over its unbounded buffer (a FIFO queue by default) from the front and removes the first event that is not deferred in its current state, keeping the rest of the buffer unchanged.
-</about_defer_statement>
-
-<about_ignore_statement>
-An event can be ignored in a state, which drops the event when received in that state.
-
-Syntax:: ignore eventList;
-
-<ignore_statement_example>
-state WaitForTimerRequests {
-  // Ignore these events in this state (they will be discarded)
-  ignore eCancelTimer, eDelayedTimeOut;
-  
-  // Multiple events can be ignored with a comma-separated list
-  ignore eEspressoButtonPressed, eSteamerButtonOn, eSteamerButtonOff;
-}
-</ignore_statement_example>
-
-Ignored events are removed from the machine's input queue when received in that state, without triggering any handler. This is useful when certain events are not relevant in a particular state.
-
-You can think of ignore as a shorthand for a no-op handler for the event.
-</about_ignore_statement>
-
-<about_send_statements>
-Machines communicate by sending events asynchronously to other machines using the send statement.
-
-Syntax:: send target, event, payload;
-
-<about_send_statements_example>
-var newWorker: WorkerMachine;
-
-// Send event without payload
-send client, eAcknowledge;
-
-// Send event with simple payload
-send server, eRequest, requestId;
-
-// Send event with complex payload (named tuple)
-send req.source, eWithDrawResp, (status = WITHDRAW_SUCCESS, accountId = req.accountId, 
-                               balance = bankBalance[req.accountId], rId = req.rId);
-
-// Send to dynamically created machine
-newWorker = new WorkerMachine();
-send newWorker, eStartWork, (taskId = currentTask, priority = HIGH_PRIORITY);
-</about_send_statements_example>
-
-
-The target can be:
-1. A machine reference variable 
-2. this (to send to the current machine)
-3. A field from an event payload that contains a machine reference
-
-</about_send_statements>
-
-<state_machine_interaction_patterns>
-State machines in P interact with each other primarily through asynchronous event passing. Common patterns include:
-
-1. Client-Server Pattern:
-   - Server machines provide services by handling request events
-   - Client machines send requests and process responses
-
-2. Observer Pattern:
-   - Subject machines send notification events
-   - Observer machines listen for and react to notifications
-
-3. Request-Response Pattern:
-   - Machine A sends a request event to Machine B
-   - Machine B processes the request and sends a response event back to Machine A
-
-4. State Synchronization Pattern:
-   - Machines coordinate by exchanging state information
-   - Used to maintain consistent views of distributed state
-</state_machine_interaction_patterns>
-</P_state_machine_guide>
+Deferred messages are skipped, whatever the kind.

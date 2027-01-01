@@ -1,27 +1,88 @@
-Here is the basic P language guide:
-<guide>
-A P program consists of a collection of following top-level declarations:
-1. Enums
-2. User Defined Types
-3. Events
-4. State Machines
-5. Specification Monitors
-6. Global Functions
-7. Module System
+# P basics
 
-Here is the list of all words reserved by the P language. These words have a special meaning and purpose, and they cannot be used as identifiers for variables, enums, types, events, machines, function parameters, etc.:
-<reserved_keywords>
-var, type, enum, event, on, do, goto, data, send, announce, receive, case, raise, machine, state, hot, cold, start, spec, module, test, main, fun, observes, entry, exit, with, union, foreach, else, while, return, break, continue, ignore, defer, assert, print, new, sizeof, keys, values, choose, format, if, halt, this, as, to, in, is, default, null, true, false, int, bool, float, string, seq, map, set, any, interface, compose, rename, assume, param, pairwise, scenario, pure, invariant, axiom, sent, inflight, targets, creates, sends, receives
-</reserved_keywords>
+A P program is a set of `.p` files with declarations. Their order does not matter, and every file sees the declarations of all files of its project.
 
-<p_specific_restrictions>
-1. DO NOT generate interface declarations in P files. P does not use standalone interface declarations.
-2. Variable declarations: "var name: type;", "var name: type = value;" or "var name = value;"
-3. Sequence operations: Use "seq += (index, value)" - NOT "seq += (value)"
-4. Set operations: Use "set += (value)" for direct addition
-5. Module definitions: Only reference existing/declared machines in module lists
-</p_specific_restrictions>
+| Declaration | Example |
+|---|---|
+| Type name | `type tRequest = (from: Client, id: int);` |
+| Enum | `enum Status { OK, BUSY }` |
+| Constant | `const RETRIES = 3;` |
+| Event | `event eRequest: tRequest;` |
+| Machine | `machine Server { ... }` |
+| Specification | `spec Answered observes eRequest, eResponse { ... }` |
+| Function | `fun Larger(a: int, b: int): int { ... }` |
+| Function for conditions | `pure isMajority(n: int): bool = 2 * n > NODES;` |
+| Invariant | `invariant one_leader: forall (a: Node, b: Node) :: ...;` |
+| Module | `module Bank = { Server, Database };` |
+| Test | `test tcTwoClients { ... }` |
 
+## A complete program
 
+```p
+event eRequest: Client;
+event eResponse: int;
 
-</guide>
+machine Server {
+  var served: int = 0;
+
+  on eRequest do (client) {
+    served += 1;
+    send client, eResponse, served;
+  }
+}
+
+machine Client(server: Server) {
+  start state Asking {
+    entry { send server, eRequest, this; }
+    on eResponse do (n) {
+      assert n > 0, f"wrong number {n}";
+      goto Done;
+    }
+  }
+  state Done { }
+}
+
+// Every request gets a response in the end.
+spec Answered observes eRequest, eResponse {
+  var open: int = 0;
+
+  start cold state AllAnswered {
+    on eRequest do { open += 1; goto Waiting; }
+  }
+  hot state Waiting {
+    on eRequest do { open += 1; }
+    on eResponse do {
+      open -= 1;
+      if (open == 0) { goto AllAnswered; }
+    }
+  }
+}
+
+machine Driver(clients: int) {
+  entry {
+    var server = new Server();
+    for (i in 0 ..< clients) { new Client(server); }
+  }
+}
+
+test tcClients(n: int in [1, 2, 3]) {
+  system { Server, Client };
+  main Driver(n);
+  check Answered;
+}
+```
+
+How it runs:
+
+1. Each machine has a buffer for the messages that were sent to it. `send` puts a message there and goes on at once.
+2. A machine takes one message, runs the handler of its current state to the end, and then takes the next one. Other machines can run in between, but they never see its variables.
+3. Nothing says which machine goes next, so `p check` tries many orders.
+4. A message that the current state neither handles, defers nor ignores is an error.
+
+## Names
+
+These words cannot be names of variables, fields, parameters or declarations:
+
+any, announce, as, assert, assume, axiom, bool, break, case, choose, cold, compose, continue, creates, data, default, defer, do, else, entry, enum, event, eventset, exit, false, float, format, fun, ghost, goto, halt, hot, if, ignore, implementation, in, inflight, int, interface, invariant, is, keys, machine, main, map, module, new, null, observes, on, print, pure, raise, receive, receives, rename, return, scenario, send, sends, sent, seq, set, sizeof, spec, start, state, string, targets, test, this, to, true, type, union, values, var, while, with
+
+Common conventions: events start with `e` (`eRequest`), types of payloads with `t` (`tRequest`), tests with `tc` (`tcTwoClients`).

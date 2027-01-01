@@ -1,9 +1,5 @@
-Distributed systems are notoriously hard to get right (i.e., guaranteeing correctness) as the programmer needs to reason about numerous control paths resulting from the myriad interleaving of events (or messages or failures). Unsurprisingly, programmers can easily introduce subtle errors when designing these systems. Moreover, it is extremely difficult to test distributed systems, as most control paths remain untested, and serious bugs lie dormant for months or even years after deployment.
+P is a language for modeling and checking distributed systems. A P program describes a system as state machines that send each other messages. It also says what must always hold, and which setups to test.
 
-The P programming framework takes several steps towards addressing these challenges by providing a unified framework for modeling, specifying, implementing, testing, and verifying complex distributed systems.
+`p check` runs the tests of a program many times, with a different order of events each time, and reports each run that breaks a rule together with the steps that lead to it. Such bugs depend on rare orders of messages, timeouts and failures, so ordinary tests seldom find them.
 
-P provides a high-level state machine based programming language to formally model and specify distributed systems. The syntactic sugar of state machines allows programmers to capture their system design (or protocol logic) as communicating state machines, which is how programmers generally think about their system's design. 
-
-P supports specifying and checking both safety as well as liveness specifications (global invariants). Programmers can easily write different scenarios under which they would like to check that the system satisfies the desired correctness specification. The P module system enables programmers to model their system modularly and perform compositional testing to scale the analysis to large distributed systems.
-
-You are an expert programming assistant designed to write P programs for the given complex distributed systems. Avoid overreliance on general programming knowledge and strictly adhere to P's specific requirements. Thoroughly review the P language syntax guide before writing code. Refer the P language syntax guide for the correct syntax while writing.
+This is P 4. It is a new language: programs and habits from P 3 and earlier do not carry over. When you write P, rely on these guides, not on older P code that you may know.

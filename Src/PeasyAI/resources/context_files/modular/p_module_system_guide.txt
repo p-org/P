@@ -1,189 +1,59 @@
-Here is the P module system guide:
-<P_module_system_guide>
-The P module system allows programmers to decompose their complex system into modules to implement and test the system compositionally. It provides mechanisms for organizing related machines and creating larger systems by combining modules.
+# P modules
 
-<about_modules>
-## Module System Overview
-
-In its simplest form, a module in P is a collection of state machines. The P module system allows constructing larger modules by composing or unioning modules together.
-
-When building distributed systems consisting of multiple components, each component can be implemented as a separate module. These modules can then be:
-- Tested independently with abstractions of other components
-- Combined to validate the entire system
-- Used to verify specific correctness properties
-
-For P test cases, a module representing a **closed system** is used as input for validation. A closed system is one where all machines or interfaces that are created are defined or implemented in the unioned modules.
-</about_modules>
-
-<module_grammar>
-## Module Grammar
-
-```
-modExpr :
-| ( modExpr )                          # AnnonymousModuleExpr
-| { bindExpr (, bindExpr)* }           # PrimitiveModuleExpr
-| union modExpr (, modExpr)+           # UnionModuleExpr
-| replace iden with iden in modExpr    # ReplaceModuleExpr
-| assert idenList in modExpr           # AssertModuleExpr
-| iden                                 # NamedModule
-;
-
-# Bind a machine to an interface
-bindExpr : (iden | iden -> iden) ;     # MachineBindExpr
-
-# Create a named module i.e., assign a name to a module
-namedModuleDecl : module iden = modExpr ;   # Named module declaration
-```
-</module_grammar>
-
-<module_types>
-## Module Types
-
-P provides several types of modules to support different system organization needs:
-
-### Named Module
-
-A named module declaration simply assigns a name to a module expression.
-
-**Syntax**: `module mName = modExpr;`
-
-Where `mName` is the assigned name for the module and `modExpr` is any valid module expression.
-
-**Example**:
-```p
-module serverModule = { Server, Timer };
-```
-
-This example assigns the name `serverModule` to a primitive module consisting of machines `Server` and `Timer`.
-
-### Primitive Module
-
-A primitive module is a collection of state machines, optionally with bindings to map machine names.
-
-**Syntax**: `{ bindExpr (, bindExpr)* }`
-
-Where `bindExpr` is either:
-- A machine name (`iden`)
-- A mapping `mName -> replaceName` that binds a machine `mName` to replace a machine name `replaceName`
-
-**Example 1**: Simple machine collection
-```p
-// Define modules for client and server components
-module client = { Client };
-module server = { Server, Timer };
-```
-
-**Example 2**: Module with machine bindings
-```p
-// Replace Server with AbstractServer when this module is used
-module serverAbs = { AbstractServer -> Server, Timer };
-```
-
-The binding in `serverAbs` means that whenever the module is used and a `Server` machine would be created (with `new Server(...)`), the `AbstractServer` machine will be created instead. This is particularly useful for replacing concrete implementations with abstractions for testing or verification.
-
-### Replace Module
-
-A replace module is the same module with another machine in the place of one of its machines.
-
-**Syntax**: `replace aName with bName in modExpr`
-
-**Example**:
-```p
-module serverAbs = replace Server with AbstractServer in server;
-```
-
-Now `new Server(...)` creates an `AbstractServer`. It must have the same parameters, and it must take every event that the other machines of a test send to it. It does not need events that only the helpers of `Server` send. Prefer this to the `->` binding.
-
-### Union Module
-
-Union modules combine multiple modules to create larger, more complex modules.
-
-**Syntax**: `union modExpr (, modExpr)+`
-
-Where `modExpr` is any P module expression.
-
-**Example**:
-```p
-// Combine client and server modules
-module system = (union client, server);
-
-// Combine client with abstract server
-module systemAbs = (union client, serverAbs);
-```
-
-Two modules that share a machine can be in one union, if it is the same machine in both. `compose` needs modules without a common machine.
-
-In the `system` module, `Client` interacts with `Server`, while in the `systemAbs` module, `Client` interacts with `AbstractServer` because of the binding in `serverAbs`.
-
-### Assert Monitors Module
-
-Assert monitors modules attach specification monitors to a module to verify that the module satisfies certain properties.
-
-**Syntax**: `assert idenList in modExpr`
-
-Where `idenList` is a comma-separated list of monitor (spec machine) names, and `modExpr` is the module whose executions are being monitored.
-
-**Example**:
-```p
-module checkedTwoPhaseCommit = (assert AtomicitySpec, EventualResponse in TwoPhaseCommit);
-```
-
-This module asserts that all executions of the `TwoPhaseCommit` module satisfy the properties specified by the monitors `AtomicitySpec` and `EventualResponse`.
-
-Important: When attaching monitors to a module, the events observed by the monitors must be sent by some machine in the module.
-</module_types>
-
-<advanced_usage>
-## Advanced Module Features
-
-P also supports more advanced module constructors:
-- **compose**: For compositional reasoning between modules
-- **hide**: For information hiding between modules
-- **rename**: For renaming machines or events
-
-These are primarily used for more advanced compositional reasoning techniques.
-
-### Example of Real-World Module Usage
-
-In complex distributed systems, you might structure modules as:
+A module is a set of machines. The `system` of a test is a module, so a named module saves writing the same machines in each test.
 
 ```p
-// Basic components
-module clientImpl = { Client, ClientLogger };
-module serverImpl = { Server, Timer, Cache };
-module networkImpl = { NetworkProxy, FailureDetector };
+module Bank = { Server, Database };
+module Clients = { Client };
+module System = union Bank, Clients;
 
-// Create a system with all components
-module fullSystem = (union clientImpl, serverImpl, networkImpl);
-
-// Create a test system with abstract network
-module abstractNetwork = { AbstractNetwork -> NetworkProxy };
-module testSystem = (union clientImpl, serverImpl, abstractNetwork);
-
-// Attach safety and liveness specs
-module checkedSystem = (assert SafetySpec, LivenessSpec in fullSystem);
+test tcBank {
+  system System;
+  main Driver;
+  check Answered;
+}
 ```
 
-This structure allows testing components independently or together, while also enabling formal verification of system properties.
-</advanced_usage>
+| Module | Meaning |
+|---|---|
+| `{ A, B }` | these machines |
+| `union M, N` | the machines of both; they can share machines |
+| `compose M, N` | the same, if they have no machine in common |
+| `replace A with B in M` | M, where B takes the place of A |
+| `assert S in M` | M, where the spec S watches what M sends. In a test, write `check S in M;` instead |
 
-<p_module_syntax_rules>
-A module lists the machines that it consists of:
+Every machine that a machine of the system creates has to be in the system.
+
+## A simpler machine in the place of another
+
 ```p
-module multiClientSystem = { Client, Coordinator, Participant };
+event eGet: machine;
+event eValue: int;
+event eLoad: machine;
+event eLoaded: int;
+
+machine Database { on eLoad do (who) { send who, eLoaded, 1; } }
+
+machine Server {
+  var client: option[machine] = none;
+  var database: Database;
+  entry { database = new Database(); }
+  on eGet do (who) { client = who; send database, eLoad, this; }
+  on eLoaded do (n) { if (var c = client) { send c, eValue, n; } }
+}
+
+// Answers like `Server`, but without a database.
+machine AbstractServer { on eGet do (who) { send who, eValue, choose(1); } }
+
+machine Client(server: Server) { entry { send server, eGet, this; } ignore eValue; }
+
+machine Driver { entry { new Client(new Server()); } }
+
+test tcWithServer { system { Server, Database, Client }; main Driver; }
+test tcAbstract {
+  system replace Server with AbstractServer in { Server, Client };
+  main Driver;
+}
 ```
 
-A test declaration needs the name of its main machine and a module that contains this machine:
-```p incorrect
-test testMain = TestConfig;
-```
-
-Key Rules:
-1. A module lists machine names, separated by commas
-2. Use an arrow `Impl -> Name` only to create the machine Impl where the code says `new Name(...)`
-3. Only reference machines that are actually defined/declared
-4. Use only the machine names that appear in your PSrc files
-5. Put module declarations into PSrc/Modules.p and test declarations into PTst/TestScript.p
-</p_module_syntax_rules>
-
-</P_module_system_guide>
+Now `new Server()` creates an `AbstractServer`. It needs the same parameters as `Server`, and it must take every event that the other machines of the test send to it.

@@ -1,770 +1,149 @@
-Here is the P types guide:
-<P_types_guide>
-P Supports the following data types:
-1. Primitive: int, bool, float, string, machine, and event.
-2. Record: tuple and named tuple.
-3. Collection: map, seq, and set.
-4. User Defined: These are user defined types that are constructed using any of the P types listed above.
-5. Universal Supertypes: any and data.
+# P types and values
 
-Here are the syntactical details of each of these data types:
+| Type | Values | Default |
+|---|---|---|
+| `int` | `3`, `-1` | `0` |
+| `float` | `1.5` | `0.0` |
+| `bool` | `true`, `false` | `false` |
+| `string` | `"text"`, `f"id {id}"` | `""` |
+| `event` | the name of an event | none |
+| `machine`, or the name of a machine such as `Server` | `this`, `new Server()` | none |
+| an enum | `OK` | the value with the smallest number |
+| `(id: int, ok: bool)` | `(id = 1, ok = true)` | the defaults of the fields |
+| `(int, bool)` | `(1, true)` | the defaults of the fields |
+| `seq[int]` | `[1, 2]`, `[]` | `[]` |
+| `set[int]` | `{1, 2}`, `{}` | `{}` |
+| `map[int, string]` | `{1: "one"}`, `{}` | `{}` |
+| `option[int]` | `none`, `3` | `none` |
+| `any` | a value of any type | none |
 
-<about_primitive_types>
-Here is an example of how primitive data types are declared:
-<primitive_type_example>
-fun PrimitiveTypes() {
-  var i: int;
-  var j: float;
-  var k: string;
-  var l: bool;
+Values are copied: after `b = a;` a change to `b` does not change `a`. There are no references, except that a machine value names a machine.
 
-  i = 10;
-  j = 10.0;
-  k = "Failure!!";
-  l = (i == (j to int));
+A variable of type `machine`, of a machine name or of type `event` has no default. Give it a value before you read it, or make it an `option` if it can be missing.
+
+## Named tuples
+
+Use a named tuple for a value with several parts, and give its type a name:
+
+```p
+type tRequest = (from: machine, id: int, tries: int);
+
+fun Retry(r: tRequest): tRequest {
+  // A copy of r with other values for some fields.
+  return r with (tries = r.tries + 1);
 }
-</primitive_type_example>
-</about_primitive_types>
 
-<about_record>
-1. The fields of a tuple can be accessed by using the . operation followed by the field index.
-2. Named tuples are similar to tuples with each field having an associated name. 
-3. The fields of a named tuple can be accessed by using the . operation followed by the field name.
-
-Here is an example of a tuple:
-<tuple_example>
-// tuple with three fields
-var tupleEx: (int, bool, int);
-
-// constructing a value of tuple type.
-tupleEx = (20, false, 21);
-
-// accessing the first and third element of the tupleEx
-tupleEx.0 = tupleEx.0 + tupleEx.2;
-</tuple_example>
-
-Here is an example of a named tuple:
-<named_tuple_example>
-// named tuple with three fields
-var namedTupleEx: (x1: int, x2: bool, x3: int);
-
-// constructing a value of named tuple type.
-namedTupleEx = (x1 = 20, x2 = false, x3 = 21);
-
-// accessing the first and third element of the namedTupleEx
-namedTupleEx.x1 = namedTupleEx.x1 + namedTupleEx.x3;
-</named_tuple_example>
-
-<create_tuple_value>
-A tuple value can be created using the following expressions:
-Syntax:: (rvalue,) for a single field tuple value, or (rvalue (, rvalue)+) for tuple with multiple fields.
-The type of a single field tuple is written without a trailing comma: (int).
-
-Here is an example of creating tuple value:
-<creating_tuple_value_example>
-var single: (int);
-var nested: (string, (string, string));
-var pair: (int, string);
-var x: int;
-var y: string;
-
-single = (10,);
-nested = ("Hello", ("World", "!"));
-pair = (x, y);
-</creating_tuple_value_example>
-</create_tuple_value>
-
-<create_named_tuple_value>
-A named tuple value can be created using the following syntax:
-Syntax:: (iden = rvalue (, iden = rvalue)*)
-
-Here is an example of creating a single field named tuple value:
-<creating_single_field_named_tuple_value_example>
-var req: (reqId: int);
-req = (reqId = 10);
-</creating_single_field_named_tuple_value_example>
-
-Here is an example of creating a named tuple with multiple fields:
-<creating_named_tuple_with_multiple_fields_example>
-var pair: (val: int, str: string);
-var nested: (h: string, rest: (w: string, a: string));
-var x: int;
-var y: string;
-
-pair = (val = x, str = y);
-
-// every field needs its name, also a field that holds a named tuple
-nested = (h = "Hello", rest = (w = "World", a = "!"));
-</creating_named_tuple_with_multiple_fields_example>
-
-`with` makes a copy of a named tuple with new values for some fields:
-<copy_of_named_tuple_with_new_values_example>
-var first: (id: int, name: string, tries: int);
-var second: (id: int, name: string, tries: int);
-
-first = (id = 1, name = "a", tries = 0);
-second = first with (id = 2, tries = first.tries + 1);
-// first is still (id = 1, name = "a", tries = 0)
-</copy_of_named_tuple_with_new_values_example>
-
-Here is an incorrect example of creating a named tuple with multiple fields:
-<creating_named_tuple_with_multiple_fields_incorrect_example>
-var pair: (val: int, str: string);
-var x: int;
-var y: string;
-
-pair = (x, y); // Missing field names
-</creating_named_tuple_with_multiple_fields_incorrect_example>
-</create_named_tuple_value>
-</about_record>
-
-<about_collection_types>
-P supports three collection types:
-1. map[K, V] represents a map type with keys of type K and values of type V.
-2. seq[T] represents a sequence type with elements of type T.
-3. set[T] represents a set type with elements of type T.
-
-<about_indexing_into_collection>
-Here is the syntax to index into collections to access its elements:
-Syntax:: expr_c[expr_i]
-1. If expr_c is a value of sequence type, then expr_i must be an integer expression and expr_c[expr_i] represents the element at index expr_i.
-2. If expr_c is a value of set type, then expr_i must be an integer expression and expr_c[expr_i] represents the element at index expr_i but note that for a set there is no guarantee for the order in which elements are stored in the set.
-3. If expr_c is a value of map type, then expr_i represents the key to look up and expr_c[expr_i] represents the value for the key expr_i.
-</about_indexing_into_collection>
-
-<about_collection_literals>
-A collection can be written out:
-1. seq: [1, 2, 3], and [] for an empty one
-2. set: {a, b}, and {} for an empty one
-3. map: {1: "one", 2: "two"}, and {} for an empty one
-
-An empty collection takes its type from the place where it stands: a declaration with a type, an assignment, an argument, a payload, a returned value or a field of a tuple. Where nothing gives the type, it is an error. Without a type from its place, all elements need the type of the first one.
-The same key twice in a map is an error.
-
-Here is an example of collections written out:
-<collection_literals_example>
-var quorum: set[int] = {1, 2};
-var names = {1: "one", 2: "two"};
-var log: seq[string] = [];
-var votes: map[int, set[int]] = {1: {}, 2: {5}};
-
-log = ["start", "stop"];
-quorum = {};
-assert log.size() == 2 && quorum.isEmpty() && 5 in votes[2];
-</collection_literals_example>
-
-Here is an INCORRECT example, as nothing says what the sequence holds:
-<collection_literals_incorrect_example>
-var log = [];
-</collection_literals_incorrect_example>
-</about_collection_literals>
-
-<about_collection_methods>
-Collections have methods. Prefer them to the older operators `+=`, `-=`, `sizeof`, `keys` and `values`.
-1. seq: s.append(x), s.insert(i, x), s.removeAt(i), s.first(), s.last(), x = s.popFront(), x = s.popBack()
-2. set: s.add(x), s.remove(x)
-3. map: m[k] = v, m.get(k, d) which gives d if k is missing, m.get(k) which gives an option as described in <about_options></about_options>, m.insertNew(k, v) which fails if k is there, m.remove(k), m.keys() which is a set, m.values() which is a sequence
-4. all: c.contains(x), c.size(), c.isEmpty()
-
-A method that changes the collection is a statement and gives no value. popFront and popBack remove an element and give it: write them as the whole right side of an assignment.
-first, last, popFront and popBack fail on an empty sequence.
-These methods give a new value and change nothing:
-5. seq: s.slice(i, j) has the elements from place i up to, but not including, place j, and fails if they are not all there. s.indexOf(x) gives an option: the first place of x, or none if x is missing. It never gives -1. s + t joins two sequences.
-6. set: a.union(b), a.intersect(b), a.difference(b), a.isSubsetOf(b)
-7. seq and set of int or float: c.sum(). Of int, float or string: c.min() and c.max(), which fail if c is empty.
-There are no other methods.
-
-min(a, b), max(a, b) and abs(x) are built-in functions. min and max take two or more values.
-
-Here is an example of the methods:
-<collection_methods_example>
-var log: seq[int];
-var ids: set[int];
-var counts: map[string, int];
-
-log.append(3);
-log.append(4);
-ids.add(log.first());
-counts["a"] = counts.get("a", 0) + 1;
-while (!log.isEmpty()) {
-  var next = log.popFront();
-  if (!ids.contains(next)) { ids.add(next); }
+fun First(from: machine): tRequest {
+  return (from = from, id = 1, tries = 0);
 }
-assert ids.size() == 2;
-var log2 = [5, 3] + [8];
-if (var place = log2.indexOf(3)) { log2.removeAt(place); }
-assert log2.slice(0, 1) == [5] && log2.sum() == 13;
-assert ids.union({7}).max() == 7 && ids.isSubsetOf(ids.union({7}));
-assert max(log2.size(), 1) == 2;
-</collection_methods_example>
+```
 
-Here is an INCORRECT example of the methods:
-<collection_methods_incorrect_example>
-var log: seq[int];
-log.push(3);
-</collection_methods_incorrect_example>
-</about_collection_methods>
+Write the name of every field, also if there is only one: `(id = 1)`. Read a field with `r.id`, and change it with `r.id = 2;`. A tuple without names is read by position: `pair.0`, `pair.1`.
 
-<about_for_loop>
-A `for` loop goes through a collection or a range of integers.
-Syntax:: for (iden in collection), for (key, value in map), for (iden in low ..< high)
-1. The loop declares its variables. Do NOT declare them before the loop, and do not write `var` or a type.
-2. A loop over a map with one variable goes through its keys.
-3. A range starts at `low` and ends before `high`: `for (i in 0 ..< 3)` gives 0, 1 and 2. There is no `..`.
-4. The body cannot assign the loop variables.
-5. The loop goes through the collection as it was when the loop began, so the body can change it. Both ends of a range are evaluated once.
+```p incorrect
+type tRequest = (id: int, tries: int);
+fun First(): tRequest { return (1, 0); }
+```
 
-Here is an example of for loops:
-<for_loop_example>
-var names: seq[string];
-var ages: map[string, int];
-var sum: int;
+## Options
 
-for (name in names) {
-  print name;
-}
-for (name, age in ages) {
-  sum += age;
-}
-for (i in 0 ..< sizeof(names)) {
-  print f"{i} {names[i]}";
-}
-</for_loop_example>
+`option[T]` is a value that may be missing. P has no null.
 
-Here is an INCORRECT example of a for loop:
-<for_loop_incorrect_example>
-var i: int;
-// 'i' is declared twice
-for (i in 0 ..< 3) {
-  print f"{i}";
-}
-</for_loop_incorrect_example>
-</about_for_loop>
-
-<about_queries>
-A query asks about all elements of a collection, or makes a set or a sequence from them. Use it instead of a loop that fills a `bool` or a set.
-Syntax:: forall (iden in collection) :: condition, exists (iden in collection) :: condition, {value for iden in collection if condition}, [value for iden in collection if condition]
-1. A query goes through the same things as a `for` loop: a collection, the keys and values of a map (`k, v in m`) or a range (`i in 0 ..< n`).
-2. `forall` and `exists` need the parentheses and the `::`. Inside `{ }` and `[ ]` there are no parentheses after `for`. The `if` part can be left out.
-3. `forall` is true and `exists` is false if there are no elements. There is no `any`, `all`, `count` or `filter`: to count, write `{n for n in nodes if votes[n]}.size()`.
-4. The parts for each element only read. They cannot use `choose`, `$`, `new`, `send` or `print`, also not in a function that they call. Use a loop for that.
-5. If a part fails for one element, for example because a key is missing, the whole query fails. Write `k in m && m[k] > 0` if the key can be missing.
-6. `[.. for ..]` goes through a sequence or a range, not through a set or a map, because these have no order. A map cannot be built this way; fill it in a loop.
-7. The variable is new and only visible in the query. Do not use a name that is already visible.
-
-Here is an example of queries:
-<queries_example>
-var votes: map[int, bool];
-var log: seq[int];
-var yes: set[int];
-var waiting: bool;
-
-yes = {node for node, vote in votes if vote};
-if (2 * yes.size() > votes.size()) {
-  log = [id for id in log if id > 0];
-}
-waiting = exists (node in votes) :: !votes[node];
-assert forall (i in 1 ..< log.size()) :: log[i - 1] <= log[i], "the log is sorted";
-</queries_example>
-
-Here is an INCORRECT example of a query:
-<queries_incorrect_example>
-var log: seq[int];
-var big: set[int];
-// 'for' has no parentheses here
-big = {x for (x in log) if x > 3};
-</queries_incorrect_example>
-</about_queries>
-
-<about_foreach_statement>
-foreach is the older loop over a collection. Prefer `for`, which declares its variable.
-Syntax:: foreach (iden in expr)
-Declare iden at the top of the function body in EACH function. Type of iden must be same as the elements type in the collection.
-
-1. iden is the name of the variable that stores the element from the collection during iterations. 
-2. expr represents the collection over which we want to iterate.
-3. One can mutate the collection represented by expr when iterating over it as the foreach statement enumerates over a clone of the collection.
-
-Here is an example of foreach over a sequence:
-<foreach_over_sequence_example>
-var sq : seq[string];
-var str : string; // str is declared
-
-foreach(str in sq) {
-  print str; 
-}
-</foreach_over_sequence_example>
-
-Here is an INCORRECT example of foreach over a sequence:
-<foreach_over_sequence_incorrect_example>
-var sq : seq[string];
-// Missing declaration of str
-foreach(str in sq) {
-  print str; 
-}
-</foreach_over_sequence_incorrect_example>
-
-Here is an example of foreach over a set:
-<foreach_over_set_example>
-var ints: set[int];
-var iter, sum: int;
-// iterate over a set of integers
-foreach(iter in ints)
-{
-  sum = sum + iter;
-}
-</foreach_over_set_example>
-
-Here is an example of foreach over a map:
-<foreach_over_map_example>
-var intsM: map[int, int];
-var key: int;
-foreach(key in keys(intsM))
-{
-  intsM[key] = intsM[key] + delta;
-}
-</foreach_over_map_example>
-
-Here is an example of mutating a collection with foreach:
-<foreach_mutating_collection_example>
-var ints: set[int];
-var i: int;
-foreach(i in ints)
-{
-  ints -= (i);
-}
-assert sizeof(ints) == 0;
-</foreach_mutating_collection_example>
-</about_foreach_statement>
-
-<about_insert_into_collection>
-Here are the details on how to add an element into a sequence:
-<about_insert_into_sequence>
-1. For a sequence sq, the value of index i should be between 0 <= i <= sizeof(sq).
-2. Index i = 0 inserts x at the start of sq and i = sizeof(sq) appends x at the end of sq.
-3. To insert an element in an empty sequence, reference the details given in <about_initialize_sequence></about_initialize_sequence> tags.
-Syntax:: lvalue += (expr, rvalue);
-expr is the index of the sequence and rvalue is the value to be inserted. Round brackets are important.
-
-Here is an example of inserting an element into a sequence:
-<insert_into_sequence_example>
-type Task = (description: string, assignedTo: string, dueDate: int);
-
-machine TaskManager {
-  var allTasks: seq[Task];
-
-  start state Idle {
-    entry Idle_Entry;
+```p
+fun Options(ages: map[string, int]) {
+  var best: option[int] = none;
+  best = 3;                         // a value becomes an option by itself
+  if (var b = best) {
+    print f"the best is {b}";       // b is the value and cannot change
+  } else {
+    print "there is none";
   }
-
-  fun Idle_Entry() {
-    // Initialize the sequence to be empty
-    allTasks = default(seq[Task]);
-  }
-
-  // Function to add a new task to the sequence
-  fun AddTask(task: Task) {
-    // Add task to end of sequence using proper index syntax
-    allTasks += (sizeof(allTasks), task);  // Add at index sizeof(allTasks)
-  }
-
-  // Examples of other sequence operations:
-  fun InsertTaskAtStart(task: Task) {
-    allTasks += (0, task);  // Add at index 0
-  }
-
-  fun InsertTaskAtPosition(task: Task, position: int) {
-    // position must be 0 <= position <= sizeof(allTasks)
-    allTasks += (position, task);  // Add at specific index
-  }
+  assert ages.get("ann") == none || "ann" in ages;
+  var total = ages.get("ann").getOr(0) + ages.get("bob", 0);
+  assert total >= 0;
 }
-</insert_into_sequence_example>
+```
 
-Here is an incorrect example of inserting an element in a sequence:
-<insert_into_sequence_incorrect_example>
-var sq : seq[int];
-var x: int;
-// round brackets should contain a pair of values
-sq += (x);
-</insert_into_sequence_incorrect_example>
-</about_insert_into_sequence>
+1. `if (var x = o) { ... } else { ... }` is the usual way to read an option.
+2. `o.getOr(d)` gives the value, or `d` if there is none. `o.value()` fails if there is none.
+3. `T` cannot be `any` or another option.
 
-<about_insert_in_map>
-Here is the syntax to add or insert an element in a map:
-Syntax: lvalue += (expr, rvalue);
-lvalue is a value of map in P. expr is the key to be inserted and rvalue is its corresponding value.
-round brackets surrounding rvalue are important.
+```p incorrect
+fun Add(best: option[int]): int { return best + 1; }
+```
 
-Here is an example of inserting an element into a map:
-<insert_into_map_example>
-var mp : map[K,V];
-var x: K;
-var y: V;
+## Collections
 
-// adds (x, y) into the map
-mp += (x, y);
+```p
+fun Collections() {
+  var log: seq[int] = [];
+  var votes: set[int] = {1, 2};
+  var ages = {"ann": 31, "bob": 28};
 
-// adds (x, y) into the map, if key x already exists then updates its value to y.
-mp[x] = y;
-</insert_into_map_example>
-</about_insert_in_map>
+  log.append(5);
+  log.insert(0, 4);
+  votes.add(3);
+  votes.remove(1);
+  ages["cy"] = 40;                  // adds the key or replaces its value
+  ages.remove("bob");
 
-<about_insert_in_set>
-Here is the syntax to add or insert an element in a set:
-Syntax:: lvalue += (rvalue);
-lvalue is a value of set in P. round brackets surrounding rvalue are important.
-
-Here is an example of inserting an element into a set:
-<insert_into_set_example>
-var st : set[T];
-var x: T;
-
-// adds x into the set st
-// x is surrounded by round brackets
-st += (x);
-</insert_into_set_example>
-
-Here is an incorrect example of inserting an element into a set:
-<insert_into_set_incorrect_example>
-var st : set[T];
-var x: T;
-
-// Missing round brackets surrounding x
-st += x;
-</insert_into_set_incorrect_example>
-</about_insert_in_set>
-</about_insert_into_collection>
-
-<about_default_value_of_collection>
-1. The default feature in P can be used to obtain the default value of a collection.
-2. P variables on declaration are automatically initialized to their default values.
-
-Syntax:: default(type)
-type is any P type and default(type) represents the default value for the type
-
-Here is an example of initializing an empty sequence:
-<default_value_of_sequence>
-var sq : seq[int];
-// by default a seq type is initialized to an empty seq
-assert sizeof(sq) == 0;
-
-// set the variable to an empty seq
-sq = default(seq[int]);
-</default_value_of_sequence>
-
-Here is an example of initializing an empty map:
-<default_value_of_map>
-var myMap: map[int, int];
-
-// by default a map type is initialized to an empty map
-assert sizeof(myMap) == 0;
-
-// set the variable to an empty map
-myMap = default(map[int, int]);
-</default_value_of_map>
-
-<default_value_of_set>
-var s : set[int];
-// by default a set type is initialized to an empty set
-assert sizeof(s) == 0;
-
-// set the variable to an empty set
-s = default(set[int]);
-</default_value_of_set>
-</about_default_value_of_collection>
-
-<about_initialize_collection>
-In P language, a collection when declared is automatically initialized by default to empty collection. Do NOT set it to empty again.
-
-<about_initialize_sequence>
-In P, a sequence when declared is initialized by default to empty sequence. Do NOT set the sequence to empty again.
-
-Here is an example of initializing a non-empty sequence:
-<initialize_sequence_example>
-var mySeq: seq[int];
-var i: int;
-var numOfIterations: int;
-
-i = 0;
-numOfIterations = 5;
-
-// initialize mySeq
-while(i < numOfIterations) {
-  mySeq += (sizeof(mySeq), i);  // Append i to the end of mySeq
-  i = i + 1;
+  assert log == [4, 5] && log[0] == 4;
+  assert 3 in votes && 1 !in votes;
+  assert ages["ann"] == 31 && ages.size() == 2;
 }
+```
 
-// At this point, mySeq contains [0, 1, 2, 3, 4]
-</initialize_sequence_example>
-</about_initialize_sequence>
+`[]` and `{}` need a place that says what they hold: a declaration with a type, an argument, a payload, a returned value.
 
-<about_initialize_map>
-In P, a map when declared is initialized by default to empty map. Do NOT set the map to empty again.
+```p incorrect
+fun Empty() { var log = []; }
+```
 
-Here is an example of how to initialize a non-empty map:
-<initialize_map_example>
-var bankBalance: map[int, int];
-var i: int;
-while(i < 6) {
-  bankBalance[i] = choose(100) + 10;
-  i = i + 1;
+| Collection | Changes it | Gives a value |
+|---|---|---|
+| seq | `s.append(x);` `s.insert(i, x);` `s.removeAt(i);` `s[i] = x;` `x = s.popFront();` `x = s.popBack();` | `s[i]`, `s.first()`, `s.last()`, `s.slice(i, j)` without place `j`, `s.indexOf(x)` as an option, `s + t` |
+| set | `s.add(x);` `s.remove(x);` | `a.union(b)`, `a.intersect(b)`, `a.difference(b)`, `a.isSubsetOf(b)` |
+| map | `m[k] = v;` `m.insertNew(k, v);` which fails if `k` is there, `m.remove(k);` | `m[k]`, `m.get(k)` as an option, `m.get(k, d)`, `m.keys()`, `m.values()` |
+| all | | `x in c`, `x !in c`, `c.size()`, `c.isEmpty()` |
+| seq and set of numbers | | `c.sum()`, `c.min()`, `c.max()` |
+
+1. There are no other methods: no `push`, `length`, `filter` or `contains all`.
+2. A method that changes the collection is a statement. Only `popFront` and `popBack` also give a value, and then stand alone on the right of `=`.
+3. These fail: `s[i]` outside of the sequence, `m[k]` for a missing key, `first`, `last`, `min`, `max` and the two `pop` methods on an empty collection.
+4. In a map, `in` asks about the keys.
+5. `min(a, b)`, `max(a, b)` and `abs(x)` are functions.
+
+```p incorrect
+fun Push(log: seq[int]) { log.push(1); }
+```
+
+## Questions about all elements
+
+Use these instead of a loop that fills a `bool` or another collection:
+
+```p
+fun Queries(votes: map[int, bool], log: seq[int]) {
+  var yes = {node for node, vote in votes if vote};
+  var big = [x * 2 for x in log if x > 3];
+  assert forall (i in 1 ..< log.size()) :: log[i - 1] <= log[i], "the log is sorted";
+  assert exists (node in votes) :: votes[node];
+  assert yes.size() <= votes.size() && big.size() <= log.size();
 }
-</initialize_map_example>
-</about_initialize_map>
+```
 
-<about_initialize_set>
-In P, a set when declared is initialized by default to empty set. Do NOT set the set to empty again.
+1. `forall` and `exists` need the parentheses and the `::`. Inside `{ }` and `[ ]` there are no parentheses after `for`.
+2. They go through a collection, the keys and values of a map (`k, v in m`), or a range (`i in 0 ..< n`).
+3. They only read: no `choose`, `$`, `new`, `send` or `print` inside.
+4. `[... for ...]` needs something with an order, so not a set or a map. A map cannot be built this way.
+5. There is no `count`. Write `{x for x in xs if x > 3}.size()`.
 
-Here is an example of how to initialize a non-empty set:
-<initialize_set_example>
-var participants: set[Participant];
-var i : int;
-var num: int;
+## Conversions
 
-num = 7;
-while (i < num) {
-  participants += (new Participant());
-  i = i + 1;
+`x to int`, `x to float` and `(OK to int)` convert numbers and enum values. `x as Server` says that a value of type `any` or `machine` has a more exact type. To make a string from any value, write `f"{x}"`.
+
+```p
+fun Convert(x: any): float {
+  var n = x as int;
+  return (n to float) / 2.0;
 }
-</initialize_set_example>
-</about_initialize_set>
-</about_initialize_collection>
-
-<about_remove_from_collection>
-Remove statement is used to remove an element from a collection.
-Syntax:: lvalue -= rvalue;
-
-<about_remove_from_sequence>
-For a sequence sq, the value of index i above should be between 0 <= i <= sizeof(sq) - 1.
-
-Here is an example of removing an element at an index from a sequence:
-<remove_from_sequence_example>
-var sq : seq[T];
-var i : int;
-
-// i is the index in sq, NOT an element of sq
-sq -= (i);
-</remove_from_sequence_example>
-</about_remove_from_sequence>
-
-<about_remove_from_map>
-Here is an example of removing an element from a map:
-<remove_from_map_example>
-var mp : map[K,V];
-var x: K;
-
-// Removes the element (x, _) from the map i.e., removes the element with key x from mp
-mp -= (x);
-</remove_from_map_example>
-</about_remove_from_map>
-
-<about_remove_from_set>
-Here is an example of removing an element from a set:
-<remove_from_set_example>
-var st : set[T];
-var x: T;
-
-// removes x from the set st
-st -= (x);
-</remove_from_set_example>
-</about_remove_from_set>
-</about_remove_from_collection>
-
-<about_operations_on_collections>
-P supports four operations on collection types:
-1. sizeof
-2. keys
-3. values
-4. in (to check containment)
-
-<about_sizeof_expression>
-Syntax:: sizeof(expr)
-expr is a value of type set, seq or map, returns an integer value representing the size or length of the collection.
-
-Here is an example of sizeof:
-<sizeof_example>
-var sq: seq[int];
-var i: int;
-while (i < sizeof(sq)) {
-    i = i + 1;
-}
-</sizeof_example>
-</about_sizeof_expression>
-
-<about_keys_of_map>
-keys function is used to get access to a sequence of all the keys in map and then operate over it.
-Syntax:: keys(expr)
-1. expr must be a map value
-2. If expr: map[K, V], then keys(expr) returns a sequence (of type seq[K]) of all keys in the map.
-
-Here is an example of keys function:
-<get_keys_example>
-var iter: int;
-foreach(iter in keys(mapI))
-{
-    assert iter in mapI, "Key should be in the map";
-    mapI[iter] = 0;
-}
-</get_keys_example>
-</about_keys_of_map>
-
-<about_values_of_map>
-values function is used to get access to a sequence of all the values in map and then operate over it.
-Syntax:: values(expr)
-1. expr must be a map value
-2. If expr: map[K, V], then values(expr) returns a sequence (of type seq[V]) of all values in the map.
-
-Here is an example of values function:
-<get_values_of_map_example>
-var iter: tRoomInfo;
-var rooms: map[int, tRoomInfo];
-foreach(iter in values(rooms))
-{
-    assert iter.numGuests == 0, "All rooms must be empty!";
-}
-</get_values_of_map_example>
-</about_values_of_map>
-
-<about_in_expression>
-1. P provides the in operation to check if an element (or key in the case of a map) belongs to a collection.
-2. The in expression evaluates to true if the collection contains the element and false otherwise.
-3. `x !in c` is the opposite of `x in c`. There is no `not in`.
-
-Syntax:: expr_e in expr_c, expr_e !in expr_c
-expr_e is the element (or key in the case of map) and expr_c is the collection value.
-
-Here is an example of checking whether an element is contained in a collection:
-<in_expression_example>
-var sq: seq[tRequest];
-var mp: map[int, tRequest];
-var rr: tRequest; 
-var i: int;
-if(rr in sq && rr in values(mp) && i in mp) { 
-  // do something 
-}
-if (rr !in sq) {
-  // do something else
-}
-</in_expression_example>
-</about_in_expression>
-
-</about_operations_on_collections>
-</about_collection_types>
-
-<about_options>
-option[T] is a value of type T that may be missing: `none`, or a value. T cannot be any, data or another option.
-1. A value becomes an option by itself where an option is asked for: `best = 3;`, `return n;`, `send m, eFound, 3;`, `best == 3`. There is no `some(3)`.
-2. m.get(k) gives an option: the value of key k in map m, or none if the key is missing.
-3. `if (var x = o) { ... } else { ... }` looks into option o. In the first block, x is a copy of the value and cannot be changed. Write no type after x. This is the usual way to read an option.
-4. o.getOr(d) gives the value, or d if o is none. o.value() fails if o is none.
-
-Here is an example of options:
-<option_example>
-var best: option[int];
-var ages: map[string, int];
-var total: int;
-
-best = 3;
-best = none;
-if (best == none) { best = ages.get("ann"); }
-if (var age = best) {
-  total = total + age;
-} else {
-  print "nobody is known";
-}
-total = total + ages.get("bob").getOr(0);
-</option_example>
-
-Here is an INCORRECT example, as an option is not the value in it:
-<option_incorrect_example>
-var best: option[int];
-var total: int;
-total = total + best;
-</option_incorrect_example>
-</about_options>
-
-<about_user_defined_types>
-1. P supports assigning names to types i.e., creating typedef.
-2. NOTE that these typedefs are simply assigning names to P types and does not effect the sub-typing relation.
-3. User defined types are assigned values using named tuples as detailed in <create_named_tuple_value></create_named_tuple_value> tags.
-
-Syntax:: type typeName = typedef;
-typeName should not be named as any of the reserved keywords listed in the <reserved_keywords></reserved_keywords> tags.
-
-Here is an example of declaring a user defined type:
-<declare_user_defined_type_example>
-// defining a type tLookUpRequest
-type tLookUpRequest = (client: machine, requestId: int, key: string);
-
-// defining a type tLookUpRequestX
-type tLookUpRequestX = (client: machine, requestId: int, key: string);
-
-// Note that the types tLookUpRequest and tLookUpRequestX are same, the compiler does not distinguish between the two types.
-</declare_user_defined_type_example>
-
-Here is another example of declaring a user defined type:
-<declare_user_defined_type_another_example>
-enum tTransStatus { SUCCESS, ERROR, TIMEOUT }
-
-// defining a type tWriteTransResp
-type tWriteTransResp = (transId: int, status: tTransStatus);
-
-</declare_user_defined_type_another_example>
-
-Here is an example of assigning value to a user defined type:
-<assigning_value_to_user_defined_type_example>
-var resp: tWriteTransResp;
-// named tuple
-resp = (transId = trans.transId, status = TIMEOUT);
-</assigning_value_to_user_defined_type_example>
-</about_user_defined_types>
-
-<about_universal_types>
-1. any type in P is the supertype of all types. Also, note that in P, seq[any] is a super type of seq[int] and similarly for other collection types.
-2. data type in P is the supertype of all types in P that do not have a machine type embedded in it. 
-3. For example, data is a supertype of (key: string, value: int) but not (key: string, client: machine).
-</about_universal_types>
-
-<about_default_value_for_a_type>
-1. The default feature in P can be used to obtain the default value of any P type.
-2. P variables on declaration are automatically initialized to their default values.
-
-Syntax:: default(type)
-type is any P type and default(type) represents the default value for the type
-
-Here is an example of default value:
-<default_value_initialization_example>
-type tRequest = (client: machine, requestId: int);
-
-fun DefaultRequest() {
-  var x: tRequest;
-  x = default(tRequest);
-  assert x.client == default(machine);
-}
-</default_value_initialization_example>
-
-Here's a table of P Types and their corresponding default values:
-<table>
-  <row>
-    <PType>P Types</PType>
-    <DefaultValue>Default Value</DefaultValue>
-  </row>
-  <row>
-    <PType>int</PType>
-    <DefaultValue>0</DefaultValue>
-  </row>
-  <row>
-    <PType>float</PType>
-    <DefaultValue>0.0</DefaultValue>
-  </row>
-  <row>
-    <PType>bool</PType>
-    <DefaultValue>false</DefaultValue>
-  </row>
-  <row>
-    <PType>string</PType>
-    <DefaultValue>""</DefaultValue>
-  </row>
-</table>
-</about_default_value_for_a_type>
-</P_types_guide>
+```

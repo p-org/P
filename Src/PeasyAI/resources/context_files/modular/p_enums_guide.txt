@@ -1,58 +1,47 @@
-Here is the P enums guide:
-<P_enums_guide>
-1. Enum values in P are global constants. Several enums can have a value with the same name: write `Color.GREEN` where the place does not say which one is meant.
-2. If an enum is used in a user defined type declaration, the enum identifier cannot be a reserved keyword.
+# P enums and constants
 
-Syntax:: enum enumName { enumElemList }
+## Enums
 
-Here is an example of enum declaration:
-<enum_declaration_example>
-// enum representing the response status for the withdraw request
-enum tWithDrawRespStatus { WITHDRAW_SUCCESS, WITHDRAW_ERROR }
+```p
+enum Status { OK, BUSY, FAILED }
+enum Code { SUCCESS = 200, NOT_FOUND = 404 }
 
-// User Defined Type
-type tWithDrawResp = (status: tWithDrawRespStatus, accountId: int, balance: int, rId: int);
-</enum_declaration_example>
-
-Here is an example of enum declaration with values:
-<enum_declaration_with_values_example>
-enum tResponseStatus { ERROR = 500, SUCCESS = 200, TIMEOUT = 400 }
-
-fun CheckStatus() {
-  // usage of enums
-  var status: tResponseStatus;
-  status = ERROR;
-
-  // you can coerce an enum to int
-  assert (status to int) == 500;
+fun Describe(status: Status, code: Code): string {
+  assert (code to int) >= 200;
+  switch (status) {
+    case OK { return "ok"; }
+    case BUSY, FAILED { return "try again"; }
+  }
 }
-</enum_declaration_with_values_example>
+```
 
-Here is an example of enums that share the name of a value:
-<enums_with_the_same_value_name_example>
-enum tColor { RED, GREEN, NONE }
-enum tLight { GREEN, YELLOW, NONE }
+Two enums can have a value with the same name. Where the place does not say which one is meant, write the enum too:
 
-fun Next(light: tLight): tLight {
-  // the type of `light` says which GREEN this is
-  if (light == GREEN) { return YELLOW; }
-  assert tColor.NONE != tColor.GREEN;
-  return tLight.GREEN;
+```p
+enum Color { RED, GREEN }
+enum Light { GREEN, YELLOW }
+
+fun Next(light: Light): Light {
+  if (light == GREEN) { return YELLOW; }     // the type of light says which GREEN
+  assert Color.GREEN != Color.RED;
+  return Light.GREEN;
 }
-</enums_with_the_same_value_name_example>
+```
 
-Constants are declared at the top level:
-Syntax:: const name: type = value;
-The value is a number, a string, a boolean, an enum value, an event, a collection or tuple of these, another constant, or a calculation with integers. The type can be left out.
-A constant can stay without a value: `const NODES: set[Node];`. Then each test, or its driver, gives it one with `define` (see the guide about test cases).
-<constants_example>
-const NUM_NODES: int = 3;
-const QUORUM = NUM_NODES / 2 + 1;
-const NAMES = ["a", "b", "c"];
+The default of an enum is the value with the smallest number, here `OK`, `SUCCESS`, `RED` and `GREEN`.
+
+## Constants
+
+```p
+const NODES: int = 5;
+const QUORUM = NODES / 2 + 1;
+const NAMES = ["ann", "bob"];
 
 fun IsMajority(votes: set[int]): bool {
   return votes.size() >= QUORUM;
 }
-</constants_example>
+```
 
-</P_enums_guide>
+1. A constant is declared at the top level, not in a machine or a function.
+2. Its value is a literal, another constant, or a calculation with them.
+3. A constant without a value is open: `const NODES: int;`. Each test gives it one with `define` (see the guide about tests).

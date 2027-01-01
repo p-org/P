@@ -47,35 +47,29 @@ class TestResourceLoader(unittest.TestCase):
     def setUp(self):
         self.loader = ResourceLoader(PROJECT_ROOT / "resources")
     
-    def test_load_existing_file(self):
-        """Test loading an existing resource file"""
-        # This file should exist
-        try:
-            content = self.loader.load_context("about_p.txt")
-            self.assertIsInstance(content, str)
-            self.assertGreater(len(content), 0)
-        except FileNotFoundError:
-            self.skipTest("Resource file not found")
-    
+    def test_load_guide(self):
+        self.assertIn("P is a language", self.loader.load_guide("about_p.txt"))
+
+    def test_syntax_is_all_guides_about_the_language(self):
+        text = self.loader.load_guide("syntax")
+        for title in ["# P basics", "# P types", "# P machines", "# P tests"]:
+            self.assertIn(title, text)
+
+    def test_example_is_a_complete_project(self):
+        text = self.loader.load_guide("example")
+        for part in ["p.toml:", "src/TwoPhaseCommit.p:", "test/Tests.p:", "machine Coordinator", "check Progress;"]:
+            self.assertIn(part, text)
+
     def test_load_nonexistent_file(self):
         """Test loading non-existent file raises error"""
         with self.assertRaises(FileNotFoundError):
             self.loader.load("nonexistent_file_12345.txt")
     
     def test_cache_behavior(self):
-        """Test that caching works"""
-        try:
-            # Load twice
-            content1 = self.loader.load_context("about_p.txt")
-            content2 = self.loader.load_context("about_p.txt")
-            self.assertEqual(content1, content2)
-            
-            # Clear cache and reload
-            self.loader.clear_cache()
-            content3 = self.loader.load_context("about_p.txt")
-            self.assertEqual(content1, content3)
-        except FileNotFoundError:
-            self.skipTest("Resource file not found")
+        first = self.loader.load_guide("about_p.txt")
+        self.assertIs(first, self.loader.load_guide("about_p.txt"))
+        self.loader.clear_cache()
+        self.assertEqual(first, self.loader.load_guide("about_p.txt"))
 
 
 class TestCompilationService(unittest.TestCase):

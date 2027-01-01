@@ -1,30 +1,16 @@
-<sytax_nuances>
-1. A `switch` has no fall-through and no `break`, as described in <about_switch_statement></about_switch_statement> tags.
-2. The keyword `with` has two uses. `r with (id = 2)` is a copy of the named tuple `r` with another `id`. `on eGo goto S with F;` runs the function F on the way to S, as described in <about_event_handler_with_goto></about_event_handler_with_goto> tags.
-3. A constant is declared at the top level, `const N: int = 3;`, not in a machine or a function.
-4. `is` is allowed only in an `invariant`, `init`, `axiom` or `reachable`, and in a `pure` function that they call: `m is Taken` (state), `m is Lock` (kind of machine), `e is eGo` (event). It is NOT allowed in code that runs; compare events there with `==`.
-5. 'self' keyword is NOT supported in the P language.
-6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack, slice, indexOf (seq), add, remove, union, intersect, difference, isSubsetOf (set), sum, min, max (seq and set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). push(), length() and other library functions of other programming languages are NOT supported in P.
-7. To make a string from any value, write `f"{x}"`. There is no function like `toString`, no cast `x as string`, and `+` joins only a string with a string.
+# What is special about P
 
-Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
-1. A variable can get its value where it is declared: `var x: int = 5;`, or `var x = 5;`, which takes the type of the value.
-2. A variable can be declared anywhere in a block, before its first use. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.
-3. A `for` loop declares its variable: `for (x in xs)`, `for (k, v in m)`, `for (i in 0 ..< n)`. The older `foreach (x in xs)` needs `var x` before the loop. To send one message to many machines, write `send all nodes, eEvent, payload;` instead of a loop. To ask about all elements or to filter them, write a query instead of a loop: `forall (x in xs) :: x > 0`, `exists (k, v in m) :: v == 0`, `{x for x in xs if x > 0}`.
-4. Do not use 'self' or 'this' for accessing variables inside a machine. 
-5. Named function at entry CANNOT take more than 1 parameter, as described in <about_functions_in_machine></about_functions_in_machine> tags.
-6. Exit functions cannot have parameters.
-7. The target machine in a `send` statement must be a variable of the same type as the target machine.
-8. To check that a collection does not contain something, write `x !in c`. `!x in c` is an error.
-9. Handlers can leave out the type of their parameter: `on eReq do (r) { ... }`.
-10. Default values for types are obtained using 'default(type)' syntax. A value that may be missing has the type `option[T]`, with `none` and `if (var x = o) { ... }`, as described in <about_options></about_options> tags.
-11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
-12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
-13. The `ignore` statement must list the event names: `ignore eventList;`.
-14. Text with values is written `f"id {req.id} of {names.size()}"`. `{{` is a brace.
-15. A named tuple with one field is written `(reqId = 10)`, and a tuple without names `(10,)`.
-16. User defined types are assigned values using named tuples as detailed in <create_named_tuple_value></create_named_tuple_value> tags.
-17. Do NOT access functions contained inside of other machines.
-18. Entry functions in spec machines CANNOT take any parameter.
-19. $, $$, this, new, send, announce, receive, and pop are not allowed in monitor.
-</sytax_nuances>
+1. There is no null. A value that may be missing is an `option`, read with `if (var x = o) { ... }`.
+2. Values are copied. Only a machine value refers to something.
+3. A machine cannot read the fields of another one. Only messages connect them, and only specs and invariants see everything.
+4. Every state must say what happens with every message that can arrive there: `on`, `defer` or `ignore`.
+5. Messages can overtake each other, unless the machine says `[buffer = queue]` or `[buffer = perSender]`.
+6. `choose(n)` gives 0 to n, n included. `0 ..< n` ends before n.
+7. `goto` and `raise` end the handler.
+8. `switch` has no fall-through and no `break`.
+9. Collections have only the methods in the guide about types.
+10. A spec does nothing unless a test checks it.
+11. A test without random choices and with one machine has one run. Tests are interesting when several machines can go next.
+12. `[]` and `{}` need a place that gives their type.
+13. The name of a local variable must not hide another name.
+14. `is` and questions about messages, such as `inflight e`, stand only in an `invariant`, `init` or `reachable`, and in `pure` functions that they call.

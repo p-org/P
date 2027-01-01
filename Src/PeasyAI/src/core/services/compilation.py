@@ -279,16 +279,14 @@ class CompilationService(BaseService):
                 )
 
             if not results:
-                # No test cases discovered – compilation succeeded but
-                # the test driver is missing 'test' declarations.
+                # The model compiles, but it has no tests.
                 self._warning(
-                    "No test cases found. Ensure the PTst file declares "
-                    "tests, e.g.: test tcFoo [main=TestMachine]: "
-                    "assert Safety in { ... };"
+                    "No test cases found. Declare one in the folder `test`, for example: "
+                    "test tcFoo { system { Server, Client }; main Driver; check Safety; }"
                 )
                 return CheckerResult(
                     success=False,
-                    error="No test cases found. The test driver may be missing 'test' declarations.",
+                    error="No test cases found. The project needs a `test` declaration.",
                     test_results=test_results,
                     passed_tests=passed_tests,
                     failed_tests=failed_tests,

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from core.security import (
     MAX_CODE_BYTES,
+    PROJECT_FILE,
     PathSecurityError,
     check_input_size,
     has_project_file,
@@ -18,15 +19,8 @@ from core.security import (
 
 logger = logging.getLogger(__name__)
 
-PPROJ_TEMPLATE = """<Project>
-  <ProjectName>{name}</ProjectName>
-  <InputFiles>
-    <PFile>./PSrc/</PFile>
-    <PFile>./PSpec/</PFile>
-    <PFile>./PTst/</PFile>
-  </InputFiles>
-</Project>
-"""
+# The folders that `p` reads when `p.toml` names no others.
+FOLDERS = ("src", "spec", "test")
 
 
 class CreateProjectParams(BaseModel):
@@ -70,7 +64,7 @@ def register_project_tools(mcp, get_services, with_metadata):
 
     @mcp.tool(
         name="peasy-ai-create-project",
-        description="Create a P project skeleton: PSrc, PSpec and PTst folders and a .pproj file.",
+        description="Create an empty P project: a p.toml, and the folders src (machines), spec (specifications) and test (drivers and tests).",
     )
     def create_project(params: CreateProjectParams) -> Dict[str, Any]:
         logger.info(f"[TOOL] peasy-ai-create-project: {params.project_name}")
@@ -84,9 +78,9 @@ def register_project_tools(mcp, get_services, with_metadata):
         folder = f"{name}_{datetime.now().strftime('%Y_%m_%d_%H_%M_%S')}"
         root = Path(params.output_dir) / folder
         try:
-            for sub in ("PSrc", "PSpec", "PTst"):
+            for sub in FOLDERS:
                 (root / sub).mkdir(parents=True, exist_ok=True)
-            (root / f"{name}.pproj").write_text(PPROJ_TEMPLATE.format(name=name), encoding="utf-8")
+            (root / PROJECT_FILE).write_text(f'[project]\nname = "{name}"\n', encoding="utf-8")
         except OSError as e:
             return with_metadata("peasy-ai-create-project", {
                 "success": False, "error": f"Could not create the project: {e}",

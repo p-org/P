@@ -1,526 +1,138 @@
-Here is the P statements and expressions guide:
-<P_statements_guide>
-P provides various statements and expressions for state machines to communicate, control flow, and perform operations. This guide covers the key statements and expressions in P language.
+# P statements
 
-<statements_grammar>
-P Statements Grammar:
-```
-statement : { statement* }                           # CompoundStmt
-| assert expr (, expr)? ;                            # AssertStmt
-| print expr ;                                       # PrintStmt
-| for (iden in expr) statement                       # ForStmt
-| for (iden, iden in expr) statement                 # ForStmt, keys and values of a map
-| for (iden in expr ..< expr) statement              # ForStmt, a range
-| foreach (iden in expr) statement                   # ForeachStmt
-| while ( expr ) statement                           # WhileStmt
-| if ( expr ) statement (else statement)?            # IfThenElseStmt
-| if ( var iden = expr ) statement (else statement)? # IfVarStmt, looks into an option
-| break ;                                            # BreakStmt
-| continue ;                                         # ContinueStmt
-| return expr? ;                                     # ReturnStmt
-| lvalue = rvalue ;                                  # AssignStmt
-| lvalue += ( expr, rvalue ) ;                       # InsertStmt
-| lvalue += ( rvalue ) ;                             # AddStmt
-| lvalue -= rvalue ;                                 # RemoveStmt
-| lvalue.iden ( rvalueList? ) ;                      # MethodStmt, such as s.append(x)
-| new iden (rvalue?) ;                               # CtorStmt
-| iden ( rvalueList? ) ;                             # FunCallStmt
-| raise expr (, rvalue)? ;                           # RaiseStmt
-| send expr, expr (, rvalue)? ;                      # SendStmt
-| send all expr, expr (, rvalue)? ;                  # SendStmt to each machine of a set or sequence
-| announce expr (, rvalue)? ;                        # AnnounceStmt
-| goto iden (, rvalue)? ;                            # GotoStmt
-| receive { recvCase+ }                              # ReceiveStmt
-;
-```
+## Variables
 
-P Expressions Grammar:
-```
-expr :
-| (expr)                        # ParenExpr
-| primitiveExpr                 # PrimitiveExpr
-| formatedString                # FormatStringExpr
-| (tupleBody)                   # TupleExpr
-| (namedTupleBody)              # NamedTupleExpr
-| expr.int                      # TupleAccessExpr
-| expr.iden                     # NamedTupleAccessExpr
-| expr[expr]                    # AccessExpr
-| keys(expr)                    # KeysExpr
-| values(expr)                  # ValuesExpr
-| sizeof(expr)                  # SizeofExpr
-| expr.iden ( rvalueList? )     # MethodExpr, such as m.get(k, d)
-| [ exprList? ]                 # SeqExpr
-| { exprList? }                 # SetExpr, or an empty map
-| { expr : expr (, expr : expr)* }  # MapExpr
-| expr in expr                  # ContainsExpr
-| default(type)                 # DefaultExpr
-| none                          # an empty option
-| new iden ( rvalueList? )      # NewExpr
-| iden ( rvalueList? )          # FunCallExpr
-| (- | !) expr                  # UnaryExpr
-| expr (* | / | + | -) expr     # ArithBinExpr
-| expr (== | !=) expr           # EqualityBinExpr
-| expr (&& | ||) expr           # LogicalBinExpr
-| expr (< | > | >= | <= ) expr  # CompBinExpr
-| expr as type                  # CastExpr
-| expr to type                  # CoerceExpr
-| choose ( expr? )              # ChooseExpr
-;
-```
-</statements_grammar>
-
-Here is an example of assert statement that asserts that the requestId is always greater than 1 and is in the set of all requests:
-<assert_example>
-assert (requestId > 1) && (requestId in allRequestsSet);
-</assert_example>
-
-Here is an example of assert statement with error message:
-<assert_with_error_message_example>
-assert x >= 0, "Expected x to be always positive";
-</assert_with_error_message_example>
-
-Here is an example of assert with formatted error message:
-<assert_with_formatted_error_message_example>
-assert (requestId in allRequestsSet),
-format ("requestId {0} is not in the requests set = {1}", requestId, allRequestsSet);
-</assert_with_formatted_error_message_example>
-</about_assert_statement>
-
-<about_print_statement>
-Print statements can be used for writing or printing log messages into the error traces (especially for debugging purposes).
-Syntax:: print expr;
-expr must be a string. Use an f-string to print other values: `print f"{x}";`.
-The print statement must have an expression of type string.
-
-Here is an example of print statement that prints "Hello World!" in the execution trace log:
-<print_example>
-print "Hello World!";
-</print_example>
-
-Here is an example of print statement that prints formatted string message "Hello World to You!!" in the execution trace log:
-<print_formatted_string_example>
-x = "You";
-print f"Hello World to {x}!!";
-</print_formatted_string_example>
-</about_print_statement>
-
-<about_while_statement>
-While statement in P is just like while loops in other popular programming languages like C, C# or Java.
-Syntax:: while (expr) statement
-expr is the conditional boolean expression and statement could be any P statement.
-
-Here is an example of while loop:
-<while_example>
-i = 0;
-while (i < 10)
-{
-  i = i + 1;
-}
-</while_example>
-
-Here is an example of while loop iterating over collection:
-<while_iterating_over_collection_example>
-i = 0;
-while (i < sizeof(s))
-{
-    print f"{s[i]}";
-    i = i + 1;
-}
-</while_iterating_over_collection_example>
-</about_while_statement>
-
-<about_if_then_else_statement>
-IfThenElse statement in P is just like conditional if statements in other popular programming languages like C, C# or Java.
-Syntax:: if(expr) statement (else statement)?
-expr is the conditional boolean expression and statement could be any P statement. The else block is optional.
-
-<if_statement_example>
-if(x > 10) {
-    x = x + 20;
-}
-</if_statement_example>
-
-<if_else_statement_example>
-if(x > 10)
-{
-    x = 0;
-}
-else
-{
-    x = x + 1;
-}
-</if_else_statement_example>
-
-`if` can also give a value. Then it always has an `else`, and there is no `c ? a : b`.
-Syntax:: if (expr) value else value
-<if_value_example>
-fun Larger(a: int, b: int): int {
-  return if (a > b) a else b;
-}
-</if_value_example>
-
-`if (var x = o) { ... }` looks into an option, see <about_options></about_options>.
-</about_if_then_else_statement>
-
-<about_switch_statement>
-A `switch` runs the block of the case that has the value.
-Syntax:: switch (expr) { case value (, value)* { ... } ... default { ... } }
-1. Every case has its statements in braces, without a colon. Exactly one block runs: there is no fall-through, and no `break` at the end of a case.
-2. The values are constants: numbers, strings, booleans, enum values, events and `const` names. Use `if` for other conditions.
-3. `default` comes last. It can only be left out if the cases name every value of an enum, or both booleans.
-4. `break` and `continue` in a case belong to the loop around the `switch`.
-
-<switch_statement_example>
-enum tStatus { OK, BUSY, FAILED }
-
-fun Describe(status: tStatus, tries: int): string {
-  switch (tries) {
-    case 0, 1 { return "early"; }
-    default { }
+```p
+fun Variables(xs: seq[int]): int {
+  var sum = 0;                 // the type comes from the value
+  var last: int;               // starts with the default of its type
+  var seen: set[int] = {};
+  for (x in xs) {
+    sum += x;
+    last = x;
+    seen.add(x);
   }
-  switch (status) {
-    case OK { return "ok"; }
-    case BUSY, FAILED { return "try again"; }
+  return sum - last * seen.size();
+}
+```
+
+1. Declare a variable anywhere before its first use. It is gone after the block that declares it.
+2. Give it a name that is not yet visible: not the name of a field, a parameter, another variable, an event or an enum value.
+3. Numbers have `+=`, `-=`, `*=`, `/=` and `%=`. There is no `n++`.
+
+## Conditions
+
+```p
+fun Conditions(x: int, best: option[int]): int {
+  if (x > 10) { return 1; } else if (x > 5) { return 2; }
+  if (var b = best) { return b; }            // if there is a value
+  var sign = if (x < 0) -1 else 1;           // `if` as a value
+  switch (x) {
+    case 0, 1 { return sign; }
+    default { return 2 * sign; }
   }
 }
-</switch_statement_example>
+```
 
-<switch_statement_incorrect_example>
-enum tStatus { OK, BUSY, FAILED }
+1. A condition is a `bool`. Combine conditions with `&&`, `||`, `!` and, in properties, `==>`.
+2. A `case` has braces and no colon. Exactly one block runs, without `break`.
+3. A `switch` needs `default`, unless its cases name every value of an enum or both booleans.
 
-fun Describe(status: tStatus): string {
-  switch (status) {
-    case OK: return "ok";
-    default: return "try again";
+```p incorrect
+fun Wrong(x: int) {
+  switch (x) { case 0: print "zero"; default: print "other"; }
+}
+```
+
+## Loops
+
+```p
+fun Loops(names: seq[string], ages: map[string, int]) {
+  for (name in names) { print name; }
+  for (name, age in ages) { print f"{name} is {age}"; }
+  for (i in 0 ..< names.size()) {             // 0, 1, ... but not names.size()
+    if (names[i] == "") { continue; }
+    if (i > 10) { break; }
   }
+  var n = 5;
+  while (n > 0) { n -= 1; }
 }
-</switch_statement_incorrect_example>
-</about_switch_statement>
+```
 
-<about_break_and_continue_statement>
-break and continue statements in P are just like in other popular programming languages like C, C# or Java to break out of the while loop or to continue to the next iteration of the loop respectively.
-<break_example>
-while(true) {
-    if(x == 10)
-        break;
-    x = x + 1;
+The loop declares its variables. Do not declare them before, and do not assign them in the loop. The loop goes through the collection as it was at the start.
+
+```p incorrect
+fun Wrong(xs: seq[int]) {
+  var x: int;
+  for (x in xs) { print f"{x}"; }
 }
-</break_example>
+```
 
-<continue_example>
-while(true) {
-    if(x == 10) // skip the loop when x is 10
-        continue;
-}
-</continue_example>
-</about_break_and_continue_statement>
+## Messages
 
-<about_return_statement>
-1. return statement in P can be used to return (or return a value) from any function.
-2. return statement is written in the function body.
-3. If a function has a returnType, the function should necessarily contain a return statement in the function body.
-
-Here is an example of return statement:
-<return_example>
-fun IncrementX() {
-    if(x > MAX_INT)
-        return;
-    x = x + 1;
-}
-</return_example>
-
-Here is an example of return value statement:
-<return_value_example>
-fun Max(x: int, y: int) : int{
-if(x > y)
-    return x;
-else
-    return y;
-}
-</return_value_example>
-</about_return_statement>
-
-<about_assignment>
-P has value semantics or copy-by-value semantics and does not support any notion of references.
-
-Syntax:: leftvalue = rightvalue;
-1. Note that because of value semantics, assignment in P copies the value of the rightvalue into leftvalue.
-2. leftvalue could be any variable, a tuple field access, or an element in a collection. 
-3. rightvalue could be any expression that evaluates to the same type as lvalue.
-4. A variable can get its first value where it is declared: `var n: int = 1;` or `var n = 1;`.
-5. Numbers have `+=`, `-=`, `*=`, `/=` and `%=`, also in a field or an element: `n += 1;`, `r.tries += 1;`, `counts[id] -= 2;`. Both sides must have the same type, so write `x += 1.0;` for a float. `+=` also adds to the end of a string. There is no `n++`. For a seq, set or map, `+=` and `-=` add and remove elements.
-
-Here is an example of assignment:
-<assignment_example>
-var a: seq[string];
-var b: seq[string];
-b += (0, "b");
-a = b; // copy value
-a += (1, "a");
-print f"{a}"; // will print [b, a]
-print f"{b}"; // will print [b]
-</assignment_example>
-
-Here is another example of assignment:
-<another_assignment_example>
-a = 10; 
-s[i] = 20; 
-tup1.a = "x";
-tup2.0 = 10; 
-t = foo();
-</another_assignment_example>
-
-Here is an INCORRECT example of assignment:
-<assignment_incorrect_example>
-var i: int;
-var requestId;  // a declaration needs a type or a value
-i++; // write i += 1
-</assignment_incorrect_example>
-</about_assignment>
-
-<about_new_statement>
-New statement is used to create an instance of a machine in P.
-Syntax:: new iden (rvalue?);
-
-Here is an example that uses new to create a dynamic instance of a Client machine
-<new_example>
-new Client();
-</new_example>
-</about_new_statement>
-
-<about_raise_statement>
-1. The statement raise e, v; terminates the evaluation of the function raising an event e with payload v.
-2. The control of the state machine jumps to end of the function and the state machine immediately handles the raised event.
-
-Syntax:: raise expr (, rvalue)?;
-rvalue should be same as the payloadType of expr and should STRICTLY be a NAMED TUPLE as detailed in <create_named_tuple_value></create_named_tuple_value> tags.
-
-Here is an example of raise event:
-<raise_event_example>
-fun handleRequest(req: tRequest)
-{
-    // this is an Add request and there is an event handler for it
-    if(req.kind == "Add")
-      raise eAddOperation; // terminates function
-
-    assert req.kind != "Add"; // valid
-}
-
-state HandleRequest {
-  on eAddOperation do AddOperation;
-}
-</raise_event_example>
-</about_raise_statement>
-
-<about_send_statement>
-1. Send statement is one of the most important statements in P as it is used to send messages to other state machines.
-2. Send takes as argument a triple send t, e, v, where t is a reference to the target state machine, e is the event sent and v is the associated payload.
-3. Sends in P are asynchronous and non-blocking. Statement send t, e, v enqueues the event e with payload v into the target machine t's message buffer.
-4. Within EACH machine where you write the send statement, declare variable for the target machine t with the same type as the target machine. If the type for target machine does not exist, declare t as a machine.
-5. t should ALWAYS be a machine and v should ALWAYS be of the same type as the payload type defined for the event e. Do NOT use nested named tuples as the payload v when the payload type is a single field named tuple.
-6. To send the same message to several machines, write `send all ts, e, v;`, where ts is a set or a sequence of machines. The targets, the event and the payload are computed once. The machines of a sequence get the message in order, and `p check` tries every order for a set. The sender gets one too if it is in the collection. Prefer this to a loop.
-
-Syntax:: send lvalue, expr (, rvalue)?;
-send all collection, expr (, rvalue)?;
-lvalue should STRICTLY be of the same type as the target machine t.
-rvalue should STRICTLY be of the same type as the payload type defined for the event. Do NOT use nested named tuples as the payload when the payload type is a single field named tuple.
-
-Here is an example of send event with no payload:
-<send_event_example>
-machine Database {
-    // BankServer is a state machine
-    var server: BankServer;
-    var balance: map[int, int];
-
-    start state WaitForQueries {
-      on eReadQuery do AfterReadQuery;
-    }
-
-    fun AfterReadQuery(query: (accountId: int)) {
-      assert query.accountId in balance, "Invalid accountId received in the read query!";
-      send server, eReadQueryDone;
-    }
-}
-</send_event_example>
-
-Here is an example of send event with payload:
-<send_event_with_payload_example>
-var server: BankServer;
-send server, eReadQueryResp, (accountId = query.accountId, balance = balance[query.accountId]);
-</send_event_with_payload_example>
-
-Here is an example of a message to several machines:
-<send_all_example>
-machine Proposer {
-    var acceptors: set[Acceptor];
-    var ballot: int;
-
-    entry {
-      ballot += 1;
-      send all acceptors, ePrepare, (from = this, ballot = ballot);
-    }
-}
-</send_all_example>
-
-Here is an INCORRECT example of send event with payload:
-<send_event_with_payload_incorrect_example>
-event eReadQueryResp: (accountId: int, balance: int);
-
-fun SendResponse(server: machine) {
-  // Missing names in the tuple
-  send server, eReadQueryResp, (1, 100);
-}
-</send_event_with_payload_incorrect_example>
-</about_send_statement>
-
-<about_announce_statement>
-1. Announce is used to publish messages to specification monitors in P.
-2. Each monitor observes a set of events and whenever a machine sends an event that is in the observes set of a monitor then it is synchronously delivered to the monitor. Announce can be used to publish an event to all the monitors that are observing that event.
-3. Announce only delivers events to specification monitors (not state machines) and hence has no side effect on the system behavior.
-Syntax:: announce eventName (, rvalue)?;
-rvalue should STRICTLY be of the same type as the payload type defined for the event. Do NOT use nested named tuples as the payload when the payload type is a single field named tuple.
-
-Here is an example of announce event with payload:
-<announce_event_example>
-// Consider a specification monitor that continuously observes eStateUpdate event to keep track of the system state and then asserts a required property when the system converges.
-spec CheckConvergedState observes eStateUpdate, eSystemConverged {
+```p
+machine Leader(nodes: set[Node]) {
   start state Init {
-    on eSystemConverged do CheckState;
-    ignore eStateUpdate;
-  }
-
-  fun CheckState(systemState: tSystemState) {
-    // assert the property
-  }
-}
-
-// announce statement can be used to inform the monitor when the system has converged and that we should assert the global specification.
-fun AnnounceConverged(payload: tSystemState) {
-  announce eSystemConverged, payload;
-}
-</announce_event_example>
-</about_announce_statement>
-
-<about_goto_statement>
-1. Goto statement can be used to jump to a particular state. 
-2. On executing a goto, the state machine exits the current state (terminating the execution of the current function) and enters the target state.
-3. Goto statement should ALWAYS be written WITHIN a function body.
-4. The optional payload accompanying the goto statement becomes the input parameter to the function at entry of the target state.
-Syntax:: goto stateName (, rvalue)?;
-
-Here is an example of goto:
-<goto_example>
-start state Init {
-  on eProcessRequest goto SendPingsToAllNodes;
-}
-
-state SendPingsToAllNodes {
-  on eFailure, eCancelled goto Done;
-  on ePong do HandlePong;
-}
-
-state Done {
-  // do something
-}
-
-fun HandlePong() {
-  goto Done;
-}
-</goto_example>
-
-Here is an example of goto with payload:
-<goto_with_payload_example>
-state ServiceRequests {
-  on eRequest do processRequest;
-}
-
-state WaitForRequests {
-  entry AfterRequest_Entry;
-}
-
-fun processRequest(req: tRequest) {
-  // process request with some logic
-  lastReqId = req.id;
-  goto WaitForRequests, lastReqId;
-}
-
-fun AfterRequest_Entry(reqId: int) {
-  // do something
-}
-</goto_with_payload_example>
-</about_goto_statement>
-
-<about_receive_statement>
-1. Receive statements in P are used to perform blocking await/receive for a set of events inside a function.
-2. Each receive statement can block or wait on a set of events, all other events are automatically deferred by the state machine.
-3. On receiving an event that the receive is blocking on (case blocks), the state machine unblocks, executes the corresponding case-handler and resumes executing the next statement after receive.
-
-Syntax::
-receive { recvCase+ }
-/* case block inside a receive statement */
-recvCase : case eventList : anonFunction
-
-Here is an example of receive awaiting a single event:
-<receive_awaiting_single_event_example>
-fun AcquireLock(lock: machine)
-{
-    send lock, eAcquireLock;
-    receive {
-        case eLockGranted: (result: tResponse) { /* case handler */ }
+    entry {
+      send all nodes, ePropose, (from = this, value = 7);   // one message to each
+      for (node in nodes) { send node, eStart; }            // the same with a loop
     }
-    print "Lock Acquired!";
-    // Note that when executing the AcquireLock function the state machine blocks at the receive statement, it automatically defers all the events except the eLockGranted event. 
-    // On receiving the eLockGranted, the case-handler is executed and then the print statement.
+    ignore eAccept;
+  }
 }
-</receive_awaiting_single_event_example>
+```
 
-Here is an example of receive awaiting multiple events:
-<receive_awaiting_multiple_events_example>
-fun WaitForTime(timer: Timer, time: int)
-{
-    var success: bool;
-    send timer, eStartTimer, time;
-    receive {
-        case eTimeOut: { success = true; }
-        case eStartTimerFailed: { success = false; }
-    }
-    if (success) print "Successfully waited!";
-    // Note that when executing the WaitForTime function the state machine blocks at the receive statement, it automatically defers all the events except the eTimeOut and eStartTimerFailed events.
+1. `send target, eEvent, payload;` puts a message into the buffer of the target and goes on. It does not wait.
+2. `send all` takes a set or a sequence of machines.
+3. `this` is the machine itself. Put it into the payload if the target has to answer.
+4. `raise eEvent, payload;` ends the handler and handles the event at once in the same machine. `raise halt;` stops the machine.
+5. `announce eEvent, payload;` tells only the specs. Use it for facts that no message shows.
+
+To wait for an answer inside a handler, use `receive`. All other messages wait until it is done:
+
+```p
+fun Read(store: machine, client: machine, key: int): int {
+  var value: int;
+  send store, eRead, (from = client, key = key);
+  receive {
+    case eValue (v) { value = v; }
+  }
+  return value;
 }
-</receive_awaiting_multiple_events_example>
-</about_receive_statement>
+```
 
-<additional_instructions>
-1. A `switch` has no fall-through and no `break`, as described in <about_switch_statement></about_switch_statement> tags.
-2. The keyword `with` has two uses. `r with (id = 2)` is a copy of the named tuple `r` with another `id`. `on eGo goto S with F;` runs the function F on the way to S, as described in <about_event_handler_with_goto></about_event_handler_with_goto> tags.
-3. A constant is declared at the top level, `const N: int = 3;`, not in a machine or a function.
-4. `is` is allowed only in an `invariant`, `init`, `axiom` or `reachable`, and in a `pure` function that they call: `m is Taken` (state), `m is Lock` (kind of machine), `e is eGo` (event). It is NOT allowed in code that runs; compare events there with `==`.
-5. 'self' keyword is NOT supported in the P language.
-6. Collections have only these methods: append, insert, removeAt, first, last, popFront, popBack, slice, indexOf (seq), add, remove, union, intersect, difference, isSubsetOf (set), sum, min, max (seq and set), get, insertNew, remove, keys, values (map), contains, size, isEmpty (all). push(), length() and other library functions of other programming languages are NOT supported in P.
-7. To make a string from any value, write `f"{x}"`. There is no function like `toString`, no cast `x as string`, and `+` joins only a string with a string.
+Prefer states to `receive` if anything else can happen while the machine waits, such as a timeout.
 
-Here is a non-exhaustive list of the P syntax rules that you should strictly adhere to when writing P code:
-1. A variable can get its value where it is declared: `var x: int = 5;`, or `var x = 5;`, which takes the type of the value.
-2. A variable can be declared anywhere in a block, before its first use. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.
-3. A `for` loop declares its variable: `for (x in xs)`, `for (k, v in m)`, `for (i in 0 ..< n)`. The older `foreach (x in xs)` needs `var x` before the loop. To ask about all elements or to filter them, write a query instead of a loop: `forall (x in xs) :: x > 0`, `exists (k, v in m) :: v == 0`, `{x for x in xs if x > 0}`.
-4. Do not use 'self' or 'this' for accessing variables inside a machine. 
-5. Named function at entry CANNOT take more than 1 parameter, as described in <about_functions_in_machine></about_functions_in_machine> tags.
-6. Exit functions cannot have parameters.
-7. The target machine in a `send` statement must be a variable of the same type as the target machine.
-8. To check that a collection does not contain something, write `x !in c`. `!x in c` is an error.
-9. Handlers can leave out the type of their parameter: `on eReq do (r) { ... }`.
-10. Default values for types are obtained using 'default(type)' syntax.
-11. Collections are initialized to empty by default and should not be made empty again right after their declaration.
-12. Collections can be written out: `[1, 2]` is a seq, `{1, 2}` a set and `{1: "one"}` a map. `[]` and `{}` need a place that gives their type, such as `var ids: set[int] = {};`.
-13. The `ignore` statement must list the event names: `ignore eventList;`.
-14. Text with values is written `f"id {req.id} of {names.size()}"`. `{{` is a brace.
-15. A named tuple with one field is written `(reqId = 10)`, and a tuple without names `(10,)`.
-16. User defined types are assigned values using named tuples as detailed in <create_named_tuple_value></create_named_tuple_value> tags.
-17. Do NOT access functions contained inside of other machines.
-18. Entry functions in spec machines CANNOT take any parameter.
-19. $, $$, this, new, send, announce, receive, and pop are not allowed in monitor.
-20. All events referenced in the code must be declared and make sure duplicate enum declarations are not present across multiple files.
-21. Ensure all type definitions are available before they are used.
-22. A variable that is declared inside `{` and `}` cannot be used after the `}`.
-</additional_instructions>
-</P_statements_guide>
+## Random choices
+
+`$` is `true` or `false`. `choose(n)` gives a number from 0 to n, n included. `choose(xs)` picks an element of a collection, which must not be empty. `p check` tries different choices in different runs.
+
+```p
+fun Pick(nodes: set[machine]): machine {
+  var tries = choose(3);       // 0, 1, 2 or 3
+  if ($) { tries += 1; }
+  print f"{tries}";
+  return choose(nodes);
+}
+```
+
+## Checks and output
+
+```p
+fun Checks(id: int, known: set[int]) {
+  assert id in known, f"unknown id {id}, expected one of {known}";
+  assume id > 0;                    // give up this run if it is false; no error
+  print f"{{id}} is {id}";          // {{ is a brace
+}
+```
+
+## Functions
+
+```p
+fun Larger(a: int, b: int): int { return if (a > b) a else b; }
+pure isMajority(votes: set[int], nodes: int): bool = 2 * votes.size() > nodes;
+```
+
+1. A function in a machine can use its fields, `send`, `goto` and so on. A function outside of machines can use only its parameters.
+2. A `pure` function is one expression that only reads. Invariants can call it.
+3. Call a function that returns a value where the value is used. To drop the value, assign it to a variable.

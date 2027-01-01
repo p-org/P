@@ -11,8 +11,11 @@ SRC_ROOT = PROJECT_ROOT / "src"
 sys.path.insert(0, str(SRC_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from core.services.base import ResourceLoader
 from ui.mcp.contracts import with_metadata
+from ui.mcp.resources import register_resources
 from ui.mcp.tools.compilation import register_compilation_tools, PCheckParams, PCompileParams
+from ui.mcp.tools.query import SyntaxHelperParams, register_query_tools
 from ui.mcp.tools.project import CreateProjectParams, SavePFileParams, register_project_tools
 
 
@@ -46,7 +49,7 @@ class TestMCPContracts(unittest.TestCase):
         self.assertEqual(response["metadata"]["tool"], "demo_tool")
 
     def test_create_project_and_save_file(self):
-        diagnostics = [{"file": "PSrc/A.p", "code": "E0201"}, {"file": "PSrc/B.p", "code": "E0102"}]
+        diagnostics = [{"file": "src/A.p", "code": "E0201"}, {"file": "src/B.p", "code": "E0102"}]
         compiled = SimpleNamespace(success=False, error=None, diagnostics=diagnostics)
         services = {"compilation": SimpleNamespace(compile=lambda _: compiled)}
         tools = register_project_tools(DummyMCP(), lambda: services, with_metadata)
@@ -55,10 +58,10 @@ class TestMCPContracts(unittest.TestCase):
             created = tools["create_project"](CreateProjectParams(output_dir=tmp, project_name="Demo"))
             self.assertTrue(created["success"])
             root = Path(created["project_path"])
-            self.assertTrue((root / "Demo.pproj").is_file())
-            self.assertTrue((root / "PSpec").is_dir())
+            self.assertEqual((root / "p.toml").read_text(), '[project]\nname = "Demo"\n')
+            self.assertEqual(sorted(d.name for d in root.iterdir() if d.is_dir()), ["spec", "src", "test"])
 
-            path = root / "PSrc" / "A.p"
+            path = root / "src" / "A.p"
             saved = tools["save_p_file"](SavePFileParams(file_path=str(path), code="event e;\n"))
             self.assertTrue(saved["success"])
             self.assertEqual(path.read_text(), "event e;\n")
@@ -129,6 +132,38 @@ class TestMCPContracts(unittest.TestCase):
         self.assertEqual(response["api_version"], "1.0")
         self.assertFalse(response["retryable"])
         self.assertEqual(response["metadata"]["tool"], "peasy-ai-compile")
+
+
+class FakeMCP(DummyMCP):
+    def resource(self, *args, **kwargs):
+        return self.tool()
+
+
+class TestGuides(unittest.TestCase):
+    def setUp(self):
+        self.services = {"resources": ResourceLoader(PROJECT_ROOT / "resources")}
+
+    def test_every_resource_loads(self):
+        resources = register_resources(FakeMCP(), lambda: self.services)
+        self.assertEqual(len(resources), 14)
+        for name, load in resources.items():
+            text = load()
+            self.assertGreater(len(text), 500, name)
+            self.assertNotIn("Error loading resource", text, name)
+
+    def test_every_topic_has_a_guide(self):
+        help_ = register_query_tools(FakeMCP(), lambda: self.services, with_metadata)["syntax_help"]
+        topics = {
+            "state machines": "# P machines", "events": "# P events", "types": "# P types",
+            "enums": "# P enums and constants", "statements": "# P statements", "specs": "# P spec",
+            "tests": "# P tests", "invariants": "## Invariants", "modules": "# P modules",
+            "syntax": "# P basics", "example": "# A complete P project", "compiler": "# The `p` command",
+            "errors": "# Frequent compile errors in P", "projects": "p.toml", "patterns": "<pattern_quorum>",
+            "buffers": "perSender", "something else": "# P basics",
+        }
+        for topic, text in topics.items():
+            result = help_(SyntaxHelperParams(topic=topic))
+            self.assertIn(text, result["content"], topic)
 
 
 if __name__ == "__main__":

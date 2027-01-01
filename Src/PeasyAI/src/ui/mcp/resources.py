@@ -7,14 +7,14 @@ def register_resources(mcp, get_services):
     def _load_resource(path: str) -> str:
         services = get_services()
         try:
-            return services["resources"].load(f"context_files/{path}")
+            return services["resources"].load_guide(path)
         except Exception as e:
             return f"Error loading resource: {e}"
 
     @mcp.resource("p://guides/syntax")
     def get_syntax_guide() -> str:
-        """Complete P language syntax reference"""
-        return _load_resource("P_syntax_guide.txt")
+        """The whole P language: all guides about the syntax in one text"""
+        return _load_resource("syntax")
 
     @mcp.resource("p://guides/basics")
     def get_basics_guide() -> str:
@@ -73,8 +73,8 @@ def register_resources(mcp, get_services):
 
     @mcp.resource("p://examples/program")
     def get_program_example() -> str:
-        """Complete P program example"""
-        return _load_resource("modular/p_program_example.txt")
+        """A complete P project: models, specifications and tests"""
+        return _load_resource("example")
 
     @mcp.resource("p://about")
     def get_about_p() -> str:

@@ -74,7 +74,7 @@ fn an_action_is_possible_only_in_its_state_while_the_machine_is_ready() {
             start state A {
                 entry { n = 1; }
                 action pause when n == 1 { n = 2; send this, eGo; n = 3; }
-                action wait when n == 3 { receive { case eBack: { n = 4; } } }
+                action wait when n == 3 { receive { case eBack { n = 4; } } }
                 fair action leave when n >= 3 { goto B; }
                 on eGo do { send this, eBack; }
                 ignore eBack;
@@ -186,9 +186,9 @@ fn a_run_may_end_when_only_plain_actions_are_left() {
     assert!(may_end("action a {} fair action b when false {}", ""));
     assert!(!may_end("action a {} fair action b {}", ""));
     assert!(!may_end("fair action b {}", ""));
-    // A message, or `on null`, has to be handled.
+    // A message, or `on idle`, has to be handled.
     assert!(!may_end("action a {} on eGo do {}", "send this, eGo;"));
-    assert!(!may_end("action a {} on null goto T;", ""));
+    assert!(!may_end("action a {} on idle goto T;", ""));
     // A deferred message waits, and nothing has to happen.
     assert!(may_end("action a {} defer eGo;", "send this, eGo;"));
 }
@@ -198,11 +198,10 @@ fn a_machine_that_waits_is_stuck_if_only_plain_actions_of_others_are_left() {
     let source = |fair: &str| {
         compile_src(&format!(
             "event eGo;
-             machine Main {{ start state S {{ entry {{ new Other(this); receive {{ case eGo: {{}} }} }} }} }}
-             machine Other {{
-                 var waiting: machine;
+             machine Main {{ start state S {{ entry {{ new Other(this); receive {{ case eGo {{}} }} }} }} }}
+             machine Other(waiting: machine) {{
                  start state S {{
-                     entry (m: machine) {{ waiting = m; }}
+                     entry {{ }}
                      {fair} action help {{ send waiting, eGo; }}
                  }}
              }}"
@@ -238,7 +237,7 @@ fn fairness_counts_each_message_fair_action_and_on_null() {
             [None, action(1), action(2)]
         );
         assert_eq!(
-            steps("on null goto T; action a {}", "", buffer),
+            steps("on idle goto T; action a {}", "", buffer),
             [Some(FairStep::Null { state: 0 }), None]
         );
         let found = steps("on eGo do {} action a {}", "send this, eGo;", buffer);
@@ -331,8 +330,8 @@ fn a_condition_that_fails_ends_the_step_that_made_the_machine_ready() {
         machine Main {
             var items: seq[int];
             start state S {
-                entry { items += (0, 1); announce eGo; }
-                action take when items[0] == 1 { items -= (0); announce eGo; }
+                entry { items.insert(0, 1); announce eGo; }
+                action take when items[0] == 1 { items.removeAt(0); announce eGo; }
             }
         }
         "#,

@@ -136,7 +136,7 @@ fn p_emit_jsonl_round_trip_with_vm_monitor() {
 
             hot state Waiting {
                 on ePong do (id: int) {
-                    assert id == pending, format("expected pong {0}, got {1}", pending, id);
+                    assert id == pending, f"expected pong {pending}, got {id}";
                     goto Idle;
                 }
             }
@@ -196,7 +196,7 @@ fn parallel_engine_4_workers_10k_events_32_shards_exact_fault_isolation() {
             start state Tracking {
                 on eTick do (t: tTick) {
                     if (seen) {
-                        assert t.val > last, format("regression: {0} <= {1}", t.val, last);
+                        assert t.val > last, f"regression: {t.val} <= {last}";
                     }
                     seen = true;
                     last = t.val;
@@ -578,7 +578,7 @@ fn none_key_and_empty_string_key_are_distinct_partitions() {
             start state S {
                 on eTick do (x: int) {
                     count = count + 1;
-                    assert count == 1, format("duplicate in partition: {0}", x);
+                    assert count == 1, f"duplicate in partition: {x}";
                 }
             }
         }
@@ -660,18 +660,17 @@ fn vm_monitor_machine_id_namespace_assume_canonical_string_order_bounds_and_dedu
                     assert x > 0, "real assertion still runs";
                 }
                 on eCheckStrOrder do (items: seq[string]) {
-                    var s: string;
                     var ks: seq[string];
-                    foreach (s in items) {
-                        strMap[s] = sizeof(strMap);
-                        strSet += (s);
+                    for (s in items) {
+                        strMap[s] = strMap.size();
+                        strSet.add(s);
                     }
                     ks = keys(strMap);
-                    assert ks[0] == "alpha", format("expected alpha first, got {0}", ks[0]);
-                    assert ks[1] == "middle", format("expected middle second, got {0}", ks[1]);
-                    assert ks[2] == "zebra", format("expected zebra third, got {0}", ks[2]);
-                    assert strSet[0] == "alpha", format("expected alpha first in set, got {0}", strSet[0]);
-                    assert strSet[2] == "zebra", format("expected zebra third in set, got {0}", strSet[2]);
+                    assert ks[0] == "alpha", f"expected alpha first, got {ks[0]}";
+                    assert ks[1] == "middle", f"expected middle second, got {ks[1]}";
+                    assert ks[2] == "zebra", f"expected zebra third, got {ks[2]}";
+                    assert strSet[0] == "alpha", f"expected alpha first in set, got {strSet[0]}";
+                    assert strSet[2] == "zebra", f"expected zebra third in set, got {strSet[2]}";
                 }
                 on eCheckEvent do (ev: event) {
                     assert ev != null, "event must be valid";
@@ -839,7 +838,7 @@ fn vm_monitor_clones_init_error_across_repeated_direct_on_event_calls() {
 const SPECS_WITH_PARAMETERS: &str = r#"
 event eNumber: int;
 spec AtMost(most: int, name: string) observes eNumber {
-    on eNumber do (n: int) { assert n <= most, format("{0}: {1}", name, n); }
+    on eNumber do (n: int) { assert n <= most, f"{name}: {n}"; }
 }
 spec Positive observes eNumber {
     on eNumber do (n: int) { assert n > 0, "not positive"; }
@@ -977,7 +976,7 @@ spec Small(offset: int) observes eNumber {
     var first: int;
     start state Init {
         entry { first = top; }
-        on eNumber do (n: int) { assert both(n + offset), format("{0} from {1}", n, first); }
+        on eNumber do (n: int) { assert both(n + offset), f"{n} from {first}"; }
     }
 }
 pure weight(n: int): int;

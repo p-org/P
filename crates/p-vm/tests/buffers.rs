@@ -133,15 +133,15 @@ fn relay(annotation: &str) -> Arc<Code> {
         machine R {annotation} {{
             var log: seq[int];
             start state S {{
-                on eNum do (n: int) {{ log += (sizeof(log), n); }}
+                on eNum do (n: int) {{ log.append(n); }}
             }}
         }}
-        machine A {{
+        machine A(r: machine, b: machine) {{
             start state S {{
-                entry (peer: (r: machine, b: machine)) {{
-                    send peer.r, eNum, 1;
-                    send peer.r, eNum, 2;
-                    send peer.b, eGo, peer.r;
+                entry {{
+                    send r, eNum, 1;
+                    send r, eNum, 2;
+                    send b, eGo, r;
                 }}
             }}
         }}
@@ -157,7 +157,7 @@ fn relay(annotation: &str) -> Arc<Code> {
                     var b: machine;
                     r = new R();
                     b = new B();
-                    new A((r = r, b = b));
+                    new A(r = r, b = b);
                 }}
             }}
         }}
@@ -224,11 +224,11 @@ const TWO_SENDERS: &str = r#"
     machine Sink {
         start state S { ignore eNum, eText; }
     }
-    machine Sender {
+    machine Sender(s: machine, n: int, twice: bool) {
         start state S {
-            entry (arg: (s: machine, n: int, twice: bool)) {
-                send arg.s, eNum, arg.n;
-                if (arg.twice) { send arg.s, eText, format("t{0}", arg.n); }
+            entry {
+                send s, eNum, n;
+                if (twice) { send s, eText, f"t{n}"; }
             }
         }
     }
@@ -237,8 +237,8 @@ const TWO_SENDERS: &str = r#"
             entry {
                 var s: machine;
                 s = new Sink();
-                new Sender((s = s, n = 200, twice = true));
-                new Sender((s = s, n = 100, twice = false));
+                new Sender(s = s, n = 200, twice = true);
+                new Sender(s = s, n = 100, twice = false);
             }
         }
     }
@@ -336,9 +336,9 @@ fn a_deferred_message_stays_and_does_not_block_others() {
              var log: seq[int];
              start state WaitFirst {
                  defer eSecond;
-                 on eFirst do { log += (sizeof(log), 1); goto WaitSecond; }
+                 on eFirst do { log.append(1); goto WaitSecond; }
              }
-             state WaitSecond { on eSecond do { log += (sizeof(log), 2); } }
+             state WaitSecond { on eSecond do { log.append(2); } }
          }
          machine Main { start state Init { entry {
              var r: machine; r = new R(); send r, eSecond; send r, eFirst;
@@ -369,8 +369,8 @@ fn receive_takes_what_the_kind_allows() {
                  ignore eOne, eTwo, eOther;
                  entry {
                      receive {
-                         case eOne: { log += (sizeof(log), 1); }
-                         case eTwo: { log += (sizeof(log), 2); }
+                         case eOne { log.append(1); }
+                         case eTwo { log.append(2); }
                      }
                  }
              }
@@ -415,7 +415,7 @@ fn halt_overtakes_only_where_messages_can() {
         "event eNum: int;
          machine R {
              var log: seq[int];
-             start state S { on eNum do (n: int) { log += (sizeof(log), n); } }
+             start state S { on eNum do (n: int) { log.append(n); } }
          }
          machine Main { start state Init { entry {
              var r: machine; r = new R(); send r, eNum, 1; send r, halt;
@@ -495,7 +495,7 @@ fn handlers_pause_only_before_sends_whose_place_matters() {
     for annotation in ["[buffer = perSender]", "[buffer = bag]"] {
         assert!(!pauses(annotation, "", None), "{annotation}");
         // A machine that sees an empty or a full buffer sees when a message arrives.
-        assert!(pauses(annotation, "on null do { }", None), "{annotation}");
+        assert!(pauses(annotation, "on idle do { }", None), "{annotation}");
         assert!(pauses(annotation, "", Some(5)), "{annotation}");
     }
 }
@@ -515,7 +515,7 @@ fn send_all(targets: &[&str], observed: bool) -> Arc<Code> {
                  {idle} on eNum do (n: int) {{ }}
              }} }}\n"
         );
-        create += &format!("ts += (new T{i}()); ");
+        create += &format!("ts.add(new T{i}()); ");
     }
     source += &format!(
         "machine Main {{ start state Init {{ entry {{
@@ -579,7 +579,7 @@ fn send_all_to_a_set_chooses_only_among_sends_whose_place_matters() {
     // Every order that a spec sees, that an idle machine sees, or in which a buffer is full.
     assert_eq!(choices(&["bag"; 3], true, default()), [3, 2]);
     assert_eq!(
-        choices(&["bag on null do { }"; 3], false, default()),
+        choices(&["bag on idle do { }"; 3], false, default()),
         [3, 2]
     );
     let small = RuntimeConfig {
@@ -665,12 +665,12 @@ fn state_key_ignores_step_count_and_interning_order() {
             start state S {
                 entry {
                     if (choose()) {
-                        s += (format("be{0}", "ta"));
-                        s += (format("alp{0}", "ha"));
+                        s.add(f"be{"ta"}");
+                        s.add(f"alp{"ha"}");
                         send this, eNoop;
                     } else {
-                        s += (format("alp{0}", "ha"));
-                        s += (format("be{0}", "ta"));
+                        s.add(f"alp{"ha"}");
+                        s.add(f"be{"ta"}");
                     }
                 }
                 ignore eNoop;
@@ -710,8 +710,8 @@ fn bags_order_strings_by_text_not_by_when_they_were_made() {
                 start state Init {{ entry {{
                     var s: machine;
                     s = new Sink();
-                    send s, eText, format("{first}{{0}}", "a");
-                    send s, eText, format("{second}{{0}}", "a");
+                    send s, eText, f"{first}{{"a"}}";
+                    send s, eText, f"{second}{{"a"}}";
                 }} }}
             }}
             "#

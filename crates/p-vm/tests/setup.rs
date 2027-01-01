@@ -29,7 +29,7 @@ fn start_with(state: &str, config: RuntimeConfig) -> Runtime {
             "{WORKER} machine Main {{ var w: machine; fun flip() {{ if ($) {{ }} }}
            fun maybe() {{ if ($) {{ announce seen; }} }}
            start state S {{ {state} }} state T {{ entry {{ new Worker(); if ($) {{ }} }} }} }}
-         test tc [main=Main]: {{ Main, Worker }};"
+         test tc {{ system {{ Main, Worker }}; main Main; }}"
         ),
         config,
     )
@@ -320,7 +320,7 @@ fn state_keys_and_snapshots_include_the_setup() {
 
 const DEFINITIONS: &str = "event eGo; const top: int; pure who(m: machine): string;
     machine Worker { start state S { on eGo do {
-        assert top == 3 && who(this) == \"the worker\", format(\"{0} {1}\", top, who(this));
+        assert top == 3 && who(this) == \"the worker\", f\"{top} {who(this)}\";
     } } }
     machine Driver {
         fun name(m: machine) { define who(x) = if (x == m) \"the worker\" else \"another\"; }

@@ -523,7 +523,11 @@ fn emerson_lei_weak_scheduling_fairness_and_scenario_exemption() {
             }
         }
 
-        test tcWeakFair [main=Main]: assert LiveSpec in { Main, Spinner, Resolver };
+        test tcWeakFair {
+          system { Main, Spinner, Resolver };
+          main Main;
+          check LiveSpec;
+        }
     "#;
     let (core_wf, code_wf) = compile_src(src_weak_fair);
     let out_wf = ExplicitEngine::run(
@@ -568,7 +572,11 @@ fn emerson_lei_weak_scheduling_fairness_and_scenario_exemption() {
             }
         }
 
-        test tcScenario [main=Main]: assert CovScenario in { Main };
+        test tcScenario {
+          system { Main };
+          main Main;
+          check CovScenario;
+        }
     "#;
     let (core_sc, code_sc) = compile_src(src_scenario);
     let out_sc = ExplicitEngine::run(
@@ -795,7 +803,11 @@ fn mutation_testing_kills_mutants_with_strong_spec() {
             }
         }
 
-        test tcReqResp [main=Client]: assert ReqRespSpec in { Client, Server };
+        test tcReqResp {
+          system { Client, Server };
+          main Client;
+          check ReqRespSpec;
+        }
     "#;
 
     let (core, code) = compile_src(clean_src);
@@ -1009,11 +1021,11 @@ fn exact_state_key_aligns_with_hash128_for_dynamic_strings_and_unhashed_fields()
             var s: string;
             start state S {
                 entry {
-                    s = format("str_{0}", 1);
+                    s = f"str_{1}";
                     send this, eDone;
                 }
                 on eDone do {
-                    s = format("common_{0}", 0);
+                    s = f"common_{0}";
                 }
             }
         }
@@ -1021,11 +1033,11 @@ fn exact_state_key_aligns_with_hash128_for_dynamic_strings_and_unhashed_fields()
             var s: string;
             start state S {
                 entry {
-                    s = format("str_{0}", 2);
+                    s = f"str_{2}";
                     send this, eDone;
                 }
                 on eDone do {
-                    s = format("common_{0}", 0);
+                    s = f"common_{0}";
                 }
             }
         }
@@ -1239,8 +1251,11 @@ fn c1_emerson_lei_fair_choose_prunes_only_actor_edges_not_whole_node() {
             }
         }
 
-        test tc [main=Main]:
-            assert M in union { Main }, { P }, { Q };
+        test tc {
+          system union { Main }, { P }, { Q };
+          main Main;
+          check M;
+        }
     "#;
 
     let (core, code) = compile_src(src);
@@ -1313,8 +1328,11 @@ fn c2_single_step_hot_cold_hot_not_false_positive_in_explicit_and_bugfinding() {
             }
         }
 
-        test tc [main=Main]:
-            assert M in { Main };
+        test tc {
+          system { Main };
+          main Main;
+          check M;
+        }
     "#;
 
     let (core, code) = compile_src(src);
@@ -1443,8 +1461,11 @@ fn c3_pruned_dfs_state_not_marked_fully_expanded_for_liveness() {
             }
         }
 
-        test tc [main=Main]:
-            assert M in union { Main }, { Spinner }, { Escaper };
+        test tc {
+          system union { Main }, { Spinner }, { Escaper };
+          main Main;
+          check M;
+        }
     "#;
 
     let (core, code) = compile_src(src);
@@ -1742,8 +1763,11 @@ fn h4_check_liveness_false_still_reports_specs_that_end_hot() {
             }
         }
 
-        test tc [main=Main]:
-            assert AlwaysHot in { Main };
+        test tc {
+          system { Main };
+          main Main;
+          check AlwaysHot;
+        }
     "#;
 
     let (core, code) = compile_src(src);
@@ -2084,7 +2108,7 @@ fn m1_m2_m4_exact_bytes_scalarset_parallel_bfs_and_mutation_assert_format() {
                     var x: int;
                     x = 1;
                     assert x == 1, "literal message";
-                    assert x == 1, format("formatted value {0}", x);
+                    assert x == 1, f"formatted value {x}";
                 }
             }
         }

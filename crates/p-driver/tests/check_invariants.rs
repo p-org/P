@@ -27,7 +27,7 @@ const COUNTER: &str = "
 event eAdd;
 machine N { var x: int; start state S { on eAdd do { x = x + 1; } } }
 machine Main { start state S { entry { var n: N; n = new N(); send n, eAdd; send n, eAdd; } } }
-test tc [main=Main]: { Main, N };
+test tc { system { Main, N }; main Main; }
 pure rank(n: int): int;
 ";
 
@@ -150,7 +150,7 @@ fn the_json_report_has_the_counts_and_the_values() {
 
 #[test]
 fn a_false_init_condition_has_its_own_category() {
-    let src = format!("{COUNTER} init-condition exists (n: N) :: n.x == 1;");
+    let src = format!("{COUNTER} init exists (n: N) :: n.x == 1;");
     let (rc, host) = check(&src, &["--invariants", "--json"]);
     assert_eq!(rc, 1);
     let run: Value = serde_json::from_str(&host.stdout).unwrap();
@@ -179,11 +179,11 @@ fn a_false_init_condition_has_its_own_category() {
 #[test]
 fn an_axiom_is_evaluated_for_each_variant_of_a_test() {
     let src = "
-        param size: int;
+        const size: int;
         machine Main { start state S {} }
         axiom enough: size > 2;
-        axiom size != 9;
-        test param (size in [3, 2, 9]) tc [main=Main]: { Main };";
+        axiom not_nine: size != 9;
+        test tc(size_value: int in [3, 2, 9]) { system { Main }; main Main; define size = size_value; }";
     let (rc, host) = check(src, &["--invariants", "--json"]);
     assert_eq!(rc, 1);
     let run: Value = serde_json::from_str(&host.stdout).unwrap();
@@ -196,17 +196,17 @@ fn an_axiom_is_evaluated_for_each_variant_of_a_test() {
         [
             (&none, &none),
             (&category, &json!("enough")),
-            (&category, &json!("axiom 2")),
+            (&category, &json!("not_nine")),
         ]
     );
 }
 
 /// Test `one` reaches 1, `two` reaches 2, and no test reaches 3.
 const THREE_VALUES: &str = "
-param limit: int;
+const limit: int;
 machine Main { var x: int; start state S { entry { x = limit; } } }
-test param (limit in [1]) one [main=Main]: { Main };
-test param (limit in [2]) two [main=Main]: { Main };
+test one(limit_value: int in [1]) { system { Main }; main Main; define limit = limit_value; }
+test two(limit_value: int in [2]) { system { Main }; main Main; define limit = limit_value; }
 ";
 
 /// One model with two tests that give an open function and a constant different meanings.
@@ -341,7 +341,7 @@ fn a_reachable_and_other_verdicts() {
         machine Main { var x: int; start state S {
             entry { goto S; } exit { x = x + 1; }
         } }
-        test tc [main=Main]: { Main };
+        test tc { system { Main }; main Main; }
         reachable far: exists (m: Main) :: m.x == 1000000;
         reachable near: exists (m: Main) :: m.x == 3;";
     // The search stops at a limit, so it cannot say that the state is not reachable.
@@ -505,7 +505,7 @@ fn an_invariant_that_a_test_leaves_out_for_another_reason_is_not_checked() {
 
 #[test]
 fn the_json_report_names_the_test_that_checked_an_invariant() {
-    let src = format!("{SPECS} invariant total: Sum.n == 3; init-condition Sum.n == 0;");
+    let src = format!("{SPECS} invariant total: Sum.n == 3; init Sum.n == 0;");
     let (rc, host) = check(&src, &["--invariants", "--json"]);
     assert_eq!(rc, 0);
     let run: Value = serde_json::from_str(&host.stdout).unwrap();

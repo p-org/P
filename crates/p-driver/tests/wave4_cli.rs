@@ -120,9 +120,9 @@ machine Main {
         "/work/Workers.p",
         r#"
 event eDone;
-machine Worker {
+machine Worker(boss: Coordinator) {
     start state S {
-        entry (boss: Coordinator) {
+        entry {
             send boss, eDone;
         }
     }
@@ -142,7 +142,10 @@ machine Coordinator {
         }
     }
 }
-test tcWorkers [main = Coordinator]: { Coordinator, Worker };
+test tcWorkers {
+  system { Coordinator, Worker };
+  main Coordinator;
+}
 "#,
     );
     host.stdout.clear();

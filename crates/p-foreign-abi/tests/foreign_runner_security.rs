@@ -41,7 +41,7 @@ fn default_deny_security_gate_blocks_without_touching_cache_dir() {
 
     std::fs::write(
         &p_file,
-        "fun DoubleInt(x: int): int;\nmachine Main { start state S { entry { assert DoubleInt(21) == 42; } } }\ntest tcDouble [main = Main] : { Main };\n",
+        "fun DoubleInt(x: int): int;\nmachine Main { start state S { entry { assert DoubleInt(21) == 42; } } }\ntest tcDouble { system { Main }; main Main; }\n",
     )
     .unwrap();
     std::fs::write(
@@ -140,7 +140,7 @@ fn prepare_isolated_crate_emits_workspace_header_and_deterministic_content_hash(
 
     std::fs::write(
         &p_file,
-        "fun Triple(x: int): int;\nmachine Main { start state S { entry { assert Triple(7) == 21; } } }\ntest tcTriple [main = Main] : { Main };\n",
+        "fun Triple(x: int): int;\nmachine Main { start state S { entry { assert Triple(7) == 21; } } }\ntest tcTriple { system { Main }; main Main; }\n",
     )
     .unwrap();
     std::fs::write(
@@ -266,12 +266,15 @@ machine Main {
         entry {
             var y: int;
             y = DoubleInt(21);
-            assert y == 42, format("expected 42, got {0}", y);
+            assert y == 42, f"expected 42, got {y}";
         }
     }
 }
 
-test tcDoublePass [main = Main] : { Main };
+test tcDoublePass {
+  system { Main };
+  main Main;
+}
 "#,
     )
     .unwrap();
@@ -289,7 +292,10 @@ machine Main {
     }
 }
 
-test tcDoubleFail [main = Main] : { Main };
+test tcDoubleFail {
+  system { Main };
+  main Main;
+}
 "#,
     )
     .unwrap();
@@ -612,8 +618,14 @@ machine FailMain {
     }
 }
 
-test tcPlanPass [main = PassMain] : { PassMain };
-test tcPlanFail [main = FailMain] : { FailMain };
+test tcPlanPass {
+  system { PassMain };
+  main PassMain;
+}
+test tcPlanFail {
+  system { FailMain };
+  main FailMain;
+}
 "#,
     )
     .unwrap();

@@ -246,7 +246,7 @@ machine Main {
         entry {
             var x: int;
             x = 42;
-            assert x == 0, format("expected 0, got {0} {{ok}}", x);
+            assert x == 0, f"expected 0, got {x} {{ok}}";
         }
     }
 }
@@ -487,7 +487,7 @@ machine Main {
         defer eA;
         ignore eSkip;
         on eB do (v: int) {
-            log += (sizeof(log), v);
+            log.append(v);
             goto S2;
         }
     }
@@ -496,14 +496,14 @@ machine Main {
         entry {
             // Queue now has [eA(1), eC(3)]. Receive eC first, leaving eA(1) in FIFO queue!
             receive {
-                case eC: (v: int) {
-                    log += (sizeof(log), v);
+                case eC (v: int) {
+                    log.append(v);
                 }
             }
         }
         on eA do (v: int) {
-            log += (sizeof(log), v);
-            assert sizeof(log) == 3;
+            log.append(v);
+            assert log.size() == 3;
             assert log[0] == 2;
             assert log[1] == 3;
             assert log[2] == 1;
@@ -532,10 +532,10 @@ machine Main {
     var trace: seq[int];
 
     fun helper() {
-        trace += (sizeof(trace), 1);
+        trace.append(1);
         raise eGo, 100;
         // Unreachable after raise
-        trace += (sizeof(trace), 999);
+        trace.append(999);
     }
 
     start state S1 {
@@ -543,19 +543,19 @@ machine Main {
             helper();
         }
         exit {
-            trace += (sizeof(trace), 2);
+            trace.append(2);
         }
         on eGo goto S2 with (x: int) {
-            trace += (sizeof(trace), 3);
-            trace += (sizeof(trace), x);
+            trace.append(3);
+            trace.append(x);
         }
     }
 
     state S2 {
         entry (x: int) {
-            trace += (sizeof(trace), 4);
-            trace += (sizeof(trace), x + 1);
-            assert sizeof(trace) == 6;
+            trace.append(4);
+            trace.append(x + 1);
+            assert trace.size() == 6;
             assert trace[0] == 1;
             assert trace[1] == 2;
             assert trace[2] == 3;
@@ -656,8 +656,11 @@ machine Main {
     }
 }
 
-test tc [main=Main]:
-    assert Progress in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check Progress;
+}
 "#;
     let code = compile_p_sources(&[("temp.p", src)]);
     let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
@@ -719,8 +722,11 @@ machine Main {
     }
 }
 
-test tc3 [main=Main]:
-    assert Live in { Main };
+test tc3 {
+  system { Main };
+  main Main;
+  check Live;
+}
 "#;
     let code3 = compile_p_sources(&[("temp3.p", src3)]);
     let mut rt3 = Runtime::new(code3, 0, Arc::new(ForeignRegistry::new())).unwrap();
@@ -986,7 +992,7 @@ machine Main {
     start state S {
         entry {
             receive {
-                case eNever: {}
+                case eNever {}
             }
         }
     }
@@ -1037,11 +1043,11 @@ machine Main {
             a = i;
             assert (a as int) == 7;
 
-            m += (1, 10);
+            m.insertNew(1, 10);
             assert m[1] == 10;
             assert 1 in m;
-            assert sizeof(keys(m)) == 1;
-            assert values(m)[0] == 10;
+            assert m.size() == 1;
+            assert m.values()[0] == 10;
         }
     }
 }
@@ -1051,14 +1057,14 @@ machine Main {
     run_random_schedule(&mut rt, 1, 20, true).unwrap();
     assert!(rt.enabled_actions().is_empty());
 
-    // Duplicate `m += (k, v)` key must fail with InvalidOperation
+    // A second `m.insertNew(k, v)` with one key must fail with InvalidOperation
     let src_dup = r#"
 machine Main {
     start state S {
         entry {
             var m: map[int, int];
-            m += (1, 10);
-            m += (1, 20);
+            m.insertNew(1, 10);
+            m.insertNew(1, 20);
         }
     }
 }
@@ -1106,7 +1112,7 @@ spec Audit observes eReq, eResp {
     var seen: set[int];
     start state Watch {
         on eReq do (r: (from: Worker, seqNo: int, tag: string)) {
-            seen += (r.seqNo);
+            seen.add(r.seqNo);
         }
         on eResp do (r: (seqNo: int, ok: bool)) {
             assert r.seqNo in seen;
@@ -1128,16 +1134,12 @@ machine Server {
     }
 }
 
-machine Worker {
-    var peer: Server;
-    var id: int;
+machine Worker(id: int, peer: Server) {
     var count: int;
     var notes: map[string, seq[int]];
 
     start state Init {
-        entry (cfg: (id: int, peer: Server)) {
-            id = cfg.id;
-            peer = cfg.peer;
+        entry {
             goto Active;
         }
     }
@@ -1147,12 +1149,12 @@ machine Worker {
             var k: string;
             var n: int;
             n = choose(2);
-            k = format("w{0}_{1}", id, n);
+            k = f"w{id}_{n}";
             notes[k] = default(seq[int]);
-            notes[k] += (0, count);
+            notes[k].insert(0, count);
             send peer, eReq, (from = this, seqNo = id * 100 + count, tag = k);
             receive {
-                case eResp: (resp: (seqNo: int, ok: bool)) {
+                case eResp (resp: (seqNo: int, ok: bool)) {
                     assert resp.ok;
                     count = count + 1;
                 }
@@ -1175,15 +1177,18 @@ machine Main {
             srv = new Server();
             i = 1;
             while (i <= 3) {
-                new Worker((id = i, peer = srv));
+                new Worker(id = i, peer = srv);
                 i = i + 1;
             }
         }
     }
 }
 
-test tcMulti [main=Main]:
-    assert Audit in { Main, Server, Worker };
+test tcMulti {
+  system { Main, Server, Worker };
+  main Main;
+  check Audit;
+}
 "#;
     let code = compile_p_sources(&[("fuzz_multi.p", custom_src)]);
     let reg = Arc::new(ForeignRegistry::new());
@@ -1416,7 +1421,11 @@ machine Main {
     }
 }
 
-test tc [main=Main]: assert Count in { Main, Box };
+test tc {
+  system { Main, Box };
+  main Main;
+  check Count;
+}
 "#;
     let code = compile_p_sources(&[("pauses.p", src)]);
     let reg = Arc::new(ForeignRegistry::new());
@@ -1514,14 +1523,14 @@ machine Collector {
 
     start state Wait {
         on eAdd do (k: string) {
-            s += (k);
+            s.add(k);
             mp[k] = count;
             count = count + 1;
             if (count == 2) {
-                assert s[0] == "alpha", format("expected alpha first, got {0}", s[0]);
-                assert s[1] == "beta", format("expected beta second, got {0}", s[1]);
-                assert keys(mp)[0] == "alpha";
-                assert keys(mp)[1] == "beta";
+                assert s[0] == "alpha", f"expected alpha first, got {s[0]}";
+                assert s[1] == "beta", f"expected beta second, got {s[1]}";
+                assert mp.keys()[0] == "alpha";
+                assert mp.keys()[1] == "beta";
                 goto Pick;
             }
         }
@@ -1539,18 +1548,18 @@ machine Collector {
     }
 }
 
-machine SenderAlpha {
+machine SenderAlpha(c: Collector) {
     start state S {
-        entry (c: Collector) {
-            send c, eAdd, format("alp{0}", "ha");
+        entry {
+            send c, eAdd, f"alp{"ha"}";
         }
     }
 }
 
-machine SenderBeta {
+machine SenderBeta(c: Collector) {
     start state S {
-        entry (c: Collector) {
-            send c, eAdd, format("be{0}", "ta");
+        entry {
+            send c, eAdd, f"be{"ta"}";
         }
     }
 }
@@ -1620,15 +1629,15 @@ machine Main {
             var b: bool;
             b = choose();
             if (b) {
-                s += (format("be{0}", "ta"));
-                s += (format("alp{0}", "ha"));
-                mp[format("be{0}", "ta")] = 2;
-                mp[format("alp{0}", "ha")] = 1;
+                s.add(f"be{"ta"}");
+                s.add(f"alp{"ha"}");
+                mp[f"be{"ta"}"] = 2;
+                mp[f"alp{"ha"}"] = 1;
             } else {
-                s += (format("alp{0}", "ha"));
-                s += (format("be{0}", "ta"));
-                mp[format("alp{0}", "ha")] = 1;
-                mp[format("be{0}", "ta")] = 2;
+                s.add(f"alp{"ha"}");
+                s.add(f"be{"ta"}");
+                mp[f"alp{"ha"}"] = 1;
+                mp[f"be{"ta"}"] = 2;
             }
             assert s[0] == "alpha";
             assert s[1] == "beta";
@@ -1692,8 +1701,11 @@ machine Worker {
     }
 }
 
-test tc [main=Worker]:
-    assert MustCleanup in { Worker };
+test tc {
+  system { Worker };
+  main Worker;
+  check MustCleanup;
+}
 "#;
     let code = compile_p_sources(&[("c2_halt_exit.p", src)]);
     let reg = Arc::new(ForeignRegistry::new());
@@ -1763,7 +1775,7 @@ machine Worker {
     start state Busy {
         entry {
             receive {
-                case eNever: {}
+                case eNever {}
             }
         }
         on halt goto Cleanup;
@@ -1785,8 +1797,11 @@ machine Main {
     }
 }
 
-test tc [main=Main]:
-    assert CleanupSpec in { Main, Worker };
+test tc {
+  system { Main, Worker };
+  main Main;
+  check CleanupSpec;
+}
 "#;
     let code_g = compile_p_sources(&[("c3_goto.p", src_goto)]);
     let reg = Arc::new(ForeignRegistry::new());
@@ -1827,7 +1842,7 @@ machine Worker {
         ignore halt;
         entry {
             receive {
-                case eResume: {
+                case eResume {
                     resumed = true;
                 }
             }
@@ -1879,7 +1894,7 @@ machine Worker {
             exitCount = exitCount + 1;
             assert exitCount == 1, "exit ran twice!";
             receive {
-                case eNever: {}
+                case eNever {}
             }
         }
     }
@@ -1916,7 +1931,7 @@ spec Late(most: int, name: string) observes eGo {
 spec Early(all: seq[int]) observes eGo { ignore eGo; }
 fun Up(n: int): seq[int] {
     var all: seq[int];
-    while (sizeof(all) < n) { all += (sizeof(all), n); }
+    while (all.size() < n) { all.append(n); }
     return all;
 }
 machine Driver(count: int, strict: bool) { entry { announce eGo, count; } }
@@ -1924,7 +1939,7 @@ test tcGo(n: int in [1, 2], s: bool in [true]) {
     system { Driver };
     main Driver(strict = s, count = 10 * n);
     check Early(Up(n));
-    check Late(name = format("limit {0}", n), most = n), Late(-1, "x");
+    check Late(name = f"limit {n}", most = n), Late(-1, "x");
 }
 "#;
     let code = compile_p_sources(&[("test_block.p", src)]);
@@ -2002,9 +2017,9 @@ machine Main {
     start state S {
         entry {
             var tags: seq[int];
-            tags += (0, 7);
+            tags.insert(0, 7);
             new Worker(4, this, tags);
-            tags += (1, 8);
+            tags.insert(1, 8);
             new Worker(tags = tags, parent = this, id = 5);
         }
     }
@@ -2077,8 +2092,11 @@ machine Main {
     }
 }
 
-test tc [main=Main]:
-    assert OrderSpec in { Main, B };
+test tc {
+  system { Main, B };
+  main Main;
+  check OrderSpec;
+}
 "#;
     let err_a = bfs_find_first_error(
         compile_p_sources(&[("c4a.p", src_spec_race)]),
@@ -2145,8 +2163,8 @@ machine B {
     start state S {
         entry {
             receive {
-                case eF: {}
-                case null: {
+                case eF {}
+                case idle {
                     assert false, "C4c: B took null receive before Main sent eF!";
                 }
             }
@@ -2188,7 +2206,7 @@ machine Main {
                 addOnce(i);
                 i = i + 1;
             }
-            assert total == 6, format("expected 0+1+2+3=6, got {0}", total);
+            assert total == 6, f"expected 0+1+2+3=6, got {total}";
         }
     }
 }
@@ -2388,8 +2406,11 @@ machine Main receives ePing; {
     }
 }
 
-test tc [main=Main]:
-    union (rename Main to IAlias in { Main }), (assert WatchMain in { Main });
+test tc {
+  system union rename Main to IAlias in { Main }, { Main };
+  main Main;
+  check WatchMain in { Main };
+}
 "#;
     let code = compile_p_sources(&[("h1_rt.p", src)]);
     let mut rt = Runtime::new(code, 0, Arc::new(ForeignRegistry::new())).unwrap();
@@ -2545,7 +2566,11 @@ machine Main {
         entry { announce eTrig; }
     }
 }
-test tc [main=Main]: assert BadMon in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check BadMon;
+}
 "#;
     let base_code = compile_p_sources(&[("m4_mon.p", src_mon)]);
     let mut mutated: Code = (*base_code).clone();
@@ -2733,8 +2758,10 @@ machine Main {
     }
 }
 
-test tc [main=Main]:
-    union { Main }, { Worker -> INarrow };
+test tc {
+  system union { Main }, { Worker -> INarrow };
+  main Main;
+}
 "#;
     let mut rt_p = Runtime::new(
         compile_p_sources(&[("h4_perm.p", src_perm)]),
@@ -2763,7 +2790,10 @@ machine OnlyA receives eA; {
         ignore eA;
     }
 }
-test tc [main=OnlyA]: { OnlyA };
+test tc {
+  system { OnlyA };
+  main OnlyA;
+}
 "#;
     let mut rt_es = Runtime::new(
         compile_p_sources(&[("h4_es_fail.p", src_es_fail)]),
@@ -2986,8 +3016,11 @@ machine Main {
     }
 }
 
-test tc [main=Main]:
-    assert BounceSpec, FlowScenario in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check BounceSpec, FlowScenario;
+}
 "#;
     let code = compile_p_sources(&[("df3_hooks.p", src)]);
     let reg = Arc::new(ForeignRegistry::new());

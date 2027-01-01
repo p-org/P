@@ -387,9 +387,11 @@ fn gen_symmetric_worker_pool(seed: u64, rng: &mut SplitMix64) -> GeneratedMultiA
     s.push_str("}\n\n");
 
     if has_spec {
-        s.push_str("test tcGen [main=Main]: assert PoolSafety in { Main, Coordinator, Worker };\n");
+        s.push_str(
+            "test tcGen { system { Main, Coordinator, Worker }; main Main; check PoolSafety; }\n",
+        );
     } else {
-        s.push_str("test tcGen [main=Main]: { Main, Coordinator, Worker };\n");
+        s.push_str("test tcGen { system { Main, Coordinator, Worker }; main Main; }\n");
     }
 
     GeneratedMultiActorProtocol {
@@ -550,11 +552,15 @@ fn gen_concurrent_actors_protocol(seed: u64, rng: &mut SplitMix64) -> GeneratedM
     if use_spec {
         let _ = writeln!(
             s,
-            "test tcGen [main=Main]: assert ReportOrder in {{ {} }};",
+            "test tcGen {{ system {{ {} }}; main Main; check ReportOrder; }}",
             mach_list.join(", ")
         );
     } else {
-        let _ = writeln!(s, "test tcGen [main=Main]: {{ {} }};", mach_list.join(", "));
+        let _ = writeln!(
+            s,
+            "test tcGen {{ system {{ {} }}; main Main; }}",
+            mach_list.join(", ")
+        );
     }
 
     GeneratedMultiActorProtocol {
@@ -766,7 +772,7 @@ pub fn generate_deterministic_monitor(seed: u64) -> GeneratedDeterministicMonito
     let mut args = Vec::new();
     if has_params {
         let name = format!("session {seed}");
-        s.push_str("fun Bad(): set[int] {\n    var bad: set[int];\n    bad += (-1);\n    bad += (-2);\n    return bad;\n}\n\n");
+        s.push_str("fun Bad(): set[int] {\n    var bad: set[int];\n    bad.add(-1);\n    bad.add(-2);\n    return bad;\n}\n\n");
         s.push_str("machine Sender {\n    entry {\n        announce eOpen, 1;\n        announce eOp, 1;\n        announce eClose, 1;\n    }\n}\n\n");
         let _ = writeln!(
             s,

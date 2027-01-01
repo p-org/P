@@ -826,7 +826,7 @@ fn unproved(report: &VerifyReport) -> Vec<&str> {
 
 const COUNTER: &str = "event e;
 machine Main { var n: int; start state S { entry { n = 1; } ignore e; } }
-init-condition forall (m: Main) :: m.n == 0;
+init forall (m: Main) :: m.n == 0;
 ";
 
 #[test]
@@ -926,7 +926,7 @@ machine Main { var t: int; start state S { entry { t = 1; assert t == 2; } on e 
                 "weak_quiet_init",
                 "event e;
 machine Main { var n: int; start state S { ignore e; } }
-init-condition forall (m: Main) :: m.n < 9;
+init forall (m: Main) :: m.n < 9;
 invariant low: forall (m: Main) :: m.n < 5;
 ",
                 &[(
@@ -939,7 +939,7 @@ invariant low: forall (m: Main) :: m.n < 5;
                 "event e;
 pure lim(): int;
 machine Main { var n: int; start state S { ignore e; } }
-init-condition forall (m: Main) :: m.n < lim();
+init forall (m: Main) :: m.n < lim();
 invariant low: forall (m: Main) :: m.n < 5;
 ",
                 &[(

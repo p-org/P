@@ -1537,9 +1537,9 @@ machine M {
 
     start state S {
         entry {
-            s += (0, 1);
-            mp += (1, 2);
-            mp -= 1;
+            s.insert(0, 1);
+            mp.insertNew(1, 2);
+            mp.remove(1);
             rec.a = 5;
             writeOnlyScalar = 1;
             writeOnlyScalar = 2;
@@ -1672,7 +1672,11 @@ machine Worker {
     }
 }
 implementation ProdImpl: { Worker };
-test tCheck [main=Worker]: assert Main in { Worker };
+test tCheck {
+  system { Worker };
+  main Worker;
+  check Main;
+}
 "#;
         let mut sm = SourceMap::new();
         let fid = sm.add_file("impls_test.p", src);
@@ -1726,7 +1730,7 @@ machine M {
 
     fun waitPing() {
         receive {
-            case ePing: {
+            case ePing {
                 return;
             }
         }
@@ -1879,8 +1883,10 @@ machine Main receives ePing; {
         ignore ePing;
     }
 }
-test tcMulti [main=Main]:
-    union (rename Main to IAlias in { Main }), { Main };
+test tcMulti {
+  system union (rename Main to IAlias in { Main }), { Main };
+  main Main;
+}
 "#;
         let mut sm = SourceMap::new();
         let fid = sm.add_file("h1_multi.p", src_multi);
@@ -1909,8 +1915,10 @@ machine Main receives ePing; {
         ignore ePing;
     }
 }
-test tcRenamed [main=Main]:
-    rename Main to IMain in { Main };
+test tcRenamed {
+  system rename Main to IMain in { Main };
+  main Main;
+}
 "#;
         let fid_r = sm.add_file("h1_ren.p", src_ren);
         let parsed_r = p_syntax::parse(fid_r, src_ren);

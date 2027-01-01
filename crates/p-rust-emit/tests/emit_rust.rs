@@ -238,8 +238,8 @@ machine LockServer {
         } else {
             grants[c] = 1;
         }
-        active += (c);
-        history += (sizeof(history), tag);
+        active.add(c);
+        history.append(tag);
     }
 
     start state Free {
@@ -260,8 +260,8 @@ machine LockServer {
         defer eLockReq;
 
         on eUnlock do (c: machine) {
-            assert c == owner, format("only owner {0} may unlock, got {1}", owner, c);
-            active -= (c);
+            assert c == owner, f"only owner {owner} may unlock, got {c}";
+            active.remove(c);
             send c, eLockResp, (status = RELEASED, match = grants[c]);
             raise eInternalDone;
         }
@@ -729,9 +729,8 @@ machine Accumulator {
 
     fun sumPositive(items: seq[int]) : int {
         var acc: int;
-        var item: int;
         var i: int;
-        foreach (item in items) {
+        for (item in items) {
             if (item < 0) {
                 continue;
             }
@@ -758,7 +757,7 @@ machine Accumulator {
             w = new Worker();
             total = sumPositive(xs);
             ratio = (total to float) / 2.0;
-            print format("total={0}", total);
+            print f"total={total}";
             send w, eResult, total;
         }
 
@@ -862,7 +861,7 @@ machine FlowAndMaps {
     var wrappedSeen: int;
 
     fun jumpViaHelper(v: int) {
-        log += (sizeof(log), v);
+        log.append(v);
         goto Target, v;
     }
 
@@ -872,7 +871,7 @@ machine FlowAndMaps {
         }
 
         on eStep goto Target with (v: int) {
-            log += (sizeof(log), v * 10);
+            log.append(v * 10);
         }
 
         on eWrap do (inner: event) {
@@ -886,17 +885,17 @@ machine FlowAndMaps {
         }
 
         on eMapInsert do (kv: (int, int)) {
-            mp += (kv.0, kv.1);
+            mp.insertNew(kv.0, kv.1);
         }
 
         on eMapRemove do (k: int) {
-            mp -= k;
+            mp.remove(k);
         }
     }
 
     state Target {
         entry (receivedVal: int) {
-            log += (sizeof(log), receivedVal + 1);
+            log.append(receivedVal + 1);
         }
 
         on eStep goto Start;
@@ -1045,11 +1044,11 @@ machine AutoStepper {
     var pings: int;
 
     start state Boot {
-        on null goto Counting;
+        on idle goto Counting;
     }
 
     state Counting {
-        on null do {
+        on idle do {
             count = count + 1;
             if (count == 3) {
                 goto Ready;
@@ -1068,7 +1067,7 @@ machine InfiniteNull {
     var n: int;
 
     start state Spin {
-        on null do {
+        on idle do {
             n = n + 1;
         }
     }
@@ -1134,7 +1133,7 @@ machine ArithAndGhost {
         on eRun do (p: (a: int, b: int)) {
             gCount = gCount + 1;
             // Ghost-reading assert must be stripped (must NOT lower `gCount` to 0 and fail!).
-            assert gCount > 0, format("ghost count was {0}", gCount);
+            assert gCount > 0, f"ghost count was {gCount}";
             q = p.a / p.b;
             rem = p.a % p.b;
             negMin = -p.a;
@@ -1145,7 +1144,7 @@ machine ArithAndGhost {
 
         on eCheckGhostMsg do (x: int) {
             // Non-ghost condition with ghost message: condition still checked, message replaced safely.
-            assert x > 0, format("ghost={0}", gCount);
+            assert x > 0, f"ghost={gCount}";
         }
 
         on eDivZero do (x: int) {
@@ -1249,15 +1248,15 @@ machine DynamicTypes {
             negZeroEq = (nz == pz);
             nanLt = (nan1 < 1.0);
 
-            fset += (nan1);
-            fset += (nan2);
-            fset += (nz);
-            fset += (pz);
+            fset.add(nan1);
+            fset.add(nan2);
+            fset.add(nz);
+            fset.add(pz);
             fmap[1.5] = 10;
             fmap[nz] = 20;
 
-            eset += (eTest);
-            eset += (eBadCast);
+            eset.add(eTest);
+            eset.add(eBadCast);
 
             a = 42;
             anyEqInt = (a == 42);
@@ -1270,17 +1269,18 @@ machine DynamicTypes {
             amap[1] = "one";
             amap["two"] = 2;
 
-            iseq += (0, 3);
-            iseq += (1, 4);
+            iseq.insert(0, 3);
+            iseq.insert(1, 4);
             aseq = iseq;
 
-            aset += (42);
+            aset.add(42);
             intInAnySet = 42 in aset;
 
             a = "not_an_int";
             strInIntSet = a in aset;
 
-            foreach (item in iseq) {
+            for (item_2 in iseq) {
+                item = item_2;
                 foreachSum = foreachSum + (item as int);
             }
         }
@@ -1372,7 +1372,7 @@ fn event_null_dynamic_send_child_ids_defer_raise_halt_exit_and_lifecycle_compile
 enum Priority { HIGH = 10, LOW = -5, MID = 0 }
 
 event eVal: int;
-event eOneTuple: (int);
+event ePlain: int;
 event eDeferred;
 event eRaiseDeferred;
 event eSendNull;
@@ -1440,7 +1440,7 @@ machine Lifecycle {
             spawn2 = new Worker();
         }
 
-        on eOneTuple do (x: int) {
+        on ePlain do (x: int) {
             seenUnpacked = x;
         }
 
@@ -1463,10 +1463,10 @@ machine Lifecycle {
     state Done {}
 }
 
-machine NeedsPayload {
+machine NeedsPayload(x: int) {
     var v: int;
     start state S {
-        entry (x: int) {
+        entry {
             v = x;
         }
         on eVal do (x: int) {
@@ -1491,7 +1491,9 @@ machine NeedsPayload {
 
     let harness = r#"
 use lifecycle_gen::machines::{Lifecycle, LifecycleState, NeedsPayload};
-use lifecycle_gen::types::{Effect, Event, MachineId, NewMachine, Priority, StepError, StepFailure};
+use lifecycle_gen::types::{
+    Effect, Event, MachineId, NeedsPayloadInitPayload, NewMachine, Priority, StepError, StepFailure,
+};
 
 fn main() {
     // 1. Unit-payload machine auto-starts on first step() if start() was not called,
@@ -1522,7 +1524,7 @@ fn main() {
         .step(Event::EVal(1))
         .expect_err("payload-requiring machine must reject step() before start()");
     assert!(matches!(pre.error, StepError::InvalidOperation(_)));
-    np.start(Some(10)).unwrap();
+    np.start(Some(NeedsPayloadInitPayload { x: 10 })).unwrap();
     np.step(Event::EVal(5)).unwrap();
     assert_eq!(np.v, 15);
 
@@ -1549,8 +1551,8 @@ fn main() {
     m.step(Event::EDeferred, &mut new_id).unwrap();
     assert_eq!(m.state, LifecycleState::Ready);
 
-    // 6. 1-tuple unpacking on `on eOneTuple do (x: int)`
-    m.step(Event::EOneTuple((77,)), &mut new_id).unwrap();
+    // 6. A payload that goes into a parameter with another name
+    m.step(Event::EPlain(77), &mut new_id).unwrap();
     assert_eq!(m.seenUnpacked, 77);
 
     // 7. `on eVal goto Target with (a: any)` + `Target::entry(v: any)` + deferred drain in Target!
@@ -1824,7 +1826,7 @@ event eReply: int;
 
 fun waitForReply() : int {
     var got: int;
-    receive { case eReply: (x: int) { got = x; } }
+    receive { case eReply (x: int) { got = x; } }
     return got;
 }
 
@@ -1955,9 +1957,9 @@ fn a_failed_step_returns_its_effects_and_new_machines_get_their_id_from_the_host
 event eJob: (id: int, reply: machine);
 event eGo: machine;
 
-machine Worker {
+machine Worker(job: (id: int, reply: machine)) {
     start state S {
-        entry (job: (id: int, reply: machine)) { send job.reply, eJob, job; }
+        entry { send job.reply, eJob, job; }
         ignore eJob;
     }
 }
@@ -2082,14 +2084,13 @@ fn the_host_asks_for_the_possible_actions_and_starts_one() {
 event eReq: int;
 event eResp;
 
-machine Client {
-    var server: machine;
+machine Client(server: machine) {
     var next: int;
     var items: seq[int];
     var ClientAction: int;
 
     start state Asking {
-        entry (s: machine) { server = s; }
+        entry { }
         action ask when next < 2 {
             next = next + 1;
             send server, eReq, next;
@@ -2119,7 +2120,7 @@ machine Plain { start state S { ignore eResp; } }
     let emitted = emit_rust(&core, &options).expect("emit Actions");
     let harness = r#"
 use actions_gen::machines::{Client, ClientAction, Plain, Spawner, SpawnerAction};
-use actions_gen::types::{Effect, Event, MachineId, StepError};
+use actions_gen::types::{ClientInitPayload, Effect, Event, MachineId, StepError};
 
 fn main() {
     let server = MachineId(9);
@@ -2127,7 +2128,7 @@ fn main() {
     let mut c = Client::new(MachineId(1));
     // Not started yet.
     assert_eq!(c.enabled_actions().unwrap(), []);
-    assert!(c.start(Some(server)).unwrap().is_empty());
+    assert!(c.start(Some(ClientInitPayload { server })).unwrap().is_empty());
 
     let ask = c.enabled_actions().unwrap();
     assert_eq!(ask.len(), 1);
@@ -2201,7 +2202,7 @@ spec AtMost(most: int, name: string, bad: set[int]) observes eNumber {
         entry { assert most > 0, "nothing can be allowed"; seen = most; }
         on eNumber do (n: int) {
             seen = seen + 1;
-            assert n <= most && !(n in bad), format("{0}: {1} after {2}", name, n, seen);
+            assert n <= most && !(n in bad), f"{name}: {n} after {seen}";
         }
     }
 }

@@ -343,15 +343,15 @@ fn oracle_protocols() -> Vec<OracleProtocol> {
                     }
                 }
 
-                machine Sender1 {
+                machine Sender1(r: Receiver) {
                     start state S {
-                        entry (r: Receiver) { send r, eFirst; }
+                        entry { send r, eFirst; }
                     }
                 }
 
-                machine Sender2 {
+                machine Sender2(r: Receiver) {
                     start state S {
-                        entry (r: Receiver) { send r, eSecond; }
+                        entry { send r, eSecond; }
                     }
                 }
 
@@ -389,15 +389,15 @@ fn oracle_protocols() -> Vec<OracleProtocol> {
                     }
                 }
 
-                machine SenderA {
+                machine SenderA(a: Accum) {
                     start state S {
-                        entry (a: Accum) { send a, eAdd, 10; }
+                        entry { send a, eAdd, 10; }
                     }
                 }
 
-                machine SenderB {
+                machine SenderB(a: Accum) {
                     start state S {
-                        entry (a: Accum) { send a, eAdd, 20; }
+                        entry { send a, eAdd, 20; }
                     }
                 }
 
@@ -453,7 +453,11 @@ fn oracle_protocols() -> Vec<OracleProtocol> {
                     }
                 }
 
-                test tMonitorBug [main = Main]: assert OrderSpec in { Main, WorkerPrepare, WorkerCommit };
+                test tMonitorBug {
+                  system { Main, WorkerPrepare, WorkerCommit };
+                  main Main;
+                  check OrderSpec;
+                }
             "#,
         },
         // Protocol 4: Passing shared spec monitor protocol (causal prepare -> commit handshake)
@@ -482,9 +486,9 @@ fn oracle_protocols() -> Vec<OracleProtocol> {
                     }
                 }
 
-                machine Preparer {
+                machine Preparer(c: Committer) {
                     start state S {
-                        entry (c: Committer) {
+                        entry {
                             announce ePrepare;
                             send c, eReady;
                         }
@@ -501,7 +505,11 @@ fn oracle_protocols() -> Vec<OracleProtocol> {
                     }
                 }
 
-                test tMonitorPass [main = Main]: assert OrderSpec in { Main, Preparer, Committer };
+                test tMonitorPass {
+                  system { Main, Preparer, Committer };
+                  main Main;
+                  check OrderSpec;
+                }
             "#,
         },
         // Protocol 5: Diamond independent actors (passing)
@@ -550,11 +558,9 @@ fn oracle_protocols() -> Vec<OracleProtocol> {
                 event eStep1;
                 event eStep2;
 
-                machine Worker {
-                    var id: int;
+                machine Worker(id: int) {
                     start state S {
-                        entry (i: int) {
-                            id = i;
+                        entry {
                             send this, eStep1;
                         }
                         on eStep1 do {
@@ -594,9 +600,9 @@ fn oracle_protocols() -> Vec<OracleProtocol> {
                     }
                 }
 
-                machine Chooser {
+                machine Chooser(c: Checker) {
                     start state S {
-                        entry (c: Checker) {
+                        entry {
                             var pick: int;
                             var dead: int;
                             dead = choose(3);
@@ -637,12 +643,12 @@ fn oracle_protocols() -> Vec<OracleProtocol> {
                     }
                 }
 
-                machine Client {
+                machine Client(p: Peer) {
                     start state S {
-                        entry (p: Peer) {
+                        entry {
                             send p, eReq, this;
                             receive {
-                                case eResp: {}
+                                case eResp {}
                             }
                         }
                     }
@@ -933,11 +939,9 @@ fn dpor_achieves_exponential_reduction_on_four_independent_workers() {
         event e1;
         event e2;
 
-        machine Worker {
-            var id: int;
+        machine Worker(id: int) {
             start state S {
-                entry (i: int) {
-                    id = i;
+                entry {
                     send this, e1;
                 }
                 on e1 do {
@@ -1353,11 +1357,9 @@ fn deep_dynamic_dpor_backtracks_across_independent_prefix_to_catch_fifo_race() {
             }
         }
 
-        machine Sender1 {
-            var target: Receiver;
+        machine Sender1(target: Receiver) {
             start state S {
-                entry (r: Receiver) {
-                    target = r;
+                entry {
                     send this, eLocal1;
                 }
                 on eLocal1 do { send this, eLocal2; }
@@ -1365,11 +1367,9 @@ fn deep_dynamic_dpor_backtracks_across_independent_prefix_to_catch_fifo_race() {
             }
         }
 
-        machine Sender2 {
-            var target: Receiver;
+        machine Sender2(target: Receiver) {
             start state S {
-                entry (r: Receiver) {
-                    target = r;
+                entry {
                     send this, eLocal1;
                 }
                 on eLocal1 do { send this, eLocal2; }
@@ -1424,7 +1424,7 @@ fn on_null_vs_send_race_is_preserved_by_all_reductions() {
         machine NullReceiver {
             start state Ready {
                 on eMsg do {}
-                on null goto TimedOut;
+                on idle goto TimedOut;
             }
             state TimedOut {
                 on eMsg do {
@@ -1433,9 +1433,9 @@ fn on_null_vs_send_race_is_preserved_by_all_reductions() {
             }
         }
 
-        machine Sender {
+        machine Sender(r: NullReceiver) {
             start state S {
-                entry (r: NullReceiver) {
+                entry {
                     send r, eMsg;
                 }
             }
@@ -1531,17 +1531,17 @@ fn dpor_and_symmetry_for_plan_catch_bugs_in_plan_1_when_plan_0_is_isolated() {
             }
         }
 
-        machine SenderA {
+        machine SenderA(t: Target) {
             start state S {
-                entry (t: Target) {
+                entry {
                     send t, eA;
                 }
             }
         }
 
-        machine SenderB {
+        machine SenderB(t: Target) {
             start state S {
-                entry (t: Target) {
+                entry {
                     var x: int;
                     x = choose(3);
                     if (x == 3) {
@@ -1562,8 +1562,14 @@ fn dpor_and_symmetry_for_plan_catch_bugs_in_plan_1_when_plan_0_is_isolated() {
             }
         }
 
-        test tcIsolated [main=SafeMain]: { SafeMain, SafeWorker };
-        test tcBuggy [main=BuggyMain]: { BuggyMain, Target, SenderA, SenderB };
+        test tcIsolated {
+          system { SafeMain, SafeWorker };
+          main SafeMain;
+        }
+        test tcBuggy {
+          system { BuggyMain, Target, SenderA, SenderB };
+          main BuggyMain;
+        }
     "#;
 
     let (core, code) = compile_src(src);
@@ -1690,8 +1696,11 @@ fn c4_source_set_dpor_assume_false_wakes_all_ancestors() {
             }
         }
 
-        test tc [main=Main]:
-            assert M in union { Main }, { A }, { C };
+        test tc {
+          system union { Main }, { A }, { C };
+          main Main;
+          check M;
+        }
     "#;
 
     let (core, code) = compile_src(src);
@@ -1914,8 +1923,10 @@ fn c6_multi_interface_binding_discovers_second_bound_machine_in_dpor_and_symmetr
             )
         );
 
-        test tc [main=Main]:
-            union { Main }, MSafe, MBuggy;
+        test tc {
+          system union { Main }, MSafe, MBuggy;
+          main Main;
+        }
     "#;
 
     let (core, code) = compile_src(src);
@@ -2000,8 +2011,11 @@ fn c9_choose_symmetry_with_symmetric_bound_never_collapses_fair_choose() {
             }
         }
 
-        test tc [main=Main]:
-            assert M in { Main };
+        test tc {
+          system { Main };
+          main Main;
+          check M;
+        }
     "#;
 
     let (core, code) = compile_src(src);
@@ -2053,20 +2067,18 @@ fn h2_dpor_self_loop_sleep_and_merged_summary_races_and_bfs_no_stack_leak() {
             }
         }
 
-        machine Toggle {
-            var s: Server;
+        machine Toggle(s: Server) {
             start state S {
-                entry (srv: Server) {
-                    s = srv;
+                entry {
                     send s, ePing;
                     send s, ePing;
                 }
             }
         }
 
-        machine Trigger {
+        machine Trigger(srv: Server) {
             start state S {
-                entry (srv: Server) {
+                entry {
                     send srv, eBoom;
                 }
             }
@@ -2127,19 +2139,17 @@ fn h2_dpor_self_loop_sleep_and_merged_summary_races_and_bfs_no_stack_leak() {
             }
         }
 
-        machine ActorA {
+        machine ActorA(srv: Server) {
             start state S {
-                entry (srv: Server) {
+                entry {
                     send srv, eFirst;
                 }
             }
         }
 
-        machine ActorC {
-            var srv: Server;
+        machine ActorC(srv: Server) {
             start state S {
-                entry (s: Server) {
-                    srv = s;
+                entry {
                 }
                 on eWake do {
                     send srv, eSecond;
@@ -2147,9 +2157,9 @@ fn h2_dpor_self_loop_sleep_and_merged_summary_races_and_bfs_no_stack_leak() {
             }
         }
 
-        machine ActorB {
+        machine ActorB(c: ActorC) {
             start state S {
-                entry (c: ActorC) {
+                entry {
                     send c, eWake;
                 }
             }

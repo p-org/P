@@ -102,8 +102,14 @@ fn list_tests_via_memhost_text_and_json() {
         machine Main {
             start state S { entry {} }
         }
-        test tcAlpha [main=Main]: { Main };
-        test tcBeta [main=Main]: { Main };
+        test tcAlpha {
+          system { Main };
+          main Main;
+        }
+        test tcBeta {
+          system { Main };
+          main Main;
+        }
         "#,
     );
 
@@ -263,7 +269,10 @@ fn all_four_report_views_on_buggy_program_via_memhost() {
                 }
             }
         }
-        test tcBug [main=Client]: { Client, Server };
+        test tcBug {
+          system { Client, Server };
+          main Client;
+        }
     "#;
 
     // 1. Text view
@@ -568,7 +577,10 @@ fn legacy_output_matches_correct_logs_bugs2_structure() {
                 }
             }
         }
-        test tcBug2 [main=Main]: { Main };
+        test tcBug2 {
+          system { Main };
+          main Main;
+        }
     "#;
     let mut host = MemHost::new();
     host.add_file("/work/Bug2.p", src);
@@ -759,7 +771,11 @@ fn cli_flags_no_liveness_expect_bug_strict_lints_compile_lints_and_merge_dir_fil
             }
             cold state ColdDone {}
         }
-        test tcHot [main=Main]: assert HotMon in { Main };
+        test tcHot {
+          system { Main };
+          main Main;
+          check HotMon;
+        }
     "#;
     let mut host = MemHost::new();
     host.add_file("/work/Hot.p", hot_src);
@@ -827,8 +843,14 @@ fn fa6_10_to_14_cli_driver_hardening_regressions() {
     let multi_src = r#"
         machine M1 { start state S { entry {} } }
         machine M2 { start state S { entry { assert false, "bug in second plan"; } } }
-        test tcOne [main=M1]: { M1 };
-        test tcTwo [main=M2]: { M2 };
+        test tcOne {
+          system { M1 };
+          main M1;
+        }
+        test tcTwo {
+          system { M2 };
+          main M2;
+        }
     "#;
 
     // FA6-10: `--timeout inf` and negative timeout MUST return usage error (exit 2), never panic!
@@ -938,55 +960,49 @@ fn fa6_10_to_14_cli_driver_hardening_regressions() {
     }
 }
 
+/// Without a test, the check starts with `Main`, so this is the driver that has to define `n`.
 #[test]
-fn param_without_a_test_is_not_run() {
-    // Only a test gives a `param` a value. Without one the model compiles but cannot be checked.
-    let model = |system: &str| {
-        format!(
-            "param n: int;\n\
-             machine Main {{ start state S {{ entry {{ assert n > 0; }} }} }}\n\
-             machine Idle {{ start state S {{}} }}\n{system}"
-        )
-    };
-    for (system, has_plan) in [
-        ("", false),
-        ("implementation Impl [main=Main]: { Main, Idle };", false),
-        // Main is not part of what runs.
-        ("implementation Impl [main=Idle]: { Main, Idle };", true),
+fn a_constant_without_a_value_and_without_a_test() {
+    for (main, idle, rc) in [
+        ("assert n > 0;", "", 1),
+        ("define n = 1; assert n > 0;", "", 0),
+        // Nothing that runs uses it.
+        ("", "assert n > 0;", 0),
     ] {
-        let mut host = MemHost::new();
-        host.add_file("/app/Main.p", model(system));
-        assert_eq!(
-            run_cli(args(&["compile", "-pf", "/app/Main.p"]), &mut host),
-            0
+        let source = format!(
+            "const n: int;\n\
+             machine Main {{ start state S {{ entry {{ {main} }} }} }}\n\
+             machine Idle {{ start state S {{ entry {{ {idle} }} }} }}\n"
         );
         let mut host = MemHost::new();
-        host.add_file("/app/Main.p", model(system));
+        host.add_file("/app/Main.p", source);
+        let compiled = run_cli(args(&["compile", "-pf", "/app/Main.p"]), &mut host);
+        assert_eq!(compiled, 0, "{}", host.stdout);
         let code = run_cli(args(&["check", "-pf", "/app/Main.p", "-s", "2"]), &mut host);
-        assert_eq!(
-            code == 0,
-            has_plan,
-            "{system}: {}{}",
-            host.stdout,
-            host.stderr
-        );
-        assert_eq!(
-            host.stdout.starts_with("[NOTHING CHECKED]"),
-            !has_plan,
-            "{}",
-            host.stdout
-        );
+        assert_eq!(code, rc, "{main}: {}{}", host.stdout, host.stderr);
+        let message = "neither the test nor its driver defines 'n'";
+        assert_eq!(host.stdout.contains(message), rc == 1, "{}", host.stdout);
     }
 }
 
 const THREE_TESTS: &str = r#"
-    param n: int;
+    const n: int;
     machine Good { start state S { entry {} } }
     machine Bad { start state S { entry { assert false, "bug in the second test"; } } }
     machine Sized { start state S { entry { assert n < 3, "too large"; } } }
-    test tcGood [main=Good]: { Good };
-    test tcBad [main=Bad]: { Bad };
-    test param (n in [1, 2, 3]) tcSized [main=Sized]: { Sized };
+    test tcGood {
+      system { Good };
+      main Good;
+    }
+    test tcBad {
+      system { Bad };
+      main Bad;
+    }
+    test tcSized(n_value: int in [1, 2, 3]) {
+      system { Sized };
+      main Sized;
+      define n = n_value;
+    }
 "#;
 
 /// Runs `p check` on [`THREE_TESTS`].
@@ -1019,9 +1035,9 @@ fn json_reports_every_selected_test() {
             [
                 ("tcGood", Verdict::Pass),
                 ("tcBad", Verdict::Bug),
-                ("tcSized_n_1", Verdict::Pass),
-                ("tcSized_n_2", Verdict::Pass),
-                ("tcSized_n_3", Verdict::Bug),
+                ("tcSized_n_value_1", Verdict::Pass),
+                ("tcSized_n_value_2", Verdict::Pass),
+                ("tcSized_n_value_3", Verdict::Bug),
             ],
             "{mode:?}"
         );
@@ -1095,7 +1111,7 @@ fn check_model(src: &str, extra: &[&str]) -> (i32, MemHost) {
 fn a_model_without_tests_is_not_a_pass() {
     // Without a test, only a machine `Main` without a parameter says what to run.
     let worker = "machine Worker { start state S { entry { assert false; } } }";
-    let main_with_parameter = "machine Main { start state S { entry (n: int) {} } }";
+    let main_with_parameter = "machine Main(n: int) { start state S { entry {} } }";
     let no_named_main = "machine Main { start state S {} } implementation I: { Worker };";
     for extra in ["", main_with_parameter, "implementation I: { Worker };"] {
         let src = format!("{worker} {extra}");
@@ -1132,7 +1148,7 @@ fn a_model_without_tests_is_not_a_pass() {
     let main = "machine Main { start state S { entry { new Worker(); } } }";
     for (test, name) in [
         ("", "Default"),
-        ("test tc [main=Main]: { Main, Worker };", "tc"),
+        ("test tc { system { Main, Worker }; main Main; }", "tc"),
     ] {
         let (rc, host) = check_model(&format!("{worker} {main} {test}"), &["--json"]);
         assert_eq!(rc, 1);
@@ -1146,9 +1162,9 @@ fn a_model_without_tests_is_not_a_pass() {
 
 #[test]
 fn declarations_that_are_not_evaluated_are_counted() {
-    let decls = "init-condition true; axiom true; axiom 1 < 2; \
+    let decls = "init true; axiom a1: true; axiom a2: 1 < 2; \
                  invariant wrong: forall (m: Main) :: m.n < 3; \
-                 Lemma l { invariant a: true; invariant b: true; }";
+                 lemma l { invariant a: true; invariant b: true; }";
     let note = "Not evaluated: 3 `invariant`, 1 `init-condition`, 2 `axiom` declaration(s).";
     let machine = |cond| {
         format!(
@@ -1196,8 +1212,15 @@ fn a_spec_that_saw_no_event_is_named_but_passes() {
         spec Rare observes eRare { start state S { ignore eRare; } }
         scenario Unseen observes eUnseen {
             start cold state S { on eUnseen goto Seen; } hot state Seen {} }
-        test tcBoth [main=Main]: assert Reads, Rare in { Main };
-        test tcNone [main=Main]: { Main };
+        test tcBoth {
+          system { Main };
+          main Main;
+          check Reads, Rare;
+        }
+        test tcNone {
+          system { Main };
+          main Main;
+        }
     "#;
     for mode in [
         &["-s", "300"][..],
@@ -1313,7 +1336,7 @@ fn a_reduction_without_effect_is_named() {
     );
 
     // Here the program can tell the workers apart.
-    let text = pool.replace("last = m.round;", "text = format(\"{0}\", m.from);");
+    let text = pool.replace("last = m.round;", "text = f\"{m.from}\";");
     let text = text.replace("var last: int;", "var last: int; var text: string;");
     let (list, _) = unused(&(text + "fun f(s: string) {}"), &["--scalarset"]);
     let why = "cannot be exchanged, because the program uses text made from one";
@@ -1397,7 +1420,7 @@ fn the_client_server_tutorial_accepts_a_bank_that_serves_forever() {
                 on eWithDrawResp do (r: tWithDrawResp) {{
                     send bank, eWithDrawReq, (source = this, rId = 1); }} }} }}
              {spec}
-             test tc [main=Main]: assert GuaranteedWithDrawProgress in {{ Main, Bank }};"
+             test tc {{ system {{ Main, Bank }}; main Main; check GuaranteedWithDrawProgress; }}"
         )
     };
     let (code, host) = check_model(&model("true"), &["--mode", "pex"]);
@@ -1408,7 +1431,7 @@ fn the_client_server_tutorial_accepts_a_bank_that_serves_forever() {
 
 #[test]
 fn buffer_flags_that_do_not_exist_are_usage_errors() {
-    let src = "machine Main { start state S { } } test tc [main=Main]: { Main };";
+    let src = "machine Main { start state S { } } test tc { system { Main }; main Main; }";
     for old in ["fifo", "bag"] {
         let (rc, host) = check_model(src, &["--transport", old]);
         assert_eq!(rc, 2, "{}", host.stderr);

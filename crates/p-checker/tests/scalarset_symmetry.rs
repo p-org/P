@@ -87,12 +87,10 @@ fn symmetric_worker_pool_src(num_workers: usize) -> String {
             }}
         }}
 
-        machine Worker {{
-            var coord: Coordinator;
+        machine Worker(coord: Coordinator) {{
 
             start state Init {{
-                entry (c: Coordinator) {{
-                    coord = c;
+                entry {{
                     send coord, eWork, this;
                     goto WaitingAck;
                 }}
@@ -269,12 +267,10 @@ fn soundness_cases() -> Vec<SoundnessCase> {
                     }
                 }
 
-                machine Worker {
-                    var srv: LockServer;
+                machine Worker(srv: LockServer) {
 
                     start state Idle {
-                        entry (s: LockServer) {
-                            srv = s;
+                        entry {
                             send srv, eAcquire, this;
                             goto Waiting;
                         }
@@ -365,7 +361,7 @@ fn soundness_cases() -> Vec<SoundnessCase> {
                     start state S {
                         entry {
                             receive {
-                                case eWake: {}
+                                case eWake {}
                             }
                         }
                     }
@@ -404,12 +400,10 @@ fn soundness_cases() -> Vec<SoundnessCase> {
                     }
                 }
 
-                machine Worker {
-                    var my_id: int;
+                machine Worker(cfg_0: Checker, my_id: int) {
                     start state S {
-                        entry (cfg: (Checker, int)) {
-                            my_id = cfg.1;
-                            send cfg.0, eCheck, my_id;
+                        entry {
+                            send cfg_0, eCheck, my_id;
                         }
                     }
                 }
@@ -419,9 +413,9 @@ fn soundness_cases() -> Vec<SoundnessCase> {
                         entry {
                             var c: Checker;
                             c = new Checker();
-                            new Worker((c, 1));
-                            new Worker((c, 2));
-                            new Worker((c, 3));
+                            new Worker(c, 1);
+                            new Worker(c, 2);
+                            new Worker(c, 3);
                         }
                     }
                 }
@@ -491,15 +485,15 @@ fn soundness_cases() -> Vec<SoundnessCase> {
                     start state Ready {
                         on eReq do (c: Client) {
                             served = served + 1;
-                            assert served <= 2, format("server {0} overloaded", this);
+                            assert served <= 2, f"server {this} overloaded";
                             send c, eResp;
                         }
                     }
                 }
 
-                machine Client {
+                machine Client(s: Server) {
                     start state Send {
-                        entry (s: Server) {
+                        entry {
                             send s, eReq, this;
                             goto Wait;
                         }
@@ -624,7 +618,7 @@ fn scalarset_soundness_gate_rejects_format_escape_and_ordered_set_map_ops() {
             var label: string;
             start state S {
                 entry {
-                    label = format("{0}", this);
+                    label = f"{this}";
                     if (label == "machine(2)") {
                         assert false, "broke symmetry via format!";
                     }
@@ -683,12 +677,11 @@ fn scalarset_soundness_gate_rejects_format_escape_and_ordered_set_map_ops() {
                 entry {
                     var w1: Worker;
                     var w2: Worker;
-                    var w: Worker;
                     w1 = new Worker();
                     w2 = new Worker();
-                    ws += (w1);
-                    ws += (w2);
-                    foreach (w in ws) {
+                    ws.add(w1);
+                    ws.add(w2);
+                    for (w in ws) {
                         send w, ePing;
                     }
                 }
@@ -722,7 +715,7 @@ fn scalarset_soundness_gate_rejects_format_escape_and_ordered_set_map_ops() {
                     w1 = new Worker();
                     m[w1] = 1;
                     ks = keys(m);
-                    assert sizeof(ks) == 1;
+                    assert ks.size() == 1;
                 }
             }
         }
@@ -745,7 +738,7 @@ fn scalarset_soundness_gate_rejects_format_escape_and_ordered_set_map_ops() {
         machine Worker {
             start state S {
                 entry {
-                    assert true, format("diagnostic for {0}", this);
+                    assert true, f"diagnostic for {this}";
                 }
             }
         }
@@ -1038,8 +1031,8 @@ fn nested_container_taint_in_tuple_is_rejected_soundly() {
                     var w: Worker;
                     w1 = new Worker();
                     w2 = new Worker();
-                    ws += (w1);
-                    ws += (w2);
+                    ws.add(w1);
+                    ws.add(w2);
                     t = (ws, 1);
                     s = t.0;
                     w = s[0];
@@ -1116,8 +1109,8 @@ fn c7_eventset_typed_set_sent_to_coordinator_is_tainted_and_rejected_soundly() {
                     c = new Coordinator();
                     w1 = new Worker();
                     w2 = new Worker();
-                    s += (w1 as esWork);
-                    s += (w2 as esWork);
+                    s.add(w1 as esWork);
+                    s.add(w2 as esWork);
                     send c, eBatch, s;
                     send c, eBatch, s;
                 }
@@ -1201,8 +1194,8 @@ fn c8_permission_subtyped_interface_and_payload_taint_rejected_soundly() {
                     c = new Coordinator();
                     w1 = new Worker();
                     w2 = new Worker();
-                    s += (w1 to IReceiver);
-                    s += (w2 to IReceiver);
+                    s.add(w1 to IReceiver);
+                    s.add(w2 to IReceiver);
                     send c, eBatch, s;
                 }
             }
@@ -1263,7 +1256,7 @@ fn c8_permission_subtyped_interface_and_payload_taint_rejected_soundly() {
             start state Wait {
                 entry {
                     receive {
-                        case eDeliver: (raw: any) {
+                        case eDeliver (raw: any) {
                             var s: set[Worker];
                             var picked: Worker;
                             s = raw as set[Worker];
@@ -1286,8 +1279,8 @@ fn c8_permission_subtyped_interface_and_payload_taint_rejected_soundly() {
                     c = new Coordinator();
                     w1 = new Worker();
                     w2 = new Worker();
-                    s += (w1);
-                    s += (w2);
+                    s.add(w1);
+                    s.add(w2);
                     send c, eDeliver, s;
                 }
             }

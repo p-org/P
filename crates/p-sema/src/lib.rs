@@ -292,10 +292,10 @@ machine Node {
     start state S {}
 }
 invariant top_inv: forall (n: Node) :: n.val >= 0;
-Lemma helpers {
+lemma helpers {
     invariant nonneg: forall (n: Node) :: n.val >= 0;
 }
-Proof P {
+proof P {
     prove top_inv using helpers_nonneg;
     prove helpers;
 }
@@ -365,9 +365,9 @@ machine M {
     var nestedSet: map[int, set[int]];
     start state S {
         entry {
-            nestedSeq[gIdx] += (0, 1);
-            nestedSet[gIdx] += (1);
-            nestedSet[gIdx] -= 1;
+            nestedSeq[gIdx].insert(0, 1);
+            nestedSet[gIdx].add(1);
+            nestedSet[gIdx].remove(1);
             raise eGhost;
         }
     }
@@ -517,7 +517,7 @@ machine M {
     start state S {
         entry {
             receive {
-                case ePing: {
+                case ePing {
                     break;
                 }
             }
@@ -539,7 +539,7 @@ machine M {
         entry {
             while (true) {
                 receive {
-                    case ePing: {
+                    case ePing {
                         while (true) {
                             break;
                         }
@@ -563,9 +563,9 @@ machine M {
     fn sema4_rejects_omitted_nullable_payload_arguments() {
         let bad_src = r#"
 event eNeedMachine: machine;
-machine Worker {
+machine Worker(m: machine) {
     start state S {
-        entry (m: machine) {}
+        entry {}
     }
 }
 machine M {
@@ -593,9 +593,9 @@ machine M {
 
         let ok_src = r#"
 event eNeedMachine: machine;
-machine Worker {
+machine Worker(m: machine) {
     start state S {
-        entry (m: machine) {}
+        entry {}
     }
 }
 machine M {
@@ -722,7 +722,7 @@ machine M {
             ghost announce eConcrete;
             assert g > impureHelper();
             receive {
-                case eGhost: {}
+                case eGhost {}
             }
         }
         on eGhost do {}
@@ -919,32 +919,43 @@ Proof Good {
     #[test]
     fn sema12_param_eq_typecheck_empty_assume_and_pairwise_arity() {
         let bad_eq = r#"
-param N: int;
+const N: int;
 machine M { start state S {} }
-test param (N in [1, 2]) assume N == true T [main=M]: { M };
+test T(N_value: int in [1, 2]) where N_value == true {
+  system { M };
+  main M;
+  define N = N_value;
+}
 "#;
         let (_p1, d1) = analyze_src(bad_eq);
         assert!(
-            has_code(&d1, p_diag::codes::E_PARAM_ERROR),
+            has_code(&d1, p_diag::codes::E_TYPE_MISMATCH),
             "{:?}",
             d1.diagnostics
         );
 
         let bad_empty_assume = r#"
 machine M { start state S {} }
-test assume 1 + 2 T [main=M]: { M };
+test T where 1 + 2 {
+  system { M };
+  main M;
+}
 "#;
         let (_p2, d2) = analyze_src(bad_empty_assume);
         assert!(
-            has_code(&d2, p_diag::codes::E_PARAM_ERROR),
+            has_code(&d2, p_diag::codes::E_TYPE_MISMATCH),
             "{:?}",
             d2.diagnostics
         );
 
         let bad_pairwise = r#"
-param N: int;
+const N: int;
 machine M { start state S {} }
-test param (N in [1, 2]) pairwise T [main=M]: { M };
+test T(N_value: int in [1, 2]) cover 2 {
+  system { M };
+  main M;
+  define N = N_value;
+}
 "#;
         let (_p3, d3) = analyze_src(bad_pairwise);
         assert!(

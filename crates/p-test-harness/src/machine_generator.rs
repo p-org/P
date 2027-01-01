@@ -123,7 +123,7 @@ impl Ty {
     /// Whether a variable of type `other` can be used where this type is expected.
     ///
     /// P also takes one that has an `any` inside where `any` is expected. If programs did that, a
-    /// loop with `x += (y); y += (x);` would soon make a value that is too large to print.
+    /// loop with `x.append(y); y.append(x);` would soon make a value that is too large to print.
     fn accepts(&self, other: &Ty) -> bool {
         match (self, other) {
             (Ty::Any, Ty::Any) => true,
@@ -623,8 +623,8 @@ impl Gen {
         (!names.is_empty()).then(|| self.pick(&names).clone())
     }
 
-    /// An argument of `format`. Text that is kept is made from at most one variable with text, as
-    /// `s = format("{0}{1}", s, s)` doubles its length each time.
+    /// A value inside an f-string. Text that is kept is made from at most one variable with text, as
+    /// `s = f"{s}{s}"` doubles its length each time.
     fn format_arg(&mut self, depth: usize) -> String {
         let ty = self.pool_ty();
         if !self.printed && ty.holds(&[Ty::Str, Ty::Any]) {
@@ -755,11 +755,7 @@ impl Gen {
                 0 => {
                     let ty = self.container_ty();
                     let all = self.expr(&ty, d);
-                    if self.chance(50) {
-                        format!("{all}.size()")
-                    } else {
-                        format!("sizeof({all})")
-                    }
+                    format!("{all}.size()")
                 }
                 1 => format!("({} to int)", self.expr(&Ty::Color, d)),
                 2 => format!("({} to int)", self.expr(&Ty::Float, d)),
@@ -800,12 +796,8 @@ impl Gen {
                     format!("({lhs} + {rhs})")
                 } else {
                     let (a, b) = (self.format_arg(d), self.format_arg(d));
-                    if self.chance(50) {
-                        // `{{` is a brace in the text, so a value never comes right after a `{`.
-                        format!("f\"{{{{ {{ {a} }}|{{ {b} }}\"")
-                    } else {
-                        format!("format(\"{{0}}|{{1}}\", {a}, {b})")
-                    }
+                    // `{{` is a brace in the text, so a value never comes right after a `{`.
+                    format!("f\"{{{{ {{ {a} }}|{{ {b} }}\"")
                 }
             }
             Ty::Color => {
@@ -1201,7 +1193,7 @@ impl Gen {
             12 => {
                 let (a, b) = (self.pool_ty(), self.pool_ty());
                 let text = format!(
-                    "print format(\"{{0}} {{1}}\", {}, {});",
+                    "print f\"{{ {} }} {{ {} }}\";",
                     self.expr(&a, 2),
                     self.expr(&b, 1)
                 );
@@ -1219,8 +1211,7 @@ impl Gen {
                 self.line(out, indent, "}");
             }
             15 if depth > 0 => self.while_loop(out, indent, depth),
-            16 if depth > 0 => self.foreach_loop(out, indent, depth),
-            26 | 27 if depth > 0 => self.for_loop(out, indent, depth),
+            16 | 26 | 27 if depth > 0 => self.for_loop(out, indent, depth),
             17 if !self.spec => {
                 let (ev, payload) = self.event_and_payload(true);
                 self.line(out, indent, &format!("announce {ev}{payload};"));
@@ -1404,7 +1395,7 @@ impl Gen {
                     ty = *v;
                 }
                 Ty::Seq(t) => {
-                    guard.push(format!("sizeof({place}) > 1"));
+                    guard.push(format!("{place}.size() > 1"));
                     let index = match self.rng.gen_range(20) {
                         0 => self.expr(&Ty::Int, 2),
                         1..=6 => self.zero(),
@@ -1492,10 +1483,10 @@ impl Gen {
         let remove = self.chance(25);
         let stmt = match &ty {
             Ty::Seq(t) if remove => {
-                guard.push(format!("sizeof({place}) > 0"));
+                guard.push(format!("{place}.size() > 0"));
                 let targets = self.places_where(|to| to.accepts(t), true);
                 match self.rng.gen_range(4) {
-                    0 => format!("{place} -= (0);"),
+                    0 => format!("{place}.removeAt(0);"),
                     1 => format!("{place}.removeAt({place}.size() - 1);"),
                     _ if targets.is_empty() => format!("{place}.removeAt(0);"),
                     _ => {
@@ -1509,29 +1500,28 @@ impl Gen {
                 if self.chance(40) {
                     format!("{place}.append({});", self.element(&place, t))
                 } else if self.chance(50) {
-                    format!("{place} += (sizeof({place}), {});", self.element(&place, t))
+                    format!(
+                        "{place}.insert({place}.size(), {});",
+                        self.element(&place, t)
+                    )
                 } else {
-                    format!("{place} += ({}, {});", self.zero(), self.element(&place, t))
+                    format!(
+                        "{place}.insert({}, {});",
+                        self.zero(),
+                        self.element(&place, t)
+                    )
                 }
             }
-            Ty::Set(t) if self.chance(50) => {
+            Ty::Set(t) => {
                 let method = if remove { "remove" } else { "add" };
                 format!("{place}.{method}({});", self.element(&place, t))
             }
-            Ty::Set(t) => {
-                let op = if remove { "-=" } else { "+=" };
-                format!("{place} {op} ({});", self.element(&place, t))
-            }
-            Ty::Map(k, _) if remove => format!("{place} -= ({});", self.element(&place, k)),
+            Ty::Map(k, _) if remove => format!("{place}.remove({});", self.element(&place, k)),
             Ty::Map(k, v) => {
                 let key = self.expr(k, 1);
                 let key = self.key_variable(out, indent, k, key);
                 guard.push(format!("!({key} in {place})"));
-                if self.chance(50) {
-                    format!("{place}.insertNew({key}, {});", self.typed(v, 3))
-                } else {
-                    format!("{place} += ({key}, {});", self.typed(v, 3))
-                }
+                format!("{place}.insertNew({key}, {});", self.typed(v, 3))
             }
             _ => unreachable!("not a collection"),
         };
@@ -1664,36 +1654,6 @@ impl Gen {
         self.line(out, indent, "}");
     }
 
-    fn foreach_loop(&mut self, out: &mut String, indent: usize, depth: usize) {
-        let ty = self.container_ty();
-        let elem = match &ty {
-            Ty::Seq(t) | Ty::Set(t) | Ty::Map(t, _) => (**t).clone(),
-            _ => unreachable!(),
-        };
-        let over = self.expr(&ty, 1);
-        let over = if self.places(&ty, false).contains(&over) {
-            over
-        } else {
-            // The parser wants a variable here.
-            self.key_variable(out, indent, &ty, over)
-        };
-        let x = self.fresh("x");
-        self.locals.push((x.clone(), elem.clone()));
-        // The body may add to the collection. Without a limit it could double it each time.
-        self.line(out, indent, &format!("if (sizeof({over}) < 8) {{"));
-        self.line(out, indent, &format!("foreach ({x} in {over}) {{"));
-        self.scope.push(Var {
-            name: x,
-            ty: elem,
-            read_only: true,
-            in_block: false,
-        });
-        let outer = std::mem::replace(&mut self.in_loop, true);
-        self.block(out, indent + 1, 2, depth - 1);
-        self.in_loop = outer;
-        self.line(out, indent, "} }");
-    }
-
     fn for_loop(&mut self, out: &mut String, indent: usize, depth: usize) {
         let all = (!self.chance(40)).then(|| self.container_ty());
         let is_range = all.is_none();
@@ -1703,7 +1663,7 @@ impl Gen {
         };
         // The body may add to the collection, which could double it each time.
         let limit = match binder.split_once(" in ") {
-            Some((_, over)) if !is_range => format!("if (sizeof({over}) < 8) "),
+            Some((_, over)) if !is_range => format!("if ({over}.size() < 8) "),
             _ => String::new(),
         };
         self.line(out, indent, &format!("{limit}for ({binder}) {{"));
@@ -2021,22 +1981,22 @@ impl Gen {
             3 => "Even(count)".to_string(),
             _ => match ty {
                 Ty::Bool => name,
-                Ty::Seq(_) | Ty::Set(_) | Ty::Map(..) => format!("sizeof({name}) > 0"),
+                Ty::Seq(_) | Ty::Set(_) | Ty::Map(..) => format!("{name}.size() > 0"),
                 _ => format!("{name} != default({})", ty.syntax()),
             },
         }
     }
 
     /// For each field that is a collection, a function that changes it and returns something that
-    /// can be added to it: `f1 += (Grow_f1())`.
+    /// can be added to it: `f1.append(Grow_f1())`.
     fn growers(&mut self) -> String {
         self.scope.clear();
         let mut out = String::new();
         for i in 0..self.fields.len() {
             let (name, ty) = (self.fields[i].name.clone(), self.fields[i].ty.clone());
             let (elem, change) = match &ty {
-                Ty::Seq(t) => (t, format!("{name} += (0, {});", self.expr(t, 1))),
-                Ty::Set(t) => (t, format!("{name} += ({});", self.expr(t, 1))),
+                Ty::Seq(t) => (t, format!("{name}.insert(0, {});", self.expr(t, 1))),
+                Ty::Set(t) => (t, format!("{name}.add({});", self.expr(t, 1))),
                 Ty::Map(k, v) => (
                     k,
                     format!("{name}[{}] = {};", self.expr(k, 1), self.expr(v, 1)),
@@ -2076,8 +2036,8 @@ impl Gen {
             };
             for j in 0..n {
                 let stmt = match &ty {
-                    Ty::Seq(t) => format!("r += ({j}, {});", self.expr(t, 1)),
-                    Ty::Set(t) => format!("r += ({});", self.expr(t, 1)),
+                    Ty::Seq(t) => format!("r.insert({j}, {});", self.expr(t, 1)),
+                    Ty::Set(t) => format!("r.add({});", self.expr(t, 1)),
                     Ty::Map(k, v) => format!("r[{}] = {};", self.expr(k, 1), self.expr(v, 1)),
                     _ => continue,
                 };

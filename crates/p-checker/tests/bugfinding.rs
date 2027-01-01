@@ -154,7 +154,7 @@ fn bug_category_deadlock_blocked_receive() {
             start state Wait {
                 entry {
                     receive {
-                        case eNeverSent: {}
+                        case eNeverSent {}
                     }
                 }
             }
@@ -198,7 +198,11 @@ fn bug_category_liveness_violation_at_termination_and_threshold() {
                 }
             }
         }
-        test tcLive [main=Main]: assert Live in { Main };
+        test tcLive {
+          system { Main };
+          main Main;
+          check Live;
+        }
     "#;
     let (_sm, _core, code) = compile_src(src_term);
     let cfg = CheckConfig {
@@ -233,7 +237,11 @@ fn bug_category_liveness_violation_at_termination_and_threshold() {
                 }
             }
         }
-        test tcLiveLoop [main=Main]: assert LiveLoop in { Main };
+        test tcLiveLoop {
+          system { Main };
+          main Main;
+          check LiveLoop;
+        }
     "#;
     let (_sm2, _core2, code2) = compile_src(src_loop);
     let cfg2 = CheckConfig {
@@ -529,7 +537,7 @@ fn trace_shrinking_reduces_irrelevant_interleaved_steps() {
 fn a_run_that_may_end_among_plain_actions_is_shortened() {
     // `Noise` can always do something, but nothing that has to happen. What is wrong at the end does
     // not depend on it.
-    let source = |main: &str, test: &str| {
+    let source = |main: &str, check: &str| {
         format!(
             r#"
             event eGo; event eOpen;
@@ -544,23 +552,19 @@ fn a_run_that_may_end_among_plain_actions_is_shortened() {
             machine Main {{
                 start state S {{ entry {{ new Noise(); new Noise(); announce eOpen; {main} }} }}
             }}
-            test tc [main=Main]: {test};
+            test tc {{
+              system {{ Main, Noise }};
+              main Main;
+              {check}
+            }}
             "#
         )
     };
-    for (main, test, category) in [
-        (
-            "receive { case eGo: {} }",
-            "{ Main, Noise }",
-            BugCategory::Deadlock,
-        ),
-        (
-            "",
-            "assert Closes in { Main, Noise }",
-            BugCategory::LivenessViolation,
-        ),
+    for (main, check, category) in [
+        ("receive { case eGo {} }", "", BugCategory::Deadlock),
+        ("", "check Closes;", BugCategory::LivenessViolation),
     ] {
-        let (_sm, _core, code) = compile_src(&source(main, test));
+        let (_sm, _core, code) = compile_src(&source(main, check));
         let mut shortened = 0;
         let mut lengths = std::collections::BTreeSet::new();
         for seed in 0..40 {
@@ -673,8 +677,11 @@ fn h6_replay_reproduces_unfair_bias_and_parallel_pct_is_deterministic() {
             }
         }
 
-        test tc [main=Main]:
-            assert MustFinish in { Main };
+        test tc {
+          system { Main };
+          main Main;
+          check MustFinish;
+        }
     "#;
     let (_, _, code_u) = compile_src(unfair_src);
     let reg = Arc::new(ForeignRegistry::new());
@@ -757,17 +764,17 @@ fn h6_replay_reproduces_unfair_bias_and_parallel_pct_is_deterministic() {
             }
         }
 
-        machine W1 {
+        machine W1(s: Server) {
             start state S {
-                entry (s: Server) {
+                entry {
                     if ($) { send s, e1; } else { send s, e1; }
                 }
             }
         }
 
-        machine W2 {
+        machine W2(s: Server) {
             start state S {
-                entry (s: Server) {
+                entry {
                     send s, e2;
                 }
             }
@@ -863,8 +870,11 @@ fn h7_unified_liveness_tracker_threshold_one_and_warm_state_semantics() {
             }
         }
 
-        test tc [main=Main]:
-            assert M in { Main };
+        test tc {
+          system { Main };
+          main Main;
+          check M;
+        }
     "#;
     let (_, _, code_ic) = compile_src(immediate_cold_src);
     let out_ic = BugFindingEngine::check_plan(
@@ -928,8 +938,11 @@ fn h7_unified_liveness_tracker_threshold_one_and_warm_state_semantics() {
             }
         }
 
-        test tc [main=Main]:
-            assert M in { Main };
+        test tc {
+          system { Main };
+          main Main;
+          check M;
+        }
     "#;
     let (sm_w, core_w, code_w) = compile_src(warm_src);
     let out_bf = BugFindingEngine::check_with_context(
@@ -1039,21 +1052,21 @@ fn h8_shrink_bug_trace_preserves_exact_bug_signature_and_truncates_tail() {
             }
         }
 
-        machine Prep {
+        machine Prep(sh: Shared) {
             start state S {
-                entry (sh: Shared) { send sh, ePrep; }
+                entry { send sh, ePrep; }
             }
         }
 
-        machine Noise {
+        machine Noise(sh: Shared) {
             start state S {
-                entry (sh: Shared) { send sh, eNoise; }
+                entry { send sh, eNoise; }
             }
         }
 
-        machine Crasher {
+        machine Crasher(sh: Shared) {
             start state S {
-                entry (sh: Shared) { send sh, eCheck; }
+                entry { send sh, eCheck; }
             }
         }
 
@@ -1170,8 +1183,8 @@ const ORDER_BUG: &str = r#"
             on eSecond do { assert first, "wrong order"; }
         }
     }
-    machine A { start state S { entry (s: Server) { send s, eFirst; } } }
-    machine B { start state S { entry (s: Server) { send s, eSecond; } } }
+    machine A(s: Server) { start state S { entry { send s, eFirst; } } }
+    machine B(s: Server) { start state S { entry { send s, eSecond; } } }
     machine Main {
         start state S {
             entry { var s: Server; s = new Server(); new A(s); new B(s); }
@@ -1266,7 +1279,11 @@ fn busy_and_server(answer: &str) -> String {
                 }}
             }}
         }}
-        test tc [main=Main]: assert Reply in {{ Busy, Server, Main }};
+        test tc {{
+          system {{ Busy, Server, Main }};
+          main Main;
+          check Reply;
+        }}
         "#
     )
 }

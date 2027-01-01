@@ -563,7 +563,7 @@ fn a_project_with_rust_code_needs_permission_and_fitting_settings() {
 
 #[test]
 fn migrate_writes_the_files_of_a_project() {
-    let old = "event e: (int);\nmachine Main { start state S { on null do { } ignore e; } }\n\
+    let old = "event e: int;\nmachine Main { start state S { on idle do { } ignore e; } }\n\
                test tc [main=Main]: { Main };\n";
     let new = "event e: int;\nmachine Main [buffer = queue] { start state S { on idle do { } ignore \
                e; } }\ntest tc {\n  system { Main };\n  main Main;\n}\n";

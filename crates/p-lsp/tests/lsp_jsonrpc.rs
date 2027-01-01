@@ -1106,7 +1106,7 @@ machine Sum(reader: machine, step: int) [buffer = bag] {
     var total: int;
     on eAdd do (n: int) { total = total + n * step; }
 }
-machine Plain { start state S { entry (n: int) { } } }
+machine Plain { start state S { } }
 machine Main {
     start state S {
         entry {
@@ -2293,15 +2293,15 @@ machine Main {
         entry {
             send this, eGood;
             receive {
-                case eNever: {}
+                case eNever {}
             }
         }
         on eGood do {}
     }
 }
-test tcMain [main = Main] : { Main };
+test tcMain { system { Main }; main Main; }
 ";
-    let (recv_line, recv_col) = pos_of(recv_src, "case eNever: {}");
+    let (recv_line, recv_col) = pos_of(recv_src, "case eNever {}");
 
     let responses = run_session(&[
         json!({
@@ -3296,7 +3296,7 @@ machine M { var x: int; start state S { } }
 invariant small: forall (m: M) :: m.x < 9;
 axiom fact: 1 > 0;
 reachable first: exists (m: M) :: m.x == 1;
-Lemma group { invariant inner: forall (m: M) :: m.x < 10; }
+lemma group { invariant inner: forall (m: M) :: m.x < 10; }
 ";
     let rename = |of, to| json!({ "position": position(src, of), "newName": to });
     let cases = [

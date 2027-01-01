@@ -11,4 +11,7 @@ machine Main {
     }
     state B { entry (x: int) { assert x == x; } ignore e, f; }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

@@ -40,4 +40,8 @@ machine Main {
     state Finished {}
 }
 
-test tcFairChoicePasses [main=Main]: assert FairProgress in { Main };
+test tcFairChoicePasses {
+  system { Main };
+  main Main;
+  check FairProgress;
+}

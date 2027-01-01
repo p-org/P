@@ -11,7 +11,10 @@ machine Main {
   start state S { entry { x = 1; } }
 }
 pure rank(n: int): int;
-init-condition forall (m: Main) :: rank(m.x) == 0;
-init-condition forall (m: Main) :: m.x == 1;
+init forall (m: Main) :: rank(m.x) == 0;
+init forall (m: Main) :: m.x == 1;
 invariant fine: forall (m: Main) :: m.x < 2;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

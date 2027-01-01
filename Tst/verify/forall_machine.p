@@ -11,6 +11,9 @@ machine Main {
         ignore e;
     }
 }
-Theorem T { invariant all_main: forall (x: machine) :: x is Main; }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+theorem T { invariant all_main: forall (x: machine) :: x is Main; }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

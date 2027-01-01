@@ -7,6 +7,9 @@ machine Main {
         ignore eVote;
     }
 }
-Theorem T { invariant some_vote: exists (e: eVote) :: e.n == 3; }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+theorem T { invariant some_vote: exists (e: eVote) :: e.n == 3; }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

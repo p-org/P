@@ -7,4 +7,7 @@
 machine N { start state S { } }
 machine Main { start state S { entry { new N(); assume false; } } }
 invariant started: forall (n: N) :: n is S;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

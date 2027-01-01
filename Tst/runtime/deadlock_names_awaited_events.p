@@ -30,17 +30,19 @@ machine Server {
     }
 }
 
-machine Client {
+machine Client(server: machine) {
     start state Waiting {
-        entry (server: machine) {
+        entry {
             send server, eAsk, this;
             receive {
-                case eGranted, eDenied: { }
-                case eStopped: { }
+                case eGranted, eDenied { }
+                case eStopped { }
             }
         }
     }
 }
 
-test tcDeadlock [main=Main]:
-    { Main, Server, Client };
+test tcDeadlock {
+  system { Main, Server, Client };
+  main Main;
+}

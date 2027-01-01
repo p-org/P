@@ -12,6 +12,9 @@ machine Main {
         ignore e;
     }
 }
-Theorem T { invariant empty: forall (m: Main) :: m.x == default(map[int, set[int]]); }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+theorem T { invariant empty: forall (m: Main) :: m.x == default(map[int, set[int]]); }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

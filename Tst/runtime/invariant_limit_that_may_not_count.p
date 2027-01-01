@@ -9,4 +9,7 @@
 machine Main { var log: map[int, int]; start state S { entry { log[1] = 1; } } }
 invariant late: forall (m: Main, i: int) :: i * i < 0 && i == m.log[9] ==> false;
 invariant early: forall (m: Main, i: int) :: i == m.log[1] && i * i < 0 ==> false;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

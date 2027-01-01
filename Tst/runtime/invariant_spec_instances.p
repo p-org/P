@@ -32,7 +32,7 @@ machine Driver(totals: seq[int]) {
 
 pure positive_limits(): bool = AtMost.most > 0 && AtLeast.least > 0;
 
-init-condition AtLeast.least < AtMost.most;
+init AtLeast.least < AtMost.most;
 init positive_limits();
 invariant within: AtMost.last <= AtMost.most;
 invariant ordered: AtLeast.last >= AtLeast.least && AtLeast.least < AtMost.most;

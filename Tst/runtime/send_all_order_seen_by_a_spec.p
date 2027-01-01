@@ -10,13 +10,9 @@
 event eAsk;
 event eAsked: int;
 
-machine Node {
-    var id: int;
-    var main_machine: machine;
+machine Node(id: int, main_machine: machine) {
 
-    entry (config: (id: int, boss: machine)) {
-        id = config.id;
-        main_machine = config.boss;
+    entry {
     }
     on eAsk do {
         send main_machine, eAsked, id;
@@ -38,7 +34,7 @@ machine Main {
     entry {
         var nodes: set[Node];
         for (i in 0 ..< 3) {
-            nodes.add(new Node((id = i, boss = this)));
+            nodes.add(new Node(id = i, main_machine = this));
         }
         send all nodes, eAsk;
     }

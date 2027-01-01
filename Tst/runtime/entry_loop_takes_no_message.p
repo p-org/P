@@ -64,4 +64,7 @@ machine Spinner {
     }
 }
 
-test tcNoMessage [main=Main]: { Main, Spinner };
+test tcNoMessage {
+  system { Main, Spinner };
+  main Main;
+}

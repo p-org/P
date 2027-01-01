@@ -23,7 +23,7 @@ spec Answered observes eReq, eResp {
     }
 }
 
-machine Server {
+machine Server(client: machine) {
     var lossy: bool;
 
     start state S {
@@ -36,12 +36,10 @@ machine Server {
             }
         }
 
-        entry (c: machine) {
-            client = c;
+        entry {
         }
     }
 
-    var client: machine;
 }
 
 machine Client {
@@ -70,4 +68,8 @@ machine Client {
     }
 }
 
-test tc [main = Client]: assert Answered in { Client, Server };
+test tc {
+  system { Client, Server };
+  main Client;
+  check Answered;
+}

@@ -25,7 +25,7 @@ machine Main {
 
     fun Loop(all: seq[machine], other: seq[machine]) {
         send all[0], eList, (all = [1],);
-        send all[sizeof(all) - 1], eList, (all = [],);
+        send all[all.size() - 1], eList, (all = [],);
         send all [all[0], other[0]], eList, (all = [2, 3],);
         send all all, eList, (all = [1],);
     }

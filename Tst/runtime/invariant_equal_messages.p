@@ -11,4 +11,7 @@ machine Main {
 }
 invariant same_content: forall (a: eGo, b: eGo) :: a.payload == b.payload;
 invariant only_one: forall (a: eGo, b: eGo) :: a == b;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

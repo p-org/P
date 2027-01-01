@@ -10,4 +10,7 @@ pure up(m: Main, n: int): bool =
   forall (a: Main) :: a == m ==>
     forall (b: Main, i: int) :: b == a && i == n ==> exists (c: set[Main]) :: b in c && !(!up(b, i + 1));
 invariant ends: forall (m: Main) :: up(m, m.x);
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

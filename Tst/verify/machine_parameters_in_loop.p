@@ -20,4 +20,7 @@ machine Main {
 
 invariant step_is_not_negative: forall (s: Sum) :: s.step >= 0;
 
-test tc [main = Main]: { Main, Sum };
+test tc {
+  system { Main, Sum };
+  main Main;
+}

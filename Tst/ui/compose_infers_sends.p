@@ -31,4 +31,7 @@ machine Server {
 
 module System = compose { Client }, { Server };
 
-test tcComposed [main=Client]: System;
+test tcComposed {
+  system System;
+  main Client;
+}

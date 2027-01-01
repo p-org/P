@@ -5,8 +5,11 @@ event e;
 machine Main {
     var s: seq[int];
     start state S {
-        entry { s += (0, 1); s -= (1); }
+        entry { s.insert(0, 1); s.removeAt(1); }
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

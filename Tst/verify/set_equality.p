@@ -7,14 +7,17 @@ machine Main {
     var y: set[int];
     start state S {
         entry {
-            x += (1);
-            x += (2);
-            y += (2);
-            y += (1);
+            x.add(1);
+            x.add(2);
+            y.add(2);
+            y.add(1);
         }
         ignore e;
     }
 }
-Theorem T { invariant same: forall (m: Main) :: m.x == m.y; }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+theorem T { invariant same: forall (m: Main) :: m.x == m.y; }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

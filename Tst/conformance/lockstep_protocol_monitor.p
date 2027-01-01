@@ -45,4 +45,8 @@ machine Main {
     }
 }
 
-test tcLockstepMonitor [main=Main]: assert LockProtocol in { Main };
+test tcLockstepMonitor {
+  system { Main };
+  main Main;
+  check LockProtocol;
+}

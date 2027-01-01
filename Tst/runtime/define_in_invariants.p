@@ -20,7 +20,7 @@ pure rank(v: Voter): int;
 pure best(): Voter;
 const enough: int;
 axiom quorums_meet: forall (s: set[Voter]) :: isQuorum(s) ==> s.size() >= enough;
-init-condition forall (v: Voter) :: v in voters();
+init forall (v: Voter) :: v in voters();
 
 machine Voter {
     start state Init {
@@ -36,7 +36,7 @@ machine Counter {
 
     start state Init {
         on eVote do (v: Voter) {
-            seen += (v);
+            seen.add(v);
             done = isQuorum(seen);
         }
     }
@@ -47,7 +47,7 @@ machine Driver {
         entry {
             var all_voters: set[Voter];
             for (i in 0 ..< 3) {
-                all_voters += (new Voter());
+                all_voters.add(new Voter());
             }
             var last: Voter;
             for (v in all_voters) {

@@ -17,4 +17,7 @@ machine Main {
     }
 }
 
-test tcSpin [main=Main]: { Main };
+test tcSpin {
+  system { Main };
+  main Main;
+}

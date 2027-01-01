@@ -44,7 +44,7 @@ machine Driver {
     }
 }
 
-init-condition forall (c: Counter) :: !c.done;
+init forall (c: Counter) :: !c.done;
 invariant done_with_quorum: forall (c: Counter) :: c.done ==> isQuorum(c.others);
 
 test tc {

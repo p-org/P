@@ -22,14 +22,12 @@ machine Broker {
     }
 }
 
-machine Worker {
-    var broker: Broker;
+machine Worker(broker: Broker) {
 
     start state Init {
-        entry (b: Broker) {
+        entry {
             var unusedPick: int;
             unusedPick = choose(1);
-            broker = b;
             send broker, eClaim, this;
             goto Waiting;
         }
@@ -57,4 +55,7 @@ machine Main {
     }
 }
 
-test tcDporScalarsetEquiv [main=Main]: { Main, Broker, Worker };
+test tcDporScalarsetEquiv {
+  system { Main, Broker, Worker };
+  main Main;
+}

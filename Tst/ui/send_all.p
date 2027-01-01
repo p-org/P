@@ -32,7 +32,7 @@ machine Main {
         send all nodes, ePing;
         send all peers, eCount, 1;
         send all nodes, eNote, (from = this, text = TEXT);
-        send all nodes, eNote, note with (text = f"{sizeof(nodes)}");
+        send all nodes, eNote, note with (text = f"{nodes.size()}");
         send all by_name.values(), ePing;
         send all groups[0], held, 3;
         send all {first, this}, ePing;

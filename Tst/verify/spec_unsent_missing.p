@@ -22,9 +22,13 @@ spec W observes eStart, eStop { var running: bool; start state S {
     on eStart do { running = true; }
     on eStop do { running = false; } } }
 
-init-condition forall (m: Main, n: Main) :: m == n;
+init forall (m: Main, n: Main) :: m == n;
 invariant one: forall (m: Main, n: Main) :: m == n;
 invariant ready: forall (m: Main, e: eGo) :: sent e ==> m.s != default(machine);
 invariant stopped: !W.running;
 
-test tc [main=Main]: assert W in { Main, Sink };
+test tc {
+  system { Main, Sink };
+  main Main;
+  check W;
+}

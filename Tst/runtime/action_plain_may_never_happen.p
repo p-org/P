@@ -13,19 +13,17 @@ machine Server {
     start state S {
         entry {
             receive {
-                case eReq: {}
+                case eReq {}
             }
         }
     }
 }
 
-machine Client {
-    var server: machine;
+machine Client(server: machine) {
     var asked: bool;
 
     start state S {
-        entry (s: machine) {
-            server = s;
+        entry {
         }
 
         action ask when !asked {
@@ -43,4 +41,7 @@ machine Main {
     }
 }
 
-test tc [main = Main]: { Main, Server, Client };
+test tc {
+  system { Main, Server, Client };
+  main Main;
+}

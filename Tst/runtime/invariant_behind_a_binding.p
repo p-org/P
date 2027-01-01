@@ -8,4 +8,7 @@ machine Slow { var speed: int; start state S { entry { speed = 1; } ignore eGo; 
 machine Fast { var speed: int; start state S { entry { speed = 9; } ignore eGo; } }
 machine Main { start state S { entry { send (new Slow()), eGo; } } }
 invariant slow: forall (f: Fast) :: f.speed < 5;
-test tc [main=Main]: { Main, Fast -> Slow };
+test tc {
+  system replace Slow with Fast in { Main, Slow };
+  main Main;
+}

@@ -39,4 +39,7 @@ machine Main {
 
 invariant Ids: forall (m: Main) :: 1 in m.known && !(9 in m.known);
 
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

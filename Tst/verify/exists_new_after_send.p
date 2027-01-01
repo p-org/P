@@ -18,4 +18,7 @@ machine Main {
         ignore e, f;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

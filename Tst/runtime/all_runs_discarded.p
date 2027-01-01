@@ -13,4 +13,7 @@ machine Main {
     }
 }
 
-test tcPruned [main=Main]: { Main };
+test tcPruned {
+  system { Main };
+  main Main;
+}

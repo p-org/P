@@ -43,7 +43,7 @@ machine Driver(count: int) {
     start state Init {
         entry {
             for (i in 0 ..< count) {
-                workers += (new Worker());
+                workers.add(new Worker());
             }
             define members() = workers;
             define owner() = this;

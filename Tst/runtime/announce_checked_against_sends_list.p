@@ -22,4 +22,7 @@ sends eAllowed;
     }
 }
 
-test tcAnnounce [main=Quiet]: { Quiet };
+test tcAnnounce {
+  system { Quiet };
+  main Quiet;
+}

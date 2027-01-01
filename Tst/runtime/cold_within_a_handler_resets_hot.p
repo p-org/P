@@ -34,4 +34,8 @@ machine Main {
     }
 }
 
-test tcAnswered [main=Main]: assert Reply in { Main };
+test tcAnswered {
+  system { Main };
+  main Main;
+  check Reply;
+}

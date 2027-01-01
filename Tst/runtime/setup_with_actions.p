@@ -25,17 +25,17 @@ machine Main {
     entry {
       var i: int;
       while (i < 3) {
-        all += (new Worker(all, 3));
+        all.add(new Worker(all, 3));
         i = i + 1;
         if ($) { i = i + 0; }
       }
       goto Run;
     }
-    action early when sizeof(all) < 3 { announce eCount, sizeof(all); }
+    action early when all.size() < 3 { announce eCount, all.size(); }
   }
   state Run {
     entry { if ($) { all = all; } }
-    action late when sizeof(all) > 0 { announce eCount, sizeof(all); all = default(set[machine]); }
+    action late when all.size() > 0 { announce eCount, all.size(); all = default(set[machine]); }
   }
 }
 

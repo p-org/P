@@ -47,7 +47,7 @@ machine Driver [buffer = queue] {
 // 2 * 1 + 1, 2 * 2 + 1, 2 * 2 + 2, 2 * 3 + 2
 spec Doubled observes eResp {
     on eResp do (n: int) {
-        assert n in [3, 5, 6, 8], format("got {0}", n);
+        assert n in [3, 5, 6, 8], f"got {n}";
     }
 }
 

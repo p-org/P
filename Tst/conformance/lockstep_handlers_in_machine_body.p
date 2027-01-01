@@ -10,13 +10,11 @@ event eStop;
 event eTotal: int;
 event eTaken: int;
 
-machine Store {
-    var parent: machine;
+machine Store(parent: machine) {
     var total: int;
     var start_: int;
 
-    entry (p: machine) {
-        parent = p;
+    entry {
         send parent, eTotal, 0;
     }
     on ePut do (n: int) {
@@ -62,4 +60,8 @@ machine Main {
     ignore eTotal;
 }
 
-test tc [main = Main]: assert TotalsAreSmall in { Main, Store };
+test tc {
+  system { Main, Store };
+  main Main;
+  check TotalsAreSmall;
+}

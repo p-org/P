@@ -41,8 +41,8 @@ machine Main {
     }
   }
 }
-invariant queue_in_order: forall (a: eQ, b: eQ) :: a <~ b && received b ==> received a;
-invariant per_sender_in_order: forall (a: eP, b: eP) :: a.from == b.from && a <~ b && received b ==> received a;
+invariant queue_in_order: forall (a: eQ, b: eQ) :: a before b && received b ==> received a;
+invariant per_sender_in_order: forall (a: eP, b: eP) :: a.from == b.from && a before b && received b ==> received a;
 invariant bag_loses_nothing: forall (a: eB, b: eB, m: B) ::
   a != b ==> (m.got == 0 <==> inflight a && inflight b) && (m.got == 2 <==> received a && received b);
 test tc { system { Q, P, B, Sender, Main }; main Main; }

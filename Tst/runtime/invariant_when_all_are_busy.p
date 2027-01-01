@@ -41,4 +41,8 @@ machine Main {
 }
 spec W observes eNoise { start state S { ignore eNoise; } }
 invariant closed: forall (d: Door) :: !d.open;
-test tc [main=Main]: assert W in { Main, N, Door };
+test tc {
+  system { Main, N, Door };
+  main Main;
+  check W;
+}

@@ -8,4 +8,8 @@ spec W observes e1 { var m: map[int, int]; start state S { on e1 do (k: int) {
     if (k in m) { assert m[k] == k; } else { m[k] = k; } } } }
 invariant same: forall (k: int) :: k in W.m ==> W.m[k] == k;
 
-test tc [main=Main]: assert W in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check W;
+}

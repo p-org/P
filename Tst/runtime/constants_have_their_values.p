@@ -8,7 +8,7 @@ const REST = -7 % 3;
 const PART = -7 / 2;
 const LARGE = 2147483647 * 4;
 const PRIMES: set[int] = {2, 3, 5, 3};
-const COUNT = PRIMES.size() + sizeof(NAMES);
+const COUNT = PRIMES.size() + NAMES.size();
 const NAMES = {1: "one", 2: "two"};
 const SAME: event = eVote;
 const PAIR = (low = -1, high = NODES);
@@ -41,7 +41,7 @@ machine Leader {
         assert QUORUM == 2 && COUNT == 5 && top == 6 && PAIR.low == -1 && PAIR.high == 3;
         // The same as for the variables.
         var seven = -7;
-        assert REST == seven % 3 && PART == seven / 2, format("{0} {1}", REST, PART);
+        assert REST == seven % 3 && PART == seven / 2, f"{REST} {PART}";
         var big = 2147483647;
         assert LARGE == big * 4;
         assert NAMES[2] == "two" && 5 in PRIMES && 4 !in PRIMES;

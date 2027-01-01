@@ -30,7 +30,7 @@ machine Main {
         send all Targets(), Kind(), (from = this, n = Count(), pick = choose(1));
         // `Count` has changed `nodes`, but only after the targets were computed.
         assert calls == ["targets", "kind", "count"], f"{calls}";
-        assert sizeof(nodes) == 0;
+        assert nodes.size() == 0;
 
         // Nobody gets a message, but everything is computed.
         send all nodes, Kind(), (from = this, n = Count(), pick = 7);
@@ -41,7 +41,7 @@ machine Main {
     }
     on eDone do (r) {
         answers.append(r);
-        if (sizeof(answers) == 3) {
+        if (answers.size() == 3) {
             // One payload for all: the same count, and the same choice.
             for (answer in answers) {
                 assert answer == (n = 13, pick = r.pick), f"{answers}";
@@ -65,7 +65,7 @@ machine Main {
     fun Count(): int {
         calls.append("count");
         nodes = [];
-        return sizeof(calls);
+        return calls.size();
     }
 }
 

@@ -10,6 +10,9 @@ machine Main {
         ignore eGo;
     }
 }
-Theorem T { invariant wrong: (exists (i: int) :: i == 5) ==> false; }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+theorem T { invariant wrong: (exists (i: int) :: i == 5) ==> false; }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

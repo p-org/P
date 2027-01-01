@@ -45,4 +45,8 @@ spec Total observes eTick {
 }
 invariant positive: forall (m: Main) :: m.count >= 0;
 invariant sum: Total.total >= 0;
-test tc [main=Main]: assert Total in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check Total;
+}

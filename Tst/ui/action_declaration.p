@@ -25,15 +25,15 @@ machine Client {
 
     state Running {
         // One request at a time.
-        action ask when Below(next, 3) && sizeof(pending) == 0 {
+        action ask when Below(next, 3) && pending.size() == 0 {
             var id: int;
             next = next + 1;
             id = choose(2) + next;
-            pending += (id);
+            pending.add(id);
             send server, eReq, id;
         }
 
-        fair action retry when sizeof(pending) > 0 {
+        fair action retry when pending.size() > 0 {
             send server, eReq, next; // the server may get it twice
         }
 
@@ -42,7 +42,7 @@ machine Client {
         }
 
         on eResp do (id: int) {
-            pending -= id;
+            pending.remove(id);
         }
     }
 
@@ -51,12 +51,10 @@ machine Client {
     }
 }
 
-machine Server {
-    var client: machine;
+machine Server(client: machine) {
 
     start state S {
-        entry (c: machine) {
-            client = c;
+        entry {
         }
 
         on eReq do (id: int) {
@@ -79,4 +77,7 @@ machine Main {
     }
 }
 
-test tcAll [main = Main]: { Main, Client, Server };
+test tcAll {
+  system { Main, Client, Server };
+  main Main;
+}

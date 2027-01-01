@@ -38,7 +38,7 @@ machine Worker {
             Types();
             Order();
             send this, eBatch, (ids = {3, 1, 3}, log = [], names = {"one": 1, "two": 2});
-            send this, ePair, [1], {};
+            send this, ePair, ([1], {});
             send this, ePair, ([], {4});
             goto Run, {7, 8};
         }
@@ -89,7 +89,7 @@ machine Worker {
         assert s == {};
         m[3] = [];
         m[2] = [6, 7];
-        m += (4, [8]);
+        m.insertNew(4, [8]);
         assert m.get(9, []) == [] && m.get(2, []) == [6, 7] && m.size() == 4;
         assert nodes[0] == this && nodes[1] == null;
         assert (anything[0] as int) == 1 && (anything[2] as set[int]) == {2};
@@ -98,7 +98,7 @@ machine Worker {
         assert Primes(true) == [2, 3] && [2, 3] == Primes(true) && [] != Primes(true);
         assert 2 in [1, 2] && !(2 in {1}) && 2 in {2: "x"};
         assert [4, 5].size() == 2 && [4, 5].last() == 5 && [4, 5][0] == 4 && {4: "x"}[4] == "x";
-        assert sizeof({(1, 2), (1, 2), (2, 1)}) == 2;
+        assert {(1, 2), (1, 2), (2, 1)}.size() == 2;
         for (x in [10, 20]) { calls += x; }
         assert calls == 30;
         calls = 0;
@@ -129,9 +129,9 @@ machine Worker {
     }
 }
 
-machine Node {
+machine Node(all: seq[int]) {
     start state S {
-        entry (all: seq[int]) { assert all == [1, 2]; }
+        entry { assert all == [1, 2]; }
         on eIds do (ids: set[int]) { assert ids == {5}; }
     }
 }
@@ -154,4 +154,8 @@ spec Watch observes eIds {
     }
 }
 
-test tc [main=Main]: assert Watch in { Main, Worker, Node };
+test tc {
+  system { Main, Worker, Node };
+  main Main;
+  check Watch;
+}

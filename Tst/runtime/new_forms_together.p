@@ -63,7 +63,7 @@ spec Sums(allowed: map[int, set[int]], first: seq[int]) observes eDone {
     var seen: seq[int] = [];
 
     on eDone do (d: (id: int, sum: int)) {
-        assert allowed[d.id].contains(d.sum), format("{0} gives {1}", d.id, d.sum);
+        assert allowed[d.id].contains(d.sum), f"{d.id} gives {d.sum}";
         assert !seen.contains(d.id) && first == [-1];
         seen.append(d.id);
     }

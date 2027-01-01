@@ -10,4 +10,7 @@ machine Main {
   start state S { entry { var n: N; n = new N(); send n, eLate, 7; send n, eStop; } }
 }
 invariant never_lost: forall (e: eLate) :: received e || inflight e;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

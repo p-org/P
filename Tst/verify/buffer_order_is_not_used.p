@@ -29,4 +29,7 @@ machine Main {
     }
 }
 
-test tc [main = Main]: { Main, Disk };
+test tc {
+  system { Main, Disk };
+  main Main;
+}

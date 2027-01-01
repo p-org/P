@@ -33,4 +33,7 @@ machine Main {
     }
 }
 
-test tcGotoCycle [main=Main]: { Main, Worker };
+test tcGotoCycle {
+  system { Main, Worker };
+  main Main;
+}

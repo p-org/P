@@ -39,7 +39,7 @@ machine Node [buffer = bag] {
                 send disk, eStore, m.n;
                 send disk, eLoad, this;
                 receive {
-                    case eLoaded: (n: int) {
+                    case eLoaded (n: int) {
                         assert n == m.n, "the disk returned an old value";
                     }
                 }
@@ -72,4 +72,7 @@ machine Main [buffer = perSender] {
     }
 }
 
-test tc [main=Main]: { Main, Node, Disk };
+test tc {
+  system { Main, Node, Disk };
+  main Main;
+}

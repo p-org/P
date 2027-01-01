@@ -19,4 +19,7 @@ machine Main {
 }
 
 invariant small: forall (m: Main) :: m.n <= LIMIT + 1;
-test tc [main = Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

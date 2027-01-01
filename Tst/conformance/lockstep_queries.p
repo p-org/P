@@ -54,7 +54,7 @@ machine Worker [buffer = queue] {
         send this, eText, show([s[i] for i in 1 ..< s.size() if s[i - 1] <= s[i]]);
         // Several variables, and queries inside others.
         Bits([forall (i in 0 ..< s.size(), j in 0 ..< i) :: s[j] <= s[i], exists (x in s, y in s) :: x + y == 5, forall (x in s) :: exists (y in s) :: y == -x]);
-        send this, eText, show([sizeof({y for y in s if y < x}) for x in s]);
+        send this, eText, show([{y for y in s if y < x}.size() for x in s]);
         seen = seen.union({x for x in s});
         n = [x for x in s if x > 1].sum() + {y % 3 for y in seen}.size();
         send this, eText, f"{n} { [[i for i in 0 ..< x].size() for x in s].sum() }";

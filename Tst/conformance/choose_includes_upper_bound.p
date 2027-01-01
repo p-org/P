@@ -19,4 +19,7 @@ machine Main {
     }
 }
 
-test tcChooseUpperBound [main=Main]: { Main };
+test tcChooseUpperBound {
+  system { Main };
+  main Main;
+}

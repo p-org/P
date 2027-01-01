@@ -16,7 +16,7 @@ machine Worker {
         on eGo do {
             assume false;
         }
-        on null do {
+        on idle do {
             assert false, "nothing arrived in time";
         }
     }
@@ -32,4 +32,7 @@ machine Main {
     }
 }
 
-test tcAssume [main=Main]: { Main, Worker };
+test tcAssume {
+  system { Main, Worker };
+  main Main;
+}

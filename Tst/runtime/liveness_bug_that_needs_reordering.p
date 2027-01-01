@@ -27,7 +27,7 @@ machine Server {
         on eAsk do (client: machine) {
             // The reset that belongs to this request still has to come.
             receive {
-                case eReset: {}
+                case eReset {}
             }
             send client, eRefused;
         }
@@ -59,4 +59,8 @@ machine Main {
     }
 }
 
-test tc [main=Main]: assert Answered in { Main, Server };
+test tc {
+  system { Main, Server };
+  main Main;
+  check Answered;
+}

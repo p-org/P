@@ -20,4 +20,8 @@ spec Watch observes eTick {
         }
     }
 }
-test tc [main=Main]: assert Watch in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check Watch;
+}

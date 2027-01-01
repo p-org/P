@@ -26,17 +26,17 @@ machine Collector {
     }
 }
 
-machine A {
+machine A(c: machine) {
     start state S {
-        entry (c: machine) {
+        entry {
             send c, eA;
         }
     }
 }
 
-machine B {
+machine B(c: machine) {
     start state S {
-        entry (c: machine) {
+        entry {
             send c, eB;
         }
     }
@@ -53,4 +53,7 @@ machine Main {
     }
 }
 
-test tcShrink [main=Main]: { Main, A, B, Collector };
+test tcShrink {
+  system { Main, A, B, Collector };
+  main Main;
+}

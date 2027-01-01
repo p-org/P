@@ -36,4 +36,8 @@ machine Main {
     }
 }
 
-test tcSlowAnswer [main=Main]: assert Reply in { Main };
+test tcSlowAnswer {
+  system { Main };
+  main Main;
+  check Reply;
+}

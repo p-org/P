@@ -28,4 +28,7 @@ machine Main {
     }
 }
 
-test tcReceives [main=Main]: { Main, Server };
+test tcReceives {
+  system { Main, Server };
+  main Main;
+}

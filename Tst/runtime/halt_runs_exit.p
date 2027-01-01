@@ -15,7 +15,7 @@ machine Worker {
     start state S {
         entry {
             receive {
-                case eNever: {}
+                case eNever {}
             }
             assert false, "handler was resumed";
         }
@@ -33,4 +33,7 @@ machine Main {
     }
 }
 
-test tcHalt [main=Main]: { Main, Worker };
+test tcHalt {
+  system { Main, Worker };
+  main Main;
+}

@@ -7,9 +7,12 @@ machine Main {
     start state S {
         entry {
             var i: int;
-            if (i >= 0 && i < sizeof(s)) { s[i] = 1; }
+            if (i >= 0 && i < s.size()) { s[i] = 1; }
         }
         on e do { s = default(seq[int]); }
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

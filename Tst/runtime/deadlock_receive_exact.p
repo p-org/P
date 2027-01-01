@@ -10,7 +10,7 @@ machine Main {
     start state Blocked {
         entry {
             receive {
-                case eWakeup: (v: int) {
+                case eWakeup (v: int) {
                     got = v;
                 }
             }
@@ -18,4 +18,7 @@ machine Main {
     }
 }
 
-test tcDeadlockReceive [main=Main]: { Main };
+test tcDeadlockReceive {
+  system { Main };
+  main Main;
+}

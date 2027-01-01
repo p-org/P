@@ -53,4 +53,8 @@ machine Main {
     }
 }
 
-test tcHalfway [main=Main]: assert Reply in { Main };
+test tcHalfway {
+  system { Main };
+  main Main;
+  check Reply;
+}

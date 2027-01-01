@@ -36,10 +36,10 @@ machine Client(failures: int, others: int) {
             var node = new Node();
             var nodes: set[machine];
             for (i in 0 ..< others) {
-                nodes += (new Node());
+                nodes.add(new Node());
             }
             if (others == 0) {
-                nodes += (node);
+                nodes.add(node);
             }
             new FailureInjector(nodes, failures);
             send node, eReq, this;

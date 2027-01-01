@@ -15,7 +15,7 @@ spec Seen(least: int, most: int) observes eReq {
   var all: set[int];
   on eReq do (n: int) { all.add(n); }
 }
-init-condition Seen.least <= Seen.most;
+init Seen.least <= Seen.most;
 invariant only_its_module: forall (n: int) :: n in Seen.all ==> Seen.least <= n && n <= Seen.most;
 invariant only_sent: forall (n: int) :: n in Seen.all ==> exists (e: eReq) :: e.payload == n;
 specs Ones = Seen(1, 1), Seen(1, 5);

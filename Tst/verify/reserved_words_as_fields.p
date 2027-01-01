@@ -75,12 +75,15 @@ machine Main {
     }
 }
 
-init-condition forall (m: Main) :: m.all == default(tAll);
+init forall (m: Main) :: m.all == default(tAll);
 
 invariant typed: forall (m: Main) :: m.all.type == 0 || m.all.type_ == 3;
 
-Theorem named {
+theorem named {
     invariant ended: forall (m: Main) :: m.all.end == 0 || m.all.end_ == 4;
 }
 
-test tc [main = Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

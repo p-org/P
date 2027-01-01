@@ -26,4 +26,7 @@ machine Main {
   }
 }
 invariant same: forall (n: N) :: n.a == n.b;
-test tc [main=Main]: { Main, N, Quiet };
+test tc {
+  system { Main, N, Quiet };
+  main Main;
+}

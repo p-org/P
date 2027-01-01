@@ -11,6 +11,9 @@ machine Main {
         ignore eVote;
     }
 }
-Theorem T { invariant same: forall (a: eVote) :: forall (b: eVote) :: a.n == b.n; }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+theorem T { invariant same: forall (a: eVote) :: forall (b: eVote) :: a.n == b.n; }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

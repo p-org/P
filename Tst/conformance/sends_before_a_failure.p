@@ -22,8 +22,8 @@ machine Adder {
             child = new Child();
             send child, eTotal, total;
             send p.from, eTotal, total;
-            print format("total {0}", total);
-            assert total < 5, format("over the limit: {0}", total);
+            print f"total {total}";
+            assert total < 5, f"over the limit: {total}";
             send p.from, eTotal, total + 1;
         }
     }
@@ -41,4 +41,7 @@ machine Main {
     }
 }
 
-test tcFail [main=Main]: { Main, Adder, Child };
+test tcFail {
+  system { Main, Adder, Child };
+  main Main;
+}

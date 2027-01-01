@@ -23,7 +23,7 @@ machine Main {
     }
 }
 
-init-condition forall (m: Main) :: m.limit == 0;
+init forall (m: Main) :: m.limit == 0;
 
 invariant limits: forall (m: Main) :: m.limit == 0;
 invariant pings: forall (e: ePing) :: unsent e || sent e ==> e.payload == 0;

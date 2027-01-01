@@ -33,7 +33,7 @@ machine Main {
                 var asked = i + 1;
                 send server, eAsk, (from1 = this, n = asked);
                 receive {
-                    case eAnswer: (n: int) {
+                    case eAnswer (n: int) {
                         var got: int;
                         assert got == 0, "a variable of a case starts anew";
                         got = n;
@@ -44,14 +44,14 @@ machine Main {
                             sum = sum + twice;
                         }
                     }
-                    case eStop: {
+                    case eStop {
                         var got = "never";
                         assert got == "";
                     }
                 }
                 i = i + 1;
             }
-            assert sum == 12, format("{0}", sum);
+            assert sum == 12, f"{sum}";
             // The names of the cases can be used again.
             var got = sum;
             var n = got;
@@ -60,4 +60,7 @@ machine Main {
     }
 }
 
-test tcReceive [main=Main]: { Main, Server };
+test tcReceive {
+  system { Main, Server };
+  main Main;
+}

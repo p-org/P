@@ -28,6 +28,6 @@ machine Worker(boss: Boss, most: int) {
   }
 }
 
-init-condition forall (b: Boss, w: Worker) :: b.kind == eReport && w.boss == b && w.most <= b.limit;
+init forall (b: Boss, w: Worker) :: b.kind == eReport && w.boss == b && w.most <= b.limit;
 invariant within: forall (w: Worker) :: w.done <= w.most && w.boss.total <= w.boss.limit && w.boss.kind == eReport;
 test tc { system { Boss, Worker }; main Boss(3); }

@@ -14,4 +14,8 @@ spec W observes e1, e2, e3 { var open: bool; start state S {
     on e1 do { open = true; } on e2 do { open = false; } on e3 do { assert !open; } } }
 
 machine TestDriver { start state S { entry { new A(); new B(); } ignore e1, e2, e3; } }
-test tc [main=TestDriver]: assert W in { TestDriver, A, B, Sink };
+test tc {
+  system { TestDriver, A, B, Sink };
+  main TestDriver;
+  check W;
+}

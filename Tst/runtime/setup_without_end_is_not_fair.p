@@ -37,4 +37,8 @@ machine Main {
     }
 }
 
-test tcSetup [main=Main]: assert Finished in { Main, Worker };
+test tcSetup {
+  system { Main, Worker };
+  main Main;
+  check Finished;
+}

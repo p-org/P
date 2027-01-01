@@ -10,7 +10,10 @@ machine Main {
   start state S { entry { new N(); new N(); } }
 }
 pure isQuorum(s: set[N], all: set[N]): bool =
-  2 * sizeof(s) >= sizeof(all) && (forall (n: N) :: n in s ==> n in all);
+  2 * s.size() >= all.size() && (forall (n: N) :: n in s ==> n in all);
 axiom majority: forall (a: set[N], b: set[N], all: set[N]) ::
-  sizeof(all) > 0 && isQuorum(a, all) && isQuorum(b, all) ==> (exists (n: N) :: n in a && n in b);
-test tc [main=Main]: { Main, N };
+  all.size() > 0 && isQuorum(a, all) && isQuorum(b, all) ==> (exists (n: N) :: n in a && n in b);
+test tc {
+  system { Main, N };
+  main Main;
+}

@@ -15,4 +15,8 @@ spec W observes e1 {
   state Second { } }
 
 machine TestDriver { start state S { entry { new A(); new B(); } ignore e1, e2, e3; } }
-test tc [main=TestDriver]: assert W in { TestDriver, A, B, Sink };
+test tc {
+  system { TestDriver, A, B, Sink };
+  main TestDriver;
+  check W;
+}

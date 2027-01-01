@@ -8,5 +8,8 @@ machine Main {
   var x: int;
   start state S { entry { x = 1; assume false; } }
 }
-init-condition forall (m: Main) :: m.x < 2;
-test tc [main=Main]: { Main };
+init forall (m: Main) :: m.x < 2;
+test tc {
+  system { Main };
+  main Main;
+}

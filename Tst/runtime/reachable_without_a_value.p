@@ -9,4 +9,7 @@ machine Main {
   start state S { entry { log[1] = 1; } }
 }
 reachable logged: exists (m: Main) :: m.log[2] == 1;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

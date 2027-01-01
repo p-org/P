@@ -25,8 +25,8 @@ machine Main {
             m[1].b[ 0 ]*=2.0;
             m[choose(2)].a += 1;
             steps += 1;
-            visits[keys(visits)[0]] += steps;
-            visits[sizeof(visits)] += 1;
+            visits[visits.keys()[0]] += steps;
+            visits[visits.size()] += 1;
             while (n > 0)
                 decreasing -= 1;
             while (n > 0)

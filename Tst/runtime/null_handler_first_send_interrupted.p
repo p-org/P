@@ -26,15 +26,13 @@ machine Collector {
     }
 }
 
-machine Waiter {
-    var c: machine;
+machine Waiter(c: machine) {
 
     start state Wait {
-        entry (arg: machine) {
-            c = arg;
+        entry {
         }
         on eAck goto Done;
-        on null do {
+        on idle do {
             send c, eTimeout;
             goto Done;
         }
@@ -45,11 +43,11 @@ machine Waiter {
     }
 }
 
-machine Acker {
+machine Acker(waiter: machine, c: machine) {
     start state S {
-        entry (arg: (waiter: machine, c: machine)) {
-            send arg.waiter, eAck;
-            send arg.c, eAckSeen;
+        entry {
+            send waiter, eAck;
+            send c, eAckSeen;
         }
     }
 }
@@ -61,9 +59,12 @@ machine Main {
             var w: machine;
             c = new Collector();
             w = new Waiter(c);
-            new Acker((waiter = w, c = c));
+            new Acker(waiter = w, c = c);
         }
     }
 }
 
-test tcTimeout [main=Main]: { Main, Collector, Waiter, Acker };
+test tcTimeout {
+  system { Main, Collector, Waiter, Acker };
+  main Main;
+}

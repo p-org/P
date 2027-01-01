@@ -10,5 +10,5 @@ event eAsk;
 machine Node(id: int) { ignore eAsk; }
 machine Main { entry { send all {new Node(0), new Node(1), new Node(2)}, eAsk; } }
 invariant in_the_order_of_the_set: forall (a: eAsk, b: eAsk, n: Node, m: Node) ::
-  a targets n && b targets m && a <~ b ==> n.id < m.id;
+  a targets n && b targets m && a before b ==> n.id < m.id;
 test tc { system { Main, Node }; main Main; }

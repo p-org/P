@@ -18,30 +18,28 @@ machine Session {
         defer eItem;
         ignore eDone;
         on eOpen do (ids: seq[int]) {
-            var i: int;
-            foreach (i in ids) { items[i] = default(set[string]); }
+            for (i in ids) { items[i] = default(set[string]); }
             Enter("opened");
             assert false, "not reached";
         }
         on eClose do (why: string) {
-            log += (sizeof(log), why);
-            goto Open, sizeof(log);
+            log.append(why);
+            goto Open, log.size();
         }
     }
 
     state Open {
         entry (n: int) {
-            log += (sizeof(log), format("open {0}", n));
+            log.append(f"open {n}");
         }
         on eItem do (it: (id: int, tags: set[string])) {
-            var t: string;
-            if (!(it.id in items)) { raise eClose, format("no item {0}", it.id); }
-            foreach (t in it.tags) { items[it.id] += (t); }
+            if (!(it.id in items)) { raise eClose, f"no item {it.id}"; }
+            for (t in it.tags) { items[it.id].add(t); }
             send this, eDone;
         }
-        on eDone do { log += (sizeof(log), "done"); }
-        on eClose goto Closed with (why: string) { log += (sizeof(log), why); }
-        exit { log += (sizeof(log), "exit"); }
+        on eDone do { log.append("done"); }
+        on eClose goto Closed with (why: string) { log.append(why); }
+        exit { log.append("exit"); }
     }
 
     fun Enter(why: string) { raise eClose, why; }
@@ -54,10 +52,10 @@ machine Main {
             var ids: seq[int];
             var tags: set[string];
             s = new Session();
-            tags += ("b");
-            tags += ("a");
+            tags.add("b");
+            tags.add("a");
             send s, eItem, (id = 1, tags = tags);
-            ids += (0, 1);
+            ids.insert(0, 1);
             send s, eOpen, ids;
             send s, eItem, (id = 2, tags = tags);
             send s, eItem, (id = 1, tags = tags);
@@ -66,4 +64,7 @@ machine Main {
     }
 }
 
-test tcSession [main=Main]: { Main, Session };
+test tcSession {
+  system { Main, Session };
+  main Main;
+}

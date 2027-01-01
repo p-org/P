@@ -25,7 +25,7 @@ event eStop;
 machine M(limit: int) {
     var count: int = 2 * N;
     var color: Color = START;
-    var sizes: seq[int] = [N, sizeof(NODES), NAMES.size()];
+    var sizes: seq[int] = [N, NODES.size(), NAMES.size()];
 
     entry {
         if (limit > N) {

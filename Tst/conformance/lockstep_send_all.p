@@ -26,12 +26,12 @@ machine Hub [buffer = queue] {
     on eJoin do (member) {
         members.add(member);
         order.append(member);
-        by_round[sizeof(order)] = members;
-        send all by_round[sizeof(order)], eTick;
+        by_round[order.size()] = members;
+        send all by_round[order.size()], eTick;
     }
     on eStart do (n) {
         var held: event = eTick;
-        send all members, eNews, (from = this, round = Next(), text = f"to all {sizeof(members)}");
+        send all members, eNews, (from = this, round = Next(), text = f"to all {members.size()}");
         send all order, eNews, (from = this, round = rounds, text = "in order");
         for (round, group in by_round) {
             if (round != n) {
@@ -54,13 +54,11 @@ machine Hub [buffer = queue] {
     }
 }
 
-machine Member [buffer = queue] {
-    var hub: machine;
+machine Member(hub: machine) [buffer = queue] {
     var heard: seq[string];
     var ticks: int;
 
-    entry (h: machine) {
-        hub = h;
+    entry {
         send hub, eJoin, this;
     }
     on eNews do (news) {

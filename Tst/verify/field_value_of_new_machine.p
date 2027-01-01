@@ -16,12 +16,10 @@ machine Plain {
     ignore ePing;
 }
 
-machine WithEntry {
+machine WithEntry(got: int) {
     var count: int = 2;
-    var got: int;
     start state S {
-        entry (n: int) {
-            got = n;
+        entry {
             assert count == 2;
         }
         ignore ePing;
@@ -54,7 +52,7 @@ machine Main {
 }
 
 // So none of the others is there at the start.
-init-condition forall (m: machine) :: m is Main;
+init forall (m: machine) :: m is Main;
 
 invariant plain: forall (m: Plain) :: m.count == 1 && m.color == GREEN && 3 in m.ids && m.other == 0;
 invariant plain_note: forall (m: Plain) :: m.note.id == 2 && m.note.seen;

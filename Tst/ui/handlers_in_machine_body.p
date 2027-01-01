@@ -55,12 +55,12 @@ spec ReadsAreAnswered observes eRead, eValue {
     }
 }
 
-machine Client {
-    entry (server: machine) {
+machine Client(server: machine) {
+    entry {
         send server, eRead, (from = this, key = 0);
         send server, eStop;
     }
-    on null do {}
+    on idle do {}
     ignore eValue;
 }
 
@@ -70,4 +70,8 @@ machine Main {
     }
 }
 
-test tc [main = Main]: assert ReadsAreAnswered in { Main, Client, Server };
+test tc {
+  system { Main, Client, Server };
+  main Main;
+  check ReadsAreAnswered;
+}

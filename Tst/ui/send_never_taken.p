@@ -30,7 +30,7 @@ machine Server {
 
     fun wait() {
         receive {
-            case eReceived: {}
+            case eReceived {}
         }
     }
 }

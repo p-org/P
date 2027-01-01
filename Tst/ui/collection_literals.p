@@ -13,10 +13,10 @@ event eTwo: (tIds, seq[string]);
 pure Small(): set[int] = {0, 1};
 pure Has(s: set[int], x: int): bool = x in s || s == {} || x in Small();
 
-machine Client {
+machine Client(box: tBox) {
     var known: map[tColor, tIds] = {RED: {1}, GREEN: {}};
     start state S {
-        entry (box: tBox) { }
+        entry { }
         on eBox do (box: tBox) { }
     }
 }
@@ -27,9 +27,9 @@ machine Main {
         entry {
             client = new Client((ids = {}, inner = (log = [this, null], byColor = {})));
             send client, eBox, (ids = {1}, inner = (log = [], byColor = {RED: {}}));
-            send this, eTwo, {}, ["a"];
+            send this, eTwo, ({}, ["a"]);
             send this, eTwo, ({}, []);
-            goto Next, [], {1: {}};
+            goto Next, ([], {1: {}});
         }
         ignore eTwo;
     }
@@ -39,12 +39,12 @@ machine Main {
             var any1: any = [1, 2];
             var deep: map[int, map[int, seq[tIds]]] = {1: {2: [{}, {3}], 4: []}};
             var pick = choose([1, 2, 3]);
-            var text = format("{0} {1}", {1, 2}, [true]);
+            var text = f"{ {1, 2} } {[true]}";
             deep[1] = {};
             deep[1][2] = [];
-            deep[1][2] += (0, {});
+            deep[1][2].insert(0, {});
             deep[1].insertNew(3, [{}]);
-            foreach (pick in {1, 2}) { }
+            for (pick_2 in {1, 2}) { }
             print text;
             assert Has({}, 1) && Has({1, 2,}, 2), "none";
         }

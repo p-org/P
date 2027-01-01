@@ -43,7 +43,7 @@ machine Server {
         entry (ns: seq[int]) {
             receive {
                 case eReq (r) { send r.from, eResp, r.n + ns[0]; }
-                case eResp, eAck: (x) { last = x; }
+                case eResp, eAck (x) { last = x; }
                 case eGo { last = 0; }
             }
         }

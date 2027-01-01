@@ -18,9 +18,9 @@ machine Main {
   }
 }
 pure asked_before(first: int, second: int): bool = exists (a: eAsk, b: eAsk, n: Node, m: Node) ::
-  a targets n && b targets m && a <~ b && n.id == first && m.id == second;
+  a targets n && b targets m && a before b && n.id == first && m.id == second;
 reachable middle_first: asked_before(1, 0) && asked_before(0, 2);
 reachable backwards: asked_before(2, 1) && asked_before(1, 0);
 invariant in_the_order_of_the_sequence: forall (a: eTell, b: eTell, n: Node, m: Node) ::
-  a targets n && b targets m && a <~ b ==> n.id < m.id;
+  a targets n && b targets m && a before b ==> n.id < m.id;
 test tc { system { Main, Node }; main Main; }

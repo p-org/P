@@ -11,14 +11,10 @@
 event eAsk;
 event eHint;
 
-machine Node {
-    var id: int;
-    var next: Node;
+machine Node(id: int, next: Node) {
 
     start state Waiting {
-        entry (config: (id: int, next: Node)) {
-            id = config.id;
-            next = config.next;
+        entry {
         }
         on eAsk do {
             if (id == 1) {
@@ -33,7 +29,7 @@ machine Node {
     }
     state Hinted {
         on eAsk goto Asked;
-        on null do {
+        on idle do {
             assert false, "only the hint has arrived";
         }
     }
@@ -41,8 +37,8 @@ machine Node {
 
 machine Main {
     entry {
-        var first = new Node((id = 0, next = default(Node)));
-        send all {first, new Node((id = 1, next = first))}, eAsk;
+        var first = new Node(id = 0, next = default(Node));
+        send all {first, new Node(id = 1, next = first)}, eAsk;
     }
 }
 

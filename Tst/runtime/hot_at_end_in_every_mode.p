@@ -31,4 +31,8 @@ machine Main {
     }
 }
 
-test tcHotAtEnd [main=Main]: assert Reply in { Main };
+test tcHotAtEnd {
+  system { Main };
+  main Main;
+  check Reply;
+}

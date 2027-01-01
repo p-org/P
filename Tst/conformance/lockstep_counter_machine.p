@@ -81,4 +81,7 @@ machine Main {
     }
 }
 
-test tcLockstepCounter [main=Main]: { Main, Counter };
+test tcLockstepCounter {
+  system { Main, Counter };
+  main Main;
+}

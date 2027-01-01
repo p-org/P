@@ -114,14 +114,14 @@ machine Main {
             send this, eReq, (from = this, n = 1);
             send this, eStop;
             receive {
-                case eGo: {
+                case eGo {
                     a = this;
                     b = this;
                 }
-                case eReq: (r: tReq) {
+                case eReq (r: tReq) {
                     a = r.from;
                 }
-                case eStop: {
+                case eStop {
                     return;
                 }
             }

@@ -7,10 +7,13 @@
 // The message that was sent first can arrive second. Which one was taken shows only in its sender.
 event eGo;
 machine Sink { start state S { ignore eGo; } }
-machine A { start state S { entry (s: Sink) { send s, eGo; } } }
-machine B { start state S { entry (s: Sink) { send s, eGo; } } }
+machine A(s: Sink) { start state S { entry { send s, eGo; } } }
+machine B(s: Sink) { start state S { entry { send s, eGo; } } }
 machine Main {
   start state S { entry { var s: Sink; s = new Sink(); new A(s); new B(s); } }
 }
-invariant in_order: forall (a: eGo, b: eGo) :: a <~ b && received b ==> received a;
-test tc [main=Main]: { Main, A, B, Sink };
+invariant in_order: forall (a: eGo, b: eGo) :: a before b && received b ==> received a;
+test tc {
+  system { Main, A, B, Sink };
+  main Main;
+}

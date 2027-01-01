@@ -23,4 +23,7 @@ pure reaches(a: N, b: N, steps: int): bool = a == b || (steps > 0 && reaches(a.n
 invariant steps_down: forall (a: N, k: int) :: 0 <= k && k < 9 && reaches(a, a.next, k) ==> reaches(a, a.next, k + 1);
 invariant all_reachable:
   (forall (a: N) :: a.next != a) ==> forall (a: N, b: N) :: reaches(a, b, 1);
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

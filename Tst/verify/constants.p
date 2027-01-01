@@ -41,4 +41,7 @@ machine Main {
 
 invariant small: forall (m: Main) :: Allowed(m.steps) && m.steps <= HIGH;
 
-test tc [main = Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

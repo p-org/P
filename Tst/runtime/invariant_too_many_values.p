@@ -10,5 +10,8 @@ machine Main {
   start state S { entry { var i: int; while (i < 13) { new N(); i = i + 1; } } }
 }
 invariant first: exists (n: N) :: n is S;
-invariant sets: forall (s: set[N]) :: sizeof(s) <= 13;
-test tc [main=Main]: { Main, N };
+invariant sets: forall (s: set[N]) :: s.size() <= 13;
+test tc {
+  system { Main, N };
+  main Main;
+}

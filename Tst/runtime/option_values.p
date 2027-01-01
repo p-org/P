@@ -49,7 +49,7 @@ machine Main {
             assert rows["a"] == 1 && rows["b"] == none && rows.get("c", 5) == 5, "get";
             rows["b"] = 2;
             rows["a"] = none;
-            assert rows == {"b": 2, "a": none} && sizeof(rows) == 2, "a key without a value";
+            assert rows == {"b": 2, "a": none} && rows.size() == 2, "a key without a value";
 
             var tags: set[option[int]] = {none, 1, 2};
             tags.add(none);
@@ -60,9 +60,9 @@ machine Main {
             var ages = {"ann": 30};
             assert ages.get("ann") == 30 && ages.get("bob") == none, "find";
             assert ages.get("bob").getOr(1) == 1 && ages.get("ann").getOr(1) == 30, "getOr";
-            assert sizeof(ages) == 1, "looking adds nothing";
+            assert ages.size() == 1, "looking adds nothing";
 
-            assert (if (sizeof(ages) == 1) none else local) == none, "if";
+            assert (if (ages.size() == 1) none else local) == none, "if";
 
             send this, eOpt, none;
             send this, eOpt, 4;

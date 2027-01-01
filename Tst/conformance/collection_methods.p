@@ -79,7 +79,7 @@ machine Worker {
         assert m.values().size() == 2 && m.values().first() == 1 && m.values().last() == 3;
         var text = "";
         for (k in m.keys()) text += k;
-        for (v in m.values()) text += format("{0}", v);
+        for (v in m.values()) text += f"{v}";
         assert text == "ab13", text;
 
         m.remove("a");
@@ -226,7 +226,7 @@ machine Worker {
 
     fun Same(s: seq[int], expected: string) {
         var text = "";
-        for (x in s) text += format("{0} ", x);
+        for (x in s) text += f"{x} ";
         assert text == expected, text;
     }
 }
@@ -258,4 +258,8 @@ spec Items observes eItem {
     }
 }
 
-test tcMethods [main=Main]: assert Items in { Main, Worker };
+test tcMethods {
+  system { Main, Worker };
+  main Main;
+  check Items;
+}

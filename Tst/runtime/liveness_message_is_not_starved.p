@@ -51,4 +51,8 @@ machine Main {
     }
 }
 
-test tc [main=Main]: assert Stops in { Main, Ticker };
+test tc {
+  system { Main, Ticker };
+  main Main;
+  check Stops;
+}

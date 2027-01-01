@@ -55,7 +55,7 @@ machine Main {
         entry {
             send this, eOther;
             receive {
-                case eOther: {}
+                case eOther {}
             }
             if ($) {
                 goto ThroughAnyEvent;
@@ -78,4 +78,7 @@ machine Main {
     state Done {}
 }
 
-test tcLoops [main=Main]: { Main };
+test tcLoops {
+  system { Main };
+  main Main;
+}

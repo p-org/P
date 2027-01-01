@@ -24,7 +24,7 @@ spec Raises observes eStart {
             assert false, "code after raise ran";
         }
         on eLocal do (payload: int) {
-            assert payload != 1000, format("the payload is {0}", payload);
+            assert payload != 1000, f"the payload is {payload}";
         }
     }
     fun raiseLocal() {
@@ -32,4 +32,8 @@ spec Raises observes eStart {
     }
 }
 
-test tcRaise [main=Main]: assert Raises in { Main };
+test tcRaise {
+  system { Main };
+  main Main;
+  check Raises;
+}

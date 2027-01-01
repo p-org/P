@@ -42,4 +42,8 @@ machine Replier {
     }
 }
 
-test tcReplyComes [main=Main]: assert Reply in { Main, Replier };
+test tcReplyComes {
+  system { Main, Replier };
+  main Main;
+  check Reply;
+}

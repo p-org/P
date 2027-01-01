@@ -14,8 +14,8 @@ machine Main {
 
     start state Ask {
         entry {
-            nodes += (new Node());
-            nodes += (new Node());
+            nodes.add(new Node());
+            nodes.add(new Node());
             Tell(nodes, 1);
         }
         ignore eAsk;

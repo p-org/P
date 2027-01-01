@@ -6,10 +6,9 @@ machine Main {
     start state S {
         entry {
             var s: set[int];
-            var i: int;
-            s += (4);
-            s += (5);
-            foreach (i in s) { h(); }
+            s.add(4);
+            s.add(5);
+            for (i in s) { h(); }
         }
         ignore e;
     }
@@ -19,4 +18,7 @@ machine Main {
         assert d == 1;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

@@ -53,4 +53,8 @@ spec Lights observes eColor {
 
 invariant counted: Lights.greens >= 0;
 
-test tc [main = Main]: assert Lights in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check Lights;
+}

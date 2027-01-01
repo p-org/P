@@ -29,4 +29,7 @@ invariant no_limit: forall (i: int, m: Main) :: i + 1 > m.x || i < 9;
 invariant state_number: forall (m: Main) :: stateOf(m) + 1 > 0;
 invariant ghosts: forall (m: Main) :: m.g == 0;
 invariant only_unsent: forall (e: eGo) :: unsent e ==> e.payload == 1;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

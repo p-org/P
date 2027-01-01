@@ -9,10 +9,13 @@ machine Main {
             var v: seq[int];
             m[1] = 10;
             m[2] = 20;
-            v = values(m);
+            v = m.values();
             assert v[0] == 20;
         }
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

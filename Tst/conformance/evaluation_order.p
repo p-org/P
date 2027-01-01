@@ -23,9 +23,9 @@ machine Worker {
 
             // The index, then the value.
             a[Next()] = Next() * 10;
-            assert a[1] == 20 && a[2] == 0, format("a[i] = e: {0}", a);
+            assert a[1] == 20 && a[2] == 0, f"a[i] = e: {a}";
             m[Next()] = Next();
-            assert m[3] == 4, format("m[k] = e: {0}", m);
+            assert m[3] == 4, f"m[k] = e: {m}";
 
             // The variable is read before the call changes it.
             assert n + Next() == 9, "field + call";
@@ -38,27 +38,27 @@ machine Worker {
 
             // Adding to a collection reads the collection first.
             Reset();
-            a += (GrowA(), 5);
-            assert sizeof(a) == 4 && a[0] == 5, format("a += (i, v): {0}", a);
+            a.insert(GrowA(), 5);
+            assert a.size() == 4 && a[0] == 5, f"a += (i, v): {a}";
             s = default(set[int]);
-            s += (AddTo(1));
-            assert sizeof(s) == 1 && 2 in s, format("s += (e): {0}", s);
+            s.add(AddTo(1));
+            assert s.size() == 1 && 2 in s, f"s += (e): {s}";
             m = default(map[int, int]);
-            m += (PutM(1), 7);
-            assert sizeof(m) == 1 && m[2] == 7, format("m += (k, v): {0}", m);
+            m.insertNew(PutM(1), 7);
+            assert m.size() == 1 && m[2] == 7, f"m += (k, v): {m}";
             s = default(set[int]);
-            s += (1);
-            s += (2);
-            s -= (AddTo(1));
-            assert sizeof(s) == 1 && 1 in s, format("s -= (e): {0}", s);
+            s.add(1);
+            s.add(2);
+            s.remove(AddTo(1));
+            assert s.size() == 1 && 1 in s, f"s -= (e): {s}";
 
             // Also below the top level. The write goes to the collection as it is then.
             nested = default(map[int, seq[int]]);
             nested[1] = default(seq[int]);
             nested[2] = default(seq[int]);
-            nested[1] += (0, GrowNested());
-            assert sizeof(nested[1]) == 1 && nested[1][0] == 7, format("{0}", nested);
-            assert sizeof(nested[2]) == 1, format("{0}", nested);
+            nested[1].insert(0, GrowNested());
+            assert nested[1].size() == 1 && nested[1][0] == 7, f"{nested}";
+            assert nested[2].size() == 1, f"{nested}";
         }
     }
 
@@ -75,26 +75,26 @@ machine Worker {
 
     fun Three(v: int): seq[int] {
         var r: seq[int];
-        r += (0, v);
-        r += (1, v);
-        r += (2, v);
+        r.insert(0, v);
+        r.insert(1, v);
+        r.insert(2, v);
         return r;
     }
 
     // Contains the value of 'n' at the time of the call.
     fun Single(): set[int] {
         var r: set[int];
-        r += (n);
+        r.add(n);
         return r;
     }
 
     fun GrowA(): int {
-        a += (0, 99);
+        a.insert(0, 99);
         return 0;
     }
 
     fun AddTo(k: int): int {
-        s += (k);
+        s.add(k);
         return k + 1;
     }
 
@@ -104,8 +104,8 @@ machine Worker {
     }
 
     fun GrowNested(): int {
-        nested[1] += (0, 8);
-        nested[2] += (0, 9);
+        nested[1].insert(0, 8);
+        nested[2].insert(0, 9);
         return 7;
     }
 }
@@ -119,4 +119,7 @@ machine Main {
     }
 }
 
-test tcOrder [main=Main]: { Main, Worker };
+test tcOrder {
+  system { Main, Worker };
+  main Main;
+}

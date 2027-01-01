@@ -24,4 +24,7 @@ machine Main {
 }
 invariant peers_differ: forall (a: N, b: N) :: a != b ==> a.peer != b.peer && a.peer.peer != b;
 invariant told: forall (a: N) :: a.knows == (a.peer != default(N));
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

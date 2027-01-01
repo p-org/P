@@ -12,8 +12,11 @@ event eGo;
 machine Slow { var speed: int; start state S { entry { speed = 1; } ignore eGo; } }
 machine Fast { var speed: int; start state S { entry { speed = 9; } ignore eGo; } }
 machine Main { start state S { entry { send (new Slow()), eGo; } } }
-init-condition exists (f: Fast) :: f.speed == 0;
+init exists (f: Fast) :: f.speed == 0;
 invariant slow_ones: forall (s: Slow) :: s.speed == 5;
 invariant fast_ones: exists (f: Fast) :: f.speed == 0 || f.speed == 9;
 invariant all: forall (m: machine) :: m is Main || m is Fast;
-test tc [main=Main]: { Main, Fast -> Slow };
+test tc {
+  system replace Slow with Fast in { Main, Slow };
+  main Main;
+}

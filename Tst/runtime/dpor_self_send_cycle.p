@@ -34,4 +34,7 @@ machine Main {
     }
 }
 
-test tcSelfSendCycle [main=Main]: { Main, Poller, Late };
+test tcSelfSendCycle {
+  system { Main, Poller, Late };
+  main Main;
+}

@@ -17,7 +17,7 @@ machine Driver {
     start state S {
         entry {
             for (i in 0 ..< 3) {
-                nodes += (new Node());
+                nodes.add(new Node());
             }
             new Node();
             new FailureInjector(nodes, 2);
@@ -31,7 +31,7 @@ spec AtMostTwo observes eNodeFailed {
     start state S {
         on eNodeFailed do (node: machine) {
             assert node !in failed;
-            failed += (node);
+            failed.add(node);
             assert failed.size() <= 2;
         }
     }

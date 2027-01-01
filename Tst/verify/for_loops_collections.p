@@ -7,8 +7,8 @@ machine Main {
     var sum: int;
     start state S {
         entry {
-            ids += (3);
-            ids += (5);
+            ids.add(3);
+            ids.add(5);
             ages[1] = 10;
             ages[2] = 20;
             for (x in ids) { assert x in ids; }
@@ -25,7 +25,7 @@ machine Main {
             // The values are those from before the loop.
             var left = ages;
             for (k, v in left) {
-                left -= (k);
+                left.remove(k);
                 assert ages[k] == v && !(k in left);
             }
         }
@@ -33,4 +33,7 @@ machine Main {
     }
 }
 invariant positive: forall (m: Main) :: m.sum >= 0;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

@@ -10,5 +10,8 @@ machine Main {
 }
 invariant quorums_meet:
   forall (a: set[N], b: set[N]) ::
-    2 * sizeof(a) >= 4 && 2 * sizeof(b) >= 4 ==> exists (n: N) :: n in a && n in b;
-test tc [main=Main]: { Main, N };
+    2 * a.size() >= 4 && 2 * b.size() >= 4 ==> exists (n: N) :: n in a && n in b;
+test tc {
+  system { Main, N };
+  main Main;
+}

@@ -25,7 +25,7 @@ machine M(first: Light) {
         assert color == GREEN && GREEN == next && light != GREEN;
         assert color == Color.GREEN && light == Light.NONE;
         assert (light = NONE, n = 1) == (light = last, n = 1) && (NONE, 1) == (last, 1);
-        lights += (GREEN);
+        lights.add(GREEN);
         lights = {GREEN, NONE};
         assert GREEN in lights && Light.YELLOW !in lights;
         assert light in {GREEN, NONE} && color !in [NONE];

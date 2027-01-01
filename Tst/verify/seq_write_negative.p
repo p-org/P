@@ -6,11 +6,14 @@ machine Main {
     start state S {
         entry {
             var s: seq[int];
-            s += (0, 4);
+            s.insert(0, 4);
             s[-1] = 9;
             assert s[0] == 9;
         }
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

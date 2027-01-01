@@ -9,6 +9,9 @@ machine Main {
         on e do { if (count < limit) { count = count + 1; } }
     }
 }
-init-condition forall (m: Main) :: m.limit == 3;
+init forall (m: Main) :: m.limit == 3;
 invariant bounded: forall (m: Main) :: m.count <= m.limit && m.limit == 3;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

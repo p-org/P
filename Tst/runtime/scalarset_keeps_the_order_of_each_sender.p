@@ -14,30 +14,28 @@ event eB: machine;
 event eReady;
 event eStart;
 
-machine Worker {
+machine Worker(hub: machine, boss: machine) {
     start state S {
-        entry (arg: (hub: machine, boss: machine)) {
+        entry {
             if ($) {
-                send arg.hub, eA, this;
-                send arg.hub, eB, this;
+                send hub, eA, this;
+                send hub, eB, this;
             } else {
-                send arg.hub, eB, this;
-                send arg.hub, eA, this;
+                send hub, eB, this;
+                send hub, eA, this;
             }
-            send arg.boss, eReady;
+            send boss, eReady;
         }
     }
 }
 
-machine Hub [buffer = perSender] {
-    var aFirst: bool;
+machine Hub(aFirst: bool) [buffer = perSender] {
     var seen: set[machine];
     var matching: int;
 
     start state Filling {
         defer eA, eB;
-        entry (a: bool) {
-            aFirst = a;
+        entry {
         }
         on eStart goto Reading;
     }
@@ -53,7 +51,7 @@ machine Hub [buffer = perSender] {
 
     fun Note(from: machine, wanted: bool) {
         if (!(from in seen)) {
-            seen += (from);
+            seen.add(from);
             if (wanted) {
                 matching = matching + 1;
             }
@@ -65,8 +63,8 @@ machine Hub [buffer = perSender] {
 fun Boot(boss: machine, aFirst: bool): machine {
     var hub: machine;
     hub = new Hub(aFirst);
-    new Worker((hub = hub, boss = boss));
-    new Worker((hub = hub, boss = boss));
+    new Worker(hub = hub, boss = boss);
+    new Worker(hub = hub, boss = boss);
     return hub;
 }
 
@@ -104,5 +102,11 @@ machine MainB {
     }
 }
 
-test tcA [main=MainA]: { MainA, Hub, Worker };
-test tcB [main=MainB]: { MainB, Hub, Worker };
+test tcA {
+  system { MainA, Hub, Worker };
+  main MainA;
+}
+test tcB {
+  system { MainB, Hub, Worker };
+  main MainB;
+}

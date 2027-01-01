@@ -8,4 +8,8 @@ machine Main { start state S { entry { var c: machine; c = new Child(); announce
 spec W observes e1, e2 { var n: int; start state S {
     on e1 do { n = n + 1; } on e2 do { assert n == 1; } } }
 
-test tc [main=Main]: assert W in { Main, Child };
+test tc {
+  system { Main, Child };
+  main Main;
+  check W;
+}

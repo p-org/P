@@ -13,12 +13,12 @@ machine Store {
     start state Ready {
         entry {
             m[1] = "one";
-            s += (1);
+            s.add(1);
         }
         on eRemove do (k: int) {
-            m -= (k);
-            s -= (k);
-            print format("{0} {1}", m, s);
+            m.remove(k);
+            s.remove(k);
+            print f"{m} {s}";
             assert !(k in m) && !(k in s);
         }
     }
@@ -36,4 +36,7 @@ machine Main {
     }
 }
 
-test tcRemove [main=Main]: { Main, Store };
+test tcRemove {
+  system { Main, Store };
+  main Main;
+}

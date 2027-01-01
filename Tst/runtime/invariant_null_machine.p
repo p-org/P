@@ -13,4 +13,7 @@ machine Main {
   }
 }
 invariant positive: forall (m: Main) :: m.first.x >= 0;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

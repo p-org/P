@@ -35,4 +35,8 @@ machine Main {
     }
 }
 
-test tc [main = Main]: assert Finishes in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check Finishes;
+}

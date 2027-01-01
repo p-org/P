@@ -14,7 +14,7 @@ event eRaised: int;
 machine N {
   var got: set[int];
   start state S {
-    on eTake do (n: int) { got += (n); raise eRaised, n; }
+    on eTake do (n: int) { got.add(n); raise eRaised, n; }
     on eRaised do (n: int) { raise halt; }
     ignore eIgnore;
     defer eLate, eDrop;
@@ -40,4 +40,8 @@ invariant dropped_was_sent: forall (e: eDrop) :: sent e && !(received e);
 invariant late_was_not_taken: forall (e: eLate) :: sent e && !(received e);
 invariant announced_is_not_sent: !(exists (e: eTold) :: sent e);
 invariant raised_is_not_sent: !(exists (e: eRaised) :: sent e);
-test tc [main=Main]: assert Told in { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+  check Told;
+}

@@ -5,9 +5,9 @@
 
 // An `assume` before the `new` leaves the case out completely (SEMANTICS 2.1a).
 
-machine Worker {
+machine Worker(n: int) {
     start state S {
-        entry (n: int) {
+        entry {
             assert n != 2, "two is too many";
         }
     }
@@ -24,4 +24,7 @@ machine Main {
     }
 }
 
-test tcSetup [main=Main]: { Main, Worker };
+test tcSetup {
+  system { Main, Worker };
+  main Main;
+}

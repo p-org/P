@@ -26,4 +26,8 @@ spec Sum observes eIn, eOut {
 }
 invariant knows: (Sum is Some) == (exists (e: eIn) :: sent e);
 invariant balance: forall (m: Main) :: m.total == Sum.n;
-test tc [main=Main]: assert Sum in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check Sum;
+}

@@ -7,6 +7,9 @@
 //@ expect-property: init-condition 1: VIOLATED
 // Both are false. The axiom is reported, because a wrong axiom makes the conditions meaningless.
 machine Main { var x: int; start state S { entry { x = 1; } } }
-init-condition forall (m: Main) :: m.x == 0;
+init forall (m: Main) :: m.x == 0;
 axiom wrong: 1 > 2;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

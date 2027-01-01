@@ -26,4 +26,7 @@ machine Main {
     }
 }
 
-test tcSetup [main=Main]: { Main, Worker };
+test tcSetup {
+  system { Main, Worker };
+  main Main;
+}

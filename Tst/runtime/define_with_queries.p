@@ -24,7 +24,7 @@ machine Counter {
     start state Init {
         on eVote do (v: Voter) {
             assert v !in others(v) && others(v).size() == 2;
-            votes += (v);
+            votes.add(v);
             done = isQuorum(votes);
         }
     }

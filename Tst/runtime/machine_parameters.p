@@ -64,4 +64,7 @@ machine Main {
     }
 }
 
-test tc [main = Main]: { Main, Worker };
+test tc {
+  system { Main, Worker };
+  main Main;
+}

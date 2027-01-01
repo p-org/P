@@ -12,9 +12,9 @@ machine Node {
 
     on eAdd do (n) {
         if (n < 10) {
-            small += (n);
+            small.add(n);
         } else {
-            big += (n);
+            big.add(n);
         }
         seen[n] = 2 * n;
     }

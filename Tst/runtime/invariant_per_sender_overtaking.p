@@ -12,7 +12,7 @@ machine Sender(p: P) { start state S { entry { send p, eGo, 1; } } }
 machine Main {
   start state S { entry { var p: P = new P(); new Sender(p); new Sender(p); send p, eGo, 2; send p, eGo, 3; } }
 }
-invariant in_order: forall (a: eGo, b: eGo) :: a.payload == b.payload && a <~ b && received b ==> received a;
+invariant in_order: forall (a: eGo, b: eGo) :: a.payload == b.payload && a before b && received b ==> received a;
 invariant one_sender: forall (a: eGo, b: eGo) ::
   a.payload == 2 && b.payload == 3 && received b ==> received a;
 test tc { system { P, Sender, Main }; main Main; }

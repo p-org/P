@@ -29,4 +29,7 @@ machine Main {
     }
 }
 
-test tcAssume [main=Main]: { Main, Receiver };
+test tcAssume {
+  system { Main, Receiver };
+  main Main;
+}

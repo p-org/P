@@ -8,8 +8,11 @@
 event eGo;
 machine N {
   var xs: seq[int];
-  start state S { on eGo do { xs += (0, 0); xs += (0, 1); } }
+  start state S { on eGo do { xs.insert(0, 0); xs.insert(0, 1); } }
 }
 machine Main { start state S { entry { var n: N; n = new N(); send n, eGo; } } }
 invariant quotient: forall (n: N, k: int) :: k in n.xs ==> 10 / k == 1;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

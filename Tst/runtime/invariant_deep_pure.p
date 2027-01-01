@@ -10,7 +10,7 @@ machine Main {
   start state S {
     entry {
       var i: int; var sum: int;
-      while (i < 100) { sum = sum + i; xs += (i, i); sums += (i, sum); i = i + 1; }
+      while (i < 100) { sum = sum + i; xs.insert(i, i); sums.insert(i, sum); i = i + 1; }
     }
   }
 }
@@ -18,4 +18,7 @@ machine Main {
 pure right(m: Main, n: int): bool =
   n == 0 || (m.sums[n] == m.sums[n - 1] + m.xs[n] && right(m, n - 1));
 invariant sums: forall (m: Main) :: right(m, 99);
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

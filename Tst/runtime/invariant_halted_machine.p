@@ -8,4 +8,7 @@ event eGo;
 machine N { var x: int; start state S { on eGo do { x = 9; raise halt; } } }
 machine Main { start state S { entry { var n: N; n = new N(); send n, eGo; } } }
 invariant small: forall (n: N) :: n.x < 5;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

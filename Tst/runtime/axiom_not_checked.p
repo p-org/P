@@ -12,4 +12,7 @@ pure before_of(a: int, b: int): bool;
 axiom total: forall (a: Main, b: Main) :: before_of(1, 2) || a == b;
 axiom all_numbers: forall (i: int) :: i + 1 > i;
 axiom fine: forall (i: int) :: 0 <= i && i < 9 ==> i * i < 81;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

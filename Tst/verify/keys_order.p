@@ -8,9 +8,12 @@ machine Main {
             var m: map[int, int];
             m[1] = 1;
             m[2] = 1;
-            assert keys(m)[0] == 1;
+            assert m.keys()[0] == 1;
         }
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

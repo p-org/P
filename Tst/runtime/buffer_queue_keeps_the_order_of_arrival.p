@@ -12,7 +12,7 @@ machine Log [buffer = queue] {
 
     start state S {
         on eAppend do (n: int) {
-            assert n == last + 1, format("{0} after {1}", n, last);
+            assert n == last + 1, f"{n} after {last}";
             last = n;
         }
     }
@@ -40,4 +40,7 @@ machine Main {
     }
 }
 
-test tc [main=Main]: { Main, Second, Log };
+test tc {
+  system { Main, Second, Log };
+  main Main;
+}

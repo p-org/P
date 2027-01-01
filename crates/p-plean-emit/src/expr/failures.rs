@@ -1,14 +1,112 @@
-//! When an expression of a spec or of a query can be evaluated without an error.
+//! When an expression can be evaluated without an error.
 
-use p_ir::p_sema::hir::{CollectionOp, HirExpr, HirExprKind};
+use p_ir::p_sema::hir::{CollectionOp, HirExpr, HirExprKind, QueryOp};
 use p_ir::p_sema::literals::keys_to_compare;
 use p_ir::p_sema::ty::PType;
-use p_ir::p_sema::{BinOp, PureId};
+use p_ir::p_sema::{BinOp, PureId, QuantKind, UnaryOp};
 
-use super::{Cast, SpecExprCtx, built_in_works, cast_of, is_enum_value};
+use super::{Cast, SpecExprCtx, built_in_works, cast_of, closed, is_enum_value};
 use crate::checks::{can_fail, divides_by_zero};
 
 impl SpecExprCtx<'_> {
+    /// Says that `e` can be evaluated without an error and is true, for a place where nothing
+    /// follows it. Everything that is claimed or assumed has to be written this way: in Lean, `m[k]`
+    /// has some value for a missing key too, so `m[k] == m[k]` alone would be true.
+    pub(crate) fn emit_holds_open(&mut self, e: &HirExpr) -> String {
+        if !can_fail(self.core, e) {
+            return self.emit_prop_open(e);
+        }
+        match &e.kind {
+            HirExprKind::Binary { op, lhs, rhs }
+                if matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) =>
+            {
+                // The right side only runs if the left side does not decide.
+                let fine = self.no_failure(lhs);
+                let right = self.given(lhs, *op != BinOp::Or, &fine, |cx| cx.emit_holds_open(rhs));
+                let (left, sign) = match op {
+                    BinOp::And => return format!("({} ∧ {right})", self.emit_holds(lhs)),
+                    BinOp::Or => (self.emit_prop(lhs), "∨"),
+                    _ => (self.emit_prop(lhs), "→"),
+                };
+                and(fine, format!("({left} {sign} {right})"))
+            }
+            HirExprKind::If(parts) => {
+                let fine = self.no_failure(&parts[0]);
+                let cond = self.emit_prop(&parts[0]);
+                let then = self.given(&parts[0], true, &fine, |cx| cx.emit_holds(&parts[1]));
+                let other = self.given(&parts[0], false, &fine, |cx| cx.emit_holds(&parts[2]));
+                let either = format!("(({cond} → {then}) ∧ (¬ ({cond}) → {other}))");
+                and(fine, either)
+            }
+            HirExprKind::Quant {
+                kind: QuantKind::Forall,
+                body,
+                ..
+            }
+            | HirExprKind::NewSends { body, .. } => {
+                self.quantified(e, QuantKind::Forall, |cx| cx.emit_holds_open(body))
+            }
+            HirExprKind::Query(q) if q.op == QueryOp::All => self.query_holds(q),
+            _ => {
+                let fine = self.no_failure(e);
+                and(fine, self.emit_prop(e))
+            }
+        }
+    }
+
+    /// The same as a term that can stand inside a larger one.
+    pub(crate) fn emit_holds(&mut self, e: &HirExpr) -> String {
+        closed(self.emit_holds_open(e))
+    }
+
+    /// Runs `write` for a place that is only reached if evaluating `cond` gave `value`, which
+    /// needed `fine`.
+    pub(super) fn given(
+        &mut self,
+        cond: &HirExpr,
+        value: bool,
+        fine: &str,
+        write: impl FnOnce(&mut Self) -> String,
+    ) -> String {
+        let outer = self.given.len();
+        self.given.push(fine.into());
+        self.learn(cond, value);
+        let term = write(self);
+        self.given.truncate(outer);
+        term
+    }
+
+    /// Adds to `given` what follows from `e` being `value`.
+    fn learn(&mut self, e: &HirExpr, value: bool) {
+        match &e.kind {
+            HirExprKind::Binary {
+                op: op @ (BinOp::And | BinOp::Or),
+                lhs,
+                rhs,
+            } if (*op == BinOp::And) == value => {
+                self.learn(lhs, value);
+                self.learn(rhs, value);
+            }
+            HirExprKind::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => self.learn(expr, !value),
+            HirExprKind::Binary { op: BinOp::In, .. } if value => {
+                let known = self.emit_prop(e);
+                self.given.push(known);
+            }
+            _ => {}
+        }
+    }
+
+    /// `cond`, or "True" if the formula already says so here.
+    fn needed(&self, cond: String) -> String {
+        match self.given.contains(&cond) {
+            true => "True".into(),
+            false => cond,
+        }
+    }
+
     /// The condition for evaluating `e` without an error, or "True".
     pub(crate) fn no_failure(&mut self, e: &HirExpr) -> String {
         if !can_fail(self.core, e) {
@@ -20,7 +118,7 @@ impl SpecExprCtx<'_> {
             {
                 // The right side only runs if the left side does not decide.
                 let left = self.no_failure(lhs);
-                let right = self.no_failure(rhs);
+                let right = self.given(lhs, *op != BinOp::Or, &left, |cx| cx.no_failure(rhs));
                 let l = self.emit_prop(lhs);
                 let runs = if *op == BinOp::Or {
                     format!("¬ ({l})")
@@ -32,8 +130,8 @@ impl SpecExprCtx<'_> {
             HirExprKind::If(parts) => {
                 let fine = self.no_failure(&parts[0]);
                 let cond = self.emit_prop(&parts[0]);
-                let then = self.no_failure(&parts[1]);
-                let other = self.no_failure(&parts[2]);
+                let then = self.given(&parts[0], true, &fine, |cx| cx.no_failure(&parts[1]));
+                let other = self.given(&parts[0], false, &fine, |cx| cx.no_failure(&parts[2]));
                 let either = and(implies(&cond, then), implies(&format!("¬ ({cond})"), other));
                 return and(fine, either);
             }
@@ -43,11 +141,24 @@ impl SpecExprCtx<'_> {
                 for a in args {
                     fine = and(fine, self.no_failure(a));
                 }
+                if let Some(inlined) = self.try_inline_pure(*pure, args) {
+                    self.inline_stack.push(*pure);
+                    fine = and(fine, self.no_failure(&inlined));
+                    self.inline_stack.pop();
+                    return fine;
+                }
                 let args = self.pure_args(*pure, args);
                 return and(fine, self.pure_does_not_fail(*pure, args));
             }
-            // Only a proof looks at all values of a type, and there a missing key has some value.
-            HirExprKind::Quant { .. } => return "True".into(),
+            // No value may fail, whatever the others give.
+            HirExprKind::Quant { body, .. } | HirExprKind::NewSends { body, .. } => {
+                let mut fine = String::new();
+                let all = self.quantified(e, QuantKind::Forall, |cx| {
+                    fine = cx.no_failure(body);
+                    fine.clone()
+                });
+                return if fine == "True" { fine } else { closed(all) };
+            }
             _ => {}
         }
         let mut ok = "True".to_string();
@@ -56,8 +167,12 @@ impl SpecExprCtx<'_> {
         }
         match &e.kind {
             HirExprKind::Index { base, index } => {
-                let (b, i) = (self.emit_val(base), self.emit_val(index));
-                ok = and(ok, in_range(&base.ty, &b, &i));
+                let key = match &base.ty {
+                    PType::Map(k, _) => Some(k.as_ref()),
+                    _ => None,
+                };
+                let (b, i) = (self.emit_val(base), self.emit_ref_expected(index, key));
+                ok = and(ok, self.needed(in_range(&base.ty, &b, &i)));
             }
             HirExprKind::Binary {
                 op: BinOp::Div | BinOp::Mod,
@@ -87,7 +202,7 @@ impl SpecExprCtx<'_> {
                 args,
             } if matches!(e.ty, PType::Map(..)) => {
                 for (i, j) in keys_to_compare(args) {
-                    let (k, l) = (self.emit_val(&args[i]), self.emit_val(&args[j]));
+                    let (k, l) = (self.emit_ref(&args[i]), self.emit_ref(&args[j]));
                     ok = and(ok, format!("({k} ≠ {l})"));
                 }
             }
@@ -129,6 +244,7 @@ pub(crate) fn and(a: String, b: String) -> String {
     match (a.as_str(), b.as_str()) {
         ("True", _) => b,
         (_, "True") => a,
+        _ if a == b => a,
         _ => format!("({a} ∧ {b})"),
     }
 }

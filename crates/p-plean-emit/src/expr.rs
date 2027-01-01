@@ -167,7 +167,7 @@ pub(crate) fn pure_is_recursive(core: &CoreProgram, start: PureId) -> bool {
     false
 }
 
-fn collect_pure_callees(e: &HirExpr, out: &mut BTreeSet<PureId>) {
+pub(crate) fn collect_pure_callees(e: &HirExpr, out: &mut BTreeSet<PureId>) {
     if let HirExprKind::PureCall { pure, .. } = &e.kind {
         out.insert(*pure);
     }
@@ -457,6 +457,8 @@ pub(crate) struct SpecExprCtx<'a> {
     computes: bool,
     /// In an `init-condition`: every spec still has its first state.
     initial: bool,
+    /// What the formula around this place already says, as in `k in m ==> ..`.
+    given: Vec<String>,
 }
 
 impl<'a> SpecExprCtx<'a> {
@@ -486,6 +488,7 @@ impl<'a> SpecExprCtx<'a> {
             spec_code: false,
             computes: false,
             initial: false,
+            given: Vec::new(),
         }
     }
 
@@ -719,12 +722,7 @@ impl<'a> SpecExprCtx<'a> {
     /// A Lean binder reaches as far to the right as it can: without parentheses, `(exists x :: A)
     /// ==> B` becomes `∃ x, (A → B)`, which is a much weaker claim.
     pub(crate) fn emit_prop(&mut self, e: &HirExpr) -> String {
-        let prop = self.emit_prop_open(e);
-        if ["∀", "∃", "new_sends"].iter().any(|b| prop.starts_with(b)) {
-            format!("({prop})")
-        } else {
-            prop
-        }
+        closed(self.emit_prop_open(e))
     }
 
     /// Emits `e` as a Lean `Prop` term for a place where nothing follows it.
@@ -851,98 +849,11 @@ impl<'a> SpecExprCtx<'a> {
                 }
             },
             HirExprKind::Query(q) if q.op != QueryOp::Build => self.query(q, &e.ty),
-            HirExprKind::NewSends { binder, body } => {
-                let saved_active = self.active_names.clone();
-                let saved_renames = self.var_renames.clone();
-                let bname = self.alloc_binder_name(*binder);
-                let body_str = self.emit_prop_open(body);
-                self.active_names = saved_active;
-                self.var_renames = saved_renames;
-                format!("new_sends {bname} => {body_str}")
+            HirExprKind::NewSends { body, .. } => {
+                self.quantified(e, QuantKind::Forall, |cx| cx.emit_prop_open(body))
             }
-            HirExprKind::Quant {
-                kind,
-                diff,
-                binders,
-                body,
-            } => {
-                if *diff {
-                    return self.emit_diff_quant(*kind, binders, body);
-                }
-                let saved_active = self.active_names.clone();
-                let saved_renames = self.var_renames.clone();
-                let saved_wrappers = self.wrapper_binders.clone();
-                let saved_events = self.event_binders.clone();
-
-                let mut binder_strs = Vec::with_capacity(binders.len());
-                let mut exist = Vec::new();
-                for &vid in binders {
-                    let bname = self.alloc_binder_name(vid);
-                    let ty = self
-                        .core
-                        .vars
-                        .get(vid.0 as usize)
-                        .map(|v| v.ty.clone())
-                        .unwrap_or(PType::Int);
-                    // Inside stateless `paxiom`, never bind machine wrapper kinds (PLean rejects
-                    // machine kinds in `paxiom`); quantify over `PLean.MachineRef` instead.
-                    let ty_str = if self.state_binder.is_none() {
-                        self.types.format_ptype(self.core, &ty, false)
-                    } else {
-                        match ty {
-                            PType::NamedMachine(mid) => {
-                                self.wrapper_binders.insert(vid, mid);
-                                self.types.format_quant_binder_type(self.core, &ty)
-                            }
-                            PType::EventInstance(eid) => {
-                                self.event_binders.insert(vid, eid);
-                                if !self.in_loop_inv && !says_sent(*kind, body, vid) {
-                                    exist.push(self.occurred(&bname, body, vid));
-                                }
-                                self.types.format_quant_binder_type(self.core, &ty)
-                            }
-                            _ => {
-                                // A quantifier over events ranges over the messages sent so far.
-                                if matches!(ty, PType::Event)
-                                    && !self.in_loop_inv
-                                    && !says_sent(*kind, body, vid)
-                                {
-                                    exist.push(self.occurred(&bname, body, vid));
-                                }
-                                // PLean adds this condition for a machine kind, not for a bare
-                                // reference, which could be to a machine never created.
-                                if matches!(ty, PType::Machine) && !self.in_loop_inv {
-                                    exist.push(format!(
-                                        "stateOf {bname} {} ≠ none",
-                                        self.state_var()
-                                    ));
-                                }
-                                self.types.format_quant_binder_type(self.core, &ty)
-                            }
-                        }
-                    };
-                    binder_strs.push(format!("({bname} : {ty_str})"));
-                }
-
-                let body_str = self.emit_prop_open(body);
-
-                self.active_names = saved_active;
-                self.var_renames = saved_renames;
-                self.wrapper_binders = saved_wrappers;
-                self.event_binders = saved_events;
-
-                let (q, connective) = match kind {
-                    QuantKind::Forall => ("∀", "→"),
-                    QuantKind::Exists => ("∃", "∧"),
-                };
-                let guard: String = (exist.iter())
-                    .map(|g| format!("{g} {connective} "))
-                    .collect();
-                if guard.is_empty() {
-                    format!("{q} {}, {body_str}", binder_strs.join(" "))
-                } else {
-                    format!("{q} {}, {guard}({body_str})", binder_strs.join(" "))
-                }
+            HirExprKind::Quant { kind, body, .. } => {
+                self.quantified(e, *kind, |cx| cx.emit_prop_open(body))
             }
             HirExprKind::PureCall { pure, args } => {
                 if let Some(inlined) = self.try_inline_pure(*pure, args) {
@@ -957,6 +868,106 @@ impl<'a> SpecExprCtx<'a> {
                 }
             }
             _ => format!("({} = true)", self.emit_val(e)),
+        }
+    }
+
+    /// Writes the quantifier `e` as `shown`, with what `then` gives as its body. `then` runs where
+    /// the variables of `e` are in scope.
+    fn quantified(
+        &mut self,
+        e: &HirExpr,
+        shown: QuantKind,
+        then: impl FnOnce(&mut Self) -> String,
+    ) -> String {
+        let (kind, diff, binders, body) = match &e.kind {
+            HirExprKind::Quant {
+                kind,
+                diff,
+                binders,
+                body,
+            } => (kind, diff, binders, body),
+            HirExprKind::NewSends { binder, .. } => {
+                let outer = (self.active_names.clone(), self.var_renames.clone());
+                let name = self.alloc_binder_name(*binder);
+                let body = then(self);
+                (self.active_names, self.var_renames) = outer;
+                return format!("new_sends {name} => {body}");
+            }
+            _ => return then(self),
+        };
+        if *diff {
+            return self.emit_diff_quant(shown, binders, then);
+        }
+        let saved_active = self.active_names.clone();
+        let saved_renames = self.var_renames.clone();
+        let saved_wrappers = self.wrapper_binders.clone();
+        let saved_events = self.event_binders.clone();
+
+        let mut binder_strs = Vec::with_capacity(binders.len());
+        let mut exist = Vec::new();
+        for &vid in binders {
+            let bname = self.alloc_binder_name(vid);
+            let ty = self
+                .core
+                .vars
+                .get(vid.0 as usize)
+                .map(|v| v.ty.clone())
+                .unwrap_or(PType::Int);
+            // Inside stateless `paxiom`, never bind machine wrapper kinds (PLean rejects
+            // machine kinds in `paxiom`); quantify over `PLean.MachineRef` instead.
+            let ty_str = if self.state_binder.is_none() {
+                self.types.format_ptype(self.core, &ty, false)
+            } else {
+                match ty {
+                    PType::NamedMachine(mid) => {
+                        self.wrapper_binders.insert(vid, mid);
+                        self.types.format_quant_binder_type(self.core, &ty)
+                    }
+                    PType::EventInstance(eid) => {
+                        self.event_binders.insert(vid, eid);
+                        if !self.in_loop_inv && !says_sent(self.core, *kind, body, vid) {
+                            exist.push(self.occurred(&bname, body, vid));
+                        }
+                        self.types.format_quant_binder_type(self.core, &ty)
+                    }
+                    _ => {
+                        // A quantifier over events ranges over the messages sent so far.
+                        if matches!(ty, PType::Event)
+                            && !self.in_loop_inv
+                            && !says_sent(self.core, *kind, body, vid)
+                        {
+                            exist.push(self.occurred(&bname, body, vid));
+                        }
+                        // PLean adds this condition for a machine kind, not for a bare
+                        // reference, which could be to a machine never created.
+                        if matches!(ty, PType::Machine) && !self.in_loop_inv {
+                            exist.push(format!("stateOf {bname} {} ≠ none", self.state_var()));
+                        }
+                        self.types.format_quant_binder_type(self.core, &ty)
+                    }
+                }
+            };
+            binder_strs.push(format!("({bname} : {ty_str})"));
+        }
+
+        let body_str = then(self);
+
+        self.active_names = saved_active;
+        self.var_renames = saved_renames;
+        self.wrapper_binders = saved_wrappers;
+        self.event_binders = saved_events;
+
+        let (q, connective) = match shown {
+            QuantKind::Forall => ("∀", "→"),
+            QuantKind::Exists => ("∃", "∧"),
+        };
+        let guard: String = (exist.iter())
+            .map(|g| format!("{g} {connective} "))
+            .collect();
+        if guard.is_empty() {
+            format!("{q} {}, {body_str}", binder_strs.join(" "))
+        } else {
+            format!("{q} {}, {guard}({body_str})", binder_strs.join(" "))
         }
     }
 
@@ -980,7 +991,12 @@ impl<'a> SpecExprCtx<'a> {
         }
     }
 
-    fn emit_diff_quant(&mut self, kind: QuantKind, binders: &[VarId], body: &HirExpr) -> String {
+    fn emit_diff_quant(
+        &mut self,
+        kind: QuantKind,
+        binders: &[VarId],
+        then: impl FnOnce(&mut Self) -> String,
+    ) -> String {
         let saved_active = self.active_names.clone();
         let saved_renames = self.var_renames.clone();
         let saved_events = self.event_binders.clone();
@@ -1006,7 +1022,7 @@ impl<'a> SpecExprCtx<'a> {
             layers.push((bname, ev_guard));
         }
 
-        let mut acc = self.emit_prop_open(body);
+        let mut acc = then(self);
         for (bname, ev_guard) in layers.into_iter().rev() {
             match kind {
                 QuantKind::Forall => {
@@ -1735,9 +1751,7 @@ impl<'a> HandlerExprCtx<'a> {
             | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
             | HirExprKind::Received(_) => {
-                let mut sc = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
-                    .with_var_renames(self.var_renames.clone());
-                format!("decide ({})", sc.emit_prop(e))
+                format!("decide ({})", self.formula(e))
             }
             _ => self.emit_val(e),
         }
@@ -1848,13 +1862,20 @@ impl<'a> HandlerExprCtx<'a> {
             | HirExprKind::Inflight(_)
             | HirExprKind::Unsent(_)
             | HirExprKind::Sent(_)
-            | HirExprKind::Received(_) => {
-                let mut sc = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
-                    .with_var_renames(self.var_renames.clone());
-                sc.emit_prop(e)
-            }
+            | HirExprKind::Received(_) => self.formula(e),
             _ => format!("({} = true)", self.emit_val(e)),
         }
+    }
+
+    /// A formula about messages and machines, and an assertion in front of it if it can fail.
+    fn formula(&mut self, e: &HirExpr) -> String {
+        let mut cx = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
+            .with_var_renames(self.var_renames.clone());
+        let fine = cx.no_failure(e);
+        if fine != "True" {
+            self.hoisted.push(format!("assert {fine}"));
+        }
+        cx.emit_prop(e)
     }
 
     /// Emits `e` as a pure Lean value term inside a handler body, hoisting monadic operations
@@ -2475,6 +2496,14 @@ fn format_tuple_projection(base: &str, index: usize, len: usize) -> String {
     }
 }
 
+/// `prop` in parentheses if it starts with a binder, which would reach as far as it can.
+fn closed(prop: String) -> String {
+    match ["∀", "∃", "new_sends"].iter().any(|b| prop.starts_with(b)) {
+        true => format!("({prop})"),
+        false => prop,
+    }
+}
+
 /// Whether `x` asks if event `e` is `unsent`, itself or through a `pure` function.
 fn asks_unsent(core: &CoreProgram, x: &HirExpr, e: VarId, seen: &mut Vec<PureId>) -> bool {
     let is_e = |a: &HirExpr| matches!(a.kind, HirExprKind::Var(v) if v == e);
@@ -2495,15 +2524,16 @@ fn asks_unsent(core: &CoreProgram, x: &HirExpr, e: VarId, seen: &mut Vec<PureId>
 }
 
 /// Whether the body of a quantifier over event `e` already says that `e` was sent: `sent e && ..
-/// ==> ..` under `forall`, `sent e && ..` under `exists`.
-fn says_sent(kind: QuantKind, body: &HirExpr, e: VarId) -> bool {
-    fn conjunct(x: &HirExpr, e: VarId) -> bool {
+/// ==> ..` under `forall`, `sent e && ..` under `exists`. It has to say so before anything that can
+/// fail: no message that was never sent is looked at.
+fn says_sent(core: &CoreProgram, kind: QuantKind, body: &HirExpr, e: VarId) -> bool {
+    fn conjunct(core: &CoreProgram, x: &HirExpr, e: VarId) -> bool {
         match &x.kind {
             HirExprKind::Binary {
                 op: BinOp::And,
                 lhs,
                 rhs,
-            } => conjunct(lhs, e) || conjunct(rhs, e),
+            } => conjunct(core, lhs, e) || (!can_fail(core, lhs) && conjunct(core, rhs, e)),
             HirExprKind::Sent(m)
             | HirExprKind::Inflight(m)
             | HirExprKind::Received(m)
@@ -2519,9 +2549,9 @@ fn says_sent(kind: QuantKind, body: &HirExpr, e: VarId) -> bool {
                 lhs,
                 ..
             },
-        ) => conjunct(lhs, e),
+        ) => conjunct(core, lhs, e),
         (QuantKind::Forall, _) => false,
-        (QuantKind::Exists, _) => conjunct(body, e),
+        (QuantKind::Exists, _) => conjunct(core, body, e),
     }
 }
 

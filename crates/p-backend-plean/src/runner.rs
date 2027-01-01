@@ -330,6 +330,10 @@ fn inspect_proof(
     ProofFacts { check, changed }
 }
 
+const NO_PROOF: &str = "no proof covers it";
+const NEEDS_VALUES: &str = "It also says that everything in it has a value, which `m[k]` has only \
+                            if the key is there. Say when it is, as in `k in m ==> m[k] > 0`";
+
 /// Turns an `Incomplete` report into a PASS if the finished proof covers everything the model
 /// states, and otherwise says what is missing.
 pub fn decide_verdict(
@@ -347,7 +351,8 @@ pub fn decide_verdict(
             let covered = check.safe && check.covered.contains(&c.lean_name);
             let reason = match (&c.meaningless, covered) {
                 (Some(why), _) => Some(why.clone()),
-                (None, false) => Some("no proof covers it".to_string()),
+                (None, false) if c.needs_values => Some(format!("{NO_PROOF}. {NEEDS_VALUES}")),
+                (None, false) => Some(NO_PROOF.to_string()),
                 (None, true) if !facts.changed.is_empty() => {
                     Some("the proof is about a changed system".to_string())
                 }

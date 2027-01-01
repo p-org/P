@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! //@ verify: pass | fail | incomplete | unsupported
-//! //@ check: pass | fail | skip
+//! //@ check: pass | fail | skip [options of p check]
 //! ```
 //!
 //! `fail` means that a proof obligation failed, not that Lean rejected the generated file.
@@ -21,6 +21,7 @@ use p_backend_plean::{
 };
 use p_driver::verify::{VerifyReport, VerifyVerdict};
 use p_driver::{CompileOptions, MemHost, run_cli};
+use serde_json::Value;
 
 /// Each verification runs several Lean processes.
 const AT_ONCE: usize = 4;
@@ -30,6 +31,7 @@ struct Case {
     src: String,
     verify: String,
     check: String,
+    check_options: Vec<String>,
 }
 
 fn cases() -> Vec<Case> {
@@ -52,10 +54,13 @@ fn cases() -> Vec<Case> {
         .iter()
         .map(|p| {
             let src = fs::read_to_string(p).unwrap();
+            let check = header(&src, "check", p);
+            let mut words = check.split_whitespace().map(String::from);
             Case {
                 name: p.file_stem().unwrap().to_string_lossy().into_owned(),
                 verify: header(&src, "verify", p),
-                check: header(&src, "check", p),
+                check: words.next().unwrap_or_default(),
+                check_options: words.collect(),
                 src,
             }
         })
@@ -122,15 +127,47 @@ fn checker_verdicts_match_the_headers() {
             "skip" => continue,
             other => panic!("{}: unknown verdict '{other}'", case.name),
         };
-        let mut host = MemHost::new();
-        host.add_file("/work/M.p", case.src.as_str());
-        let args = ["check", "-pf", "/work/M.p", "-tc", "tc", "-s", "100"];
-        let code = run_cli(args.map(String::from), &mut host);
+        let (code, _) = check(&case, &case.check_options);
         if code != expected {
             problems.push(format!("{}: exit code {code}, not {expected}", case.name));
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The exit code of `p check` and what it prints.
+fn check(case: &Case, options: &[String]) -> (i32, String) {
+    let mut host = MemHost::new();
+    host.add_file("/work/M.p", case.src.as_str());
+    let args = ["check", "-pf", "/work/M.p", "-tc", "tc", "-s", "100"].map(String::from);
+    let code = run_cli(args.into_iter().chain(options.iter().cloned()), &mut host);
+    (code, host.stdout.clone())
+}
+
+/// A proof says that an invariant has a value in every state and is true.
+#[test]
+fn checker_finds_no_fault_in_proved_invariants() {
+    let (mut evaluated, mut problems) = (0, Vec::new());
+    for case in (cases().iter()).filter(|c| c.verify == "pass" && c.check != "skip") {
+        let options = ["--invariants", "--json"].map(String::from);
+        let report: Value = serde_json::from_str(&check(case, &options).1).unwrap();
+        for p in report["reports"][0]["properties"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if p["kind"] != "invariant" {
+                continue;
+            }
+            match p["status"].as_str() {
+                Some("held") => evaluated += 1,
+                Some("not_checked") => {}
+                other => problems.push(format!("{}: {}: {other:?}", case.name, p["name"])),
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(evaluated > 80, "only {evaluated} invariants were evaluated");
 }
 
 #[test]

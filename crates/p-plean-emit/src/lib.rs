@@ -76,6 +76,8 @@ pub struct LeanClaim {
     pub span: Span,
     /// Set when a Lean proof of the definition would say nothing about the P model, and why.
     pub meaningless: Option<String>,
+    /// It reads something like `m[k]` at a place where it does not say that the key is there.
+    pub needs_values: bool,
 }
 
 /// Something the P model states that the generated Lean does not check.

@@ -26,8 +26,8 @@ use p_ir::{CoreProgram, IrMachine, IrVar};
 use p_span::Span;
 
 use crate::NotCovered;
-use crate::checks::{can_fail, children, global_names};
-use crate::expr::{PureMeta, SpecExprCtx, and, expr_uses_world_state, in_range, pure_is_recursive};
+use crate::checks::{children, endless_check, global_names};
+use crate::expr::{PureMeta, SpecExprCtx, and, expr_uses_world_state, in_range};
 use crate::types::{TypeRegistry, is_extensional_container, sanitize_ident};
 use crate::writer::LeanWriter;
 
@@ -780,17 +780,12 @@ impl<'a> Lowering<'a> {
             HirExprKind::PureCall { pure, .. } if self.pures.state_dep_pures.contains(pure) => {
                 return Some("reads the state of machines or messages");
             }
-            HirExprKind::PureCall { pure, .. }
-                if pure_is_recursive(self.core, *pure) && can_fail(self.core, e) =>
-            {
+            HirExprKind::PureCall { pure, .. } if endless_check(self.core, *pure).is_some() => {
                 return Some("calls a function that calls itself and can fail");
             }
-            HirExprKind::Quant { binders, body, .. } => {
+            HirExprKind::Quant { binders, .. } => {
                 if !quantifiers {
                     return Some("decides on a quantified formula");
-                }
-                if can_fail(self.core, body) {
-                    return Some("has a lookup inside a quantifier");
                 }
                 let over_world = (binders.iter())
                     .filter_map(|b| self.core.vars.get(b.0 as usize))

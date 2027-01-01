@@ -17,11 +17,12 @@ use p_ir::{CoreProgram, IrFun};
 use p_span::Span;
 
 use crate::expr::{
-    Cast, PureMeta, cast_of, int_literal, is_integer, pure_is_recursive, resolve_interface_machine,
+    Cast, PureMeta, cast_of, collect_pure_callees, int_literal, is_integer, pure_is_recursive,
+    resolve_interface_machine,
 };
 use crate::stmt::uses_plean_spec;
 use crate::types::sanitize_ident;
-use crate::verif::fields_with_init_condition;
+use crate::verif::{fields_with_init_condition, has_usable_ensures};
 
 /// The Lean names a P name must not hide: everything the module declares at its top level.
 pub(crate) fn global_names(core: &CoreProgram) -> BTreeMap<String, (&'static str, Span)> {
@@ -56,6 +57,7 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
     let mut c = Checker {
         diags,
         in_spec: false,
+        in_pure: false,
         in_loop: false,
         core,
         reads_state: PureMeta::analyze(core).state_dep_pures,
@@ -150,8 +152,16 @@ pub(crate) fn check_model(core: &CoreProgram, diags: &mut Vec<Diagnostic>) {
     for body in (v.invariants.iter().map(|x| &x.body))
         .chain(v.axioms.iter().map(|x| &x.body))
         .chain(v.inits.iter().map(|x| &x.body))
-        .chain(core.pures.iter().filter_map(|p| p.body.as_ref()))
+        .chain(
+            (core.funs.iter())
+                .filter(|f| has_usable_ensures(core, f))
+                .flat_map(|f| f.requires.iter().chain(&f.ensures)),
+        )
     {
+        c.expr(body);
+    }
+    c.in_pure = true;
+    for body in core.pures.iter().filter_map(|p| p.body.as_ref()) {
         c.expr(body);
     }
 
@@ -246,6 +256,8 @@ struct Checker<'a> {
     diags: &'a mut Vec<Diagnostic>,
     /// Inside an invariant, axiom, `init-condition`, loop invariant or pure function.
     in_spec: bool,
+    /// In a `pure` function. What can fail there is checked where the function is called.
+    in_pure: bool,
     in_loop: bool,
     core: &'a CoreProgram,
     /// The pure functions that read the state of machines or messages.
@@ -610,17 +622,6 @@ impl Checker<'_> {
                 e.span,
                 "the elements of a set have another order in Lean, which can change the sum".into(),
             ),
-            HirExprKind::Collection {
-                op: CollectionOp::Literal,
-                args,
-            } if self.in_spec && matches!(e.ty, PType::Map(..)) => {
-                if let Some(&(_, key)) = keys_to_compare(args).first() {
-                    self.report(
-                        args[key].span,
-                        "Lean cannot check here that this key is not in the map yet".into(),
-                    );
-                }
-            }
             HirExprKind::Keys(_) | HirExprKind::Values(_) => self.report(
                 e.span,
                 "'keys' and 'values' as a sequence have another order in Lean; use them only \
@@ -631,19 +632,11 @@ impl Checker<'_> {
                 e.span,
                 "the elements of a set have another order in Lean, so it cannot be indexed".into(),
             ),
-            HirExprKind::Cast { expr, target, .. } => match cast_of(&expr.ty, target) {
-                None => self.report(
+            HirExprKind::Cast { expr, target, .. } if cast_of(&expr.ty, target).is_none() => self
+                .report(
                     e.span,
                     "Lean cannot check this cast, which fails if the value has another type".into(),
                 ),
-                Some(Cast::IntToEnum(_)) if self.in_spec => self.report(
-                    e.span,
-                    "a number that no element of the enum has would get a value here in Lean; \
-                     cast the enum to 'int' instead"
-                        .into(),
-                ),
-                Some(_) => {}
-            },
             HirExprKind::StateOf(_) => self.report(
                 e.span,
                 "a state is not a number in PLean: name it, as in 'm is Idle', or compare two \
@@ -665,16 +658,16 @@ impl Checker<'_> {
                         .into(),
                 );
             }
-            HirExprKind::PureCall { pure, .. }
-                if !self.in_spec
-                    && pure_is_recursive(self.core, *pure)
-                    && can_fail(self.core, e) =>
-            {
-                let name = &self.core.pures[pure.0 as usize].name;
-                self.report(
-                    e.span,
-                    format!("PLean cannot check that '{name}' does not fail, as it calls itself"),
-                );
+            HirExprKind::PureCall { pure, .. } if !self.in_pure => {
+                if let Some(f) = endless_check(self.core, *pure) {
+                    let name = &self.core.pures[f.0 as usize].name;
+                    self.report(
+                        e.span,
+                        format!(
+                            "PLean cannot check that '{name}' does not fail, as it calls itself"
+                        ),
+                    );
+                }
             }
             HirExprKind::Format { args, .. } if !args.is_empty() => self.report(
                 e.span,
@@ -699,6 +692,25 @@ fn any_order(e: &HirExpr) -> &HirExpr {
         HirExprKind::Keys(m) | HirExprKind::Values(m) => m,
         _ => e,
     }
+}
+
+/// The function that `f` is or calls that can fail and calls itself. There is no formula for when
+/// it works.
+pub(crate) fn endless_check(core: &CoreProgram, f: PureId) -> Option<PureId> {
+    let mut seen = BTreeSet::from([f]);
+    let mut todo = vec![f];
+    while let Some(f) = todo.pop() {
+        let Some(body) = &core.pures[f.0 as usize].body else {
+            continue;
+        };
+        if pure_is_recursive(core, f) && can_fail(core, body) {
+            return Some(f);
+        }
+        let mut called = BTreeSet::new();
+        collect_pure_callees(body, &mut called);
+        todo.extend(called.into_iter().filter(|g| seen.insert(*g)));
+    }
+    None
 }
 
 /// Whether evaluating `e` can fail, itself or in the pure functions it calls.

@@ -11,6 +11,9 @@ machine Main {
         ignore eVote;
     }
 }
-Theorem T { invariant positive: forall (e: eVote) :: e.n > 0; }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+theorem T { invariant positive: forall (e: eVote) :: e.n > 0; }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

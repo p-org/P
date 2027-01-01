@@ -9,13 +9,16 @@ machine Main {
             var y: map[int, set[int]];
             x[0] = default(set[int]);
             y[0] = default(set[int]);
-            x[0] += (1);
-            x[0] += (2);
-            y[0] += (2);
-            y[0] += (1);
+            x[0].add(1);
+            x[0].add(2);
+            y[0].add(2);
+            y[0].add(1);
             assert x != y;
         }
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

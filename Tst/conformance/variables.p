@@ -37,7 +37,7 @@ machine Worker {
         entry {
             if (count == -3) {
                 assert limit == 10 && name == "abc" && color == GREEN && on1;
-                assert ratio == -2.5, format("{0}", ratio);
+                assert ratio == -2.5, f"{ratio}";
                 assert small + 2147483647 == -1;
                 assert point.x == 4 && point.color == GREEN;
                 assert pair.0 == 7 && pair.1;
@@ -53,7 +53,7 @@ machine Worker {
 
             Blocks();
             var total = Loops(4);
-            assert total == 4 * 5, format("{0}", total);
+            assert total == 4 * 5, f"{total}";
             assert Early(3) == 3 && Early(-3) == 0;
 
             // A value is computed when the declaration runs, once, and in order.
@@ -63,8 +63,8 @@ machine Worker {
             assert first == 1 && second == 23 && calls == 3;
 
             var copy = log;
-            log += (0, 1);
-            assert sizeof(copy) == 0 && sizeof(log) == 1;
+            log.insert(0, 1);
+            assert copy.size() == 0 && log.size() == 1;
 
             var p: tPoint = (x = first, color = GREEN);
             send out, eBack, p.x;
@@ -110,7 +110,7 @@ machine Worker {
             assert v == 2.5;
         }
         var v: seq[int];
-        assert sizeof(v) == 0;
+        assert v.size() == 0;
     }
 
     // Without a value, a variable has the default of its type each time.
@@ -122,7 +122,7 @@ machine Worker {
             var a, b: int;
             var names: set[string];
             var where: tPoint;
-            assert fresh == 0 && a == 0 && b == 0 && sizeof(names) == 0 && where.x == 0;
+            assert fresh == 0 && a == 0 && b == 0 && names.size() == 0 && where.x == 0;
             assert where.color == RED;
             i = i + 1;
             if (i > n) {
@@ -131,7 +131,7 @@ machine Worker {
             fresh = 5;
             a = 1;
             b = 2;
-            names += ("x");
+            names.add("x");
             where.x = 9;
             where.color = GREEN;
             if (i == 2) {
@@ -198,4 +198,8 @@ spec Watch observes eLog, ePoint {
     }
 }
 
-test tcVariables [main=Main]: assert Watch in { Main, Worker };
+test tcVariables {
+  system { Main, Worker };
+  main Main;
+  check Watch;
+}

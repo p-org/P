@@ -46,4 +46,8 @@ machine Main {
     }
 }
 
-test tcBetween [main=Main]: assert Closed in { Main, Spinner };
+test tcBetween {
+  system { Main, Spinner };
+  main Main;
+  check Closed;
+}

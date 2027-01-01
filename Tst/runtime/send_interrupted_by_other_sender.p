@@ -29,18 +29,18 @@ machine Collector {
     }
 }
 
-machine First {
+machine First(c: machine) {
     start state S {
-        entry (c: machine) {
+        entry {
             send c, e1;
             send c, e2;
         }
     }
 }
 
-machine Second {
+machine Second(c: machine) {
     start state S {
-        entry (c: machine) {
+        entry {
             send c, e3;
         }
     }
@@ -57,4 +57,7 @@ machine Main {
     }
 }
 
-test tcInterrupted [main=Main]: { Main, Collector, First, Second };
+test tcInterrupted {
+  system { Main, Collector, First, Second };
+  main Main;
+}

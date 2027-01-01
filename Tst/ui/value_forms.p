@@ -63,7 +63,7 @@ machine Main {
         assert !(if (n > 1) true else false) || n > 1;
         assert (if (n > 1) n else 0) in {0, 1, 2};
         // The value that has a type gives it to the other one.
-        assert sizeof(if (n > 1) [] else tags) == 0 && [] == (if (n > 1) [] else tags);
+        assert (if (n > 1) [] else tags).size() == 0 && [] == (if (n > 1) [] else tags);
         assert GREEN == (if (n > 1) GREEN else light) && light in (if (n > 1) lights else {});
         assert (if (n > 1) GREEN else light) == light && (if (n > 1) tags else []) != [];
     }

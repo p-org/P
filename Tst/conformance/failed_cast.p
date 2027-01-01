@@ -14,10 +14,9 @@ machine Summer {
         on ePut do (items: seq[any]) {
             var v: any;
             var xs: seq[int];
-            var x: int;
             v = items;
             xs = v as seq[int];
-            foreach (x in xs) { total = total + x; }
+            for (x in xs) { total = total + x; }
             send this, eSum, total;
         }
         on eSum do (n: int) { assert n == total; }
@@ -31,14 +30,17 @@ machine Main {
             var good: seq[any];
             var bad: seq[any];
             s = new Summer();
-            good += (0, 1);
-            good += (1, 2);
+            good.insert(0, 1);
+            good.insert(1, 2);
             send s, ePut, good;
-            bad += (0, 1);
-            bad += (1, true);
+            bad.insert(0, 1);
+            bad.insert(1, true);
             send s, ePut, bad;
         }
     }
 }
 
-test tcCast [main=Main]: { Main, Summer };
+test tcCast {
+  system { Main, Summer };
+  main Main;
+}

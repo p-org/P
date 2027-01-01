@@ -26,4 +26,7 @@ machine Main {
     }
 }
 
-test tcFails [main=Main]: { Main, Worker };
+test tcFails {
+  system { Main, Worker };
+  main Main;
+}

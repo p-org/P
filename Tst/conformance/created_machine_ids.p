@@ -12,17 +12,16 @@ event eStart: int;
 event ePing: (from: machine, round: int);
 event ePong: machine;
 
-machine Worker {
-    var role: Role;
+machine Worker(role: Role) {
     start state Ready {
-        entry (r: Role) { role = r; }
+        entry { }
         on ePing do (p: (from: machine, round: int)) { send p.from, ePong, this; }
     }
 }
 
-machine Logger {
+machine Logger(name: string, limits: seq[int]) {
     start state Ready {
-        entry (c: tConfig) { assert c.name == "log" && sizeof(c.limits) == 2; }
+        entry { assert name == "log" && limits.size() == 2; }
         on ePing do (p: (from: machine, round: int)) { }
     }
 }
@@ -35,23 +34,22 @@ machine Manager {
     start state Ready {
         on eStart do (n: int) {
             var i: int;
-            var w: machine;
             var limits: seq[int];
-            limits += (0, 10);
-            limits += (1, 20);
-            logger = new Logger((name = "log", limits = limits));
+            limits.insert(0, 10);
+            limits.insert(1, 20);
+            logger = new Logger(name = "log", limits = limits);
             while (i < n) {
-                workers += (i, new Worker(RoleOf(i)));
+                workers.insert(i, new Worker(RoleOf(i)));
                 i = i + 1;
             }
-            foreach (w in workers) {
+            for (w in workers) {
                 assert w != null && w != this && w != logger;
                 send w, ePing, (from = this, round = i);
             }
             send logger, ePing, (from = this, round = 0);
             send makeWorker(BACKUP), ePing, (from = this, round = 9);
         }
-        on ePong do (w: machine) { pongs += (w); }
+        on ePong do (w: machine) { pongs.add(w); }
     }
 
     fun RoleOf(i: int): Role {
@@ -72,4 +70,7 @@ machine Main {
     }
 }
 
-test tcCreate [main=Main]: { Main, Manager, Worker, Logger };
+test tcCreate {
+  system { Main, Manager, Worker, Logger };
+  main Main;
+}

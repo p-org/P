@@ -20,12 +20,10 @@ machine Aggregator {
     }
 }
 
-machine Sensor {
-    var agg: Aggregator;
+machine Sensor(agg: Aggregator) {
 
     start state SendReadings {
-        entry (a: Aggregator) {
-            agg = a;
+        entry {
             send agg, eReading, 1;
             send agg, eReading, 2;
             goto Done;
@@ -46,4 +44,7 @@ machine Main {
     }
 }
 
-test tcCommutingActors [main=Main]: { Main, Aggregator, Sensor };
+test tcCommutingActors {
+  system { Main, Aggregator, Sensor };
+  main Main;
+}

@@ -11,6 +11,9 @@ machine Main {
         ignore e;
     }
 }
-Theorem T { invariant other: exists (x: machine) :: !(x is Main); }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+theorem T { invariant other: exists (x: machine) :: !(x is Main); }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

@@ -18,14 +18,14 @@ machine Server {
   var grants: int;
   start state S {
     on eAcq do (p: (who: Client)) {
-      if (busy) { waiting += (sizeof(waiting), p.who); }
+      if (busy) { waiting.append(p.who); }
       else { busy = true; give(p.who); }
     }
     on eRel do (p: (who: Client)) {
       var next: Client;
-      if (sizeof(waiting) > 0) {
+      if (waiting.size() > 0) {
         next = waiting[0];
-        waiting -= (0);
+        waiting.removeAt(0);
         give(next);
       } else { busy = false; }
     }
@@ -37,12 +37,11 @@ machine Server {
   }
 }
 
-machine Client {
+machine Client(server: Server) {
   start state Init {
-    entry (s: Server) { server = s; send s, eAcq, (who = this,); }
+    entry { send server, eAcq, (who = this,); }
     on eGrant do { send server, eRel, (who = this,); }
   }
-  var server: Server;
 }
 
 machine Main {
@@ -54,7 +53,10 @@ machine Main {
 invariant one_grant: forall (a: eGrant, b: eGrant) :: inflight a && inflight b ==> a == b;
 invariant grant_numbers: forall (e: eGrant, s: Server) :: sent e ==> 0 < e.n && e.n <= s.grants;
 invariant waiting_is_not_holder:
-  forall (s: Server, i: int) :: 0 <= i && i < sizeof(s.waiting) ==> s.waiting[i] != s.holder;
-invariant order: forall (a: eGrant, b: eGrant) :: a <~ b ==> a.n < b.n;
+  forall (s: Server, i: int) :: 0 <= i && i < s.waiting.size() ==> s.waiting[i] != s.holder;
+invariant order: forall (a: eGrant, b: eGrant) :: a before b ==> a.n < b.n;
 
-test tc [main=Main]: { Main, Server, Client };
+test tc {
+  system { Main, Server, Client };
+  main Main;
+}

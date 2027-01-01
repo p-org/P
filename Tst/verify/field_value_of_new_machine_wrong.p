@@ -18,7 +18,7 @@ machine Main {
     on eGo do { new Node(); }
 }
 
-init-condition forall (m: machine) :: m is Main;
+init forall (m: machine) :: m is Main;
 
 invariant zero: forall (n: Node) :: n.count == 0;
 

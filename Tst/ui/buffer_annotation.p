@@ -31,7 +31,7 @@ machine Gossip [buffer=bag] {
             var queue: seq[int];
             var bag: int;
             buffer = bag;
-            queue += (0, buffer);
+            queue.insert(0, buffer);
         }
         ignore eAck;
     }

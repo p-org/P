@@ -25,7 +25,7 @@ spec Last(start_at: int) observes eTotal {
 machine Driver(totals: seq[int]) {
   start state S { entry { for (total in totals) { announce eTotal, total; } } }
 }
-init-condition Upto.most > 2;
+init Upto.most > 2;
 reachable full: Upto is Full;
 reachable pair_9_7: Upto.most == 9 && Last.start_at == 7 && Last.last == 4;
 reachable pair_9_0: Upto.most == 9 && Last.start_at == 0;

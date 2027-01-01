@@ -33,9 +33,9 @@ machine Coordinator {
     }
 }
 
-machine Voter {
+machine Voter(coordinator: machine) {
     start state S {
-        entry (coordinator: machine) {
+        entry {
             send coordinator, eVote;
         }
     }
@@ -52,4 +52,7 @@ machine Main {
     }
 }
 
-test tc [main = Main]: { Main, Coordinator, Voter };
+test tc {
+  system { Main, Coordinator, Voter };
+  main Main;
+}

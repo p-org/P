@@ -9,4 +9,7 @@ machine Main {
         on e do { var x = log.popFront(); }
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

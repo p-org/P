@@ -23,12 +23,10 @@ machine Coordinator {
     }
 }
 
-machine Worker {
-    var coord: Coordinator;
+machine Worker(coord: Coordinator) {
 
     start state Init {
-        entry (c: Coordinator) {
-            coord = c;
+        entry {
             send coord, eWork, this;
             goto WaitingAck;
         }
@@ -56,4 +54,7 @@ machine Main {
     }
 }
 
-test tcScalarsetWorkers [main=Main]: { Main, Coordinator, Worker };
+test tcScalarsetWorkers {
+  system { Main, Coordinator, Worker };
+  main Main;
+}

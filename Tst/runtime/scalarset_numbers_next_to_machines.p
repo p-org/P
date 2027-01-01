@@ -8,13 +8,11 @@
 event eGo;
 event eDone: (from: machine, round: int);
 
-machine Worker {
-    var boss: machine;
+machine Worker(boss: machine) {
     var round: int;
 
     start state S {
-        entry (x: machine) {
-            boss = x;
+        entry {
             send this, eGo;
         }
         on eGo do {
@@ -45,4 +43,7 @@ machine Main {
     }
 }
 
-test tc [main = Main]: { Main, Worker };
+test tc {
+  system { Main, Worker };
+  main Main;
+}

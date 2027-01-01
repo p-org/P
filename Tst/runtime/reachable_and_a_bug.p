@@ -11,4 +11,7 @@ machine Main {
   start state S { entry { send this, eGo; } on eGo do { assert false, "wrong"; } }
 }
 reachable never: exists (m: Main) :: m.x == 1;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

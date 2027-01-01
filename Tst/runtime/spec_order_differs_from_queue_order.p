@@ -16,11 +16,11 @@ spec SameOrder observes eReq, eTaken {
 
     start state S {
         on eReq do (id: int) {
-            pending += (sizeof(pending), id);
+            pending.append(id);
         }
         on eTaken do (id: int) {
             assert pending[0] == id, "taken before the message that was sent first";
-            pending -= (0);
+            pending.removeAt(0);
         }
     }
 }
@@ -33,10 +33,10 @@ machine Server {
     }
 }
 
-machine Client {
+machine Client(server: machine, id: int) {
     start state S {
-        entry (arg: (server: machine, id: int)) {
-            send arg.server, eReq, arg.id;
+        entry {
+            send server, eReq, id;
         }
     }
 }
@@ -46,10 +46,14 @@ machine Main {
         entry {
             var s: machine;
             s = new Server();
-            new Client((server = s, id = 1));
-            new Client((server = s, id = 2));
+            new Client(server = s, id = 1);
+            new Client(server = s, id = 2);
         }
     }
 }
 
-test tcOrder [main=Main]: assert SameOrder in { Main, Server, Client };
+test tcOrder {
+  system { Main, Server, Client };
+  main Main;
+  check SameOrder;
+}

@@ -6,10 +6,13 @@ machine Main {
     start state S {
         entry {
             send this, e, 5;
-            receive { case e: (v: int) { return; } }
+            receive { case e (v: int) { return; } }
             assert false;
         }
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

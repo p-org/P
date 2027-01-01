@@ -11,7 +11,7 @@ machine M {
         var guess = NONE; //~ ERROR E0102: 'NONE' is a value of 'Color' and 'Light'
         var color: Color = YELLOW; //~ ERROR E0201: type mismatch: expected 'Color', found 'Light'
         any1 = GREEN; //~ ERROR E0102: 'GREEN' is a value of 'Color' and 'Light'
-        print format("{0}", NONE); //~ ERROR E0102: 'NONE' is a value of 'Color' and 'Light'
+        print f"{NONE}"; //~ ERROR E0102: 'NONE' is a value of 'Color' and 'Light'
         assert NONE == GREEN; //~ ERROR E0102: 'NONE' is a value of 'Color' and 'Light'
         //~ ERROR E0102: 'GREEN' is a value of 'Color' and 'Light'
         color = Color.YELLOW; //~ ERROR E0102: enum 'Color' has no value 'YELLOW'

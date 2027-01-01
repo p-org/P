@@ -14,7 +14,7 @@ machine Client {
         entry {
             announce eAsk, this;
             receive {
-                case eAnswer: {}
+                case eAnswer {}
             }
         }
     }

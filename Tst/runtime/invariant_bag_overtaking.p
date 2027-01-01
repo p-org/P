@@ -9,5 +9,5 @@
 event eGo: int;
 machine N [buffer = bag] { start state S { ignore eGo; } }
 machine Main { start state S { entry { var n: N = new N(); send n, eGo, 1; send n, eGo, 1; } } }
-invariant in_order: forall (a: eGo, b: eGo) :: a <~ b && received b ==> received a;
+invariant in_order: forall (a: eGo, b: eGo) :: a before b && received b ==> received a;
 test tc { system { Main, N }; main Main; }

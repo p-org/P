@@ -13,4 +13,7 @@ machine Main {
     }
     fun set7() { x = 7; }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

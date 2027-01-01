@@ -11,7 +11,7 @@ event eTotal: int;
 
 spec AtMost(most: int) observes eTotal {
     on eTotal do (total: int) {
-        assert total <= most, format("{0} is more than {1}", total, most);
+        assert total <= most, f"{total} is more than {most}";
     }
 }
 

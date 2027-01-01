@@ -38,14 +38,14 @@ machine Driver(extra: int) {
         entry {
             var here: int = 5;
             field = 100;
-            workers += (new Worker());
+            workers.add(new Worker());
             define_weight(here);
             here = 6;
             field = 200;
             assert weight(1) == 1 + 5 + 100 + extra;
             define self() = this;
             define members() = workers;
-            workers += (new Worker());
+            workers.add(new Worker());
             assert members().size() == 1 && workers.size() == 2;
             goto Run;
         }

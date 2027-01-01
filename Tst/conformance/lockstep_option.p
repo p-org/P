@@ -18,8 +18,7 @@ fun half(n: int): option[int] {
     return if (n % 2 == 0) n / 2 else none;
 }
 
-machine Node [buffer = queue] {
-    var parent: option[machine];
+machine Node(parent: option[machine]) [buffer = queue] {
     var last: option[int] = 3;
     var none_yet: option[int] = none;
     var color: option[Color] = GREEN;
@@ -27,8 +26,7 @@ machine Node [buffer = queue] {
     var names: map[int, Node];
     var missing: Node;
 
-    entry (up: option[machine]) {
-        parent = up;
+    entry {
         names[1] = this;
         names[2] = missing;
         if (var p = parent) {

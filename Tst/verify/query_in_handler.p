@@ -33,7 +33,7 @@ machine Node {
         assert 3 in yes && !(2 in yes);
         yes = {k for k in votes};
         assert forall (k in votes) :: k in yes;
-        yes = {k for k in keys(votes) if k > 0};
+        yes = {k for k in votes.keys() if k > 0};
         assert forall (k in votes) :: k > 0 ==> k in yes;
     }
 }

@@ -21,7 +21,7 @@ machine Node(id: int, role: Role, at: Address, peers: set[machine], parent: mach
             }
         }
         on eTick do {
-            seen = seen + id + at.port + sizeof(peers);
+            seen = seen + id + at.port + peers.size();
         }
         fair action join when seen > id && role == FOLLOWER {
             seen = 0;
@@ -36,7 +36,7 @@ machine Counter(limit: int) {
 
     on eTick do {
         n = n + 1;
-        assert n <= limit, format("more than {0}", limit);
+        assert n <= limit, f"more than {limit}";
     }
 }
 
@@ -48,7 +48,7 @@ machine Main {
             var node: Node;
             // In order, or all with names, also in another order if they only read.
             node = new Node(1, LEADER, (host = 1, port = 2), peers, this);
-            peers += (node);
+            peers.add(node);
             new Node(id = 2, role = FOLLOWER, at = (host = 1, port = 3), peers = peers, parent = this);
             node = new Node(peers = peers, parent = this, at = (host = 1, port = 4), role = FOLLOWER, id = 3);
             // In order, an argument can do anything.
@@ -70,4 +70,7 @@ machine Main2 {
     ignore eJoin;
 }
 
-test tc [main = Main]: { Main, Main2, Node, Counter };
+test tc {
+  system { Main, Main2, Node, Counter };
+  main Main;
+}

@@ -7,10 +7,13 @@ machine Main {
     start state S {
         entry {
             var r: tRec;
-            r.m += (2, 6);
-            r.m += (2, 7);
+            r.m.insertNew(2, 6);
+            r.m.insertNew(2, 7);
         }
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

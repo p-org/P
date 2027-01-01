@@ -23,4 +23,7 @@ machine Main {
 
 invariant small: forall (m: Main) :: m.last == 0 || m.last > 5;
 
-test tc [main = Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

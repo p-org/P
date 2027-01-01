@@ -19,16 +19,19 @@ machine Main {
   var ready: bool;
   start state S {
     entry {
-      nodes += (new N());
-      nodes += (new N());
+      nodes.add(new N());
+      nodes.add(new N());
       ready = true;
       send nodes[0], eAdd;
       ready = false;
     }
   }
 }
-init-condition forall (m: Main) :: m.ready && sizeof(m.nodes) == 2;
-init-condition forall (n: N) :: n.x == 0 && n.sum == 0;
-init-condition forall (n: N) :: n is S && (forall (m: Main) :: n in m.nodes);
-init-condition !(exists (e: eAdd) :: sent e);
-test tc [main=Main]: { Main, N };
+init forall (m: Main) :: m.ready && m.nodes.size() == 2;
+init forall (n: N) :: n.x == 0 && n.sum == 0;
+init forall (n: N) :: n is S && (forall (m: Main) :: n in m.nodes);
+init !(exists (e: eAdd) :: sent e);
+test tc {
+  system { Main, N };
+  main Main;
+}

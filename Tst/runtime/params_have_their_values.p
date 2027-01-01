@@ -4,9 +4,9 @@
 
 // Every run of a parameterised test uses values from its lists that the `assume` allows.
 
-param n: int;
-param m: int;
-param strict: bool;
+const n: int;
+const m: int;
+const strict: bool;
 
 machine Main {
     start state Init {
@@ -26,7 +26,21 @@ machine Strict {
     }
 }
 
-test param (n in [1, -2], m in [3, 4]) assume n + m < 5 tcAll [main=Main]: { Main };
-test param (n in [1, -2], m in [3]) (1 wise) tcOneWise [main=Main]: { Main };
+test tcAll(n_value: int in [1, -2], m_value: int in [3, 4]) where n_value + m_value < 5 {
+  system { Main };
+  main Main;
+  define n = n_value;
+  define m = m_value;
+}
+test tcOneWise(n_value: int in [1, -2], m_value: int in [3]) cover 1 {
+  system { Main };
+  main Main;
+  define n = n_value;
+  define m = m_value;
+}
 // Strict does not read n and m, and Main does not read strict.
-test param (strict in [true]) tcStrict [main=Strict]: { Strict };
+test tcStrict(strict_value: bool in [true]) {
+  system { Strict };
+  main Strict;
+  define strict = strict_value;
+}

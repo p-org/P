@@ -13,7 +13,7 @@ machine Main {
 
     start state Ask {
         entry {
-            nodes += (new Node());
+            nodes.add(new Node());
             send all nodes, eAsk, 1;
             tell(2);
         }

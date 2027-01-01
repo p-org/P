@@ -31,7 +31,7 @@ machine Worker {
             n *= 4;
             assert n == 48;
             n /= -5;
-            assert n == -9, format("rounds toward zero: {0}", n);
+            assert n == -9, f"rounds toward zero: {n}";
             n %= 4;
             assert n == -1;
             n += (7);
@@ -50,45 +50,45 @@ machine Worker {
             f *= 3.0;
             f -= 1.0;
             f /= 2.0;
-            assert f == 2.5, format("{0}", f);
+            assert f == 2.5, f"{f}";
 
             s = "a";
             s += "b";
             s += (s);
-            s += format("{0}", n) + "c";
+            s += f"{n}" + "c";
             assert s == "abab1c", s;
 
             // The variable is read before the call changes it.
             n = 1;
             n += SetN(100);
-            assert n == 101, format("{0}", n);
+            assert n == 101, f"{n}";
 
             // The index is evaluated once, before the value.
-            a += (0, 0);
-            a += (1, 10);
-            a += (2, 20);
-            a += (3, 30);
+            a.insert(0, 0);
+            a.insert(1, 10);
+            a.insert(2, 20);
+            a.insert(3, 30);
             calls = 0;
             a[Next()] += Next();
-            assert a[1] == 12 && calls == 2, format("{0}", a);
+            assert a[1] == 12 && calls == 2, f"{a}";
             a[Next() - 1] *= a[2];
             assert a[2] == 400 && calls == 3;
 
             // The value changes the variable in the index, but the index is already known.
             n = 0;
             a[n] += SetN(3) + 1;
-            assert a[0] == 101 && a[3] == 30 && n == 3, format("{0}", a);
+            assert a[0] == 101 && a[3] == 30 && n == 3, f"{a}";
             a[n] -= 30;
             assert a[3] == 0;
 
             // Also when a later index does it.
             n = 0;
             cells["x"] = default(seq[tCell]);
-            cells["x"] += (0, (hits = 1, parts = (0.5, "p"), rows = a));
-            cells["x"] += (1, (hits = 2, parts = (1.5, "q"), rows = a));
+            cells["x"].insert(0, (hits = 1, parts = (0.5, "p"), rows = a));
+            cells["x"].insert(1, (hits = 2, parts = (1.5, "q"), rows = a));
             cells["x"][n].rows[SetN(1) - 99] += 7;
-            assert cells["x"][0].rows[1] == 19, format("{0}", cells);
-            assert cells["x"][1].rows[1] == 12, format("{0}", cells);
+            assert cells["x"][0].rows[1] == 19, f"{cells}";
+            assert cells["x"][1].rows[1] == 12, f"{cells}";
             assert n == 1;
             cells["x"][n].hits += 1;
             cells["x"][n].parts.0 /= 2.0;
@@ -99,11 +99,11 @@ machine Worker {
             m[5] = 1;
             m[5] += m[5];
             m[5] += m[5];
-            assert m[5] == 4 && sizeof(m) == 1;
+            assert m[5] == 4 && m.size() == 1;
 
             // Collections keep the meaning of '+=' and '-='.
-            a -= (0);
-            assert sizeof(a) == 3 && a[0] == 12;
+            a.removeAt(0);
+            assert a.size() == 3 && a[0] == 12;
 
             announce eNext, n;
             send out, eDone;
@@ -139,9 +139,13 @@ spec Sum observes eNext {
             total *= 10;
             seen[n] = 0;
             seen[n] += 1;
-            assert total == 20 && seen[1] == 1, format("{0} {1}", total, seen);
+            assert total == 20 && seen[1] == 1, f"{total} {seen}";
         }
     }
 }
 
-test tcAssign [main=Main]: assert Sum in { Main, Worker };
+test tcAssign {
+  system { Main, Worker };
+  main Main;
+  check Sum;
+}

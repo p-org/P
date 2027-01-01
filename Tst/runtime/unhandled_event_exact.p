@@ -22,4 +22,7 @@ machine Main {
     }
 }
 
-test tcUnhandledExact [main=Main]: { Main, Worker };
+test tcUnhandledExact {
+  system { Main, Worker };
+  main Main;
+}

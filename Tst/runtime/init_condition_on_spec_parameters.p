@@ -7,7 +7,7 @@
 event eTotal: int;
 spec AtMost(most: int) observes eTotal { start state S { ignore eTotal; } }
 machine Main { start state S { entry { announce eTotal, 1; } } }
-init-condition AtMost.most > 0;
+init AtMost.most > 0;
 test tc {
   system { Main };
   main Main;

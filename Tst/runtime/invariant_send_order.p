@@ -12,7 +12,7 @@ machine Main {
   var all: seq[N];
   start state S {
     entry {
-      all += (0, new N()); all += (1, new N());
+      all.insert(0, new N()); all.insert(1, new N());
       send all[0], eAsk, this;
       send all[1], eAsk, this;
     }
@@ -22,8 +22,11 @@ machine Main {
     }
   }
 }
-invariant yes_before_done: forall (y: eYes, d: eDone) :: y <~ d;
-invariant asks_first: forall (a: eAsk, d: eDone) :: a <~ d;
-invariant one_direction: forall (a: eYes, b: eYes) :: a != b ==> (a <~ b) == !(b <~ a);
-invariant not_itself: forall (a: eYes) :: !(a <~ a);
-test tc [main=Main]: { Main, N };
+invariant yes_before_done: forall (y: eYes, d: eDone) :: y before d;
+invariant asks_first: forall (a: eAsk, d: eDone) :: a before d;
+invariant one_direction: forall (a: eYes, b: eYes) :: a != b ==> (a before b) == !(b before a);
+invariant not_itself: forall (a: eYes) :: !(a before a);
+test tc {
+  system { Main, N };
+  main Main;
+}

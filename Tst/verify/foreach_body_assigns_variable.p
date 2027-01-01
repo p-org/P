@@ -7,11 +7,14 @@ machine Main {
         entry {
             var s: set[int];
             var x: int;
-            s += (7);
-            foreach (x in s) { x = x + 1; }
+            s.add(7);
+            for (x_2 in s) { x = x_2; x = x + 1; }
             assert x == 0 || x == 7;
         }
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

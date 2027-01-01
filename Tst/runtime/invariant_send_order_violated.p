@@ -7,12 +7,15 @@
 // apart, so the search must keep that order as part of the state.
 event eOne; event eTwo; event eGo;
 machine Sink { start state S { ignore eOne, eTwo; } }
-machine One { start state S { entry (s: Sink) { send s, eOne; } } }
-machine Two { start state S { entry (s: Sink) { send s, eTwo; } } }
+machine One(s: Sink) { start state S { entry { send s, eOne; } } }
+machine Two(s: Sink) { start state S { entry { send s, eTwo; } } }
 machine Main {
   start state S {
     entry { new One(new Sink()); new Two(new Sink()); }
   }
 }
-invariant first_wins: forall (a: eOne, b: eTwo) :: a <~ b;
-test tc [main=Main]: { Main, One, Two, Sink };
+invariant first_wins: forall (a: eOne, b: eTwo) :: a before b;
+test tc {
+  system { Main, One, Two, Sink };
+  main Main;
+}

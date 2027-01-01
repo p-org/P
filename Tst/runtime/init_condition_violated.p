@@ -22,7 +22,10 @@ machine Main {
     }
   }
 }
-init-condition forall (m: Main) :: m.count > 0;
-init-condition forall (m: Main) :: m.count == 1;
+init forall (m: Main) :: m.count > 0;
+init forall (m: Main) :: m.count == 1;
 invariant few: forall (m: Main) :: m.count < 9;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

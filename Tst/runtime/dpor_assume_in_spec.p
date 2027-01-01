@@ -49,4 +49,8 @@ machine Main {
     }
 }
 
-test tcAssume [main=Main]: assert Order in { Main, A, B };
+test tcAssume {
+  system { Main, A, B };
+  main Main;
+  check Order;
+}

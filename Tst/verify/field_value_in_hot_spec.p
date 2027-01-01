@@ -14,4 +14,8 @@ spec Waits observes e {
     cold state Done { ignore e; }
 }
 invariant exists_main: forall (m: Main) :: m is S;
-test tc [main=Main]: assert Waits in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check Waits;
+}

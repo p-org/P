@@ -29,4 +29,7 @@ machine Main {
     }
 }
 
-test tcNull [main=Main]: { Main, Sender };
+test tcNull {
+  system { Main, Sender };
+  main Main;
+}

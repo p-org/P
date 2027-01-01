@@ -7,4 +7,7 @@ invariant first: true reachable second: true; //~ ERROR E0011
 invariant second: true true //~ ERROR E0011
 reachable after_it true; //~ ERROR E0010
 machine Main { start state S {} }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

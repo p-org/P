@@ -23,7 +23,7 @@ machine Main {
             var add = ages.get("c", nums).last();
             var names = ages.keys();
             if (!ages.keys().contains("a") && !(1 in nums) || ages.values()[0].isEmpty()) {
-                print format("{0} {1}", -nums.last(), (nums).size() * 2);
+                print f"{-nums.last()} {(nums).size() * 2}";
             }
             add = add + names.size();
             foreach_all(ages.values() /* x */ . /* y */ last());

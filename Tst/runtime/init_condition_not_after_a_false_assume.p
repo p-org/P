@@ -9,5 +9,8 @@ machine Main {
   var x: int;
   start state S { entry { x = choose(2); new N(); assume x < 2; } }
 }
-init-condition forall (m: Main) :: m.x < 2;
-test tc [main=Main]: { Main, N };
+init forall (m: Main) :: m.x < 2;
+test tc {
+  system { Main, N };
+  main Main;
+}

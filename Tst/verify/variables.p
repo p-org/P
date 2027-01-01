@@ -68,4 +68,8 @@ invariant at_start: forall (m: Main) :: m is S ==>
     && m.pair.a == 1 && m.pair.b;
 invariant later: forall (m: Main) :: m.count >= 1 && m.ok;
 invariant spec_start: Seen.seen >= 1 && Seen.last == LARGE;
-test tc [main=Main]: assert Seen in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check Seen;
+}

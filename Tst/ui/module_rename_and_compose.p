@@ -34,4 +34,7 @@ module RenamedService = rename ServiceImpl to IService in { ServiceImpl };
 module ClientMod = { Client };
 module FullSystem = compose ClientMod, ServiceMod;
 
-test tcComposed [main=Client]: FullSystem;
+test tcComposed {
+  system FullSystem;
+  main Client;
+}

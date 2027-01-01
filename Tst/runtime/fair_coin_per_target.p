@@ -13,8 +13,8 @@ spec BothServed observes eTo, eGot {
 
     start hot state Waiting {
         on eGot do (i: int) {
-            got += (i);
-            if (sizeof(got) == 2) {
+            got.add(i);
+            if (got.size() == 2) {
                 goto Done;
             }
         }
@@ -44,4 +44,8 @@ machine Main {
     }
 }
 
-test tc [main = Main]: assert BothServed in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check BothServed;
+}

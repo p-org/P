@@ -30,7 +30,7 @@ machine Direct {
             announce eEntry;
             send this, eGo;
             receive {
-                case eGo: {
+                case eGo {
                     announce eReceive;
                 }
             }
@@ -124,10 +124,34 @@ interface IWorker();
 module Hidden = hidee eGo in { Boss, Worker };
 module Renamed = rename Worker to IWorker in { Boss, Worker };
 
-test tcDirect [main=Direct]: assert SeesDirect in { Direct };
-test tcOverwritten [main=Overwrites]: assert SeesOverwritten in { Overwrites };
-test tcStored [main=Stores]: assert SeesStored in { Stores };
-test tcTuple [main=Tuple]: assert SeesInTuple in { Tuple };
+test tcDirect {
+  system { Direct };
+  main Direct;
+  check SeesDirect;
+}
+test tcOverwritten {
+  system { Overwrites };
+  main Overwrites;
+  check SeesOverwritten;
+}
+test tcStored {
+  system { Stores };
+  main Stores;
+  check SeesStored;
+}
+test tcTuple {
+  system { Tuple };
+  main Tuple;
+  check SeesInTuple;
+}
 // Hiding an event keeps other modules from sending it, but a spec still sees it.
-test tcHidden [main=Boss]: assert SeesGo in Hidden;
-test tcRenamed [main=Boss]: assert SeesGo in Renamed;
+test tcHidden {
+  system Hidden;
+  main Boss;
+  check SeesGo;
+}
+test tcRenamed {
+  system Renamed;
+  main Boss;
+  check SeesGo;
+}

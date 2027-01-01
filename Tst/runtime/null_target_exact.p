@@ -18,4 +18,7 @@ machine Main {
     }
 }
 
-test tcNullTargetExact [main=Main]: { Main, Target };
+test tcNullTargetExact {
+  system { Main, Target };
+  main Main;
+}

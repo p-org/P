@@ -43,13 +43,16 @@ machine Main [buffer = bag] {
     }
 }
 
-Theorem T {
+theorem T {
     invariant sum: forall (s: Sum) :: s.total >= 0;
     invariant log: forall (l: Log) :: l.last >= 0;
 }
 
-Proof {
+proof {
     prove T;
 }
 
-test tc [main = Main]: { Main, Sum, Log };
+test tc {
+  system { Main, Sum, Log };
+  main Main;
+}

@@ -44,4 +44,8 @@ machine Main {
     }
 }
 
-test tcHotLoop [main=Main]: assert Reply in { Main };
+test tcHotLoop {
+  system { Main };
+  main Main;
+  check Reply;
+}

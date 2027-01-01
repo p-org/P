@@ -13,7 +13,7 @@ machine Worker {
     start state Ready {
         on eStep do (p: (from: machine, n: int)) {
             send p.from, eAck, p.n;
-            assume p.n > last, format("steps grow: {0} after {1}", p.n, last);
+            assume p.n > last, f"steps grow: {p.n} after {last}";
             last = p.n;
             send p.from, eAck, 0 - p.n;
         }
@@ -35,4 +35,7 @@ machine Main {
     }
 }
 
-test tcAssume [main=Main]: { Main, Worker };
+test tcAssume {
+  system { Main, Worker };
+  main Main;
+}

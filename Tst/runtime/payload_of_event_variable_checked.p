@@ -19,4 +19,7 @@ machine Main {
     }
 }
 
-test tcPayload [main=Main]: { Main };
+test tcPayload {
+  system { Main };
+  main Main;
+}

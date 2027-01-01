@@ -8,18 +8,16 @@
 event eGo;
 event eAnswer;
 
-machine Echo {
+machine Echo(creator: machine) {
     start state S {
         on eGo do {
             send creator, eAnswer;
         }
 
-        entry (c: machine) {
-            creator = c;
+        entry {
         }
     }
 
-    var creator: machine;
 }
 
 machine Main {
@@ -41,7 +39,7 @@ machine Main {
             busy = true;
             send echo, eGo;
             receive {
-                case eAnswer: {}
+                case eAnswer {}
             }
             busy = false;
         }
@@ -67,4 +65,7 @@ machine Main {
     }
 }
 
-test tc [main = Main]: { Main, Echo };
+test tc {
+  system { Main, Echo };
+  main Main;
+}

@@ -19,11 +19,11 @@ fun sendOther(target: machine) {
     send target, eOther;
 }
 
-machine Quiet
+machine Quiet(target: machine)
 sends eAllowed;
 {
     start state S {
-        entry (target: machine) {
+        entry {
             var e: event;
             sendTo(target, eAllowed);
             sendTo(target, eOther); //~ ERROR E0313: machine 'Quiet' sends event 'eOther' which is not in its sends list
@@ -42,9 +42,9 @@ sends eAllowed;
     }
 }
 
-machine Loud {
+machine Loud(target: machine) {
     start state S {
-        entry (target: machine) {
+        entry {
             relay(target, eOther);
             sendOther(target);
         }

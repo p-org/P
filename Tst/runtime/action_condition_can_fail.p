@@ -10,13 +10,16 @@ machine Main {
 
     start state S {
         entry {
-            items += (0, 7);
+            items.insert(0, 7);
         }
 
         action take when items[0] == 7 {
-            items -= 0;
+            items.removeAt(0);
         }
     }
 }
 
-test tc [main = Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

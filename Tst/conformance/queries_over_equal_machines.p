@@ -21,7 +21,7 @@ machine Main {
     start state Voting {
         entry {
             for (i in 0 ..< 3) {
-                voters += (new Voter());
+                voters.add(new Voter());
             }
             send all voters, eAsk, this;
         }

@@ -27,7 +27,7 @@ machine Main {
         entry {
             var sum: machine;
             var others: set[Main];
-            others += (this);
+            others.add(this);
             sum = new Sum(step = 2, reader = this, others = others);
             new Sum(3, this, others);
             send sum, eAdd, 1;
@@ -41,4 +41,7 @@ invariant step_is_positive: forall (s: Sum) :: s.step > 0;
 invariant total_is_not_negative: forall (s: Sum) :: s.total >= 0;
 invariant totals_sent: forall (e: eTotal) :: sent e || unsent e ==> e.payload >= 0;
 
-test tc [main = Main]: { Main, Sum };
+test tc {
+  system { Main, Sum };
+  main Main;
+}

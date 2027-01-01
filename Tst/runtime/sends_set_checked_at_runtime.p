@@ -9,11 +9,11 @@
 event eAllowed;
 event eOther;
 
-machine Quiet
+machine Quiet(target: machine)
 sends eAllowed;
 {
     start state S {
-        entry (target: machine) {
+        entry {
             var e: event;
             e = eOther;
             send target, eAllowed;
@@ -31,4 +31,7 @@ machine Main {
     }
 }
 
-test tcSends [main=Main]: { Main, Quiet };
+test tcSends {
+  system { Main, Quiet };
+  main Main;
+}

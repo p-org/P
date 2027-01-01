@@ -9,9 +9,12 @@ machine Main {
     }
     state B { ignore eGo; }
 }
-Theorem T {
+theorem T {
     invariant one: forall (e: eGo) :: inflight e ==> e.x == 1;
     invariant inA: forall (m: Main) :: m is A;
 }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

@@ -37,7 +37,7 @@ fun twice(n: int): int {
 
 fun viaReceive(n: int): int {
     receive {
-        case ePing: (m: int) {
+        case ePing (m: int) {
             return m;
         }
     }

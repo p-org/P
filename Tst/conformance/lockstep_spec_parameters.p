@@ -16,13 +16,13 @@ spec InOrder(sensors: seq[int], levels: map[int, Level], name: string) observes 
     start hot state Reading {
         entry {
             // The parameters have their values already.
-            next = sizeof(sensors) - 1;
+            next = sensors.size() - 1;
             text = name;
         }
         on eReading do (r: (sensor: int, level: Level)) {
             assert r.sensor == sensors[next], "wrong sensor";
             assert r.level == levels[r.sensor], "wrong level";
-            text = format("{0}, {1}", text, r.sensor);
+            text = f"{text}, {r.sensor}";
             next = next - 1;
             if (next < 0) {
                 goto Done;
@@ -55,8 +55,8 @@ machine Main {
 
 fun Sensors(): seq[int] {
     var sensors: seq[int];
-    sensors += (0, 1);
-    sensors += (1, 3);
+    sensors.insert(0, 1);
+    sensors.insert(1, 3);
     return sensors;
 }
 
@@ -69,7 +69,7 @@ fun Levels(): map[int, Level] {
 
 fun Only(level: Level): set[Level] {
     var levels: set[Level];
-    levels += (level);
+    levels.add(level);
     return levels;
 }
 

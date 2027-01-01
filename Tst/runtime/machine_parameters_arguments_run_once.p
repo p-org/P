@@ -35,4 +35,7 @@ machine Main {
     }
 }
 
-test tc [main = Main]: { Main, Pair, Other };
+test tc {
+  system { Main, Pair, Other };
+  main Main;
+}

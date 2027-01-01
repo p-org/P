@@ -59,7 +59,7 @@ machine M {
             if (var x = x) { } //~ ERROR E0101: 'x' is already a field; choose another name
             send this, eOpt, "a"; //~ ERROR E0201: type mismatch: expected 'option[int]', found 'string'
             send this, eAny, x; //~ ERROR E0201: type mismatch: expected 'any', found 'option[int]'
-            send who, eTwo, none, none; //~ ERROR E0201: 'none' is an empty option, but the type here is 'int'
+            send who, eTwo, (none, none); //~ ERROR E0201: 'none' is an empty option, but the type here is 'int'
             switch (x) { case none { } } //~ ERROR E0216: a `switch` on 'option[int]' needs a `default`
             switch (n) { case none { } default { } } //~ ERROR E0201: 'none' is an empty option, but the type here is 'int'
         }

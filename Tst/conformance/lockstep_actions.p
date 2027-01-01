@@ -9,26 +9,24 @@ event eAdd: int;
 event eShut;
 event eTotal: int;
 
-machine Counter {
-    var parent: machine;
+machine Counter(parent: machine) {
     var items: seq[int];
     var total: int;
     var rounds: int;
 
     start state Open {
-        entry (p: machine) {
-            parent = p;
+        entry {
         }
 
         on eAdd do (n: int) {
-            items += (sizeof(items), n);
+            items.append(n);
         }
 
         on eShut goto Shut;
 
-        action sumFirst when sizeof(items) > 0 {
+        action sumFirst when items.size() > 0 {
             total = total + items[0];
-            items -= 0;
+            items.removeAt(0);
             if (total > 10) {
                 raise eAdd, 0 - total;
             }
@@ -87,4 +85,7 @@ machine Main {
     }
 }
 
-test tc [main = Main]: { Main, Counter };
+test tc {
+  system { Main, Counter };
+  main Main;
+}

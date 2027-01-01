@@ -30,7 +30,7 @@ spec AtMost(most: int, offset: int) observes eNumber {
     }
 }
 
-init-condition forall (m: Main) :: m.top + AtMost.offset <= AtMost.most;
+init forall (m: Main) :: m.top + AtMost.offset <= AtMost.most;
 
 invariant bounded: forall (m: Main) :: m.top + AtMost.offset <= AtMost.most;
 invariant waiting: forall (e: eNumber) :: unsent e ==> e.payload + AtMost.offset <= AtMost.most;

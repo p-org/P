@@ -39,4 +39,7 @@ machine Main {
 invariant positive: forall (m: Main) :: m.least >= 0;
 invariant known: forall (m: Main, k: int) :: m.ages.keys().contains(k) ==> m.ages.contains(k);
 invariant missing: forall (m: Main, k: int) :: !m.ages.contains(k) ==> m.ages.get(k, 5) == 5;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

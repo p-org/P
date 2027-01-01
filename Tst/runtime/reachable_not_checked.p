@@ -12,4 +12,7 @@ pure rank(n: int): int;
 reachable ranked: exists (m: Main) :: rank(m.x) == 1;
 reachable waiting: exists (e: eGo) :: unsent e;
 reachable fine: exists (m: Main) :: m.x == 1;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

@@ -50,7 +50,7 @@ machine Main {
     fun Wait(): int {
         send this, eGo;
         receive {
-            case eGo: {}
+            case eGo {}
         }
         return 1;
     }

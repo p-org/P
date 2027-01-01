@@ -14,12 +14,15 @@ machine N {
     on eDone do { done = true; }
   }
 }
-machine Sender { start state S { entry (p: (n: N, v: int)) { send p.n, eGo, p.v; } } }
+machine Sender(n: N, v: int) { start state S { entry { send n, eGo, v; } } }
 machine Main {
   start state S {
-    entry { var n: N; n = new N(); new Sender((n = n, v = 1)); new Sender((n = n, v = 2)); }
+    entry { var n: N; n = new N(); new Sender(n = n, v = 1); new Sender(n = n, v = 2); }
   }
 }
 reachable first: exists (n: N) :: n.done && n.last == 1;
 reachable second: exists (n: N) :: n.done && n.last == 2;
-test tc [main=Main]: { Main, N, Sender };
+test tc {
+  system { Main, N, Sender };
+  main Main;
+}

@@ -39,4 +39,7 @@ machine Main {
     }
 }
 
-test tcHalt [main=Main]: { Main, Counter };
+test tcHalt {
+  system { Main, Counter };
+  main Main;
+}

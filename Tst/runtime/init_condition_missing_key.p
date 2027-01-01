@@ -8,5 +8,8 @@ machine Main {
   var log: map[int, int];
   start state S { entry { log[1] = 1; } }
 }
-init-condition forall (m: Main) :: m.log[2] == 0;
-test tc [main=Main]: { Main };
+init forall (m: Main) :: m.log[2] == 0;
+test tc {
+  system { Main };
+  main Main;
+}

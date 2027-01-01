@@ -17,4 +17,7 @@ machine Main {
 }
 invariant never_negative: forall (n: N) :: n.x >= 0;
 invariant below_three: forall (n: N) :: n.x < 3;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

@@ -43,4 +43,8 @@ invariant ordered: forall (m: Main) :: m.range.low <= m.range.high && m.range.st
 invariant low: Moves.total.low == 0 && Moves.total == Moves.total with (low = 0);
 invariant counted: if (Moves.total.steps == 0) Moves.total.high == 0 else Moves.total.steps > 0;
 
-test tc [main = Main]: assert Moves in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check Moves;
+}

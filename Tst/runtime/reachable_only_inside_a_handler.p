@@ -9,4 +9,8 @@ spec Watch observes eSeen { start state S { ignore eSeen; } }
 machine N { var x: int; start state S { on eGo do { x = 1; send this, eSeen; x = 2; } ignore eSeen; } }
 machine Main { start state S { entry { var n: N; n = new N(); send n, eGo; } } }
 reachable halfway: exists (n: N) :: n.x == 1;
-test tc [main=Main]: assert Watch in { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+  check Watch;
+}

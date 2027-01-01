@@ -10,14 +10,10 @@
 event eAsk;
 event eHint;
 
-machine Node [buffer = queue] {
-    var id: int;
-    var next: Node;
+machine Node(id: int, next: Node) [buffer = queue] {
     var asked: bool;
 
-    entry (config: (id: int, next: Node)) {
-        id = config.id;
-        next = config.next;
+    entry {
     }
     on eAsk do {
         asked = true;
@@ -32,8 +28,8 @@ machine Node [buffer = queue] {
 
 machine Main {
     entry {
-        var second = new Node((id = 1, next = default(Node)));
-        var first = new Node((id = 0, next = second));
+        var second = new Node(id = 1, next = default(Node));
+        var first = new Node(id = 0, next = second);
         send all [first, second], eAsk;
     }
 }

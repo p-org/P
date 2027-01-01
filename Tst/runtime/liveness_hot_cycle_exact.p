@@ -35,4 +35,8 @@ machine Main {
     }
 }
 
-test tcHotCycle [main=Main]: assert ProgressSpec in { Main };
+test tcHotCycle {
+  system { Main };
+  main Main;
+  check ProgressSpec;
+}

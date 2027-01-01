@@ -90,4 +90,8 @@ test tcSecond {
     check Group;
 }
 
-test tcOld [main = Driver]: assert InOldTest in { Driver, Bagged, Queued };
+test tcOld {
+  system { Driver, Bagged, Queued };
+  main Driver;
+  check InOldTest;
+}

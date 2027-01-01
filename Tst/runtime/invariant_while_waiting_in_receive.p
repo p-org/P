@@ -9,9 +9,12 @@ machine N {
   var a: int;
   var b: int;
   start state S {
-    entry { a = 1; receive { case eGo: { b = 1; } } }
+    entry { a = 1; receive { case eGo { b = 1; } } }
   }
 }
 machine Main { start state S { entry { var n: N; n = new N(); send n, eGo; } } }
 invariant same: forall (n: N) :: n.a == n.b;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

@@ -16,4 +16,7 @@ machine Main {
     }
 }
 
-test tcChooseRange [main=Main]: { Main };
+test tcChooseRange {
+  system { Main };
+  main Main;
+}

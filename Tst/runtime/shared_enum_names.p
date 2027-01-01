@@ -25,7 +25,7 @@ machine Main {
 
     entry {
         assert (Color.GREEN to int) == 1 && (Light.GREEN to int) == 7;
-        assert format("{0} {1}", Color.NONE, Light.NONE) == "NONE NONE";
+        assert f"{Color.NONE} {Light.NONE}" == "NONE NONE";
         send this, ePair, (color = GREEN, light = GREEN);
         send this, ePair, (color = NONE, light = NONE);
         assert default(Light) == NONE && default(Color) == RED;

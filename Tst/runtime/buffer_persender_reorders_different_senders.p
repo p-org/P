@@ -14,7 +14,7 @@ machine Log [buffer = perSender] {
 
     start state S {
         on eAppend do (n: int) {
-            assert n == last + 1, format("{0} after {1}, which is from Main", n, last);
+            assert n == last + 1, f"{n} after {last}, which is from Main";
             last = n;
         }
     }
@@ -42,4 +42,7 @@ machine Main {
     }
 }
 
-test tc [main=Main]: { Main, Second, Log };
+test tc {
+  system { Main, Second, Log };
+  main Main;
+}

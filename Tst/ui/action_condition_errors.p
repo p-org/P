@@ -37,7 +37,7 @@ machine Main {
 
     fun Wait(): bool {
         receive {
-            case eGo: {}
+            case eGo {}
         }
         return true;
     }

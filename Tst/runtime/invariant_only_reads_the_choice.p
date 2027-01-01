@@ -9,4 +9,7 @@ event eGo;
 machine N { var x: int; start state S { on eGo do { x = choose(3); } } }
 machine Main { start state S { entry { var n: N; n = new N(); send n, eGo; } } }
 invariant not_two: forall (n: N) :: n.x != 2;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

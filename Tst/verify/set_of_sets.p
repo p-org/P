@@ -8,14 +8,17 @@ machine Main {
             var a: set[int];
             var b: set[int];
             var ss: set[set[int]];
-            a += (1);
-            a += (2);
-            b += (2);
-            b += (1);
-            ss += (a);
+            a.add(1);
+            a.add(2);
+            b.add(2);
+            b.add(1);
+            ss.add(a);
             assert !(b in ss);
         }
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

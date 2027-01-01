@@ -31,9 +31,9 @@ machine Main {
             for (i in 0 ..< 10) {
                 send server, eAsk, (from1 = this, n = i);
                 receive {
-                    case eMore: (n: int) { text += format("{0} ", n); }
-                    case eSkip: { continue; }
-                    case eEnd: { break; }
+                    case eMore (n: int) { text += f"{n} "; }
+                    case eSkip { continue; }
+                    case eEnd { break; }
                 }
                 text += "after ";
             }
@@ -46,29 +46,29 @@ machine Main {
                 send server, eAsk, (from1 = this, n = i);
                 i += 1;
                 receive {
-                    case eMore: (n: int) {
+                    case eMore (n: int) {
                         for (j in 0 ..< 5) {
                             if (j == 1) break;
                             text += "in ";
                         }
                         text += "out ";
                     }
-                    case eSkip: { text += "skip "; }
-                    case eEnd: { if (i > 0) { break; } }
+                    case eSkip { text += "skip "; }
+                    case eEnd { if (i > 0) { break; } }
                 }
             }
             assert text == "in out skip in out ", text;
 
             var names: seq[int];
-            names += (0, 0);
-            names += (1, 3);
-            names += (2, 2);
+            names.insert(0, 0);
+            names.insert(1, 3);
+            names.insert(2, 2);
             var rounds = 0;
             for (n in names) {
                 send server, eAsk, (from1 = this, n = n);
                 receive {
-                    case eMore: (m: int) { rounds += 1; }
-                    case eSkip, eEnd: { break; }
+                    case eMore (m: int) { rounds += 1; }
+                    case eSkip, eEnd { break; }
                 }
             }
             assert rounds == 1;
@@ -76,4 +76,7 @@ machine Main {
     }
 }
 
-test tcReceive [main=Main]: { Main, Server };
+test tcReceive {
+  system { Main, Server };
+  main Main;
+}

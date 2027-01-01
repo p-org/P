@@ -9,10 +9,10 @@ machine Main {
             var y: set[int];
             var a: (s: set[int], n: int);
             var b: (s: set[int], n: int);
-            x += (1);
-            x += (2);
-            y += (2);
-            y += (1);
+            x.add(1);
+            x.add(2);
+            y.add(2);
+            y.add(1);
             a = (s = x, n = 0);
             b = (s = y, n = 0);
             assert a != b;
@@ -20,4 +20,7 @@ machine Main {
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

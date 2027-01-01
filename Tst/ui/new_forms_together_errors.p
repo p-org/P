@@ -25,7 +25,7 @@ machine Driver(xs: seq[int], m: map[int, seq[int]]) {
         n = new Node({}, [], []); //~ ERROR E0202: expected 2, found 3
         send n, eWork, (ids = {}, names = []);
         xs.append(1); //~ ERROR E0206: 'xs' is a parameter of machine 'Driver'
-        xs += (0, 1); //~ ERROR E0206: 'xs' is a parameter of machine 'Driver'
+        xs.insert(0, 1); //~ ERROR E0206: 'xs' is a parameter of machine 'Driver'
         xs[0] *= 2; //~ ERROR E0206: 'xs' is a parameter of machine 'Driver'
         first = xs.popFront(); //~ ERROR E0206: 'xs' is a parameter of machine 'Driver'
         var m = 1; //~ ERROR E0101: 'm' is already a parameter

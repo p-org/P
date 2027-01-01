@@ -22,7 +22,7 @@ machine Main {
 
 pure Members(): set[machine];
 
-init-condition forall (m: machine) :: m in Members() ==> m is Node;
+init forall (m: machine) :: m in Members() ==> m is Node;
 
 invariant members: forall (m: machine) :: m in Members() ==> m is Node;
 invariant asked: forall (m: Main, node: machine) :: node in m.nodes ==> node is Node;

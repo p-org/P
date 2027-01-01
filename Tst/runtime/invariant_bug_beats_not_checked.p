@@ -8,4 +8,7 @@ machine Main { var x: int; start state S { entry { x = 5; } } }
 pure rank(n: int): int;
 invariant no_body: forall (m: Main) :: rank(m.x) >= 0;
 invariant small: forall (m: Main) :: m.x < 5;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

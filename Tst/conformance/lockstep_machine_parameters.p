@@ -17,7 +17,7 @@ machine Store(parent: machine, limits: (int, int), mode: Mode, tags: seq[int], e
     start state Open {
         on eAdd do (n: int) {
             if (limits.0 <= n && n <= limits.1) {
-                total = total + n + sizeof(tags);
+                total = total + n + tags.size();
             }
             send parent, eTotal, (total = total, mode = mode);
             if (total > 8) {
@@ -47,7 +47,7 @@ machine Main {
     entry {
         var s: machine;
         var tags: seq[int];
-        tags += (0, 5);
+        tags.insert(0, 5);
         s = new Store(this, (1, 5), SLOW, tags, true);
         send s, eAdd, 4;
         send s, eAdd, 7;
@@ -58,4 +58,7 @@ machine Main {
     ignore eTotal;
 }
 
-test tc [main = Main]: { Main, Store, Echo };
+test tc {
+  system { Main, Store, Echo };
+  main Main;
+}

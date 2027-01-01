@@ -11,6 +11,9 @@ machine Main {
         ignore eGo;
     }
 }
-Theorem T { invariant fine: (forall (i: int) :: i != 5) ==> 5 != 5; }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+theorem T { invariant fine: (forall (i: int) :: i != 5) ==> 5 != 5; }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

@@ -56,4 +56,8 @@ machine Main {
     }
 }
 
-test tc [main = Main]: assert AllHappen in { Main, Other };
+test tc {
+  system { Main, Other };
+  main Main;
+  check AllHappen;
+}

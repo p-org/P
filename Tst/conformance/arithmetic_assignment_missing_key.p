@@ -28,4 +28,7 @@ machine Main {
     }
 }
 
-test tcMissing [main=Main]: { Main, Counter };
+test tcMissing {
+  system { Main, Counter };
+  main Main;
+}

@@ -14,6 +14,6 @@ machine Main {
   state Odd { entry { open = true; send this, eNext; } on eNext do { round = round + 1; goto Even; } exit { open = false; } }
   state Even { entry { open = true; if (round < 5) { send this, eNext; } } on eNext do { round = round + 1; goto Odd; } exit { open = false; } }
 }
-init-condition forall (m: Main) :: m is Odd && m.round == 1;
+init forall (m: Main) :: m is Odd && m.round == 1;
 invariant agree: forall (m: Main) :: m.open && (m is Odd <==> m.round % 2 == 1);
 test tc { system { Main }; main Main; }

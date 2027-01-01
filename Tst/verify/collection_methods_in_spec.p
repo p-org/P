@@ -20,4 +20,8 @@ spec Count observes eTick {
         }
     }
 }
-test tc [main=Main]: assert Count in { Main };
+test tc {
+  system { Main };
+  main Main;
+  check Count;
+}

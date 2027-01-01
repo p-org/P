@@ -25,10 +25,13 @@ machine Main {
             send w, eWork, this;
             send w, halt;
             receive {
-                case eDone: {}
+                case eDone {}
             }
         }
     }
 }
 
-test tc [main=Main]: { Main, Worker };
+test tc {
+  system { Main, Worker };
+  main Main;
+}

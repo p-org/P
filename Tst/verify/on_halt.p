@@ -8,4 +8,7 @@ machine Main {
         on halt do { assert false; }
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

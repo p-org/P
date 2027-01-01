@@ -15,7 +15,10 @@ machine Main {
   }
 }
 reachable both_done: forall (n: N) :: n.x == 1;
-reachable lost_race: exists (e: eGo, f: eGo) :: e <~ f && received f && inflight e;
+reachable lost_race: exists (e: eGo, f: eGo) :: e before f && received f && inflight e;
 reachable at_the_start: exists (n: N) :: n.x == 0;
 invariant fine: forall (n: N) :: n.x < 2;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

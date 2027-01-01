@@ -28,7 +28,7 @@ machine Driver {
     }
 }
 
-init-condition forall (c: Counter) :: c.last <= top;
+init forall (c: Counter) :: c.last <= top;
 invariant small: forall (c: Counter) :: c.last <= top;
 
 test tc {

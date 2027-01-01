@@ -9,12 +9,15 @@ event eFirst;
 event eMiddle;
 event eLast;
 machine Sink { start state S { ignore eFirst, eMiddle, eLast; } }
-machine A {
-  start state S { entry (s: (x: Sink, y: Sink)) { send s.x, eFirst; send s.y, eLast; } }
+machine A(x: Sink, y: Sink) {
+  start state S { entry { send x, eFirst; send y, eLast; } }
 }
-machine B { start state S { entry (z: Sink) { send z, eMiddle; } } }
+machine B(z: Sink) { start state S { entry { send z, eMiddle; } } }
 machine Main {
-  start state S { entry { new A((x = new Sink(), y = new Sink())); new B(new Sink()); } }
+  start state S { entry { new A(x = new Sink(), y = new Sink()); new B(new Sink()); } }
 }
-invariant together: forall (a: eFirst, b: eMiddle, c: eLast) :: a <~ b ==> c <~ b;
-test tc [main=Main]: { Main, A, B, Sink };
+invariant together: forall (a: eFirst, b: eMiddle, c: eLast) :: a before b ==> c before b;
+test tc {
+  system { Main, A, B, Sink };
+  main Main;
+}

@@ -1288,12 +1288,15 @@ fn a_reduction_without_effect_is_named() {
 
     // Here every worker has a number of its own.
     let numbered = pool
-        .replace("new Worker(this);", "new Worker((this, i));")
+        .replace("new Worker(this);", "new Worker(this, i);")
         .replace(
-            "entry (x: machine) {",
-            "entry (y: (machine, int)) { var x: machine;",
+            "Worker(boss: machine)",
+            "Worker(boss: machine, number: int)",
         )
-        .replace("boss = x;", "x = y.0; boss = x; round = 10 * y.1;");
+        .replace(
+            "entry {\n            send",
+            "entry {\n            round = 10 * number; send",
+        );
     let (list, states) = unused(&numbered, &["--scalarset"]);
     assert_eq!(list.len(), 1);
     assert!(

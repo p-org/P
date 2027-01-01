@@ -72,4 +72,7 @@ machine Main {
 }
 invariant positive: forall (m: Main) :: m.total >= 0;
 invariant fixed: forall (m: Main) :: m.size == 4;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

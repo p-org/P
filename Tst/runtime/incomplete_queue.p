@@ -38,4 +38,7 @@ machine Main {
     }
 }
 
-test tcQueue [main=Main]: { Main, Worker };
+test tcQueue {
+  system { Main, Worker };
+  main Main;
+}

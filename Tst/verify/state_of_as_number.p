@@ -6,4 +6,7 @@ machine Main {
     start state S { ignore e; }
 }
 invariant first: forall (m: Main) :: stateOf(m) == 0;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

@@ -23,4 +23,7 @@ machine Main {
     ignore ePing;
 }
 
-test tc [main = Main]: { Main, Node };
+test tc {
+  system { Main, Node };
+  main Main;
+}

@@ -28,7 +28,7 @@ machine Driver {
     }
 }
 
-init-condition forall (c: Counter) :: c.last <= 3;
+init forall (c: Counter) :: c.last <= 3;
 invariant small: forall (c: Counter) :: c.last <= 3; // true in the test, where `top` is 3
 
 test tc {

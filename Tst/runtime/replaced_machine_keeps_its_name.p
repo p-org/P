@@ -37,7 +37,7 @@ machine Driver {
 
 spec AlwaysSix observes eGot {
     on eGot do (n: int) {
-        assert n == 6, format("got {0}", n);
+        assert n == 6, f"got {n}";
     }
 }
 
@@ -46,12 +46,12 @@ spec TwoMachines observes eAny, eServer {
     var seen: set[machine];
 
     on eAny do (m: machine) {
-        seen += (m);
-        assert sizeof(seen) <= 2;
+        seen.add(m);
+        assert seen.size() <= 2;
     }
     on eServer do (s: Server) {
-        seen += (s as machine);
-        assert sizeof(seen) <= 2;
+        seen.add(s as machine);
+        assert seen.size() <= 2;
     }
 }
 

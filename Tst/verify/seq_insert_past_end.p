@@ -6,10 +6,13 @@ machine Main {
     start state S {
         entry {
             var s: seq[int];
-            s += (3, 4);
-            assert sizeof(s) == 0;
+            s.insert(3, 4);
+            assert s.size() == 0;
         }
         ignore e;
     }
 }
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

@@ -35,4 +35,7 @@ machine Main {
     }
 }
 
-test tc [main = Main]: { Main, Node -> INode };
+test tc {
+  system { Main, Node -> INode };
+  main Main;
+}

@@ -41,4 +41,8 @@ machine Main {
 invariant total_is_not_negative: forall (s: Sum) :: s.total >= 0;
 invariant totals_sent: forall (e: eTotal) :: sent e || unsent e ==> e.payload >= 0;
 
-test tc [main = Main]: assert NeverNegative in { Main, Sum };
+test tc {
+  system { Main, Sum };
+  main Main;
+  check NeverNegative;
+}

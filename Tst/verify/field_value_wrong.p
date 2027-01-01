@@ -10,4 +10,7 @@ machine Main {
     }
 }
 invariant first: forall (m: Main) :: m is S ==> m.count == 1;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

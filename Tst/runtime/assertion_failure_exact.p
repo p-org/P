@@ -38,4 +38,7 @@ machine Main {
     }
 }
 
-test tcAssertExact [main=Main]: { Main, Server };
+test tcAssertExact {
+  system { Main, Server };
+  main Main;
+}

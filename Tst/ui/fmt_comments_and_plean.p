@@ -5,8 +5,8 @@
 event ePing: int;
 ghost event eGhostLog: int; /* inline block comment */
 
-paxiom quorum_nonempty: true;
-init-holds forall (n: Node) :: stateOf(n) == 0;
+axiom quorum_nonempty: true;
+init forall (n: Node) :: stateOf(n) == 0;
 
 /* Multi-line
    block comment above machine */
@@ -36,6 +36,6 @@ machine Node {
     }
 }
 
-Theorem node_invariant {
+theorem node_invariant {
     invariant nonneg: forall (n: Node) :: stateOf(n) == 0;
 }

@@ -15,5 +15,8 @@ machine Main {
   }
 }
 invariant first: exists (n: N) :: n is S;
-invariant sets: forall (s: set[N]) :: sizeof(s) <= 13;
-test tc [main=Main]: { Main, N };
+invariant sets: forall (s: set[N]) :: s.size() <= 13;
+test tc {
+  system { Main, N };
+  main Main;
+}

@@ -11,19 +11,19 @@ machine Main {
     var seen: map[int, int];
     start state S {
         entry {
-            var worker = new Worker((boss = this, todo = [2, 1, 2]));
+            var worker = new Worker(start_boss = this, start_todo = [2, 1, 2]);
             var log: seq[int] = [0];
             var last = {-1};
             while (!(3 in last)) {
                 receive {
-                    case ePart: (p: (id: int, parts: map[int, seq[int]])) {
+                    case ePart (p: (id: int, parts: map[int, seq[int]])) {
                         var all = {p.id: p.parts[p.id], -p.id: []};
                         log.append(all[p.id].last());
                         seen[p.id] = seen.get(p.id, 0) + 1;
                         last = {p.id};
                         send worker, eDone, {log.last(), 0};
                     }
-                    case eDone: (ids: set[int]) {
+                    case eDone (ids: set[int]) {
                         last = ids;
                         last.add(3);
                     }
@@ -34,17 +34,17 @@ machine Main {
     }
 }
 
-machine Worker {
+machine Worker(start_boss: machine, start_todo: seq[int]) {
     var boss: machine;
     start state S {
-        entry (arg: (boss: machine, todo: seq[int])) {
-            var todo = arg.todo;
-            boss = arg.boss;
+        entry {
+            var todo = start_todo;
+            boss = start_boss;
             while (!todo.isEmpty()) {
                 var id = todo.popFront();
                 send boss, ePart, (id = id, parts = {id: [id, id * 10]});
                 receive {
-                    case eDone: (ids: set[int]) { assert ids == {0, id * 10}; }
+                    case eDone (ids: set[int]) { assert ids == {0, id * 10}; }
                 }
             }
             send boss, eDone, {7};
@@ -52,4 +52,7 @@ machine Worker {
     }
 }
 
-test tc [main=Main]: { Main, Worker };
+test tc {
+  system { Main, Worker };
+  main Main;
+}

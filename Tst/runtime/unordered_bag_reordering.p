@@ -31,4 +31,7 @@ machine Main {
     }
 }
 
-test tcBagReordering [main=Main]: { Main, Receiver };
+test tcBagReordering {
+  system { Main, Receiver };
+  main Main;
+}

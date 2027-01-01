@@ -11,4 +11,7 @@ machine Main {
 }
 invariant small: forall (m: Main) :: m.x == 0 || m.x == 1;
 reachable changed: exists (m: Main) :: m.x == 1;
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

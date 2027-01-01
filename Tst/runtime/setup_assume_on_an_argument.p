@@ -11,9 +11,9 @@
 // The `assume` comes too late to leave the case out: the worker already exists (SEMANTICS 2.1a).
 // The second choice checks that a pause in between does not let the setup forget the worker.
 
-machine Worker {
+machine Worker(n: int) {
     start state S {
-        entry (n: int) {
+        entry {
             assert n != 2, "two is too many";
         }
     }
@@ -32,4 +32,7 @@ machine Main {
     }
 }
 
-test tcSetup [main=Main]: { Main, Worker };
+test tcSetup {
+  system { Main, Worker };
+  main Main;
+}

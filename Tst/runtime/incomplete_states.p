@@ -24,4 +24,7 @@ machine Main {
     }
 }
 
-test tcDeep [main=Main]: { Main };
+test tcDeep {
+  system { Main };
+  main Main;
+}

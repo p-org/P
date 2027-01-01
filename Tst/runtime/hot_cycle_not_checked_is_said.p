@@ -35,4 +35,8 @@ machine Main {
     }
 }
 
-test tcHotCycle [main=Main]: assert Reply in { Main };
+test tcHotCycle {
+  system { Main };
+  main Main;
+  check Reply;
+}

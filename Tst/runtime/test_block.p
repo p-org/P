@@ -26,7 +26,7 @@ spec Totals(most: int, adds: int) observes eTotal {
             assert seen == 0 && adds > 0;
         }
         on eTotal do (total: int) {
-            assert total <= most, format("{0} is more than {1}", total, most);
+            assert total <= most, f"{total} is more than {most}";
             seen = seen + 1;
             if (seen == adds) {
                 goto Done;
@@ -48,11 +48,10 @@ spec Positive observes eTotal {
 machine Driver(adders: int, steps: seq[int]) {
     entry {
         var i: int;
-        var n: int;
         var adder: Adder;
         while (i < adders) {
             adder = new Adder(limit = 6);
-            foreach (n in steps) {
+            for (n in steps) {
                 send adder, eAdd, n;
             }
             i = i + 1;
@@ -70,8 +69,8 @@ module Adders = { Adder };
 
 fun Steps(n: int): seq[int] {
     var steps: seq[int];
-    while (sizeof(steps) < n) {
-        steps += (sizeof(steps), sizeof(steps) + 1);
+    while (steps.size() < n) {
+        steps.append(steps.size() + 1);
     }
     return steps;
 }

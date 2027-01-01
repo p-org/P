@@ -12,6 +12,9 @@ machine Main {
         ignore e;
     }
 }
-Theorem T { invariant all: all_main(); }
-Proof { prove T; }
-test tc [main=Main]: { Main };
+theorem T { invariant all: all_main(); }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+}

@@ -28,4 +28,7 @@ reachable reachable: exists (e: eSet) :: received e;
 
 invariant small: forall (m: Main) :: m.reachable >= 0;
 
-test tc [main=Main]: { Main };
+test tc {
+  system { Main };
+  main Main;
+}

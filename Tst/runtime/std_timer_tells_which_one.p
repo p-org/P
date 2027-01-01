@@ -16,7 +16,7 @@ machine Client {
             long = new Timer(this);
             StartTimer(long);
             receive {
-                case eTimeOut: (which: Timer) {
+                case eTimeOut (which: Timer) {
                     assert which == long;
                 }
             }

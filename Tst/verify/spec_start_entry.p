@@ -14,4 +14,8 @@ spec W observes e1 { var n: int; start state S { entry { n = 5; } on e1 do { n =
 invariant big: W.n >= 5;
 
 machine TestDriver { start state S { entry { new A(); new B(); } ignore e1, e2, e3; } }
-test tc [main=TestDriver]: assert W in { TestDriver, A, B, Sink };
+test tc {
+  system { TestDriver, A, B, Sink };
+  main TestDriver;
+  check W;
+}

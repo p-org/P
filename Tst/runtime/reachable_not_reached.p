@@ -13,4 +13,7 @@ machine Main {
 }
 reachable two: exists (n: N) :: n.x == 2;
 reachable three: exists (n: N) :: n.x == 3;
-test tc [main=Main]: { Main, N };
+test tc {
+  system { Main, N };
+  main Main;
+}

@@ -20,11 +20,11 @@ machine Log [buffer = perSender] {
     }
 }
 
-machine Client {
+machine Client(log: machine, id: int) {
     start state S {
-        entry (arg: (log: machine, id: int)) {
-            send arg.log, eAppend, (client = arg.id, n = 1);
-            send arg.log, eAppend, (client = arg.id, n = 2);
+        entry {
+            send log, eAppend, (client = id, n = 1);
+            send log, eAppend, (client = id, n = 2);
         }
     }
 }
@@ -34,10 +34,13 @@ machine Main {
         entry {
             var log: machine;
             log = new Log();
-            new Client((log = log, id = 0));
-            new Client((log = log, id = 1));
+            new Client(log = log, id = 0);
+            new Client(log = log, id = 1);
         }
     }
 }
 
-test tc [main=Main]: { Main, Client, Log };
+test tc {
+  system { Main, Client, Log };
+  main Main;
+}

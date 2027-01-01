@@ -18,9 +18,9 @@ machine Worker {
     start state Ready {
         on eRun do (back: machine) {
             out = back;
-            nums += (0, 30);
-            nums += (1, 10);
-            nums += (2, 20);
+            nums.insert(0, 30);
+            nums.insert(1, 10);
+            nums.insert(2, 20);
             ages["b"] = 2;
             ages["a"] = 1;
             ages["c"] = 3;
@@ -29,7 +29,7 @@ machine Worker {
             Ranges();
             Copies();
             assert Find(20) == 2 && Find(5) == -1;
-            assert Primes(20) == 77, format("{0}", Primes(20));
+            assert Primes(20) == 77, f"{Primes(20)}";
 
             for (x in nums) send out, eItem, x;
             for (i in 0 ..< 3) {
@@ -42,16 +42,16 @@ machine Worker {
     fun Collections() {
         var text = "";
         for (x in nums) {
-            text += format("{0} ", x);
+            text += f"{x} ";
         }
         assert text == "30 10 20 ", text;
 
         var ids: set[int];
-        ids += (3);
-        ids += (1);
-        ids += (2);
+        ids.add(3);
+        ids.add(1);
+        ids.add(2);
         text = "";
-        for (x in ids) text += format("{0} ", x);
+        for (x in ids) text += f"{x} ";
         assert text == "1 2 3 ", text;
 
         // One variable goes through the keys of a map, two through its keys and values.
@@ -66,7 +66,7 @@ machine Worker {
             if (age == 2) continue;
             sum += 10 * age;
         }
-        assert text == "abc" && sum == 6 + 40, format("{0} {1}", text, sum);
+        assert text == "abc" && sum == 6 + 40, f"{text} {sum}";
 
         // Nothing to go through.
         for (x in default(seq[int])) assert false;
@@ -91,9 +91,9 @@ machine Worker {
 
     fun Ranges() {
         var text = "";
-        for (i in 0 ..< 3) text += format("{0}", i);
-        for (i in 3..<5) { text += format("{0}", i); }
-        for (i in -2 ..< 0) text += format("{0}", i);
+        for (i in 0 ..< 3) text += f"{i}";
+        for (i in 3..<5) { text += f"{i}"; }
+        for (i in -2 ..< 0) text += f"{i}";
         assert text == "01234-2-1", text;
 
         for (i in 0 ..< 0) assert false;
@@ -106,7 +106,7 @@ machine Worker {
             rounds += 1;
             Next();
         }
-        assert rounds == 4 && calls == 6, format("{0} {1}", rounds, calls);
+        assert rounds == 4 && calls == 6, f"{rounds} {calls}";
 
         // The body can change what the end was made of.
         limit = 3;
@@ -125,7 +125,7 @@ machine Worker {
             for (j in i ..< i + 5) {
                 if (j == i + 2) break;
                 if (j == i) continue;
-                text += format("{0},", j);
+                text += f"{j},";
             }
         }
         assert text == "2,4,6,8,", text;
@@ -135,27 +135,27 @@ machine Worker {
     fun Copies() {
         var seen = 0;
         for (x in nums) {
-            nums -= (0);
+            nums.removeAt(0);
             seen += x;
         }
-        assert seen == 60 && sizeof(nums) == 0;
-        nums += (0, 30);
-        nums += (1, 10);
-        nums += (2, 20);
+        assert seen == 60 && nums.size() == 0;
+        nums.insert(0, 30);
+        nums.insert(1, 10);
+        nums.insert(2, 20);
 
         seen = 0;
         for (name, age in ages) {
-            ages -= ("c");
+            ages.remove("c");
             ages["b"] = 100;
             ages["z"] = 100;
             seen += age;
             if ("c" in ages) seen += 1000;
         }
-        assert seen == 6 && sizeof(ages) == 3 && ages["b"] == 100, format("{0} {1}", seen, ages);
+        assert seen == 6 && ages.size() == 3 && ages["b"] == 100, f"{seen} {ages}";
     }
 
     fun Find(x: int): int {
-        for (i in 0 ..< sizeof(nums)) {
+        for (i in 0 ..< nums.size()) {
             if (nums[i] == x) return i;
         }
         return -1;
@@ -208,12 +208,16 @@ spec Items observes eItem {
         on eItem do (n: int) {
             var before = 0;
             for (x in seen) before += x;
-            for (i in 0 ..< sizeof(seen)) before -= seen[i];
+            for (i in 0 ..< seen.size()) before -= seen[i];
             assert before == 0;
-            seen += (sizeof(seen), n);
-            assert sizeof(seen) <= 6;
+            seen.append(n);
+            assert seen.size() <= 6;
         }
     }
 }
 
-test tcLoops [main=Main]: assert Items in { Main, Worker };
+test tcLoops {
+  system { Main, Worker };
+  main Main;
+  check Items;
+}

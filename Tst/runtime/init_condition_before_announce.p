@@ -10,5 +10,9 @@ machine Main {
   var x: int;
   start state S { entry { x = 1; announce eStart; x = 2; } }
 }
-init-condition Started.n == 0 && (forall (m: Main) :: m.x == 1);
-test tc [main=Main]: assert Started in { Main };
+init Started.n == 0 && (forall (m: Main) :: m.x == 1);
+test tc {
+  system { Main };
+  main Main;
+  check Started;
+}

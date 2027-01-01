@@ -40,7 +40,7 @@ machine Main {
     }
 }
 
-init-condition forall (m: machine) :: m is Main;
+init forall (m: machine) :: m is Main;
 invariant c: forall (n: Node) :: n.c == GREEN && n.l == TWO && n.row == default(tRow) && n.pair == default((Late, bool, int)) && n.m == null;
 invariant c2: forall (n: Node) :: n.row.l == TWO && n.row.c == GREEN && n.pair.0 == TWO;
 

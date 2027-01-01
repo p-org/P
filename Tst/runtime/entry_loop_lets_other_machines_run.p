@@ -29,4 +29,7 @@ machine Other {
     }
 }
 
-test tcOtherRuns [main=Main]: { Main, Other };
+test tcOtherRuns {
+  system { Main, Other };
+  main Main;
+}

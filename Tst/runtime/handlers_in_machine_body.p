@@ -21,11 +21,9 @@ spec Sum observes eAdd {
     }
 }
 
-machine Adder {
-    var out: machine;
+machine Adder(out: machine) {
 
-    entry (o: machine) {
-        out = o;
+    entry {
         send out, eAdd, 1;
     }
     on eOpen do {
@@ -47,4 +45,8 @@ machine Main {
     ignore eAdd;
 }
 
-test tc [main = Main]: assert Sum in { Main, Adder };
+test tc {
+  system { Main, Adder };
+  main Main;
+  check Sum;
+}

@@ -45,7 +45,7 @@ machine Main {
             }
             steps.append("end");
         }
-        assert steps == ["go", "end", "go", "end", "stop"], format("{0}", steps);
+        assert steps == ["go", "end", "go", "end", "stop"], f"{steps}";
 
         // Only one of the last blocks goes on to the next round by itself.
         steps = [];

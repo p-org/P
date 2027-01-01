@@ -33,4 +33,7 @@ machine Main {
     }
 }
 
-test tc [main=Main]: { Main, Receiver };
+test tc {
+  system { Main, Receiver };
+  main Main;
+}

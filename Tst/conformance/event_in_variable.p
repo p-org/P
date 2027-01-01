@@ -33,8 +33,8 @@ machine Relay {
                 raise last;
             }
         }
-        on eNum do (n: int) { seen += (sizeof(seen), n); }
-        on eBare do { seen += (sizeof(seen), -1); }
+        on eNum do (n: int) { seen.append(n); }
+        on eBare do { seen.append(-1); }
     }
 }
 
@@ -55,4 +55,7 @@ machine Main {
     }
 }
 
-test tcRelay [main=Main]: { Main, Relay };
+test tcRelay {
+  system { Main, Relay };
+  main Main;
+}

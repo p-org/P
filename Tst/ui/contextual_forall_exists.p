@@ -23,6 +23,6 @@ machine Node {
     }
 }
 
-Theorem node_safety {
+theorem node_safety {
     invariant all_ready: forall (x: Node) :: stateOf(x) == 0;
 }

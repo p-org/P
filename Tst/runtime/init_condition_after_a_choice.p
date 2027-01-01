@@ -12,5 +12,8 @@ machine Main {
   }
   state T { entry { limit = limit + choose(1); limit = limit - 1; } }
 }
-init-condition forall (m: Main) :: m.limit < 3;
-test tc [main=Main]: { Main, N };
+init forall (m: Main) :: m.limit < 3;
+test tc {
+  system { Main, N };
+  main Main;
+}

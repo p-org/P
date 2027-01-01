@@ -16,6 +16,10 @@ spec W observes eUp, eDown {
     start state Even { on eUp goto Odd; }
     state Odd { on eDown goto Even; }
 }
-Theorem T { invariant none_waits: forall (e: eDown) :: !(unsent e); }
-Proof { prove T; }
-test tc [main=Main]: assert W in { Main };
+theorem T { invariant none_waits: forall (e: eDown) :: !(unsent e); }
+proof { prove T; }
+test tc {
+  system { Main };
+  main Main;
+  check W;
+}

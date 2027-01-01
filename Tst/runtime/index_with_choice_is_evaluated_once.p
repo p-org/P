@@ -12,11 +12,14 @@ machine Main {
             m[1] = 200;
             m[2] = 300;
             m[choose(2)] += 1;
-            m[choose(keys(m))] *= 1;
-            assert m[0] + m[1] + m[2] == 601, format("{0}", m);
-            assert m[0] / 100 == 1 && m[1] / 100 == 2 && m[2] / 100 == 3, format("{0}", m);
+            m[choose(m.keys())] *= 1;
+            assert m[0] + m[1] + m[2] == 601, f"{m}";
+            assert m[0] / 100 == 1 && m[1] / 100 == 2 && m[2] / 100 == 3, f"{m}";
         }
     }
 }
 
-test tcOnce [main=Main]: { Main };
+test tcOnce {
+  system { Main };
+  main Main;
+}

@@ -26,4 +26,7 @@ machine Main {
 
 invariant same: forall (s: Sum) :: s.copy == s.step;
 
-test tc [main = Main]: { Main, Sum };
+test tc {
+  system { Main, Sum };
+  main Main;
+}

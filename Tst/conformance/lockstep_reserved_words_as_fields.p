@@ -141,7 +141,7 @@ machine Client {
         sum += all.test + all.Theorem + all.this + all.to + all.true + all.type;
         sum += all.union + all.using + all.values + all.var + all.while + all.wise;
         sum += all.with;
-        assert sum == 4753, format("{0}", sum);
+        assert sum == 4753, f"{sum}";
     }
 }
 

@@ -33,11 +33,11 @@ P4_FUZZ_CASES=200 cargo test -p p-test-harness --release --test structured_diffe
 Running the CLI on a model:
 
 ```bash
-cargo run -p p-cli -- compile --json --pproj Tutorial/1_ClientServer/ClientServer.pproj
+cargo run -p p-cli -- compile --json Tutorial/1_ClientServer
 cargo run -p p-cli -- compile -pf Tst/ui/<file>.p      # a loose .p file, no project needed
 cargo run -p p-cli -- new /tmp/lock                    # a small project with a p.toml (Docs/p4-rust/PROJECTS.md)
-cargo run -p p-cli -- check --pproj Tutorial/1_ClientServer/ClientServer.pproj --list-tests
-cargo run -p p-cli -- check --pproj Tutorial/1_ClientServer/ClientServer.pproj -tc tcSingleClient -s 100
+cargo run -p p-cli -- check Tutorial/1_ClientServer --list-tests
+cargo run -p p-cli -- check Tutorial/1_ClientServer -tc tcSingleClient -s 100
 cargo run -p p-cli -- check --help                     # strategies, --mode pex, --dpor, --default-buffer bag, ...
 cargo run -p p-cli -- fmt --check Tst/ui/contextual_forall_exists.p
 cargo run -p p-cli -- migrate --check -pf Tst/ui/<file>.p    # would the forms of P 3 in it change?

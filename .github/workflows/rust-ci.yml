@@ -144,5 +144,5 @@ jobs:
       - name: Release throughput smoke benchmark (ClientServer s=500 & Raft s=200)
         run: |
           cargo build --release --bin p
-          time ./target/release/p check --pproj Tutorial/1_ClientServer/ClientServer.pproj -tc tcSingleClient -s 500
-          time ./target/release/p check --pproj Tutorial/6_Raft/Raft.pproj -tc oneClientThreeServersReliable -s 200
+          time ./target/release/p check Tutorial/1_ClientServer -tc tcSingleClient -s 500
+          time ./target/release/p check Tutorial/6_Raft -tc oneClientThreeServersReliable -s 200

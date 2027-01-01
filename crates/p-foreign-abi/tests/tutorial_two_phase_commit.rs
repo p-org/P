@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Reference Rust foreign port & `ForeignCheckHarness` verification of `Tutorial/2_TwoPhaseCommit`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use p_foreign_abi::{
@@ -42,8 +42,71 @@ fn tutorial_2pc_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Tutorial/2_TwoPhaseCommit")
 }
 
-/// Builds the Rust foreign registry porting `PExForeignCode.java`'s `ChooseRandomTransaction`
-/// plus deterministic transaction ID / audit helpers for `2_TwoPhaseCommit`.
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let (path, name) = entry.map(|e| (e.path(), e.file_name())).unwrap();
+        match path.is_dir() {
+            true => copy(&path, &to.join(name)),
+            false => std::fs::copy(&path, to.join(name)).map(|_| ()).unwrap(),
+        }
+    }
+}
+
+const FOREIGN_CLIENT: &str = r#"
+type tTxAuditLog;
+fun CreateUniqueTransactionId(clientId: int, seqNo: int): int;
+fun ChooseRandomTransaction(uniqueId: int): tTrans;
+fun RecordTxAudit(log: tTxAuditLog, txId: int): tTxAuditLog;
+fun AuditCount(log: tTxAuditLog): int;
+
+machine Client(coordinator: Coordinator, n: int, id: int) [buffer = queue] {
+  var currTransaction: tTrans;
+  var audit: tTxAuditLog;
+  var N: int;
+
+  start state Init {
+    entry {
+      N = n;
+      goto SendWriteTransaction;
+    }
+  }
+
+  state SendWriteTransaction {
+    entry {
+      var txId: int;
+      txId = CreateUniqueTransactionId(id, N);
+      audit = RecordTxAudit(audit, txId);
+      assert AuditCount(audit) >= 1;
+      currTransaction = ChooseRandomTransaction(txId);
+      assert currTransaction.transId == txId;
+      send coordinator, eWriteTransReq, (client = this, trans = currTransaction);
+    }
+    on eWriteTransResp goto ConfirmTransaction;
+  }
+
+  state ConfirmTransaction {
+    entry (writeResp: tWriteTransResp) {
+      if (writeResp.status == SUCCESS) {
+        send coordinator, eReadTransReq, (client = this, key = currTransaction.key);
+        receive {
+          case eReadTransResp (readResp: tReadTransResp) {
+            assert readResp.key == currTransaction.key && readResp.val == currTransaction.val;
+          }
+        }
+      }
+      if (N > 0) {
+        N = N - 1;
+        goto SendWriteTransaction;
+      }
+    }
+  }
+}
+
+module TwoPCClient = { Client };
+"#;
+
+/// Functions in Rust that choose a transaction and keep a log of them, for `2_TwoPhaseCommit`.
 fn two_phase_commit_foreign_registry() -> Arc<ForeignRegistry> {
     ForeignSdkBuilder::new()
         .register_type::<TxAuditLog>()
@@ -54,7 +117,6 @@ fn two_phase_commit_foreign_registry() -> Arc<ForeignRegistry> {
             Ok(args::wrap_int(client_id * 100 + seq_no))
         })
         .register_fn("ChooseRandomTransaction", |a| {
-            // Mirrors Tutorial/2_TwoPhaseCommit/PForeign/PExForeignCode.java:
             //   type tTrans = (key: string, val: int, transId: int);
             //   fun ChooseRandomTransaction(uniqueId: int): tTrans;
             args::expect_arity(a, 1, "ChooseRandomTransaction")?;
@@ -81,18 +143,16 @@ fn two_phase_commit_foreign_registry() -> Arc<ForeignRegistry> {
 }
 
 #[test]
-fn tutorial_two_phase_commit_pproj_passes_with_ignore_foreign_files() {
-    let pproj = tutorial_2pc_dir().join("TwoPhaseCommit.pproj");
+fn tutorial_two_phase_commit_passes() {
+    let pproj = tutorial_2pc_dir().join("p.toml");
     assert!(
         pproj.is_file(),
-        "expected Tutorial/2_TwoPhaseCommit/TwoPhaseCommit.pproj at {}",
+        "expected Tutorial/2_TwoPhaseCommit/p.toml at {}",
         pproj.display()
     );
 
-    // `TwoPhaseCommit.pproj` references `./PForeign/` containing legacy `PExForeignCode.java`;
-    // `ForeignCheckHarness::from_pproj` compiles with `ignore_foreign_files: true`.
-    let harness = ForeignCheckHarness::from_pproj(&pproj, two_phase_commit_foreign_registry())
-        .expect("Tutorial/2_TwoPhaseCommit.pproj should compile cleanly");
+    let harness = ForeignCheckHarness::from_project(&pproj, two_phase_commit_foreign_registry())
+        .expect("Tutorial/2_TwoPhaseCommit should compile cleanly");
 
     let plans = harness.plan_names();
     assert!(
@@ -124,7 +184,7 @@ fn tutorial_two_phase_commit_pproj_passes_with_ignore_foreign_files() {
     assert_eq!(single.report.schedules_explored, 20);
 
     // Multi-client 2PC without failures triggers the real, documented concurrency bug in
-    // `PTst/Client.p` (Docs/docs/tutorial/twophasecommit.md:240-242).
+    // `src/Client.p` (Docs/docs/tutorial/twophasecommit.md:240-242).
     // About one random schedule in 250 shows it.
     let cfg = CheckConfig {
         schedules: 3_000,
@@ -159,114 +219,22 @@ fn tutorial_two_phase_commit_pproj_passes_with_ignore_foreign_files() {
 
 #[test]
 fn tutorial_two_phase_commit_with_rust_foreign_transaction_generator_passes() {
-    let root = tutorial_2pc_dir();
-    let common = root.join("../Common");
+    // The tutorial with another `Client`, which calls the Rust functions `ChooseRandomTransaction`
+    // and `CreateUniqueTransactionId`, and keeps a `tTxAuditLog`.
+    let folder = std::env::temp_dir().join(format!("p_2pc_foreign_client_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let tutorial = folder.join("2_TwoPhaseCommit");
+    copy(&tutorial_2pc_dir(), &tutorial);
+    copy(
+        &tutorial_2pc_dir().join("../Common"),
+        &folder.join("Common"),
+    );
+    std::fs::write(tutorial.join("src/Client.p"), FOREIGN_CLIENT).unwrap();
 
-    // Reuse the real unmodified Coordinator, Participant, Atomicity, Timer, FailureInjector,
-    // and TestDriver files from Tutorial/2_TwoPhaseCommit, paired with a Client that invokes
-    // the Rust foreign `ChooseRandomTransaction`, `CreateUniqueTransactionId`, and `tTxAuditLog`.
-    let files: Vec<(String, String)> = vec![
-        (
-            "Coordinator.p".into(),
-            std::fs::read_to_string(root.join("PSrc/Coordinator.p")).unwrap(),
-        ),
-        (
-            "Participant.p".into(),
-            std::fs::read_to_string(root.join("PSrc/Participant.p")).unwrap(),
-        ),
-        (
-            "TwoPhaseCommitModules.p".into(),
-            std::fs::read_to_string(root.join("PSrc/TwoPhaseCommitModules.p")).unwrap(),
-        ),
-        (
-            "Atomicity.p".into(),
-            std::fs::read_to_string(root.join("PSpec/Atomicity.p")).unwrap(),
-        ),
-        (
-            "Timer.p".into(),
-            std::fs::read_to_string(common.join("Timer/PSrc/Timer.p")).unwrap(),
-        ),
-        (
-            "TimerModules.p".into(),
-            std::fs::read_to_string(common.join("Timer/PSrc/TimerModules.p")).unwrap(),
-        ),
-        (
-            "FailureInjector.p".into(),
-            std::fs::read_to_string(common.join("FailureInjector/PSrc/FailureInjector.p")).unwrap(),
-        ),
-        (
-            "TestDriver.p".into(),
-            std::fs::read_to_string(root.join("PTst/TestDriver.p")).unwrap(),
-        ),
-        (
-            "ForeignClient.p".into(),
-            r#"
-type tTxAuditLog;
-fun CreateUniqueTransactionId(clientId: int, seqNo: int): int;
-fun ChooseRandomTransaction(uniqueId: int): tTrans;
-fun RecordTxAudit(log: tTxAuditLog, txId: int): tTxAuditLog;
-fun AuditCount(log: tTxAuditLog): int;
-
-machine Client {
-  var coordinator: Coordinator;
-  var currTransaction: tTrans;
-  var audit: tTxAuditLog;
-  var N: int;
-  var id: int;
-
-  start state Init {
-    entry (payload: (coordinator: Coordinator, n: int, id: int)) {
-      coordinator = payload.coordinator;
-      N = payload.n;
-      id = payload.id;
-      goto SendWriteTransaction;
-    }
-  }
-
-  state SendWriteTransaction {
-    entry {
-      var txId: int;
-      txId = CreateUniqueTransactionId(id, N);
-      audit = RecordTxAudit(audit, txId);
-      assert AuditCount(audit) >= 1;
-      currTransaction = ChooseRandomTransaction(txId);
-      assert currTransaction.transId == txId;
-      send coordinator, eWriteTransReq, (client = this, trans = currTransaction);
-    }
-    on eWriteTransResp goto ConfirmTransaction;
-  }
-
-  state ConfirmTransaction {
-    entry (writeResp: tWriteTransResp) {
-      if (writeResp.status == SUCCESS) {
-        send coordinator, eReadTransReq, (client = this, key = currTransaction.key);
-        receive {
-          case eReadTransResp: (readResp: tReadTransResp) {
-            assert readResp.key == currTransaction.key && readResp.val == currTransaction.val;
-          }
-        }
-      }
-      if (N > 0) {
-        N = N - 1;
-        goto SendWriteTransaction;
-      }
-    }
-  }
-}
-
-module TwoPCClient = { Client };
-
-test tcForeignSingleClient [main = SingleClientNoFailure]:
-  assert AtomicityInvariant, Progress in
-    (union TwoPhaseCommit, TwoPCClient, FailureInjector, { SingleClientNoFailure });
-"#
-            .into(),
-        ),
-    ];
-
-    let harness =
-        ForeignCheckHarness::from_inline_files(files, two_phase_commit_foreign_registry())
-            .expect("foreign-backed 2PC model should compile");
+    let registry = two_phase_commit_foreign_registry();
+    let harness = ForeignCheckHarness::from_project(tutorial.join("p.toml"), registry);
+    let harness = harness.expect("foreign-backed 2PC model should compile");
+    let _ = std::fs::remove_dir_all(&folder);
 
     let cfg = CheckConfig {
         schedules: 25,
@@ -275,7 +243,7 @@ test tcForeignSingleClient [main = SingleClientNoFailure]:
         ..CheckConfig::default()
     };
     let outcome = harness
-        .check_bugfinding(Some("tcForeignSingleClient"), &cfg)
+        .check_bugfinding(Some("tcSingleClientNoFailure"), &cfg)
         .expect("BugFinding should execute");
     assert!(
         outcome.report.ok,
@@ -286,7 +254,7 @@ test tcForeignSingleClient [main = SingleClientNoFailure]:
     assert_eq!(outcome.report.schedules_explored, 25);
 
     let steps = harness
-        .verify_incremental_hash_invariants(Some("tcForeignSingleClient"), 2_000, 17)
+        .verify_incremental_hash_invariants(Some("tcSingleClientNoFailure"), 2_000, 17)
         .expect("incremental hash must match hash_full with tTxAuditLog in 2PC state");
     assert!(steps > 0);
 }

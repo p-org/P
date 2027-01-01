@@ -248,10 +248,10 @@ scenario GoodScenario observes ePing {
 }
 
 #[test]
-fn multifile_pproj_hover_definition_references_and_rename() {
+fn project_hover_definition_references_and_rename() {
     let proj_dir = tutorial_client_server_dir();
-    let client_path = proj_dir.join("PSrc/Client.p");
-    let server_path = proj_dir.join("PSrc/Server.p");
+    let client_path = proj_dir.join("src/Client.p");
+    let server_path = proj_dir.join("src/Server.p");
     let client_text = std::fs::read_to_string(&client_path).expect("read Client.p");
     let server_text = std::fs::read_to_string(&server_path).expect("read Server.p");
 
@@ -260,10 +260,10 @@ fn multifile_pproj_hover_definition_references_and_rename() {
     let server_uri = path_to_uri(&server_path.to_string_lossy());
 
     // Positions inside Client.p:
-    // 1. `BankServer` in `var server : BankServer;`
-    let bank_line_needle = "var server : BankServer;";
+    // 1. `BankServer` in `machine Client(server: BankServer, ..)`
+    let bank_line_needle = "server: BankServer";
     let (bank_line, bank_base_col) = pos_of(&client_text, bank_line_needle);
-    let bank_col = bank_base_col + "var server : ".len() as u32;
+    let bank_col = bank_base_col + "server: ".len() as u32;
 
     // 2. `eWithDrawReq` in `send server, eWithDrawReq,`
     let send_needle = "send server, eWithDrawReq";
@@ -327,7 +327,7 @@ fn multifile_pproj_hover_definition_references_and_rename() {
                 "position": { "line": bank_line, "character": bank_col }
             }
         }),
-        // Find references of `eWithDrawReq` across the whole ClientServer.pproj
+        // Find references of `eWithDrawReq` across the whole project
         json!({
             "jsonrpc": "2.0",
             "id": 5,

@@ -1,0 +1,6 @@
+[project]
+name = "FailureDetector"
+
+[dependencies]
+Timer = { path = "../Common/Timer" }
+FailureInjector = { path = "../Common/FailureInjector" }

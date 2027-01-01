@@ -176,5 +176,5 @@ fn every_old_project_becomes_a_new_one() {
     println!("{same} projects do the same");
     assert!(other.is_empty(), "{}", other.join("\n"));
     assert!(stay.is_empty(), "{}", stay.join("\n"));
-    assert!(same > 20, "{same}");
+    assert!(same > 5, "{same}");
 }

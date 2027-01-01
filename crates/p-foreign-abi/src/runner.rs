@@ -868,7 +868,7 @@ fn generate_runner_main_rs(mod_decls: &str, register_calls: &str) -> String {
          {register_calls}\
              let registry = builder.build();\n\n\
              let harness = match pproj {{\n\
-                 Some(ref p) => p_foreign_abi::ForeignCheckHarness::from_pproj(p, registry),\n\
+                 Some(ref p) => p_foreign_abi::ForeignCheckHarness::from_project(p, registry),\n\
                  None => p_foreign_abi::ForeignCheckHarness::from_pfiles(&pfiles, registry),\n\
              }};\n\
              let harness = match harness {{\n\

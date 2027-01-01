@@ -437,7 +437,7 @@ fn cli_exit_codes_for_usage_error_and_compile_error() {
 #[test]
 fn tutorial_1_client_server_single_passes_and_abstract_finds_bug() {
     let pproj = repo_root()
-        .join("Tutorial/1_ClientServer/ClientServer.pproj")
+        .join("Tutorial/1_ClientServer/p.toml")
         .to_string_lossy()
         .into_owned();
 
@@ -500,7 +500,7 @@ fn tutorial_1_client_server_single_passes_and_abstract_finds_bug() {
 #[test]
 fn tutorial_6_raft_runs_cleanly_without_internal_vm_errors() {
     let pproj = repo_root()
-        .join("Tutorial/6_Raft/Raft.pproj")
+        .join("Tutorial/6_Raft/p.toml")
         .to_string_lossy()
         .into_owned();
 
@@ -1378,7 +1378,7 @@ fn a_reduction_without_effect_is_named() {
 /// bank that serves a client forever must satisfy it, and one that stops answering must not.
 #[test]
 fn the_client_server_tutorial_accepts_a_bank_that_serves_forever() {
-    let tutorial = include_str!("../../../Tutorial/1_ClientServer/PSpec/BankBalanceCorrect.p");
+    let tutorial = include_str!("../../../Tutorial/1_ClientServer/spec/BankBalanceCorrect.p");
     let start = tutorial.find("spec GuaranteedWithDrawProgress");
     let spec = &tutorial[start.expect("the tutorial has this spec")..];
     let model = |answers: &str| {

@@ -65,13 +65,13 @@ fn compile_src(src: &str) -> Arc<Code> {
 fn compile_client_server_with_scenarios() -> Arc<Code> {
     let root = repo_root();
     let rel_paths = [
-        "Tutorial/1_ClientServer/PSpec/BankBalanceCorrect.p",
-        "Tutorial/1_ClientServer/PSrc/AbstractBankServer.p",
-        "Tutorial/1_ClientServer/PSrc/Client.p",
-        "Tutorial/1_ClientServer/PSrc/ClientServerModules.p",
-        "Tutorial/1_ClientServer/PSrc/Server.p",
-        "Tutorial/1_ClientServer/PTst/TestDriver.p",
-        "Tutorial/1_ClientServer/PTst/Testscript.p",
+        "Tutorial/1_ClientServer/spec/BankBalanceCorrect.p",
+        "Tutorial/1_ClientServer/src/AbstractBankServer.p",
+        "Tutorial/1_ClientServer/src/Client.p",
+        "Tutorial/1_ClientServer/src/ClientServerModules.p",
+        "Tutorial/1_ClientServer/src/Server.p",
+        "Tutorial/1_ClientServer/test/TestDriver.p",
+        "Tutorial/1_ClientServer/test/Testscript.p",
         "eval/fest-scenario-coverage/scenarios/ClientServer/Scenarios.p",
     ];
     let loaded: Vec<(&str, String)> = rel_paths

@@ -55,7 +55,7 @@ fn compile_p_dir(rel_dir: &str) -> (CoreProgram, Arc<Code>) {
     let base = repo_root.join(rel_dir);
 
     let mut files = Vec::new();
-    for sub in ["PSrc", "PSpec", "PTst"] {
+    for sub in ["src", "spec", "test"] {
         let dir = base.join(sub);
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {

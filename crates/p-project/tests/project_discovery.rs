@@ -1,4 +1,4 @@
-//! Integration tests for `p-project` against `Tst/P4Tests/Project/`, all 22 `Tutorial/` `.pproj`s,
+//! Integration tests for `p-project` against `Tst/P4Tests/Project/`, all 22 projects of `Tutorial/`,
 //! `Tst/PortfolioTests/`, and `Tst/ObserveFixtures/`.
 
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn find_pprojs(dir: &Path) -> Vec<PathBuf> {
+fn find_projects(dir: &Path, extension: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -56,7 +56,7 @@ fn find_pprojs(dir: &Path) -> Vec<PathBuf> {
             let p = entry.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().and_then(|s| s.to_str()) == Some("pproj") {
+            } else if p.extension().and_then(|s| s.to_str()) == Some(extension) {
                 out.push(p);
             }
         }
@@ -112,63 +112,23 @@ fn p4tests_relative_include_precedence() {
 }
 
 #[test]
-fn loads_all_22_tutorial_pprojs_cleanly() {
-    let pprojs = find_pprojs(&repo_root().join("Tutorial"));
-    assert_eq!(pprojs.len(), 22, "expected 22 Tutorial .pproj files");
-
-    let mut legacy_foreign_projects = Vec::new();
-    for pproj in &pprojs {
-        let p_str = pproj.to_str().unwrap();
-        match load_project(&StdFs, p_str, &LoadOptions::default()) {
-            Ok(proj) => {
-                assert!(
-                    !proj.p_files.is_empty(),
-                    "project {p_str} discovered zero .p files"
-                );
-                assert!(
-                    proj.p_files.iter().all(|f| !Path::new(f)
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with('.')),
-                    "hidden dotfile leaked in {p_str}: {:?}",
-                    proj.p_files
-                );
-            }
-            Err(errs) => {
-                assert!(
-                    errs.diagnostics
-                        .iter()
-                        .all(|e| e.code == Some(codes::P_UNSUPPORTED_FOREIGN)),
-                    "unexpected error in {p_str}: {errs:?}"
-                );
-                legacy_foreign_projects
-                    .push(pproj.file_name().unwrap().to_string_lossy().into_owned());
-                let proj = load_project(
-                    &StdFs,
-                    p_str,
-                    &LoadOptions {
-                        ignore_foreign_files: true,
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{p_str} failed even with ignore_foreign_files: {e:?}"));
-                assert!(!proj.p_files.is_empty());
-                assert!(!proj.ignored_foreign_files.is_empty());
-            }
-        }
+fn loads_all_22_tutorials() {
+    let projects = find_projects(&repo_root().join("Tutorial"), "toml");
+    assert_eq!(projects.len(), 22);
+    for project in &projects {
+        let path = project.to_str().unwrap();
+        let loaded = load_project(&StdFs, path, &LoadOptions::default());
+        let loaded = loaded.unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        assert!(!loaded.p_files.is_empty(), "{path}");
+        assert!(loaded.ignored_foreign_files.is_empty(), "{path}");
     }
-    legacy_foreign_projects.sort();
-    assert_eq!(
-        legacy_foreign_projects,
-        vec!["PriorityQueue.pproj", "TwoPhaseCommit.pproj"]
-    );
 }
 
 #[test]
 fn loads_portfolio_and_observe_pprojs() {
     let root = repo_root();
     for dir in ["Tst/PortfolioTests", "Tst/ObserveFixtures"] {
-        let pprojs = find_pprojs(&root.join(dir));
+        let pprojs = find_projects(&root.join(dir), "pproj");
         assert!(!pprojs.is_empty(), "expected .pproj files in {dir}");
         for pproj in &pprojs {
             let p_str = pproj.to_str().unwrap();

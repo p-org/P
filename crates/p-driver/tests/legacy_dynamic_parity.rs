@@ -25,8 +25,7 @@ use p_checker::{
     BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, SCENARIO_COVERAGE_VERSION,
     ScenarioCoverageReport, Strategy, TimelineRepr, Verdict,
 };
-use p_driver::{CompileOptions, Host, HostProjectFs, compile};
-use p_project::{LoadOptions, load_project};
+use p_driver::{CompileOptions, Host, MemHost, compile};
 use p_syntax::{FormatOptions, format_p};
 use p_vm::ForeignRegistry;
 use p_vm::compile::compile_program;
@@ -658,18 +657,27 @@ fn portfolio_distributed_protocols_compile_and_smoke_check() {
     );
 }
 
+fn add_folder(host: &mut MemHost, folder: &Path) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.to_string_lossy();
+        if path.is_dir() {
+            add_folder(host, &path);
+        } else if name.ends_with(".p") || name.ends_with("/p.toml") {
+            host.add_file(&name, std::fs::read_to_string(&path).unwrap());
+        }
+    }
+}
+
 #[test]
 fn fest_eval_scenario_suites_compile_and_exercise_feedback_pct() {
     let start = Instant::now();
     let root = repo_root();
-    let host = FsHost;
-    let fs = HostProjectFs(&host);
     let registry = Arc::new(ForeignRegistry::new());
 
     struct FestSuiteSpec<'a> {
         name: &'a str,
-        tutorial_pproj: &'a str,
-        ignore_foreign_files: bool,
+        tutorial: &'a str,
         scenarios_p: &'a str,
         test_case: &'a str,
         expected_scenarios: &'a [&'a str],
@@ -679,8 +687,7 @@ fn fest_eval_scenario_suites_compile_and_exercise_feedback_pct() {
     let suites = [
         FestSuiteSpec {
             name: "ClientServer",
-            tutorial_pproj: "Tutorial/1_ClientServer/ClientServer.pproj",
-            ignore_foreign_files: false,
+            tutorial: "1_ClientServer",
             scenarios_p: "eval/fest-scenario-coverage/scenarios/ClientServer/Scenarios.p",
             test_case: "tcMultipleClients",
             expected_scenarios: &[
@@ -694,8 +701,7 @@ fn fest_eval_scenario_suites_compile_and_exercise_feedback_pct() {
         },
         FestSuiteSpec {
             name: "Paxos",
-            tutorial_pproj: "Tutorial/5_Paxos/SingleDecreePaxos.pproj",
-            ignore_foreign_files: false,
+            tutorial: "5_Paxos",
             scenarios_p: "eval/fest-scenario-coverage/scenarios/Paxos/Scenarios.p",
             test_case: "testBasicPaxos2on3",
             expected_scenarios: &["ValueLearned", "TwoLearns", "ImpossibleHighBallot"],
@@ -703,8 +709,7 @@ fn fest_eval_scenario_suites_compile_and_exercise_feedback_pct() {
         },
         FestSuiteSpec {
             name: "TwoPhaseCommit",
-            tutorial_pproj: "Tutorial/2_TwoPhaseCommit/TwoPhaseCommit.pproj",
-            ignore_foreign_files: true,
+            tutorial: "2_TwoPhaseCommit",
             scenarios_p: "eval/fest-scenario-coverage/scenarios/TwoPhaseCommit/Scenarios.p",
             test_case: "tcSingleClientNoFailure",
             expected_scenarios: &[
@@ -734,29 +739,18 @@ fn fest_eval_scenario_suites_compile_and_exercise_feedback_pct() {
     let mut summary_parts = Vec::with_capacity(suites.len());
 
     for suite in &suites {
-        let pproj_abs = root
-            .join(suite.tutorial_pproj)
-            .to_string_lossy()
-            .into_owned();
-        let resolved = load_project(
-            &fs,
-            &pproj_abs,
-            &LoadOptions {
-                ignore_foreign_files: suite.ignore_foreign_files,
-            },
-        )
-        .unwrap_or_else(|errs| panic!("{}: failed to load {pproj_abs}: {errs:?}", suite.name));
-
-        let mut pfiles = resolved.p_files;
-        pfiles.push(root.join(suite.scenarios_p).to_string_lossy().into_owned());
-
-        let compiled = compile(
-            &host,
-            &CompileOptions {
-                pfiles,
-                ..Default::default()
-            },
-        );
+        // The scenarios become a part of the tutorial, in memory.
+        let project = root.join("Tutorial").join(suite.tutorial);
+        let mut host = MemHost::new();
+        add_folder(&mut host, &root.join("Tutorial"));
+        let scenarios = std::fs::read_to_string(root.join(suite.scenarios_p)).unwrap();
+        let place = project.join("spec/Scenarios.p");
+        host.add_file(&place.to_string_lossy(), scenarios);
+        let options = CompileOptions {
+            pproj: Some(project.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let compiled = compile(&host, &options);
         assert!(
             compiled.ok && compiled.core_ir.is_some(),
             "{}: compile failed with Scenarios.p: {:?}",

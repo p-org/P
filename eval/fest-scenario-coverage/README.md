@@ -38,22 +38,22 @@ compiler warns about it (`L0102`). Write scenarios as `start hot state ... cold 
 cargo build --release -p p-cli
 export PATH="$PWD/target/release:$PATH"
 
-# 2. Copy a tutorial model somewhere writable and drop the scenarios into PSpec/
+# 2. Copy a tutorial model somewhere writable and drop the scenarios into spec/
 cp -r Tutorial/1_ClientServer /tmp/CS
-cp eval/fest-scenario-coverage/scenarios/ClientServer/Scenarios.p /tmp/CS/PSpec/
+cp eval/fest-scenario-coverage/scenarios/ClientServer/Scenarios.p /tmp/CS/spec/
 
 # 3. Compile + run — the scenario-coverage block appears in the report.
 #    --sch-feedbackpct is the recommended feedback strategy (see the report: best
 #    rare-behavior coverage). Use --strategy random for a baseline comparison.
-p compile --pproj /tmp/CS/ClientServer.pproj
-p check --pproj /tmp/CS/ClientServer.pproj -tc tcMultipleClients --sch-feedbackpct 10 -s 1000 --seed 1
+p compile /tmp/CS
+p check /tmp/CS -tc tcMultipleClients --sch-feedbackpct 10 -s 1000 --seed 1
 
 # 4. Merge per-test-case coverage into one unified report.
 #    Each `p check -o <dir>` writes per-test-case `*_scenario_coverage.json`
 #    artifacts, and `p merge-scenario-coverage` recurses and keeps the LATEST
 #    artifact per test case, so re-runs never double-count.
-p check --pproj /tmp/CS/ClientServer.pproj -tc tcSingleClient    --sch-feedbackpct 10 -s 500 -o /tmp/CS/merge
-p check --pproj /tmp/CS/ClientServer.pproj -tc tcMultipleClients --sch-feedbackpct 10 -s 500 -o /tmp/CS/merge
+p check /tmp/CS -tc tcSingleClient    --sch-feedbackpct 10 -s 500 -o /tmp/CS/merge
+p check /tmp/CS -tc tcMultipleClients --sch-feedbackpct 10 -s 500 -o /tmp/CS/merge
 p merge-scenario-coverage /tmp/CS/merge
 ```
 

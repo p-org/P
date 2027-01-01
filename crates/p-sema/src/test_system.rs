@@ -10,7 +10,7 @@ use p_syntax::ast::{
 };
 use smol_str::SmolStr;
 
-use crate::effects::{creatable, creation_site};
+use crate::effects::{creatable, creation_site, misfits};
 use crate::env::AstIndex;
 use crate::hir::{
     EventId, HirExpected, HirSpecUse, InterfaceId, MachineId, ModuleInfo, Program, TestId,
@@ -364,6 +364,47 @@ pub fn check_all_clauses(
             Diagnostic::warning(test.span, format!("test '{}' checks no spec", test.name))
                 .with_help("name the specs that it should check: `check S, T;`"),
         );
+    }
+    Ok(())
+}
+
+/// Reports a machine that replaces another one, but never takes what the system of a test sends to it.
+/// What only the helpers of the old machine send to it does not matter, as they do not run.
+pub fn check_replacements(
+    files: &[ProgramFile],
+    ast_index: &AstIndex,
+    prog: &Program,
+    diag: &mut DiagnosticBag,
+) -> Result<(), StrictAbort> {
+    let mut said = BTreeSet::new();
+    for (idx, test) in prog.tests.iter().enumerate() {
+        let ast = ast_index.test_ast.get(&TestId(idx as u32));
+        let Some(TopDecl::Test(ast)) = ast.map(|&(file, decl)| &files[file].decls[decl]) else {
+            continue;
+        };
+        let Some(info) = test.info.as_ref().filter(|_| ast.block.is_some()) else {
+            continue;
+        };
+        for (misfit, (sender, sent)) in misfits(prog, test.main, info) {
+            // Several tests can share one system.
+            if !said.insert(misfit) {
+                continue;
+            }
+            let name = |mid: MachineId| &prog.machines[mid.0 as usize].name;
+            let (old, new) = (name(misfit.old), name(misfit.new));
+            let event = event_names([misfit.event], prog);
+            let message = format!(
+                "'{new}' cannot replace '{old}' in test '{}': '{}' sends it {event}, and '{new}' \
+                 takes that in none of its states",
+                test.name,
+                name(sender)
+            );
+            let error = Diagnostic::error(ast.expr.span(), message)
+                .with_code(codes::E_MODULE_ERROR)
+                .with_secondary(sent, "the event is sent here")
+                .with_help(format!("handle {event} in '{new}', or `ignore` it there"));
+            diag.report(error)?;
+        }
     }
     Ok(())
 }

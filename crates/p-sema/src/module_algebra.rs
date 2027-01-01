@@ -8,13 +8,12 @@ use p_diag::{Diagnostic, DiagnosticBag, StrictAbort, codes};
 use p_span::Span;
 use p_syntax::ast::{BufferKind, Ident, ModExpr, ProgramFile, TopDecl};
 
-use crate::effects::taken_events;
 use crate::env::{AstIndex, resolve_event_ref_flags};
 use crate::hir::{EVENT_HALT, EventId, InterfaceId, MachineId, ModuleId, ModuleInfo, Program};
 use crate::index::SymbolRef;
 use crate::test_system::{
-    attach_specs, check_all_clauses, check_expectation, check_spec_group, check_system,
-    event_names, missing_machine, warn_about_unused,
+    attach_specs, check_all_clauses, check_expectation, check_replacements, check_spec_group,
+    check_system, event_names, missing_machine, warn_about_unused,
 };
 use crate::ty::{PType, allowed_permissions, format_type, is_assignable_from, is_same_type};
 
@@ -157,6 +156,7 @@ pub fn check_modules_and_tests(
         prog.tests[idx].info = Some(info);
     }
 
+    check_replacements(files, ast_index, prog, diag)?;
     if !diag.has_errors() {
         warn_about_unused(files, ast_index, prog, diag);
     }
@@ -413,19 +413,10 @@ pub(crate) fn summarize(info: &mut ModuleInfo, prog: &Program) {
         .collect();
 }
 
-/// The events that `old` takes in some state and `new` in none.
-fn missing_events(prog: &Program, old: MachineId, new: MachineId) -> BTreeSet<EventId> {
-    let mut missing = taken_events(prog, old);
-    for event in taken_events(prog, new).into_iter().chain([EVENT_HALT]) {
-        missing.remove(&event);
-    }
-    missing
-}
-
 /// Whether `replace old with new in M` is allowed for two machines that `new -> old` can bind.
 pub fn can_replace(prog: &Program, old: MachineId, new: MachineId) -> bool {
     let [gets, needs] = [old, new].map(|m| &prog.machines[m.0 as usize].payload);
-    is_same_type(needs, gets, prog) && missing_events(prog, old, new).is_empty()
+    is_same_type(needs, gets, prog)
 }
 
 /// `replace old with new in M`: machine `new` stands behind the name `old`.
@@ -480,23 +471,6 @@ fn replace_machine(
             params(gets)
         );
         diag.report(Diagnostic::error(new.span, message).with_code(codes::E_MODULE_ERROR))?;
-        return Ok(None);
-    }
-    let missing = missing_events(prog, old_mid, new_mid);
-    if !missing.is_empty() {
-        let message = format!(
-            "{cannot}: '{}' takes {}, and '{}' never does",
-            old.as_str(),
-            event_names(missing, prog),
-            new.as_str()
-        );
-        diag.report(
-            Diagnostic::error(new.span, message)
-                .with_code(codes::E_MODULE_ERROR)
-                .with_help(
-                    "add a handler, or `ignore` the event if nobody sends it to this machine",
-                ),
-        )?;
         return Ok(None);
     }
     if !check_binding(iid, new_mid, span, prog, diag)? {

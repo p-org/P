@@ -2110,7 +2110,7 @@ module serverAbs = { AbstractServer -> Server, Timer };
 </primitive_module_with_bindings_example>
 
 Syntax: replace aName with bName in modExpr
-The module is the same, but `new aName(...)` creates the machine bName. bName must take every event that aName takes and must have the same parameters. Prefer this to `->`.
+The module is the same, but `new aName(...)` creates the machine bName. bName must have the same parameters, and it must take every event that the other machines of a test send to it. It does not need events that only the helpers of aName send. Prefer this to `->`.
 
 Here is an example of a module with a replaced machine:
 <replace_module_example>

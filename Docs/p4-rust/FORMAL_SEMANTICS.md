@@ -254,7 +254,7 @@ Rename      rename i to i' in P        i replaced by i' in I, L and IP
               requires  i ∈ dom I ∪ IC(P),  i' new to P,  accepts(i) = accepts(i')
 
 Replace     replace i with K' in P     I(i) := K'
-              requires  accepts(i) ⊆ R(K'), the same constructor payload
+              requires  the same constructor payload
               then ER, ES and IC are computed again, and P's hide conditions are checked again
 
 Compose     compose P, Q               all components joined
@@ -268,6 +268,8 @@ Compose     compose P, Q               all components joined
 Union       union P, Q                 as Compose with (c2) to (c4) only, and in place of (c1):
                         I_P and I_Q agree on names that both contain
 ```
+
+`Replace` does not ask for `accepts(i) ⊆ R(K')`, because what is left unused in `P` can be the sender of an event that only the old machine needs: an abstract server has no storage, so it gets no answers from one. The system of a test is where all senders are known. There, for every machine that can be created and every `send` of it to a target of type `i`, the event has to be in `R(I(i))` or it is a compile error. A target of type `machine` is left to the run, where an event that nobody takes is an error anyway.
 
 These are the paper's rules, with four changes: `replace` and `union` are new, permissions come from inferred sets, `announce` counts as sending, and hidden names are renamed apart.
 

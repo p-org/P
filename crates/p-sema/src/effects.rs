@@ -220,6 +220,48 @@ pub fn creatable(
     each_creatable(prog, main, info, &assigned_vars(prog), &mut |_, _| {})
 }
 
+/// A `send` of an event to `old`, while `new` stands for it and takes this event in no state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Misfit {
+    pub old: MachineId,
+    pub new: MachineId,
+    pub event: EventId,
+}
+
+/// What the machines that a run starting with `main` can create send to machines that cannot take
+/// it, because they replace other ones. Each comes with a sender and the place.
+pub fn misfits(
+    prog: &Program,
+    main: Option<MachineId>,
+    info: &ModuleInfo,
+) -> BTreeMap<Misfit, (MachineId, Span)> {
+    let replaced = info.interface_def.iter().filter_map(|(iid, &new)| {
+        let old = prog.interfaces[iid.0 as usize].implicit_machine?;
+        (old != new).then(|| (old, (new, taken_events(prog, new))))
+    });
+    let replaced: BTreeMap<MachineId, (MachineId, BTreeSet<EventId>)> = replaced.collect();
+    let mut found = BTreeMap::new();
+    // Most tests replace nothing.
+    if replaced.is_empty() {
+        return found;
+    }
+    let mut note = |sender: MachineId, effects: &Effects| {
+        for send in &effects.directed_sends {
+            let (old, event) = (send.target, send.event);
+            if let Some((new, takes)) = replaced.get(&old)
+                && event != EVENT_HALT
+                && !takes.contains(&event)
+            {
+                let new = *new;
+                let misfit = Misfit { old, new, event };
+                found.entry(misfit).or_insert((sender, send.span));
+            }
+        }
+    };
+    each_creatable(prog, main, info, &assigned_vars(prog), &mut note);
+    found
+}
+
 fn each_creatable(
     prog: &Program,
     main: Option<MachineId>,

@@ -92,7 +92,7 @@ A replace module is the same module with another machine in the place of one of 
 module serverAbs = replace Server with AbstractServer in server;
 ```
 
-Now `new Server(...)` creates an `AbstractServer`. It must take every event that `Server` takes and must have the same parameters. Prefer this to the `->` binding.
+Now `new Server(...)` creates an `AbstractServer`. It must have the same parameters, and it must take every event that the other machines of a test send to it. It does not need events that only the helpers of `Server` send. Prefer this to the `->` binding.
 
 ### Union Module
 

@@ -739,12 +739,12 @@ test c {
 }
 ",
     );
-    // It does not take what the other one takes.
-    let source = format!("{MODEL}module C = {{ Client -> Server }};\n");
-    let (text, notes) = migrated(&source);
-    assert_eq!(text, source);
-    assert_eq!(notes, ["Client -> Server: P 4 has no `A -> I`"]);
-    // `replace` wants the same type. Every machine takes `halt`.
+    // Whether it takes enough is a question for the test that uses the module.
+    check_tests(
+        "module C = { Client -> Server };\n",
+        "module C = replace Server with Client in { Server };\n",
+    );
+    // `replace` wants the same type.
     let module = "module M = { Main, Fake -> Real };\n";
     let any = "machine Real { start state S { entry (n: int) { } } }
 machine Fake { start state S { entry (n: any) { } } }
@@ -757,14 +757,6 @@ machine Main { start state S { entry { new Real(1); } } }
 ";
     assert_eq!(text, format!("{any}{module}"));
     assert_eq!(notes, ["Fake -> Real: P 4 has no `A -> I`"]);
-    let halts = "machine Real { start state S { entry { receive { case halt { } } } } }
-machine Fake { start state S { } }
-machine Main { start state S { entry { new Real(); } } }
-";
-    check(
-        &format!("{halts}{module}"),
-        &format!("{halts}module M = replace Real with Fake in {{ Main, Real }};\n"),
-    );
 }
 
 #[test]

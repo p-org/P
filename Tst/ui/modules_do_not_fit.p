@@ -96,7 +96,7 @@ module NoMachine = replace Server with Lstener in Servers; //~ ERROR E0107: unde
 module ASpec = replace Server with Ticks in Servers; //~ ERROR E0401: 'Ticks' is a spec, not a machine
 module Parameters = replace Server with OtherSize in Servers; //~ ERROR E0401: 'OtherSize' cannot replace 'Server': it has the parameters (limit: int), and 'Server' has the parameters (size: int)
 module NoParameters = replace Server with NoSize in Servers; //~ ERROR E0401: 'NoSize' cannot replace 'Server': it has no parameters, and 'Server' has the parameters (size: int)
-module Misses = replace Server with Deaf in Servers; //~ ERROR E0401: 'Deaf' cannot replace 'Server': 'Server' takes 'eReq', 'eTick', and 'Deaf' never does
+module Misses = replace Server with Deaf in Servers;
 module Fits = replace Server with Listener in Servers;
 module TwoMeanings = union Servers, Fits; //~ ERROR E0402: interface 'Server' is bound in multiple modules being combined
 module Twice = compose { Client, Timer }, { Driver, Timer }; //~ ERROR E0402: interface 'Timer' is bound in multiple modules being combined
@@ -167,4 +167,9 @@ test tcFewerEvents {
     system union System, (replace Loud with Nobody in { Loud });
     main Driver;
     check Stops; //~ ERROR E0401: monitor 'Stops' observes event 'eStop', which no machine in the monitored module can send or announce
+}
+
+test tcMisses {
+    system union { Client, Driver }, Misses; //~ ERROR E0401: 'Deaf' cannot replace 'Server' in test 'tcMisses': 'Driver' sends it 'eReq', and 'Deaf' takes that in none of its states
+    main Driver;
 }

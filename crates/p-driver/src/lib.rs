@@ -7,6 +7,7 @@ pub mod check;
 pub mod compile;
 pub mod host;
 pub mod library;
+pub mod migrate;
 mod new;
 pub mod observe;
 mod project;
@@ -45,7 +46,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
     let args: Vec<String> = args.into_iter().collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         host.write_stdout(&format!(
-            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  new                      Create a small project to start from\n  compile                  Type-check and lower a P project to Core P IR\n  check                    Run BugFinding, PEx/DPOR, Auto, Fest scenario coverage, or mutation checking\n  export                   Export read-only Protocol.lean (--lean) or Sans-I/O Rust crate (--rust)\n  verify                   Run PLean deductive verification (--auto or 3-layer companion Verify.lean)\n  observe                  Run parallel Rust PObserve runtime monitoring (JSONL/OTel/stdin/TCP)\n  fmt                      Format .p source files losslessly (--check for CI, --stdin for pipes)\n  lsp                      Start the LSP 3.17 language server over stdio\n  merge-scenario-coverage  Aggregate *_scenario_coverage.json artifacts across test cases\n",
+            "p {} — P 4.0 Rust toolchain\n\nCommands:\n  new                      Create a small project to start from\n  compile                  Type-check and lower a P project to Core P IR\n  check                    Run BugFinding, PEx/DPOR, Auto, Fest scenario coverage, or mutation checking\n  export                   Export read-only Protocol.lean (--lean) or Sans-I/O Rust crate (--rust)\n  verify                   Run PLean deductive verification (--auto or 3-layer companion Verify.lean)\n  observe                  Run parallel Rust PObserve runtime monitoring (JSONL/OTel/stdin/TCP)\n  fmt                      Format .p source files losslessly (--check for CI, --stdin for pipes)\n  migrate                  Rewrite a P 3 model to the syntax of P 4\n  lsp                      Start the LSP 3.17 language server over stdio\n  merge-scenario-coverage  Aggregate *_scenario_coverage.json artifacts across test cases\n",
             env!("CARGO_PKG_VERSION")
         ));
         return 0;
@@ -63,6 +64,7 @@ pub fn run_cli<I: IntoIterator<Item = String>>(args: I, host: &mut dyn Host) -> 
         "compile" => run_compile_cmd(&args[1..], host),
         "check" => run_check_cmd(&args[1..], host),
         "fmt" => run_fmt_cmd(&args[1..], host),
+        "migrate" => migrate::run_migrate_cmd(&args[1..], host),
         "merge-scenario-coverage" => run_merge_scenario_coverage_cmd(&args[1..], host),
         "export" if args[1..].iter().any(|a| a == "--rust") => {
             run_export_rust_cmd(&args[1..], host)

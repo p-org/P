@@ -17,6 +17,7 @@ p-ir.workspace = true
 p-plean-emit.workspace = true
 p-rust-emit.workspace = true
 p-lint.workspace = true
+p-migrate.workspace = true
 p-vm.workspace = true
 p-checker.workspace = true
 p-observe-core.workspace = true

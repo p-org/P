@@ -124,6 +124,7 @@ dependencies = [
  "p-diag",
  "p-ir",
  "p-lint",
+ "p-migrate",
  "p-observe-core",
  "p-plean-emit",
  "p-project",
@@ -200,6 +201,17 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
+]
+
+[[package]]
+name = "p-migrate"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "p-diag",
+ "p-sema",
+ "p-span",
+ "p-syntax",
+ "rustc-hash",
 ]
 
 [[package]]
@@ -306,6 +318,7 @@ dependencies = [
  "p-ir",
  "p-lint",
  "p-lsp",
+ "p-migrate",
  "p-observe-core",
  "p-plean-emit",
  "p-project",

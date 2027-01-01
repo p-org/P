@@ -401,8 +401,8 @@ fn enforces_crate_dag_and_forbid_unsafe_invariants() {
     let packages = meta["packages"].as_array().expect("packages array");
     assert_eq!(
         packages.len(),
-        20,
-        "expected 20 workspace crates in P 4.0 DAG"
+        21,
+        "expected 21 workspace crates in P 4.0 DAG"
     );
 
     const OS_OR_CLI_CRATES: &[&str] = &[
@@ -423,6 +423,7 @@ fn enforces_crate_dag_and_forbid_unsafe_invariants() {
         "p-sema",
         "p-ir",
         "p-lint",
+        "p-migrate",
         "p-plean-emit",
         "p-rust-emit",
         "p-vm",
@@ -451,7 +452,7 @@ fn enforces_crate_dag_and_forbid_unsafe_invariants() {
             }
         }
 
-        // Strict upward DAG edge prohibitions across all 20 crates.
+        // Strict upward DAG edge prohibitions across all 21 crates.
         match name {
             "p-span" => assert!(deps.is_empty(), "p-span must have 0 deps, got: {deps:?}"),
             "p-diag" => {
@@ -498,6 +499,15 @@ fn enforces_crate_dag_and_forbid_unsafe_invariants() {
                     assert!(
                         !deps.contains(&forbidden),
                         "p-syntax must never depend on '{forbidden}' (deps: {deps:?})"
+                    );
+                }
+            }
+            "p-migrate" => {
+                let allowed = ["p-span", "p-diag", "p-syntax", "p-sema"];
+                for d in deps.iter().filter(|d| d.starts_with("p-")) {
+                    assert!(
+                        allowed.contains(d),
+                        "p-migrate may depend only on the frontend; found '{d}' (all: {deps:?})"
                     );
                 }
             }

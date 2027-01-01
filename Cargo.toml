@@ -11,6 +11,7 @@ members = [
     "crates/p-backend-plean",
     "crates/p-rust-emit",
     "crates/p-lint",
+    "crates/p-migrate",
     "crates/p-vm",
     "crates/p-checker",
     "crates/p-observe-core",
@@ -41,6 +42,7 @@ p-plean-emit = { path = "crates/p-plean-emit" }
 p-backend-plean = { path = "crates/p-backend-plean" }
 p-rust-emit = { path = "crates/p-rust-emit" }
 p-lint = { path = "crates/p-lint" }
+p-migrate = { path = "crates/p-migrate" }
 p-vm = { path = "crates/p-vm" }
 p-checker = { path = "crates/p-checker" }
 p-observe-core = { path = "crates/p-observe-core" }

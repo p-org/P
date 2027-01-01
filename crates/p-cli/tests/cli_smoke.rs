@@ -560,3 +560,28 @@ fn a_project_with_rust_code_needs_permission_and_fitting_settings() {
     let (code, _, stderr) = run_in(&lock, &args);
     assert_eq!(code, 0, "{stderr}");
 }
+
+#[test]
+fn migrate_writes_the_files_of_a_project() {
+    let old = "event e: (int);\nmachine Main { start state S { on null do { } ignore e; } }\n\
+               test tc [main=Main]: { Main };\n";
+    let new = "event e: int;\nmachine Main [buffer = queue] { start state S { on idle do { } ignore \
+               e; } }\ntest tc {\n  system { Main };\n  main Main;\n}\n";
+    let toml = "[project]\nname = \"app\"\n";
+    let files = [("p.toml", toml), ("src/M.p", old), ("test/.keep", "")];
+    let dir = folder_with("migrate", &files);
+    let text = || std::fs::read_to_string(dir.join("src/M.p")).unwrap();
+
+    let (rc, out, err) = run_in(&dir, &["migrate", "--check"]);
+    assert_eq!((rc, &*err), (1, ""), "{out}");
+    assert_eq!(text(), old);
+    let (rc, out, err) = run_in(&dir.join("src"), &["migrate"]);
+    assert_eq!((rc, &*err), (0, ""), "{out}");
+    assert!(out.ends_with("Rewrote 1 file\n"), "{out}");
+    assert_eq!(text(), new);
+    let (rc, out, _) = run_in(&dir, &["migrate", "--check"]);
+    assert_eq!((rc, &*out), (0, "Nothing to rewrite\n"));
+    let (rc, ..) = run_in(&dir, &["check", "-s", "5"]);
+    assert_eq!(rc, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

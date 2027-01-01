@@ -8,7 +8,7 @@ mod manifest;
 mod package;
 mod workspace;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use p_diag::{Diagnostic, codes};
 use p_span::SourceMap;
@@ -18,7 +18,7 @@ pub use crate::manifest::{
     CheckSettings, Dependency, PROJECT_FILE, ProjectFile, Setting, Text, is_project_name,
     setting_names,
 };
-pub use crate::package::Package;
+pub use crate::package::{Package, SHARED_FOLDERS, TEST_FOLDER};
 pub use crate::workspace::{Workspace, find_workspace};
 
 /// Parsed representation of a single `.pproj` XML manifest (no filesystem I/O).
@@ -260,6 +260,60 @@ pub fn load_project(
     })
 }
 
+/// A `.pproj` with its own files, without those of the projects that it includes.
+#[derive(Debug, Clone)]
+pub struct OldProject {
+    pub root_file: String,
+    pub name: String,
+    pub p_files: Vec<String>,
+    pub rust_foreign_files: Vec<String>,
+    pub included_projects: Vec<String>,
+}
+
+impl OldProject {
+    pub fn folder(&self) -> &str {
+        parent_dir(&self.root_file).unwrap_or(".")
+    }
+}
+
+/// These `.pproj` files and all that they include, each once.
+pub fn old_projects(
+    fs: &dyn ProjectFs,
+    root_files: &[String],
+    opts: &LoadOptions,
+) -> Result<Vec<OldProject>, LoadError> {
+    let mut found: Vec<OldProject> = Vec::new();
+    let mut todo: VecDeque<String> = root_files.iter().cloned().collect();
+    while let Some(root_file) = todo.pop_front() {
+        if found.iter().any(|p| p.root_file == root_file) {
+            continue;
+        }
+        let text = fs.read_to_string(&root_file).map_err(|e| {
+            let text = format!("failed to read '{root_file}': {e}");
+            Diagnostic::bare_error(text).with_code(codes::P_MISSING_PATH)
+        })?;
+        let manifest = parse_pproj(&text)?;
+        let folder = parent_dir(&root_file);
+        let mut own = LoaderState::new(opts);
+        own.collect_inputs(fs, folder, &manifest);
+        if !own.errors.is_empty() {
+            return Err(own.errors.into());
+        }
+        let included = manifest.include_projects.iter();
+        let included = included.map(|p| resolve_existing_path(fs, folder, p));
+        let included_projects = included.collect::<Result<Vec<_>, _>>()?;
+        todo.extend(included_projects.iter().cloned());
+        found.push(OldProject {
+            root_file,
+            name: manifest.name,
+            p_files: own.p_files,
+            rust_foreign_files: own.rust_foreign_files,
+            included_projects,
+        });
+    }
+    Ok(found)
+}
+
 /// Loads the project of a `p.toml` with the ones that it depends on.
 fn load_toml(
     fs: &dyn ProjectFs,
@@ -419,7 +473,32 @@ impl<'a> LoaderState<'a> {
 
         self.active_stack.push(canon_pproj.to_string());
         let base_dir = parent_dir(canon_pproj);
+        self.collect_inputs(fs, base_dir, &manifest);
 
+        // Recursively resolve <IncludeProject> relative to this .pproj first, then CWD.
+        for inc in &manifest.include_projects {
+            match resolve_existing_path(fs, base_dir, inc) {
+                Ok(inc_canon) => {
+                    if !self.included_projects.contains(&inc_canon) {
+                        self.included_projects.push(inc_canon.clone());
+                    }
+                    self.visit_pproj(fs, &inc_canon);
+                }
+                Err(d) => self.errors.push(d),
+            }
+        }
+
+        self.active_stack.pop();
+        Some(manifest)
+    }
+
+    /// Collects the files that this `.pproj` lists itself.
+    fn collect_inputs(
+        &mut self,
+        fs: &dyn ProjectFs,
+        base_dir: Option<&str>,
+        manifest: &ProjectManifest,
+    ) {
         // Enforce foreign-file policy on explicit manifest entries first.
         for foreign in &manifest.foreign_files {
             let resolved = resolve_candidate(fs, base_dir, foreign);
@@ -444,22 +523,6 @@ impl<'a> LoaderState<'a> {
                 Err(d) => self.errors.push(d),
             }
         }
-
-        // Recursively resolve <IncludeProject> relative to this .pproj first, then CWD.
-        for inc in &manifest.include_projects {
-            match resolve_existing_path(fs, base_dir, inc) {
-                Ok(inc_canon) => {
-                    if !self.included_projects.contains(&inc_canon) {
-                        self.included_projects.push(inc_canon.clone());
-                    }
-                    self.visit_pproj(fs, &inc_canon);
-                }
-                Err(d) => self.errors.push(d),
-            }
-        }
-
-        self.active_stack.pop();
-        Some(manifest)
     }
 
     fn collect_entry(&mut self, fs: &dyn ProjectFs, path: &str, explicit: bool) {

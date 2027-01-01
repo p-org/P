@@ -8,6 +8,7 @@ pub mod compile;
 pub mod host;
 pub mod library;
 pub mod migrate;
+mod migrate_project;
 mod new;
 pub mod observe;
 mod project;

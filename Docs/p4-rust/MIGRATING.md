@@ -12,9 +12,9 @@ p migrate --check            # changes nothing; exits with 1 if a file would cha
 
 The model has to compile first, with the rules of P 4. If `p compile` reports errors, correct those before anything else.
 
-The files are changed in place, so commit them before. `p migrate` keeps the comments and the layout; run `p fmt` afterwards if you want its layout. A second run changes nothing more. Projects in `[dependencies]` stay as they are: migrate each of them on its own.
+Commit your files before, as `p migrate` writes over them. It keeps the comments and the layout; run `p fmt` afterwards if you want its layout. A second run changes nothing more. Projects in `[dependencies]` stay as they are: migrate each of them on its own.
 
-If several projects include the same `.pproj`, name them all in one command. The included project changes too, and a project that still has the old forms may not fit to it any more.
+If several projects include the same `.pproj`, name them all in one command. The included project changes too, and a project that still has the old forms does not fit to it any more.
 
 **The model does the same as before.** Before it writes anything, `p migrate` compiles the result. In our tests, `p check` gives the same verdicts, bugs and numbers of states for each of the models in this repository, before and after.
 
@@ -189,6 +189,34 @@ test tcAccepted(nClients_value: int in [1, 2]) {
 Two things to know: a parameter stays a part of the state, so an exhaustive search can count more states than before if the entry code only looked at the payload once. And `p verify` cannot follow a machine with parameters that is created in a loop.
 
 **Names of tests with parameters.** `p check` names each variant after the parameter, so `tcAccepted_nClients_1` is now `tcAccepted_nClients_value_1`. Scripts that select such a test with `-tc` need the new name.
+
+## Project files
+
+A `.pproj` becomes a `p.toml` ([Projects](PROJECTS.md)), and its files move:
+
+| Before | After |
+|---|---|
+| `TwoPhaseCommit.pproj` | `p.toml` |
+| `PSrc/`, and files anywhere else | `src/` |
+| `PSpec/` | `spec/` |
+| `PTst/` | `test/` |
+| `.rs` files | `foreign/` |
+| `<IncludeProject>../Common/Timer/Timer.pproj</IncludeProject>` | `Timer = { path = "../Common/Timer" }` under `[dependencies]` |
+
+- **Names of other projects** get the name of the project in front, as each project has its own names now: `new Timer(this)` becomes `new Timer.Timer(this)`. An `import Timer.{eTimeOut};` at the top of a file gives you the short names back, one by one.
+- **The tests of an included project** belong only to that project now. Run `p check` in its folder, or `p check --all`.
+- **A file in `PTst/` goes to `src/`** if `src/` or `spec/` or another project uses something in it. They cannot see what is in `test/`.
+- **The name** stays, if it is one: `my app` becomes `my_app`. If something in a project already has the name of a project that it uses, that project gets the name `TimerProject`.
+- Files that `p` does not know stay where they are, such as a `README.md` or Java code in `PForeign/`. `<OutputDir>`, `<Target>` and comments in the `.pproj` go.
+- `p check` needs no `--pproj` any more: run it in the folder of the project, or write `p check <folder>`.
+
+The `.pproj` stays, with a warning that says why, if
+
+- a file is not in the folder of its project, or belongs to two of them,
+- two projects are in the same folder, or it already has a `p.toml`,
+- two projects use names of each other,
+- a project that others include has Rust code,
+- two files would get the same place, or a file is already in `src/`, `spec/`, `test/` or `foreign/` that does not belong to the project.
 
 ## What a person has to decide
 

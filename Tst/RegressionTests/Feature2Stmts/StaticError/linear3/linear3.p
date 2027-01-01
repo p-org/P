@@ -4,7 +4,7 @@ event E1 : int;
 event E2 : int;
 event E3 : int;
 
-machine Main {
+machine Main [buffer = queue] {
 	var x: int;
 	var y: bool;
 	var m: map[int, int];
@@ -136,17 +136,17 @@ machine Main {
     }
 }
 
-machine Client1 {
+machine Client1(payload: int) {
 	start state S {
-		entry (payload: int) {
+		entry {
 		
 		}
 	}
 }
 
-machine Client2 {
+machine Client2(payload: machine) {
 	start state S {
-		entry (payload: machine) {
+		entry {
 				var locvar: int;
 				send payload, E3, locvar;
 		}

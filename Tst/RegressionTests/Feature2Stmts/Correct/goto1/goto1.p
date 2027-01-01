@@ -4,13 +4,13 @@
 event E;
 type mapInt = map[int,int];
 
-machine M2 {
+machine M2(payload: machine) {
     start state Init {
-        entry  (payload: machine) { send payload, E; }
+        entry { send payload, E; }
     }
 }
 
-machine Main {
+machine Main [buffer = queue] {
     var m: mapInt;
     start state Init {
         entry {

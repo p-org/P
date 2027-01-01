@@ -2,7 +2,7 @@
 // Compare to AlonBug.p
 event E;
 
-machine Main {
+machine Main [buffer = queue] {
 		     var i: int;
 	start state Init {
 			 entry { i = 0; raise E; }

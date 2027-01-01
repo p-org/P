@@ -1,9 +1,7 @@
-machine PongDongMachine {
-	var pingid: machine;
+machine PongDongMachine(pingid: machine) [buffer = queue] {
     start state _Init {
-      entry (payload: machine)
+      entry
       {
-        pingid = payload;
         goto WaitPing;
       }
     }

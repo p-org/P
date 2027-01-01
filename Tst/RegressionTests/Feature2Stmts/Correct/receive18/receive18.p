@@ -20,7 +20,7 @@ machine Main {
 		}
 	}
 }
-machine Receiver {
+machine Receiver [buffer = queue] {
 	var x: int;
 	var y: event;
 	var z : int;
@@ -30,7 +30,7 @@ machine Receiver {
 			x = 10;
 			y = e1;
 			receive {
-				case e1 : {
+				case e1 {
 					var x: int;
 					var y: int;
 					var foo0: int;
@@ -53,7 +53,7 @@ machine Receiver {
 					assert a == 3;      //OK
 					assert ts.a == 5;	//OK
 					receive {
-						case e2: {
+						case e2 {
 							assert x == 19;  //OK
 							//assert x == 0;    //reachable (debug only)
 							assert foo0 == 5;  //OK
@@ -69,7 +69,7 @@ machine Receiver {
 				
 			}
 			receive {
-				case e3 : {
+				case e3 {
 					assert x == 10;  //OK
 					//assert x == 0;    //reachable (debug only)
 					assert y == e1;   //OK
@@ -100,7 +100,7 @@ machine Receiver {
 	fun bar() {
 		var x: int;
 		receive {
-			case e4: {
+			case e4 {
 				//var x: int;
 			}
 		}

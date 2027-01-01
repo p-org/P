@@ -7,7 +7,7 @@ machine Main {
         entry
         {
         	var x: Idxs;
-            print format("{0}", x);
+            print f"{x}";
         }
     }
 

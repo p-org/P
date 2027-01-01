@@ -16,45 +16,46 @@
 
 
       // iterate over a set of integers
- 			foreach(iter in ints)
+ 			for(iter_2 in ints)
  			{
- 				sum = sum + iter;
+ 				sum = sum + iter_2;
  			}
 
       assert sum == 234, "Incorrect sum";
 
       // iterate over a seq of integers
       sum = 0;
-      foreach(iter in mapI)
+      for(iter_3 in mapI)
       {
-          sum = sum + iter;
+          sum = sum + iter_3;
       }
 
       assert sum == 234, "Incorrect sum";
 
       // We allow iterating over a set or a seq.
       // Hence to iterate over a map, we can use the `keys` or `values` primitive
-      foreach(iter in sum)
+      for(iter_4 in sum)
       {
+          iter = iter_4;
           assert iter in mapI, "Key should be in the map";
           mapI[iter] = 0;
       }
       // assert that all values are zero
-      foreach(iter in values(mapI))
+      for(iter_5 in mapI.values())
       {
-          assert iter == 0, "All values must be zero!";
+          assert iter_5 == 0, "All values must be zero!";
       }
 
       // You can mutate the collection while iterating over it.
       // This is because we are iterating over a clone of the collection.
       // assert that all values are zero
-      foreach(iter in keys(mapI))
+      for(iter_6 in mapI.keys())
       {
-          if(mapI[iter] == 0)
-              mapI -= (iter);
+          if(mapI[iter_6] == 0)
+              mapI.remove(iter_6);
       }
 
-      assert sizeof(mapI) == 0, "There should be no value in the map!";
+      assert mapI.size() == 0, "There should be no value in the map!";
  		}
  	}
  }

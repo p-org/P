@@ -23,7 +23,8 @@ machine Main {
     var i: int;
     start state S {
         entry {
-            foreach (i in items) {
+            for (i_2 in items) {
+                i = i_2;
                 x = undeclaredVar;
                 b = "str";
             }

@@ -1,15 +1,15 @@
 event a;
-machine Main {
+machine Main [buffer = queue] {
 	start state S {
 		entry {
       	send this, a;
       	send this, a;
 			receive {
-				case a: {}
+				case a {}
 			}
 
 			receive {
-				case a: {}
+				case a {}
 			}
 		}
 	}

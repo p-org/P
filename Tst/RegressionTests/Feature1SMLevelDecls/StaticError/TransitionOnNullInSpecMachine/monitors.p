@@ -15,6 +15,6 @@ spec M observes a {
 	state next {
 		entry (payload: any) {
 		}
-		on null goto next;
+		on idle goto next;
 	}
 }

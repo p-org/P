@@ -4,14 +4,14 @@
 
 event E;
 
-machine Main {
+machine Main [buffer = queue] {
 	var i: int;
 	start state Init {
 			 entry { i = 0; raise E; }
 
 		exit { assert (false); }  //unreachable
 		on E goto Call;
-		on null do {assert(false);}  //inherited by Call; reachable
+		on idle do {assert(false);}  //inherited by Call; reachable
 	}
 
 	state Call {

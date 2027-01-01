@@ -3,7 +3,7 @@
 
 event a;
 
-machine m2 {
+machine m2 [buffer = queue] {
 	start state S2 {	
 		on a do {}
 		on a do { assert(false); }	//unreachable

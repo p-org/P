@@ -12,11 +12,11 @@ machine Main {
             }
             
 		    y = choose(x); // OK
-		    print format("y is {0}", y);
+		    print f"y is {y}";
 		    
             x[i] = i;
 		    y = choose(x); // error
-		    print format("y is {0}", y);
+		    print f"y is {y}";
 		}
 	}
 }

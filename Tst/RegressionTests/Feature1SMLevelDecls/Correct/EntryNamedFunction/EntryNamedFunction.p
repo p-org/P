@@ -9,12 +9,12 @@ machine Main {
     }
 }
 
-machine m1 {
+machine m1(initialRooms: map[int, tRoomInfo]) {
     start state Init {
         entry Init_Entry;
     }
 
-    fun Init_Entry(initialRooms: map[int, tRoomInfo]) {
+    fun Init_Entry() {
         assert true;
     }
 }

@@ -5,10 +5,10 @@ machine Main {
 		    var y: int;
 		    
 		    x = choose(10000); // OK
-		    print format("x is {0}", x);
+		    print f"x is {x}";
 		    
 		    y = choose(10001); // error
-		    print format("y is {0}", y);
+		    print f"y is {y}";
 		}
 	}
 }

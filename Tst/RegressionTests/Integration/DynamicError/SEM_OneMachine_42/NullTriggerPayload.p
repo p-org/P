@@ -4,12 +4,12 @@
 event E1;
 event unit;
 
-machine Main {
+machine Main [buffer = queue] {
     var XYZ: bool;  //init with "false"
     start state Real1_Init {
         entry {
         }
-		on null goto Real1_S1;
+		on idle goto Real1_S1;
         exit {
 		}
 	}

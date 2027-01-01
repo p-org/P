@@ -16,7 +16,7 @@ event chosen : (slot:int, proposal : (round: int, servermachine : int), value : 
 /**** client events ********/
 event update : (seqmachine: int, command : int);
 
-machine PaxosNode {
+machine PaxosNode(myRank: int) [buffer = queue] {
 
 	var currentLeader : (rank:int, server : machine);
 	var leaderElectionService : machine;
@@ -26,7 +26,6 @@ machine PaxosNode {
 	var proposeVal : int;
 	var majority : int;
 	var roundNum : int;
-	var myRank : int;
 	var nextProposal: (round: int, servermachine : int);
 	var receivedAgree : (proposal : (round: int, servermachine : int), value : int);
 	var iter : int ;
@@ -48,12 +47,11 @@ machine PaxosNode {
 	
 	start state Init {
 		defer Ping;
-		entry (payload : (rank:int)){
-			myRank = payload.rank;
+		entry{
 			currentLeader = (rank = myRank, server = this);
 			roundNum = 0;
 			maxRound = 0;
-			timer = new Timer((this, 10));
+			timer = new Timer(this, 10);
 			lastExecutedSlot = -1;
 			nextSlotForProposer = 0;
 		}
@@ -63,10 +61,10 @@ machine PaxosNode {
 	
 	fun UpdateAcceptors(payload : (nodes: seq[machine])) {
 		acceptors = payload.nodes;
-		majority = (sizeof(acceptors))/2 + 1;
+		majority = (acceptors.size())/2 + 1;
 		assert(majority == 2);
 		//Also start the leader election service;
-		leaderElectionService = new LeaderElection((servers = acceptors, parentServer = this, rank = myRank));
+		leaderElectionService = new LeaderElection(servers = acceptors, parentServer = this, myRank = myRank);
 		
 		raise(local);
 	}
@@ -177,7 +175,7 @@ machine PaxosNode {
 	
 	fun BroadCastAcceptors(mess: event, pay : any) {
 		iter = 0;
-		while(iter < sizeof(acceptors))
+		while(iter < acceptors.size())
 		{
 			send acceptors[iter], mess, pay;
 			iter = iter + 1;
@@ -432,18 +430,12 @@ event startTimer;
 event cancelTimer;
 event cancelTimerSuccess;
 
-machine LeaderElection {
-	var servers : seq[machine];
-	var parentServer : machine;
+machine LeaderElection(servers: seq[machine], parentServer: machine, myRank: int) [buffer = queue] {
 	var currentLeader : (rank:int, server : machine);
-	var myRank : int;
 	var iter : int;
 	
 	start state Init {
-		entry (payload : (servers: seq[machine], parentServer:machine, rank : int)){
-			servers = payload.servers;
-			parentServer = payload.parentServer;
-			myRank = payload.rank;
+		entry{
 			currentLeader = (rank = myRank, server = this);
 			raise(local);
 		}
@@ -478,13 +470,9 @@ machine LeaderElection {
 
 }
 
-machine Timer {
-	var target: machine;
-	var timeoutvalue : int;
+machine Timer(target: machine, timeoutvalue: int) [buffer = queue] {
 	start state Init {
-		entry (payload :(machine, int)){
-			target = payload.0;
-			timeoutvalue = payload.1;
+		entry{
 			raise(local);
 		}
 		on local goto Loop;
@@ -516,15 +504,15 @@ machine Main {
 	var iter : int;
 	start state Init {
 		entry {
-			temp = new PaxosNode((rank = 3,));
-			paxosnodes += (0, temp);
-			temp = new PaxosNode((rank = 2,));
-			paxosnodes += (0, temp);
-			temp = new PaxosNode((rank = 1,));
-			paxosnodes += (0, temp);
+			temp = new PaxosNode(myRank = 3);
+			paxosnodes.insert(0, temp);
+			temp = new PaxosNode(myRank = 2);
+			paxosnodes.insert(0, temp);
+			temp = new PaxosNode(myRank = 1);
+			paxosnodes.insert(0, temp);
 			//send all nodes the other machines
 			iter = 0;
-			while(iter < sizeof(paxosnodes))
+			while(iter < paxosnodes.size())
 			{
 				send paxosnodes[iter], allNodes, (nodes = paxosnodes,);
 				iter = iter + 1;
@@ -535,11 +523,9 @@ machine Main {
 	}
 }
 
-machine Client {
-	var servers :seq[machine];
+machine Client(servers: seq[machine]) [buffer = queue] {
 	start state Init {
-		entry (payload : seq[machine]){
-			servers = payload;
+		entry{
 			raise(local);
 		}
 		on local goto PumpRequestOne;
@@ -552,7 +538,7 @@ machine Client {
 			if($)
 				send servers[0], update, (seqmachine  = 0, command = 1);
 			else
-				send servers[sizeof(servers) - 1], update, (seqmachine  = 0, command = 1);
+				send servers[servers.size() - 1], update, (seqmachine  = 0, command = 1);
 				
 			raise(response);
 		}
@@ -566,7 +552,7 @@ machine Client {
 			if($)
 				send servers[0], update, (seqmachine  = 0, command = 2);
 			else
-				send servers[sizeof(servers) - 1], update, (seqmachine  = 0, command = 2);
+				send servers[servers.size() - 1], update, (seqmachine  = 0, command = 2);
 				
 			raise(response);
 		}

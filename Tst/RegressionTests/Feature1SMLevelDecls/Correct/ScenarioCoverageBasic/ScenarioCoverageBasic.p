@@ -19,7 +19,7 @@ machine Main {
   }
 }
 
-machine Server {
+machine Server [buffer = queue] {
   start state Serving {
     on eWriteReq do (key: int) { }
     on eReadReq do (key: int) { }

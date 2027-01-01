@@ -13,7 +13,7 @@ machine Main {
 
 }
 
-machine N {
+machine N [buffer = queue] {
 	start state S {
 		entry {
 			raise Unit;
@@ -21,12 +21,12 @@ machine N {
 
 		exit {
 			receive {
-				case E: (payload: int) {}
+				case E (payload: int) {}
 			}
 		}
 		on Unit goto T with {
 			receive {
-				case E: (payload: int) {}
+				case E (payload: int) {}
 			}
 		}
 	}

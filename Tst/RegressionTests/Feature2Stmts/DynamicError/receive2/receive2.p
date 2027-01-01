@@ -3,7 +3,7 @@ event E;
 event F;
 event G: int;
 
-machine Main {
+machine Main [buffer = queue] {
 	var x: int;
 	start state Init {
 		entry {
@@ -18,25 +18,25 @@ machine Main {
 	fun foo(b: machine, p: int) {
 		send b, E;
 		receive {
-			case E: { x = x + p + 1; }
-			case F: { x = x + p + 2; }
-			case G: (payload: int) { x = x + p + payload; }
-			case null: { }
+			case E { x = x + p + 1; }
+			case F { x = x + p + 2; }
+			case G (payload: int) { x = x + p + payload; }
+			case idle { }
 		}
 	}
 }
 
-machine B {
+machine B(payload: machine) [buffer = queue] {
 	start state Init {
-		entry (payload: machine) {
+		entry {
 			var y: machine;
 			var z: int;
 			z = z + 1;
 			y = payload;
 			receive {
-				case E: {
+				case E {
 					receive {
-						case G: (x: int) {
+						case G (x: int) {
 						}
 					}
 				}

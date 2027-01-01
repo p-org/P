@@ -23,21 +23,21 @@ machine Main {
        entry
        {
 	      /////////////////////////sequences:
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
           s1 = s;
-          s -= (0);
-		  assert(sizeof(s) == 1);   //holds
-          s -= (0);
-		  assert(sizeof(s) == 0);   //holds	
+          s.removeAt(0);
+		  assert(s.size() == 1);   //holds
+          s.removeAt(0);
+		  assert(s.size() == 0);   //holds	
 		
-		  s += (0,5);
-		  s += (0,6);
+		  s.insert(0, 5);
+		  s.insert(0, 6);
 		  assert (s[0] == 6);       //holds
 		  assert (s[1] == 5);       //holds
-		  assert(sizeof(s) == 2);   //holds?
+		  assert(s.size() == 2);   //holds?
 		  //Insertion of 5th element into sequence of size 2:
-		  s += (5,7);             //Zinger/runtime "index out-of-bounds" error
+		  s.insert(5, 7);             //Zinger/runtime "index out-of-bounds" error
 
 		  raise halt;
        }
@@ -60,11 +60,9 @@ machine Main {
     }
 }
 
-machine XYZ {
-	var ss: seq[int];
+machine XYZ(ss: seq[int]) {
 	start state init {
-		entry (payload: seq[int]) {
-		    ss = payload;
+		entry {
 			assert(ss[0] == 3);            //holds
 		}
 		

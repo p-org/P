@@ -10,7 +10,7 @@
   }
   state S {
     entry (payload: int) { 
-      assert (payload == 1000), format ("Expected payload to be 1000, actual payload is {0}", payload);
+      assert (payload == 1000), f"Expected payload to be 1000, actual payload is {payload}";
     }
   }
 }

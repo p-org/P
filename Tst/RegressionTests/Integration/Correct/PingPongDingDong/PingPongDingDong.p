@@ -5,7 +5,7 @@ event Ding;
 event Dong;
 
 
-machine Main {
+machine Main [buffer = queue] {
     var pongId: machine;
 
     start state Ping_start {
@@ -39,11 +39,10 @@ machine Main {
 	
 }
 
-machine PONG {
-	var pingid: machine;
+machine PONG(pingid: machine) [buffer = queue] {
 
     start state _Init {
-	entry (payload: machine) { pingid = payload; raise Success; }
+	entry { raise Success; }
         on Success goto Pong_start;
     }
 

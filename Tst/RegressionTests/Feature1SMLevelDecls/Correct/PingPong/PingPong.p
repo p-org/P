@@ -4,13 +4,11 @@ event Success;
 event M_Ping;
 event M_Pong;
 
-machine PING
+machine PING(pongMachine: (machine, machine)) [buffer = queue]
 {
-    var pongMachine: (machine,machine);
 
     start state Init {
-        entry (payload: (machine, machine)) {
-			pongMachine = payload;
+        entry {
 			raise (Success);   	
         }
         on Success goto SendPing;
@@ -37,7 +35,7 @@ machine PING
      state Done {}
 }
 
-machine PONG
+machine PONG [buffer = queue]
 {
     start state Init {
         on Ping goto SendPong;
@@ -92,7 +90,7 @@ fun _CREATEMACHINE(cner: machine, typeOfMachine: int, parameter : any, newMachin
 	return newMachine;
 }
 
-machine Main {
+machine Main [buffer = queue] {
 	var container : machine;
     var pongMachine_1: machine;
 	var pongMachine_2: machine;

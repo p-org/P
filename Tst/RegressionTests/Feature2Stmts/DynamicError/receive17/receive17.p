@@ -1,4 +1,4 @@
-machine Main {
+machine Main [buffer = queue] {
 	var local: machine;
     start state S {
 		entry {
@@ -6,10 +6,10 @@ machine Main {
 			Dummy(local, this);
 			
 			receive {
-				case e1: { assert false; }
+				case e1 { assert false; }
 			}
 			receive {
-				case getres: (payload: any){ assert true; }
+				case getres (payload: any){ assert true; }
 			}
 		}
 	}

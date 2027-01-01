@@ -3,7 +3,7 @@ event E: int;
 event F;
 event G: int;
 
-machine Main {
+machine Main [buffer = queue] {
 	var x: int;
 	start state Init {
 		entry {
@@ -14,14 +14,14 @@ machine Main {
 	}
 	fun foo(b: machine, p: int) {
 		receive {
-			case E: (payload: int) { assert false; }
+			case E (payload: int) { assert false; }
 		}
 	}
 }
 
-machine B {
+machine B(p: machine) [buffer = queue] {
 	start state Init {
-		entry (p: machine) {
+		entry {
 			send p, halt;
 			send p, E, 100;
 		}

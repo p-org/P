@@ -30,7 +30,7 @@ machine Main {
        entry
        {
 	      ////////////////////////tuple (a: seq [int], b: map[int, seq[int]]):
-		  s7 += (0,1);
+		  s7.insert(0, 1);
 		  tmp3[0] = s7;
 		  //assert (tmp3[1] == s);        //fails: "P Assertion failed: Expression: assert(false)"
 		  t = (a = s7, b = tmp3);
@@ -61,11 +61,9 @@ machine Main {
     }
 }
 
-machine XYZ {
-	var ss: seq[int];
+machine XYZ(ss: seq[int]) {
 	start state init {
-		entry (payload: seq[int]) {
-		    ss = payload;
+		entry {
 			assert(ss[0] == 3);            //holds
 		}
 		

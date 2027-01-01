@@ -16,7 +16,7 @@ machine Main {
 	}
 }
 
-machine B {
+machine B [buffer = queue] {
 	var x : int;
 	start state Init {
 		entry {
@@ -28,11 +28,11 @@ machine B {
 	state X {
 		entry {
 			receive {
-				case F: {
+				case F {
 							send this, E, 10;
 							//assert(false);   //fails
 						}
-				case null : {raise F;}
+				case idle {raise F;}
 			}
 					
 		}

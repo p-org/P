@@ -29,30 +29,30 @@ machine Main {
        entry
        {
 	      /////////////////////////sequences:
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
           s1 = s;
-          s -= (0);
-		  assert(sizeof(s) == 1);   //holds
-          s -= (0);
-		  assert(sizeof(s) == 0);   //holds	
+          s.removeAt(0);
+		  assert(s.size() == 1);   //holds
+          s.removeAt(0);
+		  assert(s.size() == 0);   //holds	
 		
-		  s += (0,5);
-		  s += (0,6);
+		  s.insert(0, 5);
+		  s.insert(0, 6);
 		  assert (s[0] == 6);       //holds
 		  assert (s[1] == 5);       //holds
-		  assert(sizeof(s) == 2);   //holds
+		  assert(s.size() == 2);   //holds
 		
 		  /////////////////////////maps:
 		  m1[0] = 1;
 		  assert (0 in m1);      //holds
-		  i = keys(m1)[0];
+		  i = m1.keys()[0];
 		  assert(i == 0);        //holds
 		  assert(m1[0] == 1);    //holds
 		  m1[0] = 2;
 		  assert(m1[0] == 2);    //holds
-		  m1 -= (0);
-		  assert (sizeof(m1) == 0);  //holds
+		  m1.remove(0);
+		  assert (m1.size() == 0);  //holds
 		  m1[0] = 2;
 		  i = 0;
 		  assert(m1[i] == 2);    //holds
@@ -60,15 +60,15 @@ machine Main {
 		
 		  m3[0] = true;
 		  m3[2] = false;
-		  assert (sizeof(m3) == 2);  //holds
+		  assert (m3.size() == 2);  //holds
 		
 		  /////////////////////////sequence of non-atomic types:
-		  s6 += (0,m1);
+		  s6.insert(0, m1);
 		  assert (s6[0] == m1);      //holds
 		  assert (s6[0][0] == 2);    //holds
-		  s6 += (1,m3);
-		  assert (sizeof(s6) == 2);   //holds
-		  assert (keys(s6[0])[2] == 1);  //0 <= index && index <= size
+		  s6.insert(1, m3);
+		  assert (s6.size() == 2);   //holds
+		  assert (s6[0].keys()[2] == 1);  //0 <= index && index <= size
 		
 		  assert (s6[1][2] == false);     //holds
 		  s6[1][2] = true;
@@ -95,11 +95,9 @@ machine Main {
     }
 }
 
-machine XYZ {
-	var ss: seq[int];
+machine XYZ(ss: seq[int]) {
 	start state init {
-		entry (payload: seq[int]) {
-		    ss = payload;
+		entry {
 			assert(ss[0] == 3);            //holds
 		}
 		

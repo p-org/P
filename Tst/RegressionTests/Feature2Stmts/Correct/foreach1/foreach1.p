@@ -8,12 +8,11 @@
 
  	start state Init {
  		entry {
- 			var iter: int;
  			var sum: int;
- 			ss += (100);
- 			ss += (134);
+ 			ss.add(100);
+ 			ss.add(134);
 
- 			foreach(iter in ss)
+ 			for(iter in ss)
  			{
  				sum = sum + iter;
  			}

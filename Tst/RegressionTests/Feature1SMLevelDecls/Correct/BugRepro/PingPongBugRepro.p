@@ -6,7 +6,7 @@
 event PING: machine;
 event PONG: machine;
 
-machine Main {
+machine Main [buffer = queue] {
     var fd: machine;
 	var nodeseq: seq[machine];
     var nodemap: map[machine, bool];
@@ -17,7 +17,7 @@ machine Main {
 			i = 0;
 			while (i < 2) {
 			    n = new Node();
-				nodeseq += (i, n);
+				nodeseq.insert(i, n);
 				nodemap[n] = true;
 				i = i + 1;
 			}
@@ -40,8 +40,7 @@ event UNREGISTER_CLIENT: machine;
 event NODE_DOWN: machine;
 event TIMER_CANCELED;
 
-machine FailureDetector {
-	var nodes: seq[machine];
+machine FailureDetector(nodes: seq[machine]) [buffer = queue] {
     var clients: map[machine, bool];
 	var attempts: int;
 	var alive: map[machine, bool];
@@ -49,14 +48,13 @@ machine FailureDetector {
     var timer: machine;
 	
     start state Init {
-        entry (payload: seq[machine]) {
-  	        nodes = payload;
+        entry {
 			InitializeAliveSet(0);
 			timer = new Timer(this);
 	        goto SendPing;   	
         }
 		on REGISTER_CLIENT do (payload: machine) { clients[payload] = true; }
-		on UNREGISTER_CLIENT do  (payload: machine) { if (payload in clients) clients -= payload; }
+		on UNREGISTER_CLIENT do  (payload: machine) { if (payload in clients) clients.remove(payload); }
     }
     state SendPing {
         entry {
@@ -64,11 +62,11 @@ machine FailureDetector {
 			send timer, START, 100;
 	    }
 	    on REGISTER_CLIENT do (payload: machine) { clients[payload] = true; }
-		on UNREGISTER_CLIENT do  (payload: machine) { if (payload in clients) clients -= payload; }
+		on UNREGISTER_CLIENT do  (payload: machine) { if (payload in clients) clients.remove(payload); }
     	on PONG do (payload: machine) {
 		    if (payload in alive) {
 				 responses[payload] = true;
-				 if (sizeof(responses) == sizeof(alive)) {
+				 if (responses.size() == alive.size()) {
 			         send timer, CANCEL;
 					 raise TIMER_CANCELED;
 			     }
@@ -76,7 +74,7 @@ machine FailureDetector {
 		}
 		on TIMEOUT do (payload: machine) {
 			attempts = attempts + 1;
-		    if (sizeof(responses) < sizeof(alive) && attempts < 2) {
+		    if (responses.size() < alive.size() && attempts < 2) {
 				raise UNIT;
 			}
 			Notify(1, 0);
@@ -90,7 +88,7 @@ machine FailureDetector {
 	     defer TIMEOUT, PONG;
 	     on CANCEL_SUCCESS, CANCEL_FAILURE do (payload: machine) { goto Reset; }
 	     on REGISTER_CLIENT do (payload: machine) { clients[payload] = true; }
-		on UNREGISTER_CLIENT do  (payload: machine) { if (payload in clients) clients -= payload; }
+		on UNREGISTER_CLIENT do  (payload: machine) { if (payload in clients) clients.remove(payload); }
 	 }
 	 state Reset {
          entry {
@@ -100,20 +98,20 @@ machine FailureDetector {
 		 }
 		 on TIMEOUT goto SendPing;
 		 on REGISTER_CLIENT do (payload: machine) { clients[payload] = true; }
-		on UNREGISTER_CLIENT do  (payload: machine) { if (payload in clients) clients -= payload; }
+		on UNREGISTER_CLIENT do  (payload: machine) { if (payload in clients) clients.remove(payload); }
 		 ignore PONG;
 	 }
 
 	 fun InitializeAliveSet(i: int) {
 		i = 0;
-		while (i < sizeof(nodes)) {
+		while (i < nodes.size()) {
 			alive[nodes[i]] = true;
 			i = i + 1;
 		}
 	 }
 	 fun SendPingsToAliveSet(i: int) {
 		i = 0;
-		while (i < sizeof(nodes)) {
+		while (i < nodes.size()) {
 		    if (nodes[i] in alive && !(nodes[i] in responses)) {
 				announce M_PING, nodes[i];
 				send nodes[i], PING, this;
@@ -123,12 +121,12 @@ machine FailureDetector {
 	 }
 	fun Notify(i: int, j: int) {
 	     i = 0;
-		 while (i < sizeof(nodes)) {
+		 while (i < nodes.size()) {
 		     if (nodes[i] in alive && !(nodes[i] in responses)) {
-		         alive -= nodes[i];
+		         alive.remove(nodes[i]);
 				 j = 0;
-				 while (j < sizeof(clients)) {
-				     send keys(clients)[j], NODE_DOWN, nodes[i];
+				 while (j < clients.size()) {
+				     send clients.keys()[j], NODE_DOWN, nodes[i];
 				     j = j + 1;
 				 }
 			 }
@@ -137,7 +135,7 @@ machine FailureDetector {
 	 }
 }
 
-machine Node {
+machine Node [buffer = queue] {
 	start state WaitPing {
         on PING do (payload: machine) {
 			announce M_PONG, this;
@@ -176,8 +174,8 @@ spec Liveness observes M_START, NODE_DOWN {
 			nodes = payload;
 		}
 		on NODE_DOWN do (payload: machine) {
-			nodes -= payload;
-			if (sizeof(nodes) == 0)
+			nodes.remove(payload);
+			if (nodes.size() == 0)
 				raise UNIT;
 		}
 		on UNIT goto Done;

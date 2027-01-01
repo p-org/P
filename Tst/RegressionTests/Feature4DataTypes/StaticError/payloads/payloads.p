@@ -10,7 +10,7 @@ machine Main {
       entry
       {
          send this, E;
-         send this, E, null;
+         send this, E;
          send this, E, 1;
          send this, E, this;
          send this, E, x;
@@ -34,7 +34,7 @@ machine Main {
          send this, x, x;
 
          send x, E;
-         send x, E, null;
+         send x, E;
          send x, E, 1;
          send x, E, this;
          send x, E, x;
@@ -46,7 +46,7 @@ machine Main {
          send this, y+1, x;
 
          raise E;
-         raise E, null;
+         raise E;
          raise E, 1;
          raise E, this;
          raise E, x;

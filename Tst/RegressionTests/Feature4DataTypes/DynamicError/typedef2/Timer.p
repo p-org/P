@@ -5,11 +5,9 @@ event TIMEOUT: machine;
 
 // local event for control transfer within timer
 event UNIT;
-machine Timer {
-  var client: machine;
+machine Timer(client: machine) [buffer = queue] {
   start state Init {
-    entry (arg: machine){
-      client = arg;
+    entry{
       raise UNIT;  // goto handler of UNIT
     }
     on UNIT goto WaitForReq;

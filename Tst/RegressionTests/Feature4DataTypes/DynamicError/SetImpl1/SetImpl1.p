@@ -22,12 +22,12 @@ machine Main {
     {
        entry
        {
-		st += (4);
-                st += (5);
-                st -= (4);
-                st1 += (5);	
-		tmp = sizeof(st);
-		st2 += (sq);
+		st.add(4);
+                st.add(5);
+                st.remove(4);
+                st1.add(5);	
+		tmp = st.size();
+		st2.add(sq);
 		assert (sq1 in st2 == false); //Fails
 		raise halt;
        }

@@ -1,7 +1,7 @@
 // 1.7.7.  "null" event cannot be raised (parse error)
 
 event E1;
-machine Main {
+machine Main [buffer = queue] {
     var XYZ: bool;  //init with "false"
     start state Real1_Init {
         entry {
@@ -9,7 +9,7 @@ machine Main {
 			raise E1;
 	        }
 		exit {   }
-		on null do {assert(false);}   //unreachable
+		on idle do {assert(false);}   //unreachable
 	}
 	fun Action2() {
 		assert(false);

@@ -19,7 +19,7 @@ event eStopTimerReturned;
 event eObjectEncountered;
 
 
-machine Elevator
+machine Elevator [buffer = queue]
 sends eSendCommandToResetDoor, eSendCommandToOpenDoor, eStartDoorCloseTimer, eSendCommandToCloseDoor, eSendCommandToStopDoor, eStopDoorCloseTimer;
 {
     var TimerV: Timer;
@@ -130,7 +130,7 @@ sends eSendCommandToResetDoor, eSendCommandToOpenDoor, eStartDoorCloseTimer, eSe
     }
 }
 
-machine Main
+machine Main [buffer = queue]
 sends eOpenDoor, eCloseDoor;
 {
     var ElevatorV : Elevator;
@@ -158,13 +158,13 @@ sends eOpenDoor, eCloseDoor;
     }
 }
 
-machine Door
+machine Door(payload: machine) [buffer = queue]
 sends eDoorOpened, eObjectDetected, eDoorClosed, eDoorStopped;
 {
     var ElevatorV : Elevator;
 
     start state _Init {
-	entry (payload: machine) { ElevatorV = payload as Elevator; raise eUnit; }
+	entry { ElevatorV = payload as Elevator; raise eUnit; }
         on eUnit goto Init;
     }
 
@@ -233,13 +233,13 @@ sends eDoorOpened, eObjectDetected, eDoorClosed, eDoorStopped;
     }
 }
 
-machine Timer
+machine Timer(payload: machine) [buffer = queue]
 sends eTimerFired, eOperationFailure, eOperationSuccess;
 {
     var ElevatorV : Elevator;
 
     start state _Init {
-	entry (payload: machine) { ElevatorV = payload as Elevator; raise eUnit; }
+	entry { ElevatorV = payload as Elevator; raise eUnit; }
         on eUnit goto Init;
     }
 
@@ -287,5 +287,8 @@ module User = { Main };
 
 implementation impl[main = Main]: (compose Elevator, User);
 
-test testcase1[main = Main]: (compose Elevator, User);
+test testcase1 {
+  system compose Elevator, User;
+  main Main;
+}
 

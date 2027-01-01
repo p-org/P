@@ -3,7 +3,7 @@ event myNmTuple : (first:int, sec:bool);
 event mySeq : seq[int];
 event myMapSeq : (first: map[int, int], sec : seq[bool]);
 
-machine Main {
+machine Main [buffer = queue] {
 	var INT : int;
 	var BOOL : bool;
 	var MACH : machine;
@@ -35,7 +35,7 @@ machine Main {
 
 
 
-		on null do (payload: any) {
+		on idle do (payload: any) {
 			MACH = payload;  //subtype error
 			INT = payload;   //subtype error
 		}

@@ -2,7 +2,7 @@
 event E;
 event F;
 
-machine Main {
+machine Main [buffer = queue] {
 	var x: int;
 	start state Init {
 		entry {
@@ -15,10 +15,10 @@ machine Main {
 	fun foo() {
 		send this, E;
 		receive {
-			case E: { bar(); }
+			case E { bar(); }
 		}
 		receive {
-			case F: { }
+			case F { }
 		}
 		x = x + 1;
 	}

@@ -5,9 +5,9 @@ machine Main {
 			var z, w : float;
 			var ys: set[int];
 			x = choose(10);
-			ys += (113);
-			ys += (123);
-			ys += (113);
+			ys.add(113);
+			ys.add(123);
+			ys.add(113);
 
 			z = 10.123;
 			w = 10.123;

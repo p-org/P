@@ -21,4 +21,8 @@ spec M observes E2 {
 	}
 }
 
-test DefaultImpl [main=Main]: assert M in { Main };
+test DefaultImpl {
+  system { Main };
+  main Main;
+  check M;
+}

@@ -9,7 +9,7 @@ spec M observes e1 {
 		send x, e1;
 
 		receive {
-			case e1: {}
+			case e1 {}
 		}
 
 		new Main();

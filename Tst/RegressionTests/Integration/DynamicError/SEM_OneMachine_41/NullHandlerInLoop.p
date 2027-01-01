@@ -6,7 +6,7 @@ event E1;
 event unit;
 event local;
 
-machine Main {
+machine Main [buffer = queue] {
     var XYZ: bool;  //init with "false"
 	var i: int;
     start state Real1_Init {
@@ -15,7 +15,7 @@ machine Main {
         }
 		on unit do {send this, E1; raise local; }
 		on local goto Real1_S1;
-		on null do Action2;   //Action2 handler for E1 is inherited by Real1_S1
+		on idle do Action2;   //Action2 handler for E1 is inherited by Real1_S1
         exit { send this, E1;  }
 	}
 	state Real1_S1 {
@@ -25,7 +25,7 @@ machine Main {
 		}
 		//deferral of E1 overrides inherited handler:
 		defer E1;
-		on null do Action1; //overrides inherited handler for "null"
+		on idle do Action1; //overrides inherited handler for "null"
     }
 	fun Action2() {
 		XYZ = true;   //unreachable

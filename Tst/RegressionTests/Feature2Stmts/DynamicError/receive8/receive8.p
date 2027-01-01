@@ -17,7 +17,7 @@ machine Main {
 	}
 }
 
-machine B {
+machine B [buffer = queue] {
 	var x : int;
 	start state Init {
 		entry {
@@ -29,18 +29,18 @@ machine B {
 	state X {
 		entry {
 			receive {
-				case E: { x = x + 1;}
+				case E { x = x + 1;}
 			}
 			receive {
-				case F: { 	
+				case F { 	
 					assert(x ==  1); x = x + 1;
 					receive {
-						case F : { assert(false), format("Assertion 1 failed"); }
+						case F { assert(false), "Assertion 1 failed"; }
 					}
 				}
 			}
 			
 		}
-		on F goto X with { assert false, format("Assertion 2 failed"); }
+		on F goto X with { assert false, "Assertion 2 failed"; }
 	}
 }

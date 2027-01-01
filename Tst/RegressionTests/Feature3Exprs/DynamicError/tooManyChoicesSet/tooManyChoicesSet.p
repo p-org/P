@@ -7,16 +7,16 @@ machine Main {
 
             i = 0;
             while (i < 10000) {
-                x += (i);
+                x.add(i);
                 i = i + 1;
             }
             
 		    y = choose(x); // OK
-		    print format("y is {0}", y);
+		    print f"y is {y}";
 		    
-            x += (i);
+            x.add(i);
 		    y = choose(x); // error
-		    print format("y is {0}", y);
+		    print f"y is {y}";
 		}
 	}
 }

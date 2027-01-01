@@ -125,26 +125,26 @@ machine Main {
 		
 	      /////////////////////////sequences:
 		
-		  s12 += (0,true);
-		  s12 += (1, !s12[0]);      //OK, unary NOT operator
+		  s12.insert(0, true);
+		  s12.insert(1, !s12[0]);      //OK, unary NOT operator
 		  assert(s12[1] == false);  //holds
-		  s12 += (0, E);            //error: "value must be a subtype of sequence type"
+		  s12.insert(0, E);            //error: "value must be a subtype of sequence type"
 		
-		  s2 += (0,1);
-		  s2 += (1, - s2[0]);    //OK, unary NEG operator
+		  s2.insert(0, 1);
+		  s2.insert(1, - s2[0]);    //OK, unary NEG operator
 		  assert(s2[1] == -1);   //holds
 		
-		  s5 += (false,false);   //error: "key must be an integer"
+		  s5.insert(false, false);   //error: "key must be an integer"
 		
 		  /////////////////////////maps:
 		  m1[0] = 1;
 		  assert (0 in m1);      //holds
-		  i = keys(m1)[0];
+		  i = m1.keys()[0];
 		  assert(i == 0);        //holds
 		
-		  i = keys(tbool)[0];    //error: "Operator expected a map value"
-		  i = values(tbool)[1];  //error: "Operator expected a map value"
-		  i = sizeof(tbool);     //error: "Operator expected a map or sequence value"
+		  i = tbool.keys()[0];    //error: "Operator expected a map value"
+		  i = tbool.values()[1];  //error: "Operator expected a map value"
+		  i = tbool.size();     //error: "Operator expected a map or sequence value"
 		
 		  m1[1] = 3;
 		  m1[2] = - m1[1];            //OK, unary NEG operator
@@ -164,28 +164,28 @@ machine Main {
 		  m3[0] = true;
 		  m3[2] = false;
 		  assert(m3[0] == !m3[1]);   //holds; unary NOT operator
-		  assert (sizeof(m3) == 2);  //holds
+		  assert (m3.size() == 2);  //holds
 		  assert (true in m3);        //error: “Value can never be in the map"
-		  assert(values(m3)[0] == 1); //fails
+		  assert(m3.values()[0] == 1); //fails
 		
-		  m3 += (true,1);               //error: "key not in the domain of the map"
-		  m3 += (3, 1);                 //error: "value not in the codomain of the map"
+		  m3.insertNew(true, 1);               //error: "key not in the domain of the map"
+		  m3.insertNew(3, 1);                 //error: "value not in the codomain of the map"
 		
 		  ////////////////////////tuple with sequence and map:
 		  // var s: seq[int];
 		  // var tmp3: map[int, seq[int]];
 		  // var t : (a: seq [int], b: map[int, seq[int]]);
-		  s += (0,1);
+		  s.insert(0, 1);
 		  tmp3[0] = s;
 		  t = (a = s, b = tmp3);
 		
-		  t.a += (0,2);
+		  t.a.insert(0, 2);
 		  assert ( t.a[0] == 2 );         //holds
 		
-		  t.a += (1,2);
+		  t.a.insert(1, 2);
 		  assert ( t.a[1] == 2 );         //holds
 		
-		  t.a += (0,3);
+		  t.a.insert(0, 3);
 		  assert ( t.a[0] == 3 );         //holds
 		  assert ( t.a[1] == 2 );         //holds
 		
@@ -194,7 +194,7 @@ machine Main {
 		  assert(s[0] == 1);             //holds
 		  assert(tmp3[0][0] == 1);      //holds
 		  assert(t.b[0][0] == 1);       //holds
-		  s += (0,2);
+		  s.insert(0, 2);
 		  assert(s[0] == 2 && s[1] == 1);  //holds
 		  //tmp3 and t.b are not affected by update of s:
 		  assert(tmp3[0][0] == 1);      //holds
@@ -207,13 +207,13 @@ machine Main {
 		
 		  ////////////////////////map: [bool, seq[(a: int, b: int)]]
 		  //var s4, s8: seq[(int,int)];
-		  s4 += (0,(0,0));
-		  s4 += (1,(1,1));
-		  s4 += (2, (2,2));
+		  s4.insert(0, (0,0));
+		  s4.insert(1, (1,1));
+		  s4.insert(2, (2,2));
 		
-		  s8 += (0,(1,2));
-		  s8 += (1,(2,3));
-		  s8 += (2,(3,4));
+		  s8.insert(0, (1,2));
+		  s8.insert(1, (2,3));
+		  s8.insert(2, (3,4));
 		
 		  m7[true] = s4;      //error
 		  m7[false] = s8;     //error
@@ -242,11 +242,9 @@ machine Main {
     }
 }
 
-machine XYZ {
-	var ss: seq[int];
+machine XYZ(ss: seq[int]) {
 	start state init {
-		entry (payload: seq[int]) {
-		    ss = payload;
+		entry {
 			assert(ss[0] == 3);            //holds
 		}
 		

@@ -3,7 +3,7 @@ event ping1: machine;
 event pong0;
 event pong1;
 
-machine Main {
+machine Main [buffer = queue] {
   var Follower0: machine;
   var count: int;
 
@@ -23,25 +23,25 @@ machine Main {
   fun debug(id: int) {
       if (id < 3) {
         send Follower0, ping0, this;
-        print format ("{0}: ping0 sent", id);
+        print f"{id}: ping0 sent";
         receive {
-            case pong0: {
+            case pong0 {
                 count = (count + 1) * id;
-                print format ("{0}: pong0 received", id);
+                print f"{id}: pong0 received";
 //                print format ("{0}: pong0 received with value {1}", id, choose());
            }
         }
         count = (count + 1) * id;
-        print format ("{0}: done", id);
+        print f"{id}: done";
         id = id + 1;
         debug(id);
       } else {
-          assert(count == 14), format ("count = {0}", count);
+          assert(count == 14), f"count = {count}";
       }
   }
 }
 
-machine Follower {
+machine Follower [buffer = queue] {
   start state Init {
     on ping0 do (sender: machine) {
       send sender, pong0;

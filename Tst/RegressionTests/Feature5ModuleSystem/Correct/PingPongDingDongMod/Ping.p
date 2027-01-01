@@ -1,4 +1,4 @@
-machine PingDingMachine {
+machine PingDingMachine [buffer = queue] {
     var pongId: machine;
 
     start state Ping_start {
@@ -15,7 +15,7 @@ machine PingDingMachine {
       on Pong do {
         send pongId, Ding;
         receive {
-          case Dong: {}
+          case Dong {}
         }
       }
     }

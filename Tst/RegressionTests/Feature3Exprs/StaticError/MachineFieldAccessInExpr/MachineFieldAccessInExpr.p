@@ -13,13 +13,11 @@ machine Counter {
     }
 }
 
-machine Client {
-    var counter: Counter;
+machine Client(counter: Counter) {
     var result: int;
 
     start state Init {
-        entry (c: Counter) {
-            counter = c;
+        entry {
             // This should produce a static error - machine field access in expression
             result = counter.count + 5;
         }

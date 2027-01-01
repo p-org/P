@@ -18,7 +18,7 @@ event eUnit;
 event eStopTimerReturned;
 event eObjectEncountered;
 
-machine Elevator
+machine Elevator [buffer = queue]
 receives eOpenDoor, eCloseDoor, eDoorOpened, eTimerFired, eStopTimerReturned, eDoorClosed, eObjectDetected, eDoorStopped,
 eOperationSuccess, eOperationFailure;
 {
@@ -130,7 +130,7 @@ eOperationSuccess, eOperationFailure;
     }
 }
 
-machine Main {
+machine Main [buffer = queue] {
     var ElevatorV : Elevator;
 
     start state Init {
@@ -156,11 +156,11 @@ machine Main {
     }
 }
 
-machine Door {
+machine Door(payload: machine) [buffer = queue] {
     var ElevatorV : Elevator;
 
     start state _Init {
-	entry (payload: machine) { ElevatorV = payload as Elevator; raise eUnit; }
+	entry { ElevatorV = payload as Elevator; raise eUnit; }
         on eUnit goto Init;
     }
 
@@ -229,12 +229,12 @@ machine Door {
     }
 }
 
-machine Timer receives eStartDoorCloseTimer, eStopDoorCloseTimer;
+machine Timer(payload: machine) [buffer = queue] receives eStartDoorCloseTimer, eStopDoorCloseTimer;
 {
     var ElevatorV : Elevator;
 
     start state _Init {
-	  entry (payload: machine) { ElevatorV = payload as Elevator; raise eUnit; }
+	  entry { ElevatorV = payload as Elevator; raise eUnit; }
         on eUnit goto Init;
     }
 

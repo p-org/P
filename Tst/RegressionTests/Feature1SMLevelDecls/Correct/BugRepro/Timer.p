@@ -7,10 +7,10 @@ event CANCEL_SUCCESS: machine;
 event CANCEL_FAILURE: machine;
 // local event for control transfer within timer
 event UNIT;
-machine Timer {
+machine Timer(payload: machine) [buffer = queue] {
   var client: machine;
   start state Init {
-    entry (payload: machine) {
+    entry {
       client = payload as machine;
       raise UNIT;  // goto handler of UNIT
     }
@@ -26,7 +26,7 @@ machine Timer {
 
   state WaitForCancel {
     ignore START;
-    on null goto WaitForReq with {
+    on idle goto WaitForReq with {
 	   send client, TIMEOUT, this;
 	}
     on CANCEL goto WaitForReq with {

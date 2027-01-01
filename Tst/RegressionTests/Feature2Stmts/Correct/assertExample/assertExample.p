@@ -2,9 +2,9 @@ machine Main {
 	start state Init {
 		entry {
 			var x : string;
-			x = format("{0}", foo());
+			x = f"{foo()}";
 			assert true, foo();
-			assert foo() == format("{0}", foo()), foo();
+			assert foo() == f"{foo()}", foo();
 			assert x == foo();
 		}
 

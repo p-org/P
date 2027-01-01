@@ -6,14 +6,13 @@ event Next : machine ;
 event Send             : machine ;
 event Ready                      ;
 
-machine Node {
+machine Node(MyRing: machine) [buffer = queue] {
 
   var IsSending    : bool;
   var NextMachine  : machine;
-  var MyRing       : machine;
 
     start state Init_Main_Node {
-			entry (payload: machine) { MyRing = payload; }
+			entry { }
       on Next goto SetNext_Main_Node;
     }
 
@@ -78,7 +77,7 @@ machine Node {
     }
 }
 
-machine Main {
+machine Main [buffer = queue] {
 
 		    var N1 : machine;
 		    var N2 : machine;

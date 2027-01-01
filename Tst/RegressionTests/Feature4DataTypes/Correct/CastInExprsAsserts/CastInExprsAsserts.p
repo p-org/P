@@ -105,8 +105,8 @@ machine Main {
 		  ////////////////////////// seq vs any:
 		  a = default(any);
 		  //s = a as seq[int];         //dynamic error: "value must be a member of type" (other XYZ)
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
 		  a = s;                      //OK
 		  assert (a == s);            //holds
 		  ////////////////////////// tuple vs any:
@@ -136,8 +136,8 @@ machine Main {
 		  send mac, ET2, (a = 2, b = false);
 		  /////////////////////////////////////// seq payload:
 		  s = default(seq[int]);
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
 		  send mac, ESEQ1, s;                 //OK
 		
 		  s1 = s;
@@ -160,7 +160,7 @@ machine Main {
     }
 }
 
-machine XYZ {
+machine XYZ [buffer = queue] {
 	var ss: seq[int];
     var yt: int;
 	var tts1: (a: int, b: bool);

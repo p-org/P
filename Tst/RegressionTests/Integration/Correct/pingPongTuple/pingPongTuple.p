@@ -14,7 +14,7 @@ machine Main {
     entry {
       Follower0 = new Follower();
       Follower1 = new Follower();
-      Controller = new Controller((_follower0 = Follower0, _follower1 = Follower1));
+      Controller = new Controller(Follower0 = Follower0, Follower1 = Follower1);
       debug();
     }
   }
@@ -25,29 +25,25 @@ machine Main {
     var id: int;
 
     tF = (follower=Follower0, id=0);
-    followerName += (tF, choose(5));
-    print format ("pushing key1 {0} with value {1}", tF, followerName[tF]);
+    followerName.insertNew(tF, choose(5));
+    print f"pushing key1 {tF} with value {followerName[tF]}";
 
     tF = (follower=Follower1, id=1);
-    followerName += (tF, 2);
-    print format ("pushing key2 {0} with value {1}", tF, followerName[tF]);
+    followerName.insertNew(tF, 2);
+    print f"pushing key2 {tF} with value {followerName[tF]}";
 
     if (tF in followerName) {
-        print format ("key {0} is present with value={1}", tF, followerName[tF]);
+        print f"key {tF} is present with value={followerName[tF]}";
     } else {
-        assert false, format ("key {0} is absent", tF);
+        assert false, f"key {tF} is absent";
     }
   }
 }
 
-machine Controller {
-  var Follower0: machine;
-  var Follower1: machine;
+machine Controller(Follower0: machine, Follower1: machine) [buffer = queue] {
 
   start state Init {
-    entry (payload: (_follower0: machine, _follower1: machine)) {
-      Follower0 = payload._follower0;
-      Follower1 = payload._follower1;
+    entry {
       goto Send;
     }
   }
@@ -69,7 +65,7 @@ machine Controller {
   state Done {}
 }
 
-machine Follower {
+machine Follower [buffer = queue] {
   start state Init {
     on ping0 do (sender: machine) {
       send sender, pong0;

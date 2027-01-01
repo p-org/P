@@ -3,7 +3,7 @@ event ping1: machine;
 event pong0;
 event pong1;
 
-machine Main {
+machine Main [buffer = queue] {
   var Follower0: machine;
   var Follower1: machine;
 
@@ -41,7 +41,7 @@ machine Main {
   state Done {}
 }
 
-machine Follower {
+machine Follower [buffer = queue] {
   start state Init {
     on ping0 do (sender: machine) {
       send sender, pong0;

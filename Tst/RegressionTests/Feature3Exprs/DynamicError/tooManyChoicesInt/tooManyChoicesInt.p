@@ -6,11 +6,11 @@ machine Main {
 		    
 		    x = 10000;
 		    y = choose(x); // OK
-		    print format("y is {0}", y);
+		    print f"y is {y}";
 		    
 		    x = 10001;
 		    y = choose(x); // error
-		    print format("y is {0}", y);
+		    print f"y is {y}";
 		}
 	}
 }

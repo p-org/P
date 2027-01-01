@@ -28,7 +28,7 @@ machine Main {
 			seqA = 1;
 			AIvar = IAvar as (any, int);
 			
-			send rec, intTE, (1,);
+			send rec, intTE, 1;
 			send rec, intTE, (1, 3, 5);
 			send rec, intTE, true;
 			send rec, intTE, temp1;
@@ -37,7 +37,7 @@ machine Main {
 			send rec, boolTE, (1, true);
 			send rec, boolTE, (true, false);
 			send rec, boolTE, 4;
-			send rec, boolTE, (true,);
+			send rec, boolTE, true;
 			send rec, boolTE, temp1;
 			send rec, boolTE, tempbool;
 			
@@ -57,7 +57,7 @@ machine Main {
 			announce seqAny, tempbool;
 			announce seqAny;
 			
-			announce ev, seqE, seqInt;
+			announce ev, (seqE, seqInt);
 			
 			announce A;						
 		}	

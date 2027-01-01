@@ -1,4 +1,4 @@
-machine OSRDriverMachine
+machine OSRDriverMachine [buffer = queue]
 sends eUpdateBarGraphStateUsingControlTransfer, eSetLedStateToStableUsingControlTransfer,
 eSetLedStateToUnstableUsingControlTransfer, eStartDebounceTimer, eStopTimer;
 {

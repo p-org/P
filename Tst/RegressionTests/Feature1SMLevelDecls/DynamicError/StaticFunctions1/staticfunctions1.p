@@ -14,7 +14,7 @@ fun F2(m: machine) {
 	send m, b;
 }
 
-machine Main {
+machine Main [buffer = queue] {
 	start state S {
 		entry {
 			raise a;
@@ -26,7 +26,7 @@ machine Main {
 		entry F2_wrap;
 		on a do {
 			receive {
-				case b: { assert(false);}
+				case b { assert(false);}
 			}
 		}
 	}

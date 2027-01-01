@@ -1,8 +1,8 @@
 type tRecord = (int, int);
 
-machine Main {
+machine Main(x: any) {
   start state S1 {
-    entry (x: any){
+    entry{
       	var b: (res: bool, record: tRecord, rId: int);
     	var c: (bool, tRecord, int);
     	b = (res = true, record = (0, 10), rId = 1);

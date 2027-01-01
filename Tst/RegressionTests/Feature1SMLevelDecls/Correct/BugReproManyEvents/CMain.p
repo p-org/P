@@ -59,7 +59,7 @@ event AttemptCancelDownloadOperationComplete;
 
 
 
-machine DownloadManagerMachine {
+machine DownloadManagerMachine [buffer = queue] {
 
     start state Begin
     {

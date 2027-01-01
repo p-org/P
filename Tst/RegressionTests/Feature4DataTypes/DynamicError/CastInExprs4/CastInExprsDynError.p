@@ -105,13 +105,13 @@ machine Main {
 		  ////////////////////////// seq vs any:
 		  a = default(any);
 		  s = a as seq[int];         //dynamic error: "value must be a member of type" (this XYZ)
-		  assert(sizeof(s) > 0);
+		  assert(s.size() > 0);
 		  raise halt;
        }
     }
 }
 
-machine XYZ {
+machine XYZ [buffer = queue] {
 	var ss: seq[int];
     var yt: int;
 	var tts1: (a: int, b: bool);

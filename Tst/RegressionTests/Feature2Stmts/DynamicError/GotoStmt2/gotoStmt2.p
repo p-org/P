@@ -5,7 +5,7 @@ event E2;
 event E1;
 event E3;
 
-machine Main {
+machine Main [buffer = queue] {
     var XYZ: bool;
     start state Real1_Init {
         entry {

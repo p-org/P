@@ -3,18 +3,18 @@ event Search : int;
 event SearchStarted;
 event SearchFinished;
 
-machine Client
+machine Client(payload: machine)
 {
 	start state Init
 	{
-		entry (payload : machine)
+		entry
 		{
 			send payload, Search, 30;
 		}
 	}
 }
 
-machine Main
+machine Main [buffer = queue]
 {
 	var store : seq[int];
 
@@ -23,9 +23,9 @@ machine Main
 		entry
 		{
 			store = default(seq[int]);
-			store += (0, 8);
-			store += (1, 18);
-			store += (2, 28);
+			store.insert(0, 8);
+			store.insert(1, 18);
+			store.insert(2, 28);
 
 			raise Local;
 		}
@@ -46,7 +46,7 @@ machine Main
 			announce SearchStarted;
 			flag = false;
 			index = 0;
-			while(index < sizeof(store) && flag == false)
+			while(index < store.size() && flag == false)
 			{
 				if (payload == store[index])
 				{

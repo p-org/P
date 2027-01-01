@@ -6,7 +6,7 @@ event Done;
 event Waiting;
 event Computing;
 
-machine Main {
+machine Main [buffer = queue] {
        start state WaitForUser
        {
             entry {
@@ -27,7 +27,7 @@ machine Main {
        }
 }
 
-machine Loop
+machine Loop [buffer = queue]
 {
 	start state Looping{
 		entry {

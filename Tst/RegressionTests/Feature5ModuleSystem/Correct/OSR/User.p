@@ -1,4 +1,4 @@
-machine Main
+machine Main [buffer = queue]
 sends eD0Entry, eD0Exit;
 {
   var Driver: machine;

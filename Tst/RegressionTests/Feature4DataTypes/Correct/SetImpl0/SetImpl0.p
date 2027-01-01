@@ -20,18 +20,18 @@ machine Main {
     {
        entry
        {
-		st += (4);
-                st += (5);
-                st -= (4);
+		st.add(4);
+                st.add(5);
+                st.remove(4);
                 b = 4 in st;
-	        tmp = sizeof(st);
+	        tmp = st.size();
 		assert b == false;
 		assert tmp == 1;
-		st += (3);
+		st.add(3);
 	        assert 3 in st;
 		assert (6 in st) == false;
-		st1 += (3);
-		st1 += (5);
+		st1.add(3);
+		st1.add(5);
 		assert st == st1;
 		raise halt;
        }

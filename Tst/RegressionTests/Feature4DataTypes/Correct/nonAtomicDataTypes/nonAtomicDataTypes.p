@@ -83,47 +83,47 @@ machine Main {
 		  te = (4,null as event);          //OK
 		
 	      /////////////////////////sequences:
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
           s1 = s;
-          s -= (1);
+          s.removeAt(1);
 		
 		
-		  s += (0,5);
-		  s += (0,6);
-		  s -= (1);                 //removes 1st element
+		  s.insert(0, 5);
+		  s.insert(0, 6);
+		  s.removeAt(1);                 //removes 1st element
 		
 		  s = default(seq[int]);
-		  s += (0,1);
+		  s.insert(0, 1);
 		  s[0] = 2;
 		  i = 0;
 		
-		  s += (0,foo()+2*foo());   //OK
-		  s -= (foo() - 1);         //OK
+		  s.insert(0, foo()+2*foo());   //OK
+		  s.removeAt(foo() - 1);         //OK
 		
-		  s9 += (0,E);
-		  s9 += (1,E1);
-		  s9 += (2,E2);
-		  s9 += (3,null as event);
-		  assert (sizeof(s9) == 4);   //holds
-		  s10 += (0,E);                //OK
+		  s9.insert(0, E);
+		  s9.insert(1, E1);
+		  s9.insert(2, E2);
+		  s9.insert(3, null as event);
+		  assert (s9.size() == 4);   //holds
+		  s10.insert(0, E);                //OK
 		
 		  /////////////////////////sequence as payload:
-		  s2 += (0,1);
-          s2 += (0,3);
+		  s2.insert(0, 1);
+          s2.insert(0, 3);
 	      mac = new XYZ(s2);
 		
 		  /////////////////////////maps:
 		  m1[0] = 1;
 		  assert (0 in m1);      //holds
-		  i = keys(m1)[0];
+		  i = m1.keys()[0];
 		  assert(i == 0);        //holds
-		  assert( values(m1)[0] == 1);  //OK
+		  assert( m1.values()[0] == 1);  //OK
 		  assert(m1[0] == 1);    //holds
 		  m1[0] = 2;
 		  //assert(m1[0] == 2);    //holds
-		  m1 -= (0);
-		  assert (sizeof(m1) == 0);  //holds
+		  m1.remove(0);
+		  assert (m1.size() == 0);  //holds
 		  m1[0] = 2;
 		  i = 0;
 		  assert(m1[i] == 2);    //holds
@@ -141,20 +141,20 @@ machine Main {
 		  m9[1] = null;               //OK
 		
 		  /////////////////////////sequence of non-atomic types:
-		  s3 += (0,s5);
-		  s3 += (1,s1);
+		  s3.insert(0, s5);
+		  s3.insert(1, s1);
 		  assert (s3[0] == s5);                  //holds
 		  assert (s3[1][0] == 1);              //holds
 		
-		  s3 -= (1);
-		  s3 -= 0;
-		  assert (sizeof(s3) == 0);   //holds
+		  s3.removeAt(1);
+		  s3.removeAt(0);
+		  assert (s3.size() == 0);   //holds
 		
-		  s1 += (0,null);     //OK
+		  s1.insert(0, null);     //OK
 		
-		  s1 += (0,true);
-		  s3 += (0,s5);
-		  s3 += (1,s1);
+		  s1.insert(0, true);
+		  s3.insert(0, s5);
+		  s3.insert(1, s1);
 		  assert (s3[0] == s5);
 		  assert (s3[1][0] == true);
 		  s3 = default(seq[seq[any]]);
@@ -163,13 +163,13 @@ machine Main {
 		  //s6: seq[map[int,any]];
 		  m9[0] = E;                  //OK
 		  m9[1] = null;               //OK
-		  s6 += (0,m9);
-		  s12 += (0,1);
-		  s12 += (1,2);
+		  s6.insert(0, m9);
+		  s12.insert(0, 1);
+		  s12.insert(1, 2);
 		  m10[1] =  100;
 		  m10[5] = true;
 		  m10[10] = s12;   //seq type used as "any"
-		  s6 += (1,m10);
+		  s6.insert(1, m10);
 		  assert(s6[0][0] == E);
 		  assert(s6[0][1] == null);
 		  assert(s6[1][5] == true);
@@ -179,29 +179,29 @@ machine Main {
 		  assert((s6[1][10] as seq[int])[0] == 1);   //OK
 		
 		  ////////////////////////tuple with sequence and map:
-		  s += (0,1);
+		  s.insert(0, 1);
 		  tmp3[0] = s;
 		  t = (a = s, b = tmp3);
 		
-		  t.a += (0,2);
+		  t.a.insert(0, 2);
 		  assert ( t.a[0] == 2 );         //holds
 		
-		  t.a += (1,2);
+		  t.a.insert(1, 2);
 		  assert ( t.a[1] == 2 );
 		
-		  t.a += (0,3);
+		  t.a.insert(0, 3);
 		  assert ( t.a[0] == 3 );
 		  assert ( t.a[1] == 2 );
 		
 		  ////////////////////////map: [bool, seq[(a: int, b: int)]]
 		  //var s4, s8: seq[(int,int)];
-		  s4 += (0,(0,0));
-		  s4 += (1,(1,1));
-		  s4 += (2, (2,2));
+		  s4.insert(0, (0,0));
+		  s4.insert(1, (1,1));
+		  s4.insert(2, (2,2));
 		
-		  s8 += (0,(1,1));
-		  s8 += (1,(2,2));
-		  s8 += (2,(3,3));
+		  s8.insert(0, (1,1));
+		  s8.insert(1, (2,2));
+		  s8.insert(2, (3,3));
 		  ////////////////////////map: var m2: map[int,map[int,any]];
 		  m5 = default(map[int,any]);
 		  m5[1] = true;
@@ -261,11 +261,9 @@ machine Main {
     }
 }
 
-machine XYZ {
-	var ss: seq[int];
+machine XYZ(ss: seq[int]) {
 	start state init {
-		entry (payload: seq[int]) {
-		    ss = payload;
+		entry {
 			assert(ss[0] == 3);            //holds
 		}
 		

@@ -14,7 +14,7 @@ machine Main {
 	}
 }
 
-machine B {
+machine B [buffer = queue] {
 	start state Init {
 		entry {
 			raise Unit;
@@ -25,8 +25,8 @@ machine B {
 	state X {
 		entry {
 			receive {
-				case E: { }
-				case null: { }
+				case E { }
+				case idle { }
 			}
 		}
 		on F goto X with { assert false; }

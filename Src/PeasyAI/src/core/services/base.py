@@ -64,6 +64,24 @@ class EventCallback:
         self._on_warning(message)
 
 
+# The guides that describe the whole language, in the order in which to read them.
+SYNTAX_GUIDES = (
+    "p_basics",
+    "p_types_guide",
+    "p_enums_guide",
+    "p_events_guide",
+    "p_machines_guide",
+    "p_statements_guide",
+    "p_spec_monitors_guide",
+    "p_module_system_guide",
+    "p_test_cases_guide",
+    "p_program_structure_guide",
+)
+
+# The folder of `rag_examples` that shows a complete project.
+COMPLETE_EXAMPLE = "TwoPhaseCommit"
+
+
 class ResourceLoader:
     """
     Loads resources from the resources directory.
@@ -121,13 +139,23 @@ class ResourceLoader:
         
         return content
     
-    def load_context(self, filename: str) -> str:
-        """Load a context file from context_files/"""
-        return self.load(f"context_files/{filename}")
-    
-    def load_modular_context(self, filename: str) -> str:
-        """Load a modular context file from context_files/modular/"""
-        return self.load(f"context_files/modular/{filename}")
+    def load_guide(self, name: str) -> str:
+        """Load a P guide: "syntax", "example", or a file name below context_files/."""
+        if name == "syntax":
+            return "\n\n".join(self.load_guide(f"modular/{n}.txt").strip() for n in SYNTAX_GUIDES)
+        if name == "example":
+            return self._load_example()
+        return self.load(f"context_files/{name}")
+
+    def _load_example(self) -> str:
+        """A complete project, as one text."""
+        root = self.resources_path / "rag_examples" / COMPLETE_EXAMPLE
+        parts = [f"# A complete P project: {COMPLETE_EXAMPLE}"]
+        for path in [root / "p.toml", *sorted(root.rglob("*.p"))]:
+            language = "p" if path.suffix == ".p" else "toml"
+            text = path.read_text(encoding="utf-8").strip()
+            parts.append(f"{path.relative_to(root).as_posix()}:\n\n```{language}\n{text}\n```")
+        return "\n\n".join(parts)
     
     def clear_cache(self):
         """Clear the resource cache"""

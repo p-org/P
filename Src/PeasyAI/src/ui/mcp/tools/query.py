@@ -20,7 +20,7 @@ def register_query_tools(mcp, get_services, with_metadata):
 
     @mcp.tool(
         name="peasy-ai-syntax-help",
-        description="Get syntax help and examples for P language constructs. Provide a topic like 'state machines', 'events', 'types', 'enums', 'statements', 'specs', 'monitors', 'tests', 'invariants', 'modules', 'send', 'goto', 'raise', 'compiler', or 'errors'. Returns relevant documentation from the P language guides."
+        description="Get syntax help and examples for P language constructs. Provide a topic like 'state machines', 'events', 'types', 'enums', 'statements', 'specs', 'monitors', 'tests', 'invariants', 'modules', 'send', 'goto', 'raise', 'compiler', 'projects', 'patterns', 'example', or 'errors'. Returns relevant documentation from the P language guides."
     )
     def syntax_help(params: SyntaxHelperParams) -> Dict[str, Any]:
         logger.info(f"[TOOL] peasy-ai-syntax-help: {params.topic}")
@@ -43,14 +43,20 @@ def register_query_tools(mcp, get_services, with_metadata):
             "invariant": "modular/p_test_cases_guide.txt",
             "reachable": "modular/p_test_cases_guide.txt",
             "module": "modular/p_module_system_guide.txt",
-            "syntax": "P_syntax_guide.txt",
+            "syntax": "syntax",
             "basic": "modular/p_basics.txt",
-            "example": "modular/p_program_example.txt",
+            "example": "example",
             "compiler": "modular/p_compiler_guide.txt",
             "error": "modular/p_common_compilation_errors.txt",
             "send": "modular/p_statements_guide.txt",
             "goto": "modular/p_machines_guide.txt",
             "raise": "modular/p_statements_guide.txt",
+            "project": "modular/p_program_structure_guide.txt",
+            "buffer": "modular/p_machines_guide.txt",
+            "action": "modular/p_machines_guide.txt",
+            "option": "modular/p_types_guide.txt",
+            "collection": "modular/p_types_guide.txt",
+            "pattern": "p_documentation_reference.txt",
         }
 
         matching_files = []
@@ -59,12 +65,12 @@ def register_query_tools(mcp, get_services, with_metadata):
                 matching_files.append(filepath)
 
         if not matching_files:
-            matching_files = ["P_syntax_guide.txt", "modular/p_basics.txt"]
+            matching_files = ["modular/p_basics.txt", "p_nuances.txt"]
 
         content_parts = []
         for filepath in matching_files[:3]:
             try:
-                content = resources.load(f"context_files/{filepath}")
+                content = resources.load_guide(filepath)
                 content_parts.append(f"=== {filepath} ===\n{content}")
             except Exception as e:
                 logger.warning(f"Could not load {filepath}: {e}")

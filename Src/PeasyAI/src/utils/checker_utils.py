@@ -200,7 +200,7 @@ def try_pchecker_with_reports(
 ) -> Tuple[Dict[str, bool], Dict[str, Dict[str, Any]], Dict[str, Any], Dict[str, str]]:
     """Run discovered (or a single named) PChecker test case(s) via ``p check --json``.
 
-    With ``invariants``, also evaluate the ``invariant``, ``init-condition``, ``axiom`` and
+    With ``invariants``, also evaluate the ``invariant``, ``init``, ``axiom`` and
     ``reachable`` declarations of the model.
 
     Returns:

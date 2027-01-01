@@ -1,119 +1,52 @@
-Here is the P test cases guide:
-<P_test_cases_guide>
-P test cases are used to define different finite scenarios under which the correctness of a system or module can be verified. Test cases allow developers to systematically check that their systems behave correctly under various conditions.
+# P tests
 
-<test_case_basics>
-## Test Case Overview
-
-Test cases in P define the specific scenarios under which a module or system should be validated. Each test case typically consists of:
-- A system module being tested
-- An environment module (test harness/driver) that generates inputs
-- Optional specification monitors that verify properties - If so,use existing specification names in assert clauses
-
-The P checker automatically checks these test cases by exploring all possible executions of the system to ensure it behaves correctly under all scenarios defined by the test case.
-</test_case_basics>
-
-<test_case_grammar>
-## Test Case Grammar
-
-```
-testcase
-| test iden [main=iden] : modExpr ;                  # TestDecl
-;
-```
-
-Where:
-- `iden` (first occurrence) is the test case name
-- `iden` (second occurrence) is the name of the main machine
-- `modExpr` is the module under test, specified using P module expressions
-</test_case_grammar>
-<test_file_organization>
-- **TestDriver file**: Contains state machines that implement test harnesses/environment machines
-- **TestScripts file**: Contains test case declarations that reference the test drivers
-</test_file_organization>
-<test_case_declaration>
-## Test Case Declaration
-
-**Syntax**: `test tName [main=mName] : module_under_test ;`
-
-Where:
-- `tName` is the name of the test case
-- `mName` is the name of the **main** machine where the execution of the system starts
-- `module_under_test` is the module to be tested, which can be any valid module expression
-
-When a test case is executed, the P checker creates the specified main machine to start the system's execution.
-</test_case_declaration>
-
-<test_blocks>
-A test with a block names its machines, starts the driver with arguments, and lists the specs to check. Prefer it to the form `test tName [main=mName]: ...`:
+A test says which machines there are, how the system is set up, and what to check.
 
 ```p
-spec AnsweredWithin(limit: int) observes eRequest, eResponse {
-  var waiting: int;
+event eRequest: Client;
+event eResponse;
 
-  on eRequest do {
-    waiting = waiting + 1;
-    assert waiting <= limit;
-  }
-  on eResponse do {
-    waiting = waiting - 1;
-  }
+machine Server { on eRequest do (c) { send c, eResponse; } }
+machine Client(server: Server) { entry { send server, eRequest, this; } ignore eResponse; }
+
+spec AtMost(most: int) observes eRequest {
+  var n: int = 0;
+  on eRequest do { n += 1; assert n <= most; }
 }
 
+// The driver: an ordinary machine that sets up the system.
 machine Driver(clients: int) {
   entry {
-    var i: int;
-    var server: Server;
-    server = new Server();
-    while (i < clients) {
-      new Client(server = server, id = i);
-      i = i + 1;
-    }
+    var server = new Server();
+    for (i in 0 ..< clients) { new Client(server); }
   }
 }
 
 test tcOneClient {
-  system { Server, Client, Driver };
+  system { Server, Client };
   main Driver(1);
-  check AnsweredWithin(1), Progress;
+  check AtMost(1);
 }
 
-// Runs for every pair of values that `where` allows.
+// One test for each pair of values that `where` allows.
 test tcClients(n: int in [2, 3], limit: int in [3, 4]) where n <= limit {
-  system { Server, Client, Driver };
+  system { Server, Client };
   main Driver(clients = n);
-  check AnsweredWithin(limit), Progress;
+  check AtMost(limit);
 }
 ```
 
-1. `system` takes any module expression, such as `system union Servers, { Client };`. Do not write `assert ... in` there: use `check`.
-2. `main` names one machine. Its arguments are its parameters, all by position or all by name.
-3. `check` lists the specs. A test checks no other specs, so a test without `check` checks only assertions, unhandled events and deadlocks. The system must have every machine that its machines create.
-4. The same spec can be checked twice with different arguments: `check AnsweredWithin(1), AnsweredWithin(3);`.
-5. A test's parameters can stand in the arguments of `main` and `check`. Code cannot stand in a test: it belongs in the driver, which is an ordinary machine.
-6. Arguments may call functions that only compute a value. They cannot use `choose`, `$`, `new`, `send` or `assert`.
-7. For many parameters, `cover 2` after `where` runs fewer tests: every pair of values is still in one of them.
-8. `check S in M;` checks S only against what the machines of module M send: `check AnsweredWithin(1) in { Client };`. A machine of M that sends an event of S must not be in another module of the system.
-9. Name a list of specs that several tests check: `specs Safety = AnsweredWithin(1), Progress;` outside of the test, then `check Safety;`.
-</test_blocks>
+1. `system` lists the machines that the test can create. The driver itself need not be there. It takes any module (see the guide about modules).
+2. `main` names the driver and gives its arguments, all in order or all by name.
+3. `check` lists the specs. Other specs do not run. Without `check`, a test finds only false assertions, messages that nobody handles, deadlocks and errors such as a missing key.
+4. A test has no code of its own. Put the setup into the driver.
+5. With many parameters, `cover 2` after `where` runs fewer tests, so that each pair of values is still in one of them.
+6. `check AtMost(1) in { Client };` checks the spec only against what these machines send.
+7. `specs Safety = AtMost(3), Other;` outside of a test names a list for `check Safety;`.
 
-<properties_checked>
-## Properties Checked by the P Checker
+## Invariants
 
-For each test case, the P checker automatically verifies several properties across all possible execution paths:
-
-1. **No Unhandled Events**: Ensures that all events sent to machines are properly handled
-2. **Assertion Validity**: Confirms all local assertions in the program hold
-3. **Deadlock Freedom**: Verifies that the system never reaches a deadlocked state
-4. **Specification Compliance**: Validates that all specification monitors attached to the module are satisfied:
-   - Safety properties are never violated
-   - Liveness properties are eventually satisfied (the system does not remain indefinitely in a "hot" state)
-</properties_checked>
-
-<invariants_in_tests>
-## Invariants, Init Conditions and Reachable States
-
-A spec watches events. An `invariant` looks at the machines and the messages themselves. The option `invariants` of the check tool (`p check --invariants`) evaluates these declarations in every test; without it they are ignored.
+A spec watches messages. An invariant says something about the fields and states of the machines, and about messages on their way. Run `p check --invariants`.
 
 ```p
 event eAcquire: Client;
@@ -122,61 +55,50 @@ event eWorkDone;
 event eRelease;
 
 machine Lock {
-  start state Free {
-    on eAcquire do (client: Client) { send client, eGranted; goto Taken; }
-  }
-  state Taken {
-    on eRelease goto Free;
-    defer eAcquire;
-  }
+  start state Free { on eAcquire do (c) { send c, eGranted; goto Taken; } }
+  state Taken { on eRelease goto Free; defer eAcquire; }
 }
 
 machine Client(lock: Lock) {
   var holds: bool = false;
   var served: bool = false;
-  start state S {
-    entry { send lock, eAcquire, this; }
-    on eGranted do { holds = true; send this, eWorkDone; }
-    on eWorkDone do { holds = false; served = true; send lock, eRelease; }
-  }
+
+  entry { send lock, eAcquire, this; }
+  on eGranted do { holds = true; send this, eWorkDone; }
+  on eWorkDone do { holds = false; served = true; send lock, eRelease; }
 }
 
 machine Main {
-  start state S {
-    entry {
-      var lock = new Lock();
-      new Client(lock);
-      new Client(lock);
-    }
+  entry {
+    var lock = new Lock();
+    new Client(lock);
+    new Client(lock);
   }
 }
 
 // True in every state in which no handler is running.
 invariant only_one: forall (a: Client, b: Client) :: a.holds && b.holds ==> a == b;
-invariant granted_when_free: forall (e: eGranted, c: Client) :: !(inflight e && c.holds);
+invariant free_grant: forall (e: eGranted, c: Client) :: !(inflight e && c.holds);
+invariant taken: forall (l: Lock, c: Client) :: c.holds ==> l is Taken;
 
 // True when `Main` has created the system, before anything else happens.
 init forall (a: Client, b: Client) :: a.lock == b.lock;
 
-// Some test must get to such a state. This finds a model in which too little happens.
+// Some run has to get there.
 reachable all_served: forall (c: Client) :: c.served;
 
-test tcLock { system { Main, Lock, Client }; main Main; }
+test tcLock { system { Lock, Client }; main Main; }
 ```
 
-1. `forall (m: M)` covers every machine of type M that was created, and `forall (e: eGo)` every message `eGo` that was sent. `received e` says that its target took it, `inflight e` that it still waits, `e targets m` that it goes to m, `e sentBy m` that m sent it, and `a before b` that a was sent before b.
-2. A false invariant is a bug with a trace. The report names the values that break it.
-3. An invariant can read the variables and parameters of a spec, such as `Progress.pending`. It must then be true for each instance that the test checks. Tests that do not check the spec leave it to those that do; at least one must.
-4. A `reachable` that no test reaches makes the check fail. Then add a test, or run more schedules.
-5. An invariant that could not be evaluated is no pass. The report says why.
-6. Each invariant, axiom and `reachable` needs a name of its own.
-7. An axiom can only be about constants and `pure` functions. A fact about the machines at the start is an `init`, and one that is always true is an `invariant`.
-</invariants_in_tests>
+1. `forall (m: M)` goes through the machines of type M, and `forall (e: eGo)` through the messages `eGo` that were sent.
+2. About messages: `received e`, `inflight e` (it still waits), `e targets m`, `e sentBy m`, `a before b` (a was sent before b), and `e.field` for the payload.
+3. `l is Taken` asks for the state of l. Write only the name of the state; the type of `l` says which machine it belongs to.
+4. An invariant can read the fields of a spec: `Progress.open == 0`.
+5. A `reachable` that no run reaches makes the check fail. Use it to find a model in which too little happens.
 
-<definitions_in_tests>
-## What a Model Leaves Open
+## What the model leaves open
 
-A model can use a function without a body and a constant without a value. This says "any quorum system" or "any number of tries". A proof covers all of them, and each test picks one with `define`.
+A constant without a value and a `pure` function without a body stand for anything, such as "any quorum system". Each test, or its driver, says with `define` which one it uses:
 
 ```p
 event eAsk: machine;
@@ -186,61 +108,39 @@ const TRIES: int;
 const VOTERS: set[Voter];
 pure isQuorum(s: set[machine]): bool;
 
-// What a proof may use. `p check --invariants` tests that the definitions keep to it.
+// What the model needs to be true. `p check --invariants` tests the definitions.
 axiom quorums_overlap: forall (a: set[machine], b: set[machine]) ::
   isQuorum(a) && isQuorum(b) ==> exists (v: machine) :: v in a && v in b;
 
-machine Voter {
-  on eAsk do (who) { send who, eYes, this; }
-}
+machine Voter { on eAsk do (who) { send who, eYes, this; } }
 
 machine Leader {
   var yes: set[machine];
-  var chosen: bool = false;
-  start state Asking {
-    entry {
-      for (i in 0 ..< TRIES) { send all VOTERS, eAsk, this; }
-    }
-    on eYes do (voter) {
-      yes.add(voter);
-      if (isQuorum(yes)) { chosen = true; }
-    }
-  }
+  entry { for (i in 0 ..< TRIES) { send all VOTERS, eAsk, this; } }
+  on eYes do (voter) { yes.add(voter); }
 }
 
 machine Driver {
-  start state Init {
-    entry {
-      var voters = {new Voter(), new Voter(), new Voter()};
-      define VOTERS = voters;
-      define isQuorum(s) = s.size() >= 2 && forall (v in s) :: exists (w in VOTERS) :: v == w;
-      new Leader();
-    }
+  entry {
+    var voters = {new Voter(), new Voter(), new Voter()};
+    define VOTERS = voters;
+    define isQuorum(s) = s.size() >= 2 && forall (v in s) :: exists (w in VOTERS) :: v == w;
+    new Leader();
   }
 }
 
-invariant chosen_by_quorum: forall (l: Leader) :: l.chosen ==> isQuorum(l.yes);
-
-test tcOnce { system { Voter, Leader, Driver }; main Driver; define TRIES = 1; }
-test tcTwice { system { Voter, Leader, Driver }; main Driver; define TRIES = 2; }
+test tcOnce { system { Voter, Leader }; main Driver; define TRIES = 1; }
+test tcTwice { system { Voter, Leader }; main Driver; define TRIES = 2; }
 ```
 
-1. Write a `define` in the test, or in the entry code of the driver if it needs machines or variables. It is not allowed in other machines or in specs.
-2. The driver defines everything before its first `send`, `announce` or `receive`. A definition takes the values that its variables have at that moment.
-3. A definition only reads and can call only `pure` functions. For a random value, write `var n = choose(3); define TRIES = n;`.
-4. Every test has to define all that its machines and specs use. The compiler names what is missing.
-5. What a spec uses when it starts has to be defined in the test, because specs start before the driver.
-6. A function with a body and a constant with a value cannot be defined again.
-</definitions_in_tests>
+Write a `define` in the test, or at the start of the driver if it needs machines. An axiom is only about constants and `pure` functions.
 
-<expected_violations>
-## Tests That Have to Fail, and Tests That Have to Get Somewhere
+## Tests that have to fail
 
-A check that passes says little if the invariant can never fail, or if the test never gets to the interesting part. Two clauses of a test find that out. Both work without the option `invariants`.
+A rule that can never break says little. To show that a part of the protocol is needed, take it out and expect the violation:
 
 ```p
 event eWrite: (lease: int);
-
 pure fenced(): bool;
 
 machine Store {
@@ -253,119 +153,38 @@ machine Store {
   }
 }
 
-machine Writer(store: Store, lease: int) {
-  start state Init { entry { send store, eWrite, (lease = lease,); } }
-}
+machine Writer(store: Store, lease: int) { entry { send store, eWrite, (lease = lease); } }
 
 machine Driver {
-  start state Init {
-    entry {
-      var store = new Store();
-      new Writer(store, 1);
-      new Writer(store, 2);
-    }
+  entry {
+    var store = new Store();
+    new Writer(store, 1);
+    new Writer(store, 2);
   }
 }
 
 invariant forward: forall (s: Store) :: !s.wentBack;
 
-// With fencing, the later lease is stored in the end. Run it with the option `invariants` to check `forward` too.
 test tcFenced {
-  system { Store, Writer, Driver };
+  system { Store, Writer };
   main Driver;
   define fenced() = true;
   reachable last_one_wins: exists (s: Store) :: s.newest == 2;
 }
 
-// Without fencing, an old lease overwrites a new one. So the rule in `Store` is needed.
 test tcWithoutFencing {
-  system { Store, Writer, Driver };
+  system { Store, Writer };
   main Driver;
   define fenced() = false;
   expect violation forward;
 }
 ```
 
-1. `expect violation X;` names one invariant, or one spec that the test checks. The test passes if X fails and fails if it does not. The other bugs that the check meets are only listed.
-2. Such a test evaluates nothing else. Write another test for what has to hold.
-3. Only a false invariant counts, or a spec with a false `assert` or a `hot` state that lasts. An error inside X, such as a missing map key, does not.
-4. `reachable name: e;` in a test has to be reached by this test, in every variant. It can use the parameters of the test.
-5. A test with parameters has to find the violation in every variant. Leave out the values for which X holds.
-6. If the violation is not found, first run more schedules. Then ask whether X says what it should.
-</expected_violations>
+`expect violation X;` names an invariant, or a spec that the test checks. Such a test passes if X fails. `reachable` in a test has to be reached by this test. Both work without `--invariants`.
 
-<test_case_examples>
-## Test Case Examples
+## Advice
 
-### Basic Test Case with a Main Machine
-```p
-// Test with a single client and a server
-test tcSingleClient [main=TestWithSingleClient]:
-  assert BankBalanceIsAlwaysCorrect, GuaranteedWithDrawProgress in
-  (union Client, Bank, { TestWithSingleClient });
-```
-
-This test case:
-- Is named `tcSingleClient`
-- Starts execution from the `TestWithSingleClient` machine
-- Tests a module consisting of `Client` and `Bank` modules plus a test driver
-- Verifies properties specified by the `BankBalanceIsAlwaysCorrect` and `GuaranteedWithDrawProgress` monitors
-
-### Multiple Test Cases for Different Scenarios
-```p
-// Test with a single client and a server
-test tcSingleClient [main=TestDriverSingle]: 
-  (union clientSystem, { TestDriverSingle });
-
-// Test with multiple clients and a server
-test tcMultipleClients [main=TestDriverMultiple]: 
-  (union clientSystem, { TestDriverMultiple });
-
-// Test with clients, server and an abstract network model
-test tcWithNetwork [main=TestDriverNetwork]: 
-  assert NetworkSpec in (union clientSystem, abstractNetwork, { TestDriverNetwork });
-```
-
-These test cases validate the system under different scenarios, from simple single-client tests to more complex configurations with multiple clients or abstract network models.
-</test_case_examples>
-
-<best_practices>
-## Best Practices for Test Cases
-
-1. **Start Simple**: Begin with simple test cases and gradually increase complexity
-2. **Isolate Components**: Test individual components before testing the entire system
-3. **Use Abstractions**: Replace complex components with simpler abstractions to focus testing
-4. **Test Edge Cases**: Create test cases specifically designed to cover edge cases and error scenarios
-5. **Monitor Key Properties**: Attach appropriate specification monitors to verify important system properties
-6. **Incremental Testing**: Create a suite of test cases that incrementally test more features or components
-7. **NEVER declare the same event in both test scripts and test drivers** - this causes compilation errors!
-
-Example of an incremental testing approach:
-```p
-// Define component modules
-module clientModule = { Client };
-module serverModule = { Server };
-module networkModule = { Network };
-
-// Define test scenarios with increasing complexity
-test tcClientOnly [main=ClientTest]: 
-  assert ClientSpec in (union clientModule, { ClientTest });
-
-test tcClientServer [main=ClientServerTest]: 
-  assert ClientServerSpec in 
-  (union clientModule, serverModule, { ClientServerTest });
-
-test tcFullSystem [main=FullSystemTest]: 
-  assert SystemSpec in 
-  (union clientModule, serverModule, networkModule, { FullSystemTest });
-```
-
-8. When writing P test cases, the main machine must exist in the test module being executed. If using a test driver machine as the main machine, it must be included in the module expression using union syntax.
-
-Example Pattern
-```p
-test testName [main=TestDriverMachine] :
-  assert SystemSpec in (union SystemModule, { TestDriverMachine });
-```
-</best_practices>
-</P_test_cases_guide>
+1. Start with the smallest setup that is interesting: one client, then two. Most bugs show up with two or three machines.
+2. Let parameters of the driver say how many machines there are, so that several tests share one driver.
+3. Add faults in tests of their own.
+4. A pass says something only if the interesting part was reached. Use `reachable` and `expect violation`.

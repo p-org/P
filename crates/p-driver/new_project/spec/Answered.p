@@ -4,7 +4,7 @@ spec Answered observes eRequest, eAnswer {
 
     start cold state Idle {
         on eRequest do (request) {
-            open += (request);
+            open.add(request);
             goto Waiting;
         }
         on eAnswer do (request) {
@@ -15,11 +15,11 @@ spec Answered observes eRequest, eAnswer {
     // `hot`: it must not stay here.
     hot state Waiting {
         on eRequest do (request) {
-            open += (request);
+            open.add(request);
         }
         on eAnswer do (request) {
             assert request in open, f"{request} is not open";
-            open -= request;
+            open.remove(request);
             if (open.isEmpty()) {
                 goto Idle;
             }

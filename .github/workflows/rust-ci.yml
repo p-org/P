@@ -59,7 +59,7 @@ jobs:
           PATH: "${{ github.workspace }}/target/debug:${{ env.PATH }}"
         run: |
           python3 -m pip install --quiet pytest pydantic
-          python3 -m pytest Src/PeasyAI/tests/test_p4_json_contracts.py Src/PeasyAI/tests/test_error_parsers.py Src/PeasyAI/tests/test_mcp_contracts.py Src/PeasyAI/tests/test_guides.py -v
+          python3 -m pytest Src/PeasyAI/tests/test_p4_json_contracts.py Src/PeasyAI/tests/test_error_parsers.py Src/PeasyAI/tests/test_mcp_contracts.py Src/PeasyAI/tests/test_guides.py Src/PeasyAI/tests/test_examples.py -v
 
   # ============================================================================
   # Tier 2: Formal PLean & Lockstep Conformance Gate (PLEAN_REQUIRED=1 — zero skips)

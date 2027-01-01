@@ -1,348 +1,216 @@
-P Language Documentation Reference
-===================================
+P patterns
+==========
 
-This file consolidates key patterns, idioms, and reference material from the
-official P documentation for use by the RAG system. It supplements the modular
-guide files (p_machines_guide.txt, p_types_guide.txt, etc.) with tutorial-level
-patterns and protocol idioms.
-
-================================================================================
-SECTION 1: Common P Programming Patterns
-================================================================================
+Each section is one pattern that occurs in many models.
 
 <pattern_client_server>
-Client-Server Pattern:
-- Server creates a Database or backend machine in its start state.
-- Clients are created by the test driver and receive a reference to the server.
-- Clients send requests with a source=this field so the server can respond.
-- Server processes request and sends response back to req.source.
+Client and server. A client puts itself into the request, so that the server can answer. The number of the request tells old answers from new ones.
 
-Example flow:
-  TestDriver creates BankServer -> BankServer creates Database
-  TestDriver creates Client(serv=server, accountId=id, balance=bal)
-  Client sends eWithDrawReq(source=this, accountId=..., amount=..., rId=...)
-  BankServer handles eWithDrawReq, queries Database, sends eWithDrawResp back
+```p
+type tRequest = (from: Client, id: int);
+event eRequest: tRequest;
+event eResponse: int;
+
+machine Server {
+  on eRequest do (r) { send r.from, eResponse, r.id; }
+}
+
+machine Client(server: Server) {
+  var id: int = 0;
+
+  start state Asking {
+    entry { Ask(); }
+    on eResponse do (answered) { if (answered == id) { goto Done; } }
+    fair action timeout when id < 3 { Ask(); }
+  }
+  state Done { ignore eResponse; }
+
+  fun Ask() {
+    id += 1;
+    send server, eRequest, (from = this, id = id);
+  }
+}
+```
 </pattern_client_server>
 
-<pattern_request_response>
-Request-Response with Blocking Receive:
-Global helper functions can encapsulate send+receive pairs:
-
-```p
-fun ReadBankBalance(database: Database, accountId: int) : int {
-    var currentBalance: int;
-    send database, eReadQuery, (accountId = accountId,);
-    receive {
-        case eReadQueryResp: (resp: (accountId: int, balance: int)) {
-            currentBalance = resp.balance;
-        }
-    }
-    return currentBalance;
-}
-```
-</pattern_request_response>
-
-<pattern_nondeterministic_testing>
-Nondeterministic Testing:
-- Use choose(N) to generate random integers from 0 to N, including N
-- Use $ for nondeterministic boolean choice
-- PChecker explores all possible schedules
-- Use choose() in test drivers to vary system configurations
-
-Example:
-```p
-fun HasBeans() : bool { return $; }
-fun RandomAmount() : int { return choose(99) + 1; }
-fun NumberOfClients() : int { return choose(2) + 2; }  // 2 to 4 clients
-```
-</pattern_nondeterministic_testing>
-
-<pattern_monitor_initialization>
-Monitor Initialization via Announce:
-Spec monitors may need initial state (e.g., initial balances).
-Use a dedicated event + announce in the test driver BEFORE creating clients.
-
-```p
-event eSpec_Init: map[int, int];
-
-machine TestDriver {
-    start state Init {
-        entry {
-            var initBalances: map[int, int];
-            initBalances[0] = 100;
-            announce eSpec_Init, initBalances;
-            // Then create clients that start sending requests
-        }
-    }
-}
-
-spec MySafety observes eSpec_Init, eRequest, eResponse {
-    var balances: map[int, int];
-
-    start state Init {
-        on eSpec_Init goto Active with InitBalances;
-    }
-
-    state Active {
-        // handle eRequest and eResponse
-    }
-
-    fun InitBalances(initBalances: map[int, int]) { balances = initBalances; }
-}
-```
-</pattern_monitor_initialization>
-
-<pattern_failure_injection>
-Failure Injection Pattern:
-- FailureInjector machine nondeterministically sends halt events to machines
-- Used to test system resilience under node failures
-- Typically created by the test driver
-
-Example:
-```p
-machine FailureInjector {
-    start state InjectFailures {
-        entry (nodes: seq[machine]) {
-            // nondeterministically fail one node
-            if ($) {
-                send nodes[choose(sizeof(nodes) - 1)], halt;
-            }
-        }
-    }
-}
-```
-</pattern_failure_injection>
-
-<pattern_timer>
-Timer Pattern:
-Timer machines simulate timeouts in the system.
-Create a Timer, send eStartTimer, and handle eTimeOut or eCancelTimerSuccess.
-
-```p
-machine Timer {
-    var client: machine;
-
-    start state Init {
-        entry (creator: machine) {
-            client = creator;
-            goto WaitForTimerRequests;
-        }
-    }
-
-    state WaitForTimerRequests {
-        on eStartTimer goto TimerStarted;
-        ignore eCancelTimer, eDelayedTimeOut;
-    }
-
-    state TimerStarted {
-        defer eStartTimer;
-        entry StartTimerEntry;
-        on eDelayedTimeOut do StartTimerEntry;
-        on eCancelTimer goto WaitForTimerRequests with CancelTimer;
-    }
-
-    // The timer fires now or some time later.
-    fun StartTimerEntry() {
-        if ($) {
-            send client, eTimeOut;
-            goto WaitForTimerRequests;
-        } else {
-            send this, eDelayedTimeOut;
-        }
-    }
-
-    fun CancelTimer() {
-        send client, eCancelTimerSuccess;
-    }
-}
-```
-</pattern_timer>
-
-<pattern_broadcast>
-Broadcast to All Machines:
-Iterate over a collection of machine references and send to each:
-
-```p
-fun BroadcastPrepare(participants: seq[machine], tid: int) {
-    var i: int;
-    i = 0;
-    while (i < sizeof(participants)) {
-        send participants[i], ePrepare, (coordinator = this, transId = tid);
-        i = i + 1;
-    }
-}
-```
-</pattern_broadcast>
-
 <pattern_quorum>
-Quorum / Majority Pattern:
-Track votes in a set, check if majority reached:
+Majority votes. Keep the voters in a set, so that a message that comes twice counts once. Act only when the majority is reached for the first time.
 
 ```p
-var votes: set[machine];
+event eVote: machine;
+event eCommit;
 
-fun HandleVote(vote: (source: machine)) {
-    votes += (vote.source);
-    if (sizeof(votes) > sizeof(allNodes) / 2) {
-        // quorum reached
-        goto Committed;
+machine Leader(voters: set[machine]) {
+  var yes: set[machine];
+
+  start state Collecting {
+    on eVote do (voter) {
+      yes.add(voter);
+      if (2 * yes.size() > voters.size()) { goto Committed; }
     }
+  }
+  state Committed {
+    entry { send all voters, eCommit; }
+    ignore eVote;
+  }
 }
 ```
 </pattern_quorum>
 
-================================================================================
-SECTION 2: P Project Organization
-================================================================================
+<pattern_timeout_and_retry>
+Timeouts. Use a `fair action` with a limit. It can happen before, between and after the answers, which is what a real timeout can do.
 
-<project_structure>
-A P project has three main folders:
+```p
+event eAsk: machine;
+event eAnswer;
 
-PSrc/ - Source machines, types, events, enums, modules
-  - Enums_Types_Events.p (or split per-component)
-  - MachineName.p (one file per machine or logical group)
-  - Modules.p (module definitions)
+machine Asker(target: machine) {
+  var tries: int = 0;
 
-PSpec/ - Safety and liveness specifications
-  - Safety.p (spec machines)
+  start state Waiting {
+    entry { send target, eAsk, this; }
+    fair action timeout when tries < 2 {
+      tries += 1;
+      send target, eAsk, this;
+    }
+    on eAnswer goto Done;
+  }
+  state Done { ignore eAnswer; }
+}
+```
+</pattern_timeout_and_retry>
 
-PTst/ - Test drivers and test scripts
-  - TestDriver.p (test driver machines with setup logic)
-  - TestScript.p (test case declarations referencing drivers)
+<pattern_crash_and_restart>
+Crashes. A plain action takes the machine into a state in which it drops all messages. The fields that the real system keeps only in memory get lost there.
 
-Project file: ProjectName.pproj
-</project_structure>
+```p
+event eWrite: int;
+
+machine Replica {
+  var disk: seq[int];
+  var cache: set[int];
+  var crashes: int = 0;
+
+  start state Up {
+    on eWrite do (n) { disk.append(n); cache.add(n); }
+    action crash when crashes < 1 { crashes += 1; goto Down; }
+  }
+  state Down {
+    entry { cache = {}; }
+    ignore eWrite;
+    fair action restart { goto Up; }
+  }
+}
+```
+</pattern_crash_and_restart>
+
+<pattern_lossy_network>
+Lost and repeated messages. Write a function that sends a message zero, one or two times.
+
+```p
+fun SendUnreliably(target: machine, e: event, payload: any) {
+  for (i in 0 ..< choose(2)) { send target, e, payload; }
+}
+```
+</pattern_lossy_network>
+
+<pattern_random_setup>
+Random setups. Let the driver choose sizes and inputs, or give it parameters and let the test list the values.
+
+```p
+event eInput: int;
+machine Worker { on eInput do (n) { print f"{n}"; } }
+
+machine Driver(most: int) {
+  entry {
+    for (i in 0 ..< 1 + choose(most - 1)) {
+      var worker = new Worker();
+      send worker, eInput, choose(100);
+    }
+  }
+}
+
+test tcWorkers(most: int in [1, 3]) { system { Worker }; main Driver(most); }
+```
+</pattern_random_setup>
+
+<pattern_spec_with_setup>
+A spec that needs to know the setup. The driver announces it before it creates anything that sends.
+
+```p
+event eBalances: map[int, int];
+event eWithdraw: (account: int, amount: int);
+
+spec NeverNegative observes eBalances, eWithdraw {
+  var balance: map[int, int];
+
+  start state Init { on eBalances do (b) { balance = b; goto Checking; } }
+  state Checking {
+    on eWithdraw do (w) {
+      balance[w.account] -= w.amount;
+      assert balance[w.account] >= 0, f"account {w.account} has {balance[w.account]}";
+    }
+  }
+}
+
+machine Bank { on eWithdraw do { } }
+
+machine Driver {
+  entry {
+    announce eBalances, {1: 100};
+    send new Bank(), eWithdraw, (account = 1, amount = 30);
+  }
+}
+
+test tcBank { system { Bank }; main Driver; check NeverNegative; }
+```
+</pattern_spec_with_setup>
+
+<pattern_leader_election>
+Terms. Each leader belongs to a term, and a message of an old term is ignored. The invariant says that a term has one leader at most.
+
+```p
+type tVote = (term: int, from: Node);
+event eVote: tVote;
+
+machine Node(size: int) {
+  var term: int = 0;
+  var votes: set[Node];
+
+  start state Candidate {
+    on eVote do (v) {
+      if (v.term != term) { return; }
+      votes.add(v.from);
+      if (2 * votes.size() > size) { goto Leader; }
+    }
+  }
+  state Leader { ignore eVote; }
+}
+
+invariant one_leader: forall (a: Node, b: Node) ::
+  a is Leader && b is Leader && a.term == b.term ==> a == b;
+```
+</pattern_leader_election>
+
+<pattern_two_phase_commit>
+Two-phase commit. The coordinator asks all participants to prepare, commits only if all say yes, and aborts after a no or a timeout. The rule to check is that no participant commits while another one aborts.
+
+```p
+event eDecided: (who: machine, commit: bool);
+
+spec Atomicity observes eDecided {
+  var first: option[bool] = none;
+
+  on eDecided do (d) {
+    if (var f = first) {
+      assert f == d.commit, f"{d.who} decided {d.commit}, but another one {f}";
+    }
+    first = d.commit;
+  }
+}
+```
+</pattern_two_phase_commit>
 
 <naming_conventions>
-Naming Conventions:
-- Types: tCamelCase (tRequest, tWithDrawResp)
-- Events: eCamelCase (eRequest, eWithDrawResp, eTimeout)
-- Machines: PascalCase (BankServer, Client, Coordinator)
-- Enums: tCamelCase for type name, UPPER_SNAKE for values
-  enum tStatus { SUCCESS, FAILURE, TIMEOUT }
-- Specs: PascalCase (BankBalanceIsAlwaysCorrect, GuaranteedProgress)
-- States: PascalCase (Init, WaitForRequests, Processing)
-- Functions: PascalCase (HandleRequest, AfterResponse)
-- Modules: camelCase (clientModule, serverModule)
+Names. Events: `eRequest`. Types: `tRequest`. Tests: `tcTwoClients`. Machines, specs, states and functions: `LockServer`, `MutualExclusion`, `Waiting`, `HandleRequest`. Fields and variables: `pendingIds`. Constants and enum values: `MAX_TRIES`, `BUSY`. Invariants: `one_leader`.
 </naming_conventions>
-
-================================================================================
-SECTION 3: Common Compilation Pitfalls
-================================================================================
-
-<pitfalls>
-1. Variable declaration with initialization:
-   CORRECT: var x: int = 5;
-   CORRECT: var x = 5;
-   WRONG: var x;  // needs a type or a value
-
-2. Sequence append:
-   WRONG: var mySeq: seq[int]; mySeq += (5);
-   CORRECT: mySeq.append(value);
-   CORRECT: mySeq = [value];
-   CORRECT: mySeq += (sizeof(mySeq), value);
-
-3. Named tuple with one field:
-   CORRECT: (field = value)
-   CORRECT: type tOneField = (field: int);
-
-4. Negated collection membership:
-   WRONG: !x in mySet
-   WRONG: x not in mySet
-   CORRECT: x !in mySet
-   CORRECT: !(x in mySet)
-
-5. Event payload types:
-   A named type is best if functions take the payload too:
-   CORRECT: type tMsg = (x: int, y: string); event eMsg: tMsg;
-
-6. Entry function parameters in specs:
-   WRONG: spec S observes e { start state Init { entry (p: int) { x = p; } } }
-   CORRECT: spec S observes e { start state Init { entry { x = 0; } } }
-
-7. Duplicate declarations across files:
-   Events, types, enums must be declared exactly once across all files.
-
-8. Scope of a variable:
-   A variable can be declared anywhere in a block, and is gone after the block.
-   CORRECT: fun F() { doSomething(); var x = 1; }
-   WRONG: fun F() { { var x = 1; } x = 2; }
-   WRONG: fun F(x: int) { var x = 1; }  // 'x' is already a parameter
-
-9. Loop variable:
-   A `for` loop declares its variable. The older `foreach` needs the declaration before the loop.
-   CORRECT: for (x in collection) { total += x; }
-   CORRECT: for (k, v in m) { total += v; }
-   CORRECT: for (i in 0 ..< sizeof(s)) { total += s[i]; }
-   WRONG: for (var i = 0; i < 3; i += 1) { }
-   WRONG: for (i in 0..3) { }
-   WRONG: foreach(var x: int in collection) { total = total + x; }
-   CORRECT: var x: int; foreach(x in collection) { total = total + x; }
-
-   Queries ask about all elements or filter them.
-   CORRECT: ok = forall (x in collection) :: x > 0;
-   CORRECT: big = {x for x in collection if x > 3};
-   WRONG: ok = forall x in collection :: x > 0;
-   WRONG: big = collection.filter(x > 3);
-
-10. Integer increment:
-    CORRECT: i += 1;  // also -=, *=, /= and %= on numbers, and += on strings
-    WRONG: i++;
-
-11. Switch/case:
-    WRONG: switch(x) { case 1: { goto One; } }
-    CORRECT: switch (x) { case 1 { goto One; } case 2, 3 { goto Two; } default { } }
-    A `switch` on numbers, strings or events needs a `default`.
-
-12. Self reference:
-    `this` is a reference to the machine itself. It does not give access to fields, and there is no `self`.
-    WRONG: this.count = 1;
-    CORRECT: count = 1;
-    CORRECT: send server, eRegister, this;
-
-13. Accessing other machine's functions:
-    WRONG: otherMachine.someFunction()
-    CORRECT: send otherMachine, eRequestEvent, payload;  // communicate via events
-</pitfalls>
-
-================================================================================
-SECTION 4: Protocol-Specific Patterns
-================================================================================
-
-<two_phase_commit>
-Two-Phase Commit:
-- Coordinator sends ePrepare to all Participants
-- Participants respond with eVoteYes or eVoteNo
-- If all vote yes: Coordinator sends eGlobalCommit
-- If any vote no: Coordinator sends eGlobalAbort
-- Safety: atomicity (all commit or all abort)
-- Test driver creates Coordinator and Participants
-</two_phase_commit>
-
-<paxos>
-Paxos Consensus:
-- Proposer sends ePrepare(ballot) to Acceptors
-- Acceptors respond with ePromise or eReject
-- If majority promise: Proposer sends eAccept(ballot, value)
-- Acceptors respond with eAccepted
-- If majority accept: value is chosen, notify Learners
-- Safety: only one value can be chosen
-</paxos>
-
-<raft>
-Raft Consensus:
-- Leader election via randomized timeouts
-- Leader sends eAppendEntries heartbeats
-- Followers respond with eAppendEntriesResponse
-- Leader replicates log entries to followers
-- Committed when majority have replicated
-- Safety: one leader per term, log matching
-</raft>
-
-<leader_election>
-Leader Election (Ring):
-- Nodes arranged in a ring, each knows its successor
-- Each node sends its ID around the ring
-- Forward higher IDs, drop lower IDs
-- Node that receives its own ID becomes leader
-</leader_election>

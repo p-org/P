@@ -6,6 +6,7 @@ from the P program corpus.
 """
 
 import os
+import re
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,77 +18,27 @@ from .vector_store import SearchResult
 logger = logging.getLogger(__name__)
 
 
-# ── Comprehensive syntax hints per category ───────────────────────────
-# These are drawn from the official P docs and common generation pitfalls.
+# The guides that help with one kind of declaration.
+GUIDES = {
+    "machine": ["p_machines_guide", "p_statements_guide"],
+    "spec": ["p_spec_monitors_guide"],
+    "test": ["p_test_cases_guide", "p_module_system_guide"],
+    "types": ["p_types_guide", "p_events_guide", "p_enums_guide"],
+}
 
-MACHINE_SYNTAX_HINTS = [
-    "A variable can be declared anywhere in a block, and is gone after the block. Its name must not be the name of a parameter, a field, another variable, an event or an enum value.",
-    "A declaration can have a type, a value, or both: `var x: int;`, `var x = 5;`, `var x: int = 5;`. The value of a machine's field must be a constant.",
-    "A named tuple with one field is written like any other: `(field = value)`, with the type `(field: int)`.",
-    "Use `this` to reference the current machine (NOT `self`).",
-    "State machines must have exactly one `start state`.",
-    "Entry functions take at most 1 parameter: the payload of `new` for the start state, and the payload of the goto or the event for the others.",
-    "Exit functions cannot have parameters.",
-    "Do NOT access functions contained inside other machines.",
-    "Send syntax: `send target, eventName, payload;` — target must be a machine-typed variable.",
-    "Send to each machine of a set or a sequence: `send all targets, eventName, payload;` — no loop needed.",
-    "A value that may be missing has the type `option[T]`: `none`, `m.get(k)`, `if (var x = o) { ... }`, `o.getOr(d)`.",
-    "Collections are empty by default on declaration — do NOT redundantly re-initialize them.",
-    "Sequence insert: `seq += (index, value)` — NOT `seq += (value)`.",
-    "Set insert: `set += (element)` — parentheses required around element.",
-    "Collections have methods: `s.append(x)`, `s.popFront()`, `set.add(x)`, `m.get(k, d)`, `m.remove(k)`, `c.contains(x)`, `c.size()`. There is no `push` or `length`, and `s.indexOf(x)` gives an option.",
-    "To filter, write `{x for x in xs if x > 0}`; to ask about all elements, `forall (x in xs) :: x > 0` or `exists (x in xs) :: x > 0`.",
-    "Collections can be written out: `[1, 2]`, `{a, b}`, `{1: a}`. `[]` and `{}` need a declared type: `var ids: set[int] = {};`.",
-    "A `for` loop declares its variable: `for (x in xs)`, `for (k, v in m)`, `for (i in 0 ..< n)`. The older `foreach` needs `var` before the loop.",
-    "`switch (x) { case A, B { ... } default { ... } }`: braces without a colon, no fall-through, no `break` at the end of a case. The values are constants. `default` can only be left out if the cases name every value of an enum.",
-    "A constant is declared at the top level: `const N: int = 3;`.",
-    "A handler can leave out the type of its parameter: `on eReq do (r) { ... }`.",
-    "`+=`, `-=`, `*=`, `/=` and `%=` work on `int` and `float`, and `+=` on `string`: `i += 1;`. There is no `i++`.",
-    "To check that a collection does not contain something, write `x !in collection` — NOT `!x in collection` or `x not in collection`.",
-    "Text with values: `f\"id {req.id} of {names.size()}\"`. `{{` and `}}` are braces, and there is no `{x:5}`.",
-    "`if (c) a else b` is a value: `return if (n > 0) n else -n;`. There is no `c ? a : b`.",
-    "`req with (id = 2, tries = 0)` is a copy of the named tuple `req` with new values for these fields.",
-]
-
-SPEC_SYNTAX_HINTS = [
-    "Spec machines observe events, they do NOT send/receive/create machines.",
-    "Syntax: `spec Name observes event1, event2 { ... }`",
-    "Entry functions in spec machines CANNOT take parameters.",
-    "`$`, `$$`, `this`, `new`, `send`, `announce`, `receive`, and `pop` are NOT allowed in monitors.",
-    "Use `hot state` for liveness properties — the system must eventually leave hot states.",
-    "Use `cold state` for states where the system may remain indefinitely.",
-    "Specs are synchronously composed: events are delivered to monitors before the target machine.",
-    "Safety specs observe events and assert invariants using local state tracking.",
-    "Liveness specs mark intermediate states as `hot` and check eventual convergence.",
-    "Never generate empty functions or functions with only comments in spec machines.",
-    "Spec observes list must include ALL events the spec handles (on/do/goto handlers).",
-]
-
-TEST_SYNTAX_HINTS = [
-    "Test syntax: `test TestName [main=MainMachine]: assert Spec1, Spec2 in (union Module1, Module2, { TestMachine });`",
-    "The main machine must be included in the module expression (typically via `{ TestMachine }`).",
-    "Test driver machines set up the system by creating machines and sending configuration events.",
-    "Use `announce` to initialize spec monitors before machines start communicating.",
-    "Use `choose(N)` for nondeterministic choices the P checker will explore. It picks from 0 to N, including N.",
-    "Use `$` for nondeterministic boolean choices.",
-    "NEVER declare events in both test driver files and source files — this causes duplicate declaration errors.",
-    "Test case and module declarations go in a separate TestScript.p file from the TestDriver.p machine code.",
-    "Parameterized tests: `test param (nClients in [2, 3, 4]) tcTest [main=TestDriver]: ...;`",
-]
-
-TYPES_SYNTAX_HINTS = [
-    "Named tuple types: `type tRequest = (client: machine, value: int);`",
-    "Declare a type for each event payload that has several fields; its handlers need the type too.",
-    "Example: `type tPayload = (x: int, y: int);` then `event eMsg: tPayload;`",
-    "Events without payloads: `event ePing;`",
-    "Enums: `enum Status { SUCCESS, FAILURE, TIMEOUT }`",
-    "Enums with values: `enum Code { OK = 200, ERROR = 500 }`",
-    "Enum values are global constants and must have unique names across the project.",
-    "`type` names, `event` names, and `enum` names must all be unique and not clash with reserved keywords.",
-    "P supports: `int`, `bool`, `float`, `string`, `machine`, `event`, `any`, `data`.",
-    "Collections: `seq[T]`, `set[T]`, `map[K, V]`.",
-    "Default values: `default(type)` — e.g., `default(int)` is `0`, `default(seq[int])` is empty sequence.",
-]
+# protocol or pattern in a description -> section of p_documentation_reference.txt
+PATTERN_SECTIONS = {
+    "client-server": "pattern_client_server",
+    "request-response": "pattern_client_server",
+    "paxos": "pattern_quorum",
+    "quorum": "pattern_quorum",
+    "raft": "pattern_leader_election",
+    "leader-election": "pattern_leader_election",
+    "timer-timeout": "pattern_timeout_and_retry",
+    "failure-detector": "pattern_crash_and_restart",
+    "two-phase-commit": "pattern_two_phase_commit",
+    "test-driver": "pattern_random_setup",
+}
 
 
 @dataclass
@@ -130,8 +81,6 @@ class RAGService:
     
     Usage:
         rag = RAGService()
-        rag.index_p_repo("/path/to/P")  # Index P repository
-        
         # Get context for machine generation
         context = rag.get_machine_context("distributed lock manager")
         prompt = f"{context.to_prompt_section()}\n\nGenerate machine: {description}"
@@ -155,30 +104,18 @@ class RAGService:
         # Cache for documentation loaded from modular guide files
         self._doc_cache: Dict[str, str] = {}
         
-        # Auto-index/migrate corpus so runtime uses current facet schema.
         if auto_index:
-            if self.corpus.count() == 0:
-                self._auto_index()
-            elif not self.corpus.has_facet_schema():
-                logger.info("Detected legacy corpus schema; rebuilding bundled index")
-                rebuilt = self.corpus.rebuild_bundled_index()
-                if rebuilt > 0:
-                    self._indexed = True
-    
+            self._auto_index()
+
     def _auto_index(self) -> None:
         """
-        Automatically index the bundled resources.
+        Index the examples and guides of this package, unless the index has them already.
 
-        This is fully self-contained — it indexes the curated examples and
-        documentation shipped inside ``resources/`` so no external repo is
-        needed.  If ``P_REPO_PATH`` is set, extra examples from the full
-        repo are indexed as a bonus.
+        If ``P_REPO_PATH`` is set, the models of that repository are added.
         """
-        # Always start with the bundled resources (standalone)
-        logger.info("Auto-indexing bundled PeasyAI resources")
-        count = self.corpus.index_bundled_resources()
-        if count > 0:
-            self._indexed = True
+        if self.corpus.refresh_bundled() > 0:
+            logger.info("Indexed the examples and guides of this package")
+        self._indexed = True
 
         # Optionally index extra files from the full P repo if available
         p_repo = os.environ.get("P_REPO_PATH")
@@ -186,12 +123,11 @@ class RAGService:
             logger.info(f"Also indexing extra examples from P repo: {p_repo}")
             extra_dirs = [
                 Path(p_repo) / "Tutorial",
-                Path(p_repo) / "Tst" / "RegressionTests",
+                Path(p_repo) / "Tst" / "PortfolioTests",
             ]
             for d in extra_dirs:
                 if d.exists():
                     self.corpus.index_directory(str(d))
-            self._indexed = True
     
     def _load_guide(self, guide_name: str) -> str:
         """
@@ -214,12 +150,6 @@ class RAGService:
                 logger.debug(f"Failed to load guide {guide_name}: {e}")
         
         return ""
-    
-    def index_p_repo(self, repo_path: str) -> int:
-        """Manually index P repository."""
-        count = self.corpus.index_p_repo(repo_path)
-        self._indexed = True
-        return count
     
     def index_directory(self, dir_path: str) -> int:
         """Index P files in a directory."""
@@ -302,9 +232,12 @@ class RAGService:
             "events": ["event", "payload"],
             "types": ["type", "tuple"],
             "enums": ["enum"],
-            "nondeterminism": ["choose(", "nondeterministic", "$"],
-            "assertions": ["assert", "invariant"],
-            "foreach": ["foreach", "iterate"],
+            "nondeterminism": ["choose(", "nondeterministic", "random"],
+            "assertions": ["assert"],
+            "invariants": ["invariant", "always", "never"],
+            "actions": ["action", "spontaneous", "timeout", "crash"],
+            "options": ["option", "optional", "may be missing"],
+            "for-loop": ["for each", "iterate", "all of"],
             "while-loop": ["while"],
         }
         for facet, kws in construct_hints.items():
@@ -347,7 +280,7 @@ class RAGService:
         if context_type == "spec":
             constructs.extend(["spec-machine", "assertions"])
         elif context_type == "test":
-            constructs.extend(["test-case", "announce", "module-system", "nondeterminism"])
+            constructs.extend(["test-case", "module-system", "invariants"])
             patterns.append("test-driver")
         elif context_type == "types":
             constructs.extend(["types", "events", "enums"])
@@ -409,6 +342,23 @@ class RAGService:
                 break
         return examples
     
+    def _add_guides(
+        self, context: RAGContext, context_type: str, facets: Dict[str, List[str]]
+    ) -> None:
+        """Add the guides for one kind of declaration, and the patterns that the facets ask for."""
+        names = [f"modular/{name}.txt" for name in GUIDES[context_type]]
+        context.documentation.extend(filter(None, map(self._load_guide, names)))
+
+        reference = self._load_guide("p_documentation_reference.txt")
+        wanted = [PATTERN_SECTIONS.get(f) for f in facets["protocols"] + facets["patterns"]]
+        for section in dict.fromkeys(filter(None, wanted)):
+            match = re.search(rf"<{section}>(.*?)</{section}>", reference, re.S)
+            if match:
+                context.documentation.append(match[1].strip())
+
+        hints = self._load_guide("p_nuances.txt")
+        context.syntax_hints = re.findall(r"^\d+\. (.*)", hints, re.M)
+
     def get_machine_context(
         self, 
         description: str,
@@ -450,40 +400,7 @@ class RAGService:
             self._examples_from_results(results, min_score=0.28, limit=max(3, num_examples))
         )
         
-        # Load relevant documentation from modular guides
-        machine_doc = self._load_guide("modular/p_machines_guide.txt")
-        if machine_doc:
-            # Extract the most relevant sections rather than dumping the whole guide
-            context.documentation.append(
-                self._extract_doc_section(machine_doc, [
-                    "about_event_handler",
-                    "about_send_statements",
-                    "about_defer_statement",
-                    "about_ignore_statement",
-                    "about_machine_creation",
-                    "about_entry_exit_functions",
-                ])
-            )
-        
-        # Add comprehensive syntax hints
-        context.syntax_hints = list(MACHINE_SYNTAX_HINTS)
-        
-        # Add protocol-specific hints based on description
-        desc_lower = description.lower()
-        if any(kw in desc_lower for kw in ['lock', 'mutex', 'acquire', 'release']):
-            context.syntax_hints.append("For lock protocols, use `receive { case eLockGranted: ... }` for blocking lock acquisition.")
-        if any(kw in desc_lower for kw in ['consensus', 'paxos', 'raft', 'vote']):
-            context.syntax_hints.append("For consensus protocols, track quorum with `set[machine]` and check `sizeof(votes) > sizeof(all) / 2`.")
-        if any(kw in desc_lower for kw in ['timer', 'timeout', 'heartbeat']):
-            context.syntax_hints.append(
-                "For timer patterns, use the standard Timer module: "
-                "`timer = CreateTimer(this);` to create, "
-                "`StartTimer(timer);` to start, "
-                "`CancelTimer(timer);` to cancel. "
-                "Handle `eTimeOut` in your machine's state. "
-                "Do NOT re-implement the Timer machine — use the existing Timer module."
-            )
-        
+        self._add_guides(context, "machine", facets)
         return context
     
     def get_spec_context(
@@ -513,13 +430,7 @@ class RAGService:
             self._examples_from_results(results, min_score=0.26, limit=max(3, num_examples))
         )
         
-        # Load spec guide documentation
-        spec_doc = self._load_guide("modular/p_spec_monitors_guide.txt")
-        if spec_doc:
-            context.documentation.append(spec_doc)
-        
-        context.syntax_hints = list(SPEC_SYNTAX_HINTS)
-        
+        self._add_guides(context, "spec", facets)
         return context
     
     def get_test_context(
@@ -549,17 +460,7 @@ class RAGService:
             self._examples_from_results(results, min_score=0.26, limit=max(3, num_examples))
         )
         
-        # Load test guide and module system documentation
-        test_doc = self._load_guide("modular/p_test_cases_guide.txt")
-        if test_doc:
-            context.documentation.append(test_doc)
-        
-        module_doc = self._load_guide("modular/p_module_system_guide.txt")
-        if module_doc:
-            context.documentation.append(module_doc)
-        
-        context.syntax_hints = list(TEST_SYNTAX_HINTS)
-        
+        self._add_guides(context, "test", facets)
         return context
     
     def get_types_context(
@@ -584,21 +485,7 @@ class RAGService:
             self._examples_from_results(results, min_score=0.26, limit=max(3, num_examples))
         )
         
-        # Load types, events, and enums guides
-        types_doc = self._load_guide("modular/p_types_guide.txt")
-        if types_doc:
-            context.documentation.append(types_doc)
-        
-        events_doc = self._load_guide("modular/p_events_guide.txt")
-        if events_doc:
-            context.documentation.append(events_doc)
-        
-        enums_doc = self._load_guide("modular/p_enums_guide.txt")
-        if enums_doc:
-            context.documentation.append(enums_doc)
-        
-        context.syntax_hints = list(TYPES_SYNTAX_HINTS)
-        
+        self._add_guides(context, "types", facets)
         return context
     
     def get_protocol_examples(self, protocol_name: str, top_k: int = 5) -> RAGContext:
@@ -814,84 +701,6 @@ class RAGService:
         """General search across all examples."""
         return self.corpus.search(query, top_k=top_k)
     
-    def get_documentation(self, topic: str) -> List[str]:
-        """
-        Get documentation for a P language topic.
-        
-        Loads from the modular guide files for comprehensive coverage.
-        Falls back to built-in summaries if guide files aren't available.
-        """
-        topic_lower = topic.lower().replace(" ", "_")
-        
-        # Map topics to guide files
-        topic_guides = {
-            "state_machine": "modular/p_machines_guide.txt",
-            "machine": "modular/p_machines_guide.txt",
-            "state": "modular/p_machines_guide.txt",
-            "events": "modular/p_events_guide.txt",
-            "event": "modular/p_events_guide.txt",
-            "types": "modular/p_types_guide.txt",
-            "type": "modular/p_types_guide.txt",
-            "enum": "modular/p_enums_guide.txt",
-            "enums": "modular/p_enums_guide.txt",
-            "statement": "modular/p_statements_guide.txt",
-            "statements": "modular/p_statements_guide.txt",
-            "spec": "modular/p_spec_monitors_guide.txt",
-            "specification": "modular/p_spec_monitors_guide.txt",
-            "monitor": "modular/p_spec_monitors_guide.txt",
-            "test": "modular/p_test_cases_guide.txt",
-            "tests": "modular/p_test_cases_guide.txt",
-            "module": "modular/p_module_system_guide.txt",
-            "modules": "modular/p_module_system_guide.txt",
-            "compiler": "modular/p_compiler_guide.txt",
-            "error": "modular/p_common_compilation_errors.txt",
-            "errors": "modular/p_common_compilation_errors.txt",
-            "basics": "modular/p_basics.txt",
-            "example": "modular/p_program_example.txt",
-            "syntax": "P_syntax_guide.txt",
-            "nuances": "p_nuances.txt",
-        }
-        
-        # Find the best matching guide
-        guide_file = None
-        for key, gf in topic_guides.items():
-            if key in topic_lower:
-                guide_file = gf
-                break
-        
-        if guide_file:
-            content = self._load_guide(guide_file)
-            if content:
-                return [content]
-        
-        # Fallback built-in documentation
-        docs = {
-            "state_machine": [
-                "## P State Machines",
-                "State machines in P are defined with the `machine` keyword.",
-                "Each machine has states, and transitions between states happen via `goto`.",
-                "The `start state` defines the initial state of the machine.",
-                "Sends are asynchronous: `send target, eventName, payload;`",
-                "Event handlers: `on eEvent do HandlerFunction;` or `on eEvent goto StateName;`",
-            ],
-            "events": [
-                "## P Events",
-                "Events are the primary communication mechanism in P.",
-                "Send events with: `send target, eventName, payload;`",
-                "Handle events in states with: `on eventName do HandlerFunction;`",
-                "Events with payloads require a separately declared type.",
-            ],
-            "types": [
-                "## P Types",
-                "P supports: int, bool, float, string, machine, event, any, data",
-                "Named tuples: `type tRequest = (field1: int, field2: string);`",
-                "Collections: `seq[int]`, `set[int]`, `map[int, string]`",
-                "Enums: `enum Status { SUCCESS, FAILURE }`",
-            ],
-        }
-        
-        return docs.get(topic_lower, [f"No documentation found for: {topic}"])
-    
     def get_stats(self) -> Dict[str, Any]:
         """Get statistics about the corpus."""
         total = self.corpus.count()
@@ -928,32 +737,6 @@ class RAGService:
                 unique.append(w)
         
         return ' '.join(unique[:max_keywords])
-    
-    def _extract_doc_section(self, doc_content: str, section_tags: List[str]) -> str:
-        """
-        Extract specific XML-tagged sections from a documentation file.
-        
-        Returns concatenated content of matching sections, truncated
-        to a reasonable length for prompt injection.
-        """
-        import re
-        sections = []
-        
-        for tag in section_tags:
-            pattern = rf'<{tag}>(.*?)</{tag}>'
-            matches = re.findall(pattern, doc_content, re.DOTALL)
-            for match in matches:
-                cleaned = match.strip()
-                if cleaned:
-                    sections.append(cleaned)
-        
-        combined = "\n\n".join(sections)
-        
-        # Truncate to ~3000 chars to keep prompt size reasonable
-        if len(combined) > 3000:
-            combined = combined[:3000] + "\n... (truncated)"
-        
-        return combined
 
 
 # Singleton instance

@@ -1,5 +1,5 @@
 """
-The P code in the guides and the bundled examples must be what `p compile` accepts.
+The P code in the guides must be what `p compile` accepts.
 
 The guides mark their code in three ways, and this test compiles all of it:
 - `<..._example>` tags hold valid code, and `<..._incorrect_example>` tags hold wrong code.
@@ -25,7 +25,6 @@ from test_p4_json_contracts import _find_rust_p_binary  # noqa: E402
 
 RESOURCES = Path(__file__).parent.parent / "resources"
 GUIDES = sorted((RESOURCES / "context_files").rglob("*.txt"))
-EXAMPLES = sorted(d for d in (RESOURCES / "rag_examples").iterdir() if d.is_dir())
 
 # Where a fragment can stand in a program.
 PLACES = {
@@ -122,11 +121,3 @@ def test_the_programs_in_a_guide_compile(guide, tmp_path):
         for name, code in files:
             (project / name).write_text(code, encoding="utf-8")
         assert _compile_errors(project) == []
-
-
-@pytest.mark.parametrize("example", EXAMPLES, ids=lambda p: p.name)
-def test_a_bundled_example_compiles(example):
-    common = []
-    if example.name in ("Tutorial_FailureDetector", "Tutorial_TwoPhaseCommit"):
-        common = [example.parent / "Common_Timer", example.parent / "Common_FailureInjector"]
-    assert _compile_errors(example, *common) == []

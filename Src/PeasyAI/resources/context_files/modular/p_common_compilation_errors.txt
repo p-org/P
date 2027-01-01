@@ -1,65 +1,85 @@
-This context file provides guidance for fixing common P language compilation errors. Keep these in mind to avoid compilation issues.
+# Frequent compile errors in P
 
-1. Variable Declarations:
-   CORRECT: var i: int = 0;
-   CORRECT: var i = 0;
-   WRONG: var i: int = 0, j: int = 0;
-   The error message says: "expected ';', found ','"
-   Fix: Write one declaration for each variable that gets a value. `var i, j: int;` declares two variables without a value.
-   WRONG: machine M { var a: int; var b: int = a; start state S {} }
-   The error message says: "the value of field 'b' must be a constant"
-   Fix: Set the field in the entry of the start state.
+Fix the first error of a file first. A mistake in the syntax can cause more errors below it.
 
-2. Event Payload Access:
-   Use a parameter of the handler to receive the payload.
-   CORRECT: on eEvent do (payload: PayloadType) { print f"{payload}"; }
-   WRONG: payload = receive(eEvent);
-   The error message says: "expected expression, found 'receive'"
-   Fix: `receive` is a statement with cases, see <about_receive_statement></about_receive_statement>. A handler does not need it.
+## Habits from other languages
 
-3. State Transitions:
-   CORRECT: goto StateName;
-   CORRECT: goto StateName, payload;
+| Wrong | Right |
+|---|---|
+| `i++;` | `i += 1;` |
+| `for (var i = 0; i < n; i++)` | `for (i in 0 ..< n)` |
+| `x = c ? a : b;` | `x = if (c) a else b;` |
+| `xs.push(x);` `xs.length()` | `xs.append(x);` `xs.size()` |
+| `xs.filter(...)` | `{x for x in xs if x > 3}` |
+| `!x in xs`, `x not in xs` | `x !in xs` |
+| `"n = " + n` | `f"n = {n}"` |
+| `self.count`, `this.count` | `count` |
+| `server.Read(key)` | `send server, eRead, (from = this, key = key);` |
+| `case OK: ...; break;` | `case OK { ... }` |
 
-4. A Machine That May Be Missing:
-   A variable of a machine type that was never assigned is null, and a send to it fails. Declare it as an option if it can be missing.
-   CORRECT: var server: option[machine];
-   CORRECT: if (var s = server) { send s, ePing; }
-   WRONG: send server, ePing;
-   The error message says: "expected 'machine', found 'option[machine]'"
+WRONG: fun F(i: int) { i++; }
+WRONG: fun F(xs: seq[int]): int { return xs.length(); }
+WRONG: fun F(x: int, xs: set[int]): bool { return !x in xs; }
+WRONG: fun F(n: int): string { return "n = " + n; }
+CORRECT: fun F(x: int, xs: set[int]): bool { return x !in xs; }
+CORRECT: fun F(n: int): string { return f"n = {n}"; }
 
-5. Named Tuple with One Field:
-   It is written like any other named tuple. Every field needs its name.
-   CORRECT: type tRequest = (requestId: int);
-   CORRECT: send target, eRequest, (requestId = 42);
-   WRONG: send target, eRequest, (42);
-   CORRECT: worker = new Worker((coordinator = this));
+## Habits from P 3
 
-6. Payloads with Named Fields:
-   Given: type tResult = (requestId: int, value: int);
-   CORRECT: result = (requestId = 42, value = 1);
-   WRONG: fun Result() : (requestId: int, value: int) { return (42, 1); }
-   The error message says: "type mismatch: expected '(requestId: int, value: int)', found '(int, int)'"
-   Fix: Write the name of every field.
+| P 3 | P 4 |
+|---|---|
+| `s += (sizeof(s), x);` `s += (i, x);` | `s.append(x);` `s.insert(i, x);` |
+| `s += (x);` `s -= (x);` for a set | `s.add(x);` `s.remove(x);` |
+| `m += (k, v);` `m -= (k);` | `m.insertNew(k, v);` `m.remove(k);` |
+| `sizeof(s)` `keys(m)` `values(m)` | `s.size()` `m.keys()` `m.values()` |
+| `foreach (x in xs)` with `var x` before it | `for (x in xs)` |
+| `format("id {0}", id)` | `f"id {id}"` |
+| `null` | `option[T]` with `none` |
+| `on null do { }` | `on idle do { }` |
+| `new Client((server = s, id = 1))` with `entry (p: (server: Server, id: int))` | `machine Client(server: Server, id: int)` and `new Client(s, 1)` |
+| `case eValue: (v: int) { }` in `receive` | `case eValue (v: int) { }` |
+| `test tc [main=Driver]: assert S in M;` | `test tc { system M; main Driver; check S; }` |
+| a `.pproj` file | a `p.toml`, see the guide about project files |
 
-7. Collections:
-   A collection is empty when it is declared.
-   CORRECT: mySet = {};
-   CORRECT: mySet = {5, 6};
-   CORRECT: mySet.add(5);
-   CORRECT: mySet += (5);
-   WRONG: mySet += 5;
-   CORRECT: mySeq = [5];
-   CORRECT: mySeq.append(5);
-   WRONG: mySeq += (5);
-   The error message says: "'[]' does not say what it holds, and nothing else here does"
-   WRONG: var mySeq = [];
-   Fix: Write the type: var mySeq: seq[int] = [];
+## Errors with a longer explanation
 
-DEBUGGING INSTRUCTIONS:
-- Maintain original program logic
-- Fix syntax only
-- One syntax error can cause more errors after it in the same file, for example "unexpected token '}' at top level". Fix the first error of each file first.
-- Ensure all variables are declared with types
-- Use parameter-based payload access
-- Keep the event-driven state machine structure intact
+**`undefined variable 'x'`**: a variable exists only after its declaration, and only inside the block that declares it. Declare it in the block that has all its uses.
+
+**`'x' is already a variable; choose another name`**: a variable cannot have the name of a field, a parameter, another variable, an event or an enum value.
+
+**`reserved keyword '...' cannot be used as an identifier`**: the word belongs to the language, for example `state`, `data`, `type`, `event`, `start`, `values` or `keys`. Take another name, such as `payload` or `kind`.
+
+**`'Server' takes 'eStop' in none of its states`**: no state of this machine handles, defers or ignores the event. Add a handler, or `ignore eStop;` if it may come too late to matter, or correct the `send`.
+
+**`expected 'machine', found 'option[machine]'`**: look into the option first.
+
+```p
+fun Ping(server: option[machine]) {
+  if (var s = server) { send s, ePing; }
+}
+```
+
+**`'[]' does not say what it holds, and nothing else here does`**: write the type.
+
+```p
+fun Empty() { var log: seq[int] = []; log.append(1); }
+```
+
+**`the value of field 'x' must be a constant`**: set the field in the entry code.
+
+**A function after `with`, and `exit` code, cannot use `goto` or `raise`**, because the next state is already fixed. Decide in a `do` handler:
+
+```p
+event eResponse: bool;
+machine Client {
+  start state Waiting {
+    on eResponse do (ok) { if (ok) { goto Working; } else { goto Ready; } }
+  }
+  state Working { }
+  state Ready { }
+}
+```
+
+**`an axiom cannot read the state of a machine`**: an axiom is only about constants and `pure` functions. Something that holds at the start is an `init`, and something that always holds is an `invariant`.
+
+**`a value of type 'machine' cannot be 'Busy'`**: write the type of the machine: `forall (s: Server) :: s is Busy`.

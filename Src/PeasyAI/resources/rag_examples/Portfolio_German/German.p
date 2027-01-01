@@ -16,7 +16,7 @@ event invalidate_sharers: int;
 event sharer_id: machine;
 
 //Host machine
-machine Main {
+machine Main [buffer = queue] {
 	var curr_client : machine;
 	var clients : seq[machine];
 	var curr_cpu : machine;
@@ -29,13 +29,13 @@ machine Main {
 		entry {
 			
 			temp = new Client(this, false);
-			clients += (0, temp);
+			clients.insert(0, temp);
 			temp = new Client(this, false);
-			clients += (0, temp);
+			clients.insert(0, temp);
 			temp = new Client(this, false);
-			clients += (0, temp);
+			clients.insert(0, temp);
 			curr_cpu = new CPU(clients);
-			assert(sizeof(sharer_list) == 0);
+			assert(sharer_list.size() == 0);
 			raise unit;
 		}
 		on unit goto receiveState;
@@ -87,7 +87,7 @@ machine Main {
 		defer req_share, req_excl;
 		entry {
 			i = 0;
-			s = sizeof(sharer_list);
+			s = sharer_list.size();
 			if (s == 0)
 				raise grant;
 			while (i < s)
@@ -101,8 +101,8 @@ machine Main {
 	}
 	
 	fun rec_ack() {
-		sharer_list -= 0;
-		s = sizeof(sharer_list);
+		sharer_list.removeAt(0);
+		s = sharer_list.size();
 		if (s == 0)
 			raise grant;
 	}
@@ -118,7 +118,7 @@ machine Main {
 			{
 				send curr_client, grant_share;
 			}
-			sharer_list += (0, curr_client);
+			sharer_list.insert(0, curr_client);
 			raise unit;
 		}
 		on unit goto receiveState;
@@ -126,13 +126,11 @@ machine Main {
 }
 
 //Client Machine
-machine Client {
-	var host : machine;
+machine Client(host: machine, payload_1: bool) [buffer = queue] {
 	var pending : bool;
 	start state init {
-		entry (payload: (machine,bool)) {
-		        host = payload.0;
-		        pending = payload.1;
+		entry {
+		        pending = payload_1;
 			raise unit;
 		}
 		on unit goto invalid;
@@ -230,13 +228,11 @@ machine Client {
 
 
 //Environment machine in the form of a CPU which makes request to the clients
-machine CPU {
-	var cache : seq[machine];
+machine CPU(cache: seq[machine]) [buffer = queue] {
         var req_count : int;
 
 	start state init {
-		entry (payload: seq[machine]) {
-			cache = payload;
+		entry {
 			raise unit;
 		}
 		on unit goto makeReq;

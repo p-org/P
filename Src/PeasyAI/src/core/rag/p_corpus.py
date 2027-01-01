@@ -17,6 +17,7 @@ from typing import List, Dict, Any, Optional, Set
 import hashlib
 
 from ..services.base import ResourceLoader
+from .declarations import declarations, header
 from .embeddings import EmbeddingProvider, get_embedding_provider
 from .vector_store import VectorStore, Document, SearchResult
 
@@ -26,6 +27,39 @@ logger = logging.getLogger(__name__)
 RESOURCES_DIR = ResourceLoader().resources_path
 RAG_EXAMPLES_DIR = RESOURCES_DIR / "rag_examples"
 CONTEXT_FILES_DIR = RESOURCES_DIR / "context_files"
+
+
+# keyword -> category, description, tags
+DECLARATION_KINDS = {
+    "machine": ("machine", "Machine", []),
+    "fun": ("machine", "Function", ["global-function"]),
+    "spec": ("spec", "Specification", ["specification", "monitor"]),
+    "test": ("test", "Test", ["test"]),
+    "module": ("test", "Module", ["module-system"]),
+}
+
+# name of the group -> keywords in lower case, category, description
+DECLARATION_GROUPS = {
+    "types and events": ({"type", "event", "enum", "const"}, "types", "Types and events"),
+    "properties": (
+        {"invariant", "init", "reachable", "axiom", "pure", "lemma", "theorem", "proof"},
+        "spec",
+        "Invariants and what they use",
+    ),
+}
+
+
+def _project_name(p_file: Path) -> Optional[str]:
+    """The name of the project that a file belongs to."""
+    for folder in p_file.parents:
+        manifest = folder / "p.toml"
+        if manifest.is_file():
+            text = manifest.read_text(encoding="utf-8")
+            name = re.search(r'^\s*name\s*=\s*"([^"]+)"', text, re.M)
+            return name[1] if name else folder.name
+        for pproj in folder.glob("*.pproj"):
+            return pproj.stem
+    return None
 
 
 @dataclass
@@ -84,6 +118,8 @@ class PCorpus:
         # Track indexed files to avoid re-indexing
         self._indexed_files: Set[str] = set()
         self._load_indexed_files()
+        # Whether the files that are being indexed ship with this package.
+        self._bundled = False
 
     # ── Public API ─────────────────────────────────────────────────────
 
@@ -97,7 +133,7 @@ class PCorpus:
             return 0
 
         file_hash = self._file_hash(file_path)
-        if file_hash in self._indexed_files:
+        if not self._bundled and file_hash in self._indexed_files:
             logger.debug(f"File already indexed: {file_path}")
             return 0
 
@@ -111,8 +147,7 @@ class PCorpus:
         for example in examples:
             self._index_example(example)
 
-        self._indexed_files.add(file_hash)
-        self._save_indexed_files()
+        self._remember(file_hash)
         logger.info(f"Indexed {len(examples)} examples from {file_path}")
         return len(examples)
 
@@ -130,30 +165,53 @@ class PCorpus:
             for p_file in dir_path.rglob("*.p"):
                 if "PGenerated" in str(p_file) or "PCheckerOutput" in str(p_file):
                     continue
-                proj = project_name
-                if proj is None:
-                    for parent in p_file.parents:
-                        pproj_files = list(parent.glob("*.pproj"))
-                        if pproj_files:
-                            proj = pproj_files[0].stem
-                            break
-                total += self.index_p_file(str(p_file), proj)
+                total += self.index_p_file(str(p_file), project_name or _project_name(p_file))
+        return total
+
+    def refresh_bundled(self) -> int:
+        """
+        Bring the examples and guides that ship with this package up to date.
+
+        The index is kept between runs. Without this, a newer package would go on serving what an
+        older one has indexed. Files that the user has added stay, except in an index of a version
+        that did not note who added what.
+        """
+        digest = hashlib.md5()
+        for path in sorted(RESOURCES_DIR.rglob("*")):
+            if path.suffix in {".p", ".txt"}:
+                digest.update(path.relative_to(RESOURCES_DIR).as_posix().encode())
+                digest.update(path.read_bytes())
+        stamp_file = self.store_path / "bundled.txt"
+        is_marked = stamp_file.exists()
+        if is_marked and stamp_file.read_text() == digest.hexdigest():
+            return 0
+
+        with self.vector_store.batch():
+            if is_marked:
+                for doc in self.vector_store.list_all(limit=self.count()):
+                    if doc.metadata.get("bundled"):
+                        self.vector_store.delete(doc.id)
+            else:
+                self.vector_store.clear()
+                self._indexed_files.clear()
+                self._save_indexed_files()
+            total = self.index_bundled_resources()
+        stamp_file.write_text(digest.hexdigest())
         return total
 
     def index_bundled_resources(self) -> int:
         """
-        **Primary indexing entry-point.**
-
         Index everything shipped in the ``resources/`` directory:
-          1. rag_examples/  – curated P tutorial & protocol code
+          1. rag_examples/  – P tutorials and protocols
           2. context_files/  – language guides as documentation entries
-          3. context_files/p_documentation_reference.txt – patterns & idioms
-
-        This method is self-contained and does NOT require the broader
-        P repository to be present on disk.
+          3. context_files/p_documentation_reference.txt – patterns
         """
-        with self.vector_store.batch():
-            return self._index_bundled_resources()
+        self._bundled = True
+        try:
+            with self.vector_store.batch():
+                return self._index_bundled_resources()
+        finally:
+            self._bundled = False
 
     def _index_bundled_resources(self) -> int:
         total = 0
@@ -183,31 +241,6 @@ class PCorpus:
             total += self._index_guide_file(nuances)
 
         logger.info(f"Indexed {total} entries from bundled resources")
-        return total
-
-    # Keep backward compat — callers may still call index_p_repo, but
-    # now it simply delegates to the bundled resources.
-    def index_p_repo(self, repo_path: str) -> int:  # noqa: ARG002
-        """
-        Index P examples.
-
-        For standalone installs this indexes the bundled resources/.
-        If additional P files exist at *repo_path* they are indexed too,
-        but the bundled resources are always the primary source.
-        """
-        total = self.index_bundled_resources()
-
-        # Optionally index extra P files if a repo_path is given and valid
-        repo = Path(repo_path)
-        extra_dirs = [
-            repo / "Tutorial",
-            repo / "Tst" / "PortfolioTests",
-            repo / "Tst" / "RegressionTests",
-        ]
-        for d in extra_dirs:
-            if d.exists():
-                total += self.index_directory(str(d))
-
         return total
 
     def add_example(self, example: PExample) -> None:
@@ -354,44 +387,12 @@ class PCorpus:
             counts[cat] = counts.get(cat, 0) + 1
         return counts
 
-    def has_facet_schema(self, sample_size: int = 200) -> bool:
-        """
-        Check whether indexed documents contain required facet metadata fields.
-
-        Returns True only when sampled non-documentation entries include all
-        expected facet keys.
-        """
-        docs = self.vector_store.list_all(limit=sample_size)
-        if not docs:
-            return False
-
-        required = {"protocol_tags", "construct_tags", "pattern_tags", "intent_tags"}
-        checked = 0
-        for doc in docs:
-            meta = doc.metadata or {}
-            category = str(meta.get("category", "")).lower()
-            if category in ("documentation", "manual", "tutorial", "advanced", "getting_started"):
-                continue
-            checked += 1
-            if not required.issubset(set(meta.keys())):
-                return False
-        return checked > 0
-
-    def rebuild_bundled_index(self) -> int:
-        """
-        Clear persisted corpus and rebuild exclusively from bundled resources.
-        """
-        self.vector_store.clear()
-        self._indexed_files.clear()
-        self._save_indexed_files()
-        return self.index_bundled_resources()
-
     # ── Guide / documentation indexing ─────────────────────────────────
 
     def _index_guide_file(self, guide_path: Path) -> int:
         """Index a modular language guide file as a documentation entry."""
         file_hash = self._file_hash(guide_path)
-        if file_hash in self._indexed_files:
+        if not self._bundled and file_hash in self._indexed_files:
             return 0
 
         try:
@@ -412,14 +413,13 @@ class PCorpus:
             project_name="PeasyAI_Guides",
         )
         self._index_example(example)
-        self._indexed_files.add(file_hash)
-        self._save_indexed_files()
+        self._remember(file_hash)
         return 1
 
     def _index_documentation_file(self, doc_path: Path) -> int:
         """Index the bundled documentation reference by section."""
         file_hash = self._file_hash(doc_path)
-        if file_hash in self._indexed_files:
+        if not self._bundled and file_hash in self._indexed_files:
             return 0
 
         try:
@@ -458,8 +458,7 @@ class PCorpus:
             self._index_example(example)
             count += 1
 
-        self._indexed_files.add(file_hash)
-        self._save_indexed_files()
+        self._remember(file_hash)
         return count
 
     # ── Extraction Methods ─────────────────────────────────────────────
@@ -470,340 +469,51 @@ class PCorpus:
         source_file: str,
         project_name: Optional[str],
     ) -> List[PExample]:
-        """Extract examples from P file content."""
+        """One example for each larger declaration, and some for the whole file."""
+        path = Path(source_file)
+        found = declarations(content)
         examples: List[PExample] = []
 
-        # ── Machines (brace-balanced) ─────────────────────────────
-        for machine_name, machine_code in self._extract_top_level_blocks(
-            content, "machine"
-        ):
-            desc = self._extract_description(content, content.find(machine_code))
-            tags = self._infer_tags(machine_code)
+        def add(kind: str, name: str, description: str, code: str, category: str, tags: List[str]):
+            digest = hashlib.md5(code.encode()).hexdigest()[:8]
             examples.append(
                 PExample(
-                    id=f"machine_{machine_name}_{hashlib.md5(machine_code.encode()).hexdigest()[:8]}",
-                    name=machine_name,
-                    description=desc or f"Machine {machine_name}",
-                    code=machine_code,
-                    category="machine",
-                    tags=tags,
+                    id=f"{kind}_{name}_{digest}",
+                    name=name,
+                    description=description,
+                    code=code,
+                    category=category,
+                    tags=sorted({*tags, *self._infer_tags(code)}),
                     source_file=source_file,
                     project_name=project_name,
                 )
             )
 
-        # ── Specs (brace-balanced) ────────────────────────────────
-        for spec_name, spec_code in self._extract_top_level_blocks(
-            content, "spec"
-        ):
-            desc = self._extract_description(content, content.find(spec_code))
-            tags = ["safety", "specification", "monitor"]
-            if "hot state" in spec_code or "hot " in spec_code:
-                tags.append("liveness")
-            if "cold state" in spec_code or "cold " in spec_code:
-                tags.append("cold-state")
-            tags.extend(self._infer_tags(spec_code))
-            examples.append(
-                PExample(
-                    id=f"spec_{spec_name}_{hashlib.md5(spec_code.encode()).hexdigest()[:8]}",
-                    name=spec_name,
-                    description=desc or f"Safety specification {spec_name}",
-                    code=spec_code,
-                    category="spec",
-                    tags=list(set(tags)),
-                    source_file=source_file,
-                    project_name=project_name,
-                )
-            )
+        for d in found:
+            if d.keyword in DECLARATION_KINDS:
+                category, what, tags = DECLARATION_KINDS[d.keyword]
+                add(d.keyword, d.name, d.comment or f"{what} {d.name}", d.code, category, tags)
 
-        # ── Test declarations ─────────────────────────────────────
-        test_pattern = r'(test\s+(?:param\s+\(.*?\)\s+(?:assume\s+\(.*?\)\s+)?(?:\d+\s+wise\s+)?)?\s*\w+\s*\[.*?\].*?;)'
-        for match in re.finditer(test_pattern, content, re.DOTALL):
-            test_code = match.group(0).strip()
-            test_name_match = re.search(
-                r'test\s+(?:param\s+\(.*?\)\s+(?:assume\s+\(.*?\)\s+)?(?:\d+\s+wise\s+)?)?(\w+)',
-                test_code,
-                re.DOTALL,
-            )
-            test_name = test_name_match.group(1) if test_name_match else "Unknown"
-            examples.append(
-                PExample(
-                    id=f"test_{test_name}_{hashlib.md5(test_code.encode()).hexdigest()[:8]}",
-                    name=test_name,
-                    description=f"Test case {test_name}",
-                    code=test_code,
-                    category="test",
-                    tags=["test", "verification"],
-                    source_file=source_file,
-                    project_name=project_name,
-                )
-            )
+        # Small declarations say more together.
+        for kind, (keywords, category, what) in DECLARATION_GROUPS.items():
+            group = [d for d in found if d.keyword.lower() in keywords]
+            if group:
+                code = "\n".join((f"// {d.comment}\n" if d.comment else "") + d.code for d in group)
+                add(kind, f"{path.stem} {kind}", f"{what} of {path.stem}", code, category, [kind])
 
-        # ── Module definitions ────────────────────────────────────
-        module_pattern = r'(module\s+\w+\s*=\s*[^;]+;)'
-        for match in re.finditer(module_pattern, content, re.DOTALL):
-            mod_code = match.group(1).strip()
-            mod_name_match = re.search(r'module\s+(\w+)', mod_code)
-            mod_name = mod_name_match.group(1) if mod_name_match else "Unknown"
-            examples.append(
-                PExample(
-                    id=f"module_{mod_name}_{hashlib.md5(mod_code.encode()).hexdigest()[:8]}",
-                    name=mod_name,
-                    description=f"Module definition {mod_name}",
-                    code=mod_code,
-                    category="types",
-                    tags=["module", "module-system", "composition"],
-                    source_file=source_file,
-                    project_name=project_name,
-                )
-            )
-
-        # ── Global functions ──────────────────────────────────────
-        for func_name, func_code in self._extract_global_functions(content):
-            desc = self._extract_description(content, content.find(func_code))
-            tags = self._infer_tags(func_code)
-            tags.append("global-function")
-            if "receive" in func_code:
-                tags.append("blocking-receive")
-            examples.append(
-                PExample(
-                    id=f"globalfun_{func_name}_{hashlib.md5(func_code.encode()).hexdigest()[:8]}",
-                    name=func_name,
-                    description=desc or f"Global function {func_name}",
-                    code=func_code,
-                    category="machine",
-                    tags=tags,
-                    source_file=source_file,
-                    project_name=project_name,
-                )
-            )
-
-        # ── Types / events / enums ────────────────────────────────
-        if "event " in content or "type " in content:
-            file_name = Path(source_file).stem
-            types_events = self._extract_types_events(content)
-            if types_events.strip():
-                examples.append(
-                    PExample(
-                        id=f"types_{file_name}_{hashlib.md5(types_events.encode()).hexdigest()[:8]}",
-                        name=f"{file_name} Types and Events",
-                        description=f"Type and event definitions from {file_name}",
-                        code=types_events,
-                        category="types",
-                        tags=["types", "events", "definitions"],
-                        source_file=source_file,
-                        project_name=project_name,
-                    )
-                )
-
-        # ── Full test driver files ────────────────────────────────
-        is_test_file = (
-            "PTst/" in source_file
-            or "/PTst/" in source_file
-            or "TestDriver" in Path(source_file).stem
-            or "Test" in Path(source_file).stem
+        machines = sum(d.keyword == "machine" for d in found)
+        is_test_file = any(d.keyword == "test" for d in found) or bool(
+            {"test", "PTst"}.intersection(path.parts[:-1])
         )
-        if is_test_file and "machine " in content:
-            file_name = Path(source_file).stem
-            tags = self._infer_tags(content)
-            tags.extend(["test-driver-full", "machine-wiring"])
-            desc = self._extract_file_description(content)
-            examples.append(
-                PExample(
-                    id=f"testdriver_{file_name}_{hashlib.md5(content.encode()).hexdigest()[:8]}",
-                    name=f"{file_name} (Full Test Driver)",
-                    description=desc
-                    or f"Complete test driver with machine initialization and wiring from {file_name}",
-                    code=content,
-                    category="test",
-                    tags=tags,
-                    source_file=source_file,
-                    project_name=project_name,
-                )
-            )
-
-        # ── Best-practice annotated files ─────────────────────────
-        if "BEST PRACTICE" in content:
-            file_name = Path(source_file).stem
-            tags = self._infer_tags(content)
-            tags.append("best-practice-guide")
-            examples.append(
-                PExample(
-                    id=f"bestpractice_{file_name}_{hashlib.md5(content.encode()).hexdigest()[:8]}",
-                    name=f"{file_name} (Best Practices)",
-                    description=f"Annotated best practices from {file_name}",
-                    code=content,
-                    category="machine",
-                    tags=tags,
-                    source_file=source_file,
-                    project_name=project_name,
-                )
-            )
-
-        # ── Full multi-machine files ──────────────────────────────
-        machine_count = len(list(re.finditer(r'\bmachine\s+\w+', content)))
-        if machine_count >= 2 and not is_test_file:
-            file_name = Path(source_file).stem
-            tags = self._infer_tags(content)
-            tags.extend(["multi-machine", "full-file"])
-            desc = self._extract_file_description(content)
-            examples.append(
-                PExample(
-                    id=f"fullfile_{file_name}_{hashlib.md5(content.encode()).hexdigest()[:8]}",
-                    name=f"{file_name} (Complete File)",
-                    description=desc
-                    or f"Complete P file with multiple machines from {file_name}",
-                    code=content,
-                    category="full_project",
-                    tags=tags,
-                    source_file=source_file,
-                    project_name=project_name,
-                )
-            )
-
+        if machines and is_test_file:
+            what = f"Setup of the system and tests in {path.stem}"
+            tags = ["test-driver-full", "machine-wiring"]
+            add("testfile", path.stem, header(content) or what, content, "test", tags)
+        elif machines >= 2:
+            what = f"A file with {machines} machines: {path.stem}"
+            tags = ["multi-machine", "full-file"]
+            add("file", path.stem, header(content) or what, content, "full_project", tags)
         return examples
-
-    # ── Brace-balanced block extraction ────────────────────────────────
-
-    def _extract_top_level_blocks(
-        self, content: str, keyword: str
-    ) -> List[tuple]:
-        """Extract top-level machine/spec blocks using balanced brace matching."""
-        results = []
-        if keyword == "spec":
-            pattern = re.compile(r"\bspec\s+(\w+)\s+observes\b")
-        else:
-            pattern = re.compile(rf"\b{keyword}\s+(\w+)\s*\{{")
-
-        for match in pattern.finditer(content):
-            name = match.group(1)
-            brace_start = content.find("{", match.start())
-            if brace_start == -1:
-                continue
-            depth = 0
-            end = brace_start
-            for i in range(brace_start, len(content)):
-                if content[i] == "{":
-                    depth += 1
-                elif content[i] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        end = i + 1
-                        break
-            if depth != 0:
-                continue
-            results.append((name, content[match.start() : end]))
-        return results
-
-    def _extract_global_functions(self, content: str) -> List[tuple]:
-        """Extract global functions (outside any machine/spec block)."""
-        results = []
-        occupied = []
-        for kw in ("machine", "spec"):
-            for _, block in self._extract_top_level_blocks(content, kw):
-                start = content.find(block)
-                if start >= 0:
-                    occupied.append((start, start + len(block)))
-
-        def _inside(pos: int) -> bool:
-            return any(s <= pos < e for s, e in occupied)
-
-        for match in re.finditer(r"\bfun\s+(\w+)\s*\(", content):
-            if _inside(match.start()):
-                continue
-            brace_start = content.find("{", match.start())
-            if brace_start == -1:
-                continue
-            depth = 0
-            end = brace_start
-            for i in range(brace_start, len(content)):
-                if content[i] == "{":
-                    depth += 1
-                elif content[i] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        end = i + 1
-                        break
-            if depth != 0:
-                continue
-            results.append((match.group(1), content[match.start() : end]))
-        return results
-
-    # ── Description extraction ─────────────────────────────────────────
-
-    def _extract_description(
-        self, content: str, position: int
-    ) -> Optional[str]:
-        if position < 0:
-            return None
-        before = content[:position]
-        lines = before.split("\n")[-10:]
-        comments: list[str] = []
-        in_block = False
-        for line in reversed(lines):
-            stripped = line.strip()
-            if stripped.endswith("*/"):
-                in_block = True
-                text = stripped.rstrip("*/").strip()
-                if text and not text.startswith("/*"):
-                    comments.insert(0, text)
-                elif text.startswith("/*"):
-                    text = text[2:].strip()
-                    if text:
-                        comments.insert(0, text)
-                    in_block = False
-                continue
-            if in_block:
-                text = stripped.lstrip("* ").strip()
-                if stripped.startswith("/*"):
-                    text = stripped[2:].lstrip("* ").strip()
-                    in_block = False
-                if text and not all(c in "=-*/" for c in text):
-                    comments.insert(0, text)
-                continue
-            if stripped.startswith("//"):
-                text = stripped[2:].strip()
-                if text and not all(c in "=-*/" for c in text):
-                    comments.insert(0, text)
-            elif stripped.startswith("/*"):
-                text = stripped[2:].rstrip("*/").strip()
-                if text:
-                    comments.insert(0, text)
-            elif stripped:
-                break
-        return " ".join(comments) if comments else None
-
-    def _extract_file_description(self, content: str) -> Optional[str]:
-        lines = content.split("\n")
-        comments: list[str] = []
-        in_block = False
-        for line in lines[:30]:
-            stripped = line.strip()
-            if in_block:
-                if "*/" in stripped:
-                    text = stripped.split("*/")[0].lstrip("* ").strip()
-                    if text and not all(c in "=-*/" for c in text):
-                        comments.append(text)
-                    in_block = False
-                else:
-                    text = stripped.lstrip("* ").strip()
-                    if text and not all(c in "=-*/" for c in text):
-                        comments.append(text)
-                continue
-            if stripped.startswith("/*"):
-                in_block = True
-                text = stripped[2:].rstrip("*/").strip()
-                if text:
-                    comments.append(text)
-                if "*/" in stripped:
-                    in_block = False
-            elif stripped.startswith("//"):
-                text = stripped[2:].strip()
-                if text and not all(c in "=-*/" for c in text):
-                    comments.append(text)
-            elif stripped and not stripped.startswith("*"):
-                break
-        return " ".join(comments) if comments else None
 
     # ── Tag inference ──────────────────────────────────────────────────
 
@@ -819,11 +529,11 @@ class PCorpus:
             tags.append("internal-events")
         if "new " in code:
             tags.append("machine-creation")
-        if "foreach" in code:
+        if "for (" in code:
             tags.append("iteration")
         if "map[" in code or "seq[" in code:
             tags.append("collections")
-        if "$" in code or "choose(" in code:
+        if "choose(" in code:
             tags.append("nondeterminism")
         if "assert " in code:
             tags.append("assertions")
@@ -837,21 +547,21 @@ class PCorpus:
             tags.append("cold-state")
         if "ignore " in code:
             tags.append("ignore-pattern")
-        if re.search(r"while\s*\(.*sizeof.*\)\s*\{.*send\b", code, re.DOTALL):
+        if "send all " in code:
             tags.append("broadcast-pattern")
+        if re.search(r"\baction\s+\w+", code):
+            tags.append("actions")
+        if "option[" in code:
+            tags.append("options")
         if re.search(r"eSetup\w+|eConfig\w+|eInform\w+|eInit\w+", code):
             tags.append("setup-event")
-        if re.search(r"BEST\s+PRACTICE", code):
-            tags.append("best-practice")
-        if re.search(r"ANTI.?PATTERN", code):
-            tags.append("anti-pattern")
         if re.search(r"machine\s+\w*(?:Test|Scenario|Driver)\w*", code):
             tags.append("test-driver")
         if "fun SetUp" in code or "fun Setup" in code:
             tags.append("test-setup")
         if "majority" in code.lower() or "quorum" in code.lower():
             tags.append("quorum-pattern")
-        if re.search(r"seq\[machine\]|set\[machine\]", code):
+        if re.search(r"\b(?:seq|set)\[[A-Z]\w*\]|\b(?:seq|set)\[machine\]", code):
             tags.append("machine-collection")
 
         # Protocol-specific
@@ -924,18 +634,21 @@ class PCorpus:
             "event ": "events",
             "type ": "types",
             "enum ": "enums",
-            "foreach": "foreach",
+            "for (": "for-loop",
             "while ": "while-loop",
             "assert ": "assertions",
             "choose(": "nondeterminism",
-            "$": "nondeterminism",
+            "action ": "actions",
+            "option[": "options",
+            "invariant ": "invariants",
+            "reachable ": "invariants",
         }
         for needle, facet in construct_map.items():
             if needle in text:
                 construct_tags.append(facet)
 
         # Pattern facets
-        if "broadcast-pattern" in tagset or ("while" in text and "send" in text):
+        if "broadcast-pattern" in tagset:
             pattern_tags.append("broadcast")
         if "quorum-pattern" in tagset or "majority" in text or "quorum" in text:
             pattern_tags.append("quorum")
@@ -981,28 +694,6 @@ class PCorpus:
             "intent_tags": _unique(intent_tags),
         }
 
-    # ── Types / events extraction ──────────────────────────────────────
-
-    def _extract_types_events(self, content: str) -> str:
-        lines: list[str] = []
-        in_declaration = False
-        for line in content.split("\n"):
-            stripped = line.strip()
-            if in_declaration:
-                lines.append(line)
-                if ";" in stripped or "}" in stripped:
-                    in_declaration = False
-                continue
-            if stripped.startswith(("type ", "event ", "enum ")):
-                lines.append(line)
-                if ";" not in stripped and "{" not in stripped:
-                    in_declaration = True
-                elif "{" in stripped and "}" not in stripped:
-                    in_declaration = True
-            elif stripped.startswith("//"):
-                lines.append(line)
-        return "\n".join(lines)
-
     # ── Internal persistence helpers ───────────────────────────────────
 
     def _index_example(self, example: PExample) -> None:
@@ -1031,9 +722,15 @@ class PCorpus:
                 "construct_tags": facets["construct_tags"],
                 "pattern_tags": facets["pattern_tags"],
                 "intent_tags": facets["intent_tags"],
+                "bundled": self._bundled,
             },
         )
         self.vector_store.add(doc)
+
+    def _remember(self, file_hash: str) -> None:
+        if not self._bundled:
+            self._indexed_files.add(file_hash)
+            self._save_indexed_files()
 
     def _file_hash(self, file_path: Path) -> str:
         return hashlib.md5(file_path.read_bytes()).hexdigest()

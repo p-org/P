@@ -26,9 +26,6 @@ ALLOWED_P_EXTENSIONS = {".p", ".pproj"}
 # The file that describes a project. Older projects have a .pproj file instead.
 PROJECT_FILE = "p.toml"
 
-# Directories inside a P project that may contain writable files.
-P_PROJECT_SUBDIRS = {"PSrc", "PSpec", "PTst"}
-
 
 class PathSecurityError(Exception):
     """Raised when a path fails security validation."""

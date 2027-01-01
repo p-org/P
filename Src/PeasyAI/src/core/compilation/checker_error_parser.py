@@ -7,8 +7,10 @@ checker error, trace analysis, and coverage objects (zero regex scraping).
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
@@ -399,7 +401,7 @@ class CheckReport:
     # For a test with `expect violation X;`: `name` and `kind` of what it expects to fail, and the
     # `other_bugs` that the check came across. If it was found, `ok` is true and `bug` describes it.
     expected_violation: Optional[Dict[str, Any]] = None
-    # With `--invariants`: the result for each invariant, init-condition, axiom and reachable, and
+    # With `--invariants`: the result for each `invariant`, `init`, `axiom` and `reachable`, and
     # how often it was evaluated. Without it: the result for each `reachable` inside the test, and
     # for the invariant that the test expects to fail.
     properties: List[Dict[str, Any]] = field(default_factory=list)
@@ -462,7 +464,9 @@ class PCheckerErrorParser:
         if not machine_type:
             return False
         for filepath, content in project_files.items():
-            if ("PTst/" in filepath) and f"machine {machine_type}" in content:
+            folders = Path(filepath).parts[:-1]
+            in_tests = "test" in folders or "PTst" in folders
+            if in_tests and re.search(rf"\bmachine\s+{re.escape(machine_type)}\b", content):
                 return True
         lower = machine_type.lower()
         return lower.startswith(("scenario", "test")) or "testdriver" in lower or "testharness" in lower or lower.endswith("_test")
@@ -541,7 +545,7 @@ class PCheckerErrorParser:
             ),
             CheckerErrorCategory.INIT_CONDITION_VIOLATION: (
                 f"This test does not start as the proof assumes, so the proof does not cover it: {error.message}",
-                ["Set the system up as the init-condition says, or change the init-condition and prove the model again"],
+                ["Set the system up as the `init` condition says, or change the condition and prove the model again"],
             ),
             CheckerErrorCategory.AXIOM_VIOLATION: (
                 f"This test breaks an axiom that the proof assumes, so the proof does not cover it: {error.message}",

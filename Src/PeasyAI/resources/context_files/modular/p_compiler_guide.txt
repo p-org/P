@@ -1,187 +1,44 @@
-P Language Compiler Guide: Common Errors and Solutions
+# The `p` command
 
-1. State Transition Function State Changes
-Error: "function 'name' cannot change state or raise events inside an exit handler or transition function"
-Problem: The function after 'with' in 'on E goto S with F' runs during the transition to S. The transition is already decided, so the function cannot use 'goto' or 'raise'. The same holds for exit functions. Both may assign variables and send events.
-Solution:
-- Use a 'do' handler with 'goto' statements if the next state depends on a condition
-Example:
-Incorrect:
-```p incorrect
-event eResponse: bool;
-machine Client {
-    start state Waiting {
-        on eResponse goto Working with (isSuccess: bool) {
-            if (!isSuccess) {
-                goto Ready;  // Conditional transition
-            }
-        }
-    }
-    state Working {}
-    state Ready {}
-}
-```
+| Command | What it does |
+|---|---|
+| `p new lock` | creates a project in the folder `lock` |
+| `p compile` | reports the errors of the project of the current folder |
+| `p check` | runs its tests |
+| `p check -tc tcTwoClients -s 1000` | one test, with 1000 runs |
+| `p check --invariants` | also evaluates each `invariant`, `init`, `axiom` and `reachable` |
+| `p check --mode pex` | goes through all states instead of random runs; for small models |
+| `p check --list-tests` | names the tests |
+| `p fmt` | formats the files |
 
-Correct:
-```p
-event eResponse: bool;
-machine Client {
-    start state Waiting {
-        on eResponse do (isSuccess: bool) {
-            if (isSuccess) {
-                goto Working;
-            } else {
-                goto Ready;
-            }
-        }
-    }
-    state Working {}
-    state Ready {}
-}
-```
+`p compile a.p b.p` and `p check a.p b.p` take single files without a project. `--json` prints the result as JSON.
 
-2. Duplicate Declarations
-Error: "duplicate machine declaration 'name'", and the same for modules, events, types and the other declarations
-Problem: In P language, module names, machine names, and other declarations must be unique. This error occurs when the same name is declared multiple times.
-Solution:
-- Ensure each module has a unique name
-- Check for duplicate machine declarations
-- Remove the duplicate declaration in the current file
-Example:
-Incorrect:
-```p incorrect
-module distributedLockSystem = { LockServer };
-module distributedLockSystem = { LockClient };  // Error: Duplicate module name
-```
+## What a check says
 
-Correct:
-```p
-module lockServerModule = { LockServer };
-module lockClientModule = { LockClient };  // Different name for second module
-```
+| Result | Exit code | Meaning |
+|---|---|---|
+| `PASS` | 0 | no run broke a rule |
+| `BUG` | 1 | a run broke a rule. The report has the message, the place in the code, the steps, and a line `Replay:` that runs it again |
+| `NOT REACHED` | 1 | no run got to a state of a `reachable`, or a spec with `hot` states never got into one |
+| `INCOMPLETE` | 3 | the check stopped at a limit before it was done |
+| `NOTHING CHECKED` | 3 | the project has no test |
+| `INVARIANTS NOT CHECKED` | 3 | an invariant could not be evaluated; the report says why |
 
-Best Practices:
-1. Use descriptive, unique names for modules and machines
-2. Keep a consistent naming convention
-3. Check for name conflicts across all project files
-4. Consider using prefixes for related modules
+A random check that passes is no proof. Use more runs, more setups, or `--mode pex` if the model is small.
 
-3. Variable Declaration Scope
-Error: "undefined variable 'x'", or "'x' is already a variable; choose another name"
-Problem: A variable can be used only after its declaration, and only inside the block that declares it. A block cannot declare a name that is already the name of a parameter, a field, another variable, an event or an enum value.
-Solution:
-- Declare the variable before its first use, in the block that contains all its uses
-- Give each variable its own name
-Example:
-Incorrect:
-```p incorrect
-fun MyFunction(ready: bool) {
-    if (ready) {
-        var x = 5;
-    }
-    x = 6;  // Error: x is gone after the block
-}
-```
+## How to read a bug
 
-Correct:
-```p
-fun MyFunction(ready: bool) {
-    var x: int;  // Correct: declared in the block that contains all its uses
-    if (ready) {
-        x = 5;
-    }
-    x = 6;
-}
-```
+1. Read the message first. It names the rule and the values.
+2. Read the steps from the end. Look for the message that came earlier or later than you thought.
+3. Decide what is wrong: the protocol, the spec, or the setup of the test. A late message that nobody handles is often a real problem of the protocol.
+4. Do not hide it. Write `ignore` only if the system may really drop the message, and do not weaken a spec to make a test pass.
 
-4. Collection Type Operations
-Error: "add '+=(value)' requires set, found 'seq[int]'", or a type mismatch in a statement with a collection
-Problem: P language has strict type checking for collections (seq, set, map). Common errors occur when:
-- Trying to add elements of wrong type to collections
-- Using incorrect insertion syntax
-- Mixing collection types
+Frequent bugs:
 
-Solution:
-For sequences (seq):
-```p
-var mySeq: seq[int];           // Declare sequence of integers
-mySeq.append(10);              // Add element 10 at end of sequence
-mySeq.insert(0, 5);            // Add element 5 at index 0
-mySeq += (0, 5);               // The same with the older operator
-```
-
-These are not supported:
-```p incorrect
-var mySeq: seq[int];
-mySeq = mySeq + (5,);          // Wrong: Cannot concatenate with tuple
-```
-
-For sets (set):
-```p
-var mySet: set[string];     // Declare set of strings
-mySet.add("element");       // Add element
-mySet.remove("element");    // Remove element
-mySet += ("element");       // The same as add, with the older operator
-```
-
-For maps (map):
-```p
-var myMap: map[int, string];    // Declare map with int keys, string values
-myMap[1] = "value";            // Set the value of a key, new or not
-myMap.insertNew(2, "other");   // Fails if the key is there
-```
-
-Best Practices:
-1. Always declare collection type with proper element type(s)
-2. Use correct syntax for each collection type:
-   - Sequence: append(value), or insert(index, value)
-   - Set: add(element)
-   - Map: myMap[key] = value
-3. The older += (index, value) and += (element) still work, with parentheses
-4. `s + t` joins two sequences
-5. Read a key that may be missing with get(key, default)
-
-5. Undefined Names
-Error: "undefined type 'name'", "undefined event 'name'", "undefined function 'name'"
-Problem: The name is not declared in any file of the project, or it is misspelled. All files of a project share one global scope: P has no import statement, and a module only lists machines.
-Solution:
-- Declare each type, enum and event once, in one file of the project
-- Check that the file is in a folder that the .pproj file lists under InputFiles
-
-Example:
-```p
-// Enums_Types_Events.p
-enum tConsensusState { UNDECIDED, DECIDED }
-
-// Client.p uses the enum without an import
-machine Client {
-    var consensus: tConsensusState;
-
-    start state Init {}
-}
-```
-
-6. Reserved Words
-Error: "reserved keyword 'state' cannot be used as an identifier"
-Problem: Words of the P language cannot name variables, fields, parameters or declarations. Common mistakes are state, data, type, event, machine, start, values and keys.
-Solution: Choose another name, for example currentState, payload or kind.
-
-7. An Event That Its Target Never Takes
-Error: "'Server' takes 'eStop' in none of its states"
-Problem: The target has a type that says which machine it is, and no state of that machine handles, defers or ignores the event. No `receive` in it waits for the event either. So the message could never be taken.
-Solution:
-- If the target should do something, add a handler: on eStop do { ... }
-- If it may come too late to matter, add it to an ignore list: ignore eStop;
-- If the event or the target is the wrong one, correct the send
-
-8. An Axiom About Machines
-Error: "an axiom cannot read the state of a machine", "an axiom cannot ask about messages"
-Problem: An axiom is always true, so it can only be about constants and pure functions.
-Solution:
-- If the fact holds when the system starts, use init: init forall (c: Client) :: !c.holds;
-- If it holds in every state, use an invariant with a name: invariant one: ...;
-
-9. The State of a Value of Type machine
-Error: "a value of type 'machine' cannot be 'Busy'"
-Problem: Two machines can have a state with the same name, so the type has to say which machine it is.
-Solution: Give the variable or the function the type of the machine: forall (c: Client) :: c is Busy
+| Message | Usual reason |
+|---|---|
+| `... received event 'eX' that cannot be handled` | the message arrives in a state that does not expect it: too early (`defer` it) or too late (`ignore` it, if that is right) |
+| `Deadlock detected` | a machine waits in `receive`, and nothing can send what it waits for |
+| a spec stays `hot` | a request is never answered, for example because a message got lost and nobody tries again |
+| `key ... is not in the map` | use `m.get(k)`, `m.get(k, d)` or ask `k in m` first |
+| a value is used before it was assigned | give the field a value in the entry code, or make it an `option` |

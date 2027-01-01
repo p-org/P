@@ -96,10 +96,10 @@ Set `P_CLI_PATH` to use a `p` binary that is not on your `PATH`. There is nothin
 
 | Category | Tool | Description |
 |----------|------|-------------|
-| **Project** | `peasy-ai-create-project` | Create a P project skeleton (`PSrc/`, `PSpec/`, `PTst/`, `.pproj`) |
+| **Project** | `peasy-ai-create-project` | Create an empty P project (`p.toml` and the folders `src`, `spec` and `test`) |
 | | `peasy-ai-save-file` | Save P code to a file and compile the project |
 | **Checking** | `peasy-ai-compile` | Compile a P project via `p compile --json` |
-| | `peasy-ai-check` | Check a P project via `p check --json`. For each failed test it returns the bug, the steps that lead to it and a replay string, and for every test what the check says nothing about. The option `invariants` also evaluates each `invariant`, `init-condition`, `axiom` and `reachable`. A `reachable` or `expect violation` inside a test needs no option |
+| | `peasy-ai-check` | Check a P project via `p check --json`. For each failed test it returns the bug, the steps that lead to it and a replay string, and for every test what the check says nothing about. The option `invariants` also evaluates each `invariant`, `init`, `axiom` and `reachable`. A `reachable` or `expect violation` inside a test needs no option |
 | **Language help** | `peasy-ai-syntax-help` | P language syntax help by topic |
 | | `peasy-ai-search-examples` | Search the example P programs |
 | | `peasy-ai-get-context` | Get examples and hints for a machine, spec, test or type |
@@ -110,7 +110,7 @@ Set `P_CLI_PATH` to use a `p` binary that is not on your `PATH`. There is nothin
 
 | Resource URI | Description |
 |--------------|-------------|
-| `p://guides/syntax` | Complete P syntax reference |
+| `p://guides/syntax` | The whole language: all guides about the syntax in one text |
 | `p://guides/basics` | P language fundamentals |
 | `p://guides/machines` | State machine patterns |
 | `p://guides/types` | Type system guide |
@@ -122,7 +122,7 @@ Set `P_CLI_PATH` to use a `p` binary that is not on your `PATH`. There is nothin
 | `p://guides/modules` | Module system guide |
 | `p://guides/compiler` | Compiler usage guide |
 | `p://guides/common_errors` | Common compilation errors and fixes |
-| `p://examples/program` | Complete P program example |
+| `p://examples/program` | A complete P project |
 | `p://about` | About the P language |
 
 ---

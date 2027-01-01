@@ -1,0 +1,6 @@
+[project]
+name = "TwoPhaseCommit"
+
+[dependencies]
+Timer = { path = "../Common_Timer" }
+FailureInjector = { path = "../Common_FailureInjector" }

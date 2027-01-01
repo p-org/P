@@ -136,19 +136,19 @@ class PCompilerErrorParser:
 
     SUGGESTIONS: Dict[ErrorCategory, str] = {
         ErrorCategory.VAR_DECLARATION_ORDER: "Put the variable declaration inside a block: '{ var varName: Type; ... }'.",
-        ErrorCategory.FOREACH_ITERATOR: "Write 'for (x in xs)', 'for (k, v in m)' or 'for (i in 0 ..< n)'. For 'foreach', declare the variable before the loop.",
-        ErrorCategory.TYPE_MISMATCH: "Check that the types match. You may need to cast or convert the value.",
+        ErrorCategory.FOREACH_ITERATOR: "Write 'for (x in xs)', 'for (k, v in m)' or 'for (i in 0 ..< n)'.",
+        ErrorCategory.TYPE_MISMATCH: "Check that the types match. An `option` has to be read first, with `if (var x = o) { ... }` or `o.getOr(d)`.",
         ErrorCategory.UNDEFINED_EVENT: "Ensure the event is declared in the types/events file with 'event eEventName: PayloadType;'",
         ErrorCategory.UNDEFINED_TYPE: "Ensure the type is declared with 'type TypeName = ...;'",
         ErrorCategory.UNDEFINED_VARIABLE: "Declare the variable before using it with 'var varName: Type;'",
-        ErrorCategory.MISSING_DECLARATION: "Ensure the referenced function, state, machine, interface, or module is declared.",
+        ErrorCategory.MISSING_DECLARATION: "Ensure the referenced function, state, machine, or module is declared.",
         ErrorCategory.DUPLICATE_DECLARATION: "Remove the duplicate declaration or rename one of them.",
-        ErrorCategory.NULL_TARGET: "Ensure the target machine is initialized before sending.",
+        ErrorCategory.NULL_TARGET: "A machine variable needs a value before it is used. If there may be none, its type is `option[Server]`.",
         ErrorCategory.INVALID_CHARACTER: "Remove invalid characters (like markdown code fences ```) from the file.",
         ErrorCategory.MISSING_SEMICOLON: "Add a semicolon at the end of the statement.",
         ErrorCategory.UNBALANCED_BRACES: "Check for missing or extra braces. Each '{' needs a matching '}'.",
         ErrorCategory.SYNTAX_ERROR: "Check the P syntax near the reported line and column.",
-        ErrorCategory.PROJECT_ERROR: "Check the p.toml, or the paths in the .pproj manifest, and ensure no legacy C#/Java foreign files are included.",
+        ErrorCategory.PROJECT_ERROR: "Check the p.toml of the project, and the folders that it names.",
     }
 
     @classmethod

@@ -1,29 +1,32 @@
-Here is the P events guide:
-<P_events_guide>
-1. A P program is a collection of state machines communicating with each other by exchanging events.
-2. An event in P has two parts: an event name and a payload value (optional) that can be sent along with the event.
-3. Event name in P should be unique and different from Enum and Type names.
-4. Declare a user defined type for each event payload that has several fields, and use that type in the event declaration. P also accepts a named tuple type in the event declaration itself, but then the handlers must repeat it.
+# P events
 
-When declaring P events with payloads, always follow this EXACT syntax:
-First, declare a user defined type for the payload:
-type payloadTypeName = (fieldName: typeName (, fieldName: typeName)*);
-Then, declare the event using the declared payload type payloadTypeName:
-event eventName: payloadTypeName;
+An event is the kind of a message. It can carry one value, its payload.
 
-Here is a correct example of events:
-<events_example>
-// declarations of events with no payloads
-event ePing;
-event ePong;
+```p
+event eStop;
+event eTick: int;
 
-// declaration of events that have payloads
-type tRequest = (client: machine, requestId: int, key: string);
-// eRequest event with payload of user defined type tRequest
-event eRequest: tRequest;
+type tRead = (from: machine, key: int);
+event eRead: tRead;
+event eValue: (key: int, value: int);
+```
 
-type tWriteTransResp = (transId: int, status: tTransStatus);
-// eWriteTransResp event with payload of user defined type tWriteTransResp
-event eWriteTransResp : tWriteTransResp;
-</events_example>
-</P_events_guide>
+1. Use a named tuple if the payload has several parts. Give its type a name if functions use it too.
+2. The receiver does not learn who sent a message. If it has to answer, put the sender in the payload: `from: machine`, and send `this`.
+3. Messages should carry what identifies them, such as a request number. An answer can arrive late, after its sender has given up and asked again.
+
+```p
+type tRead = (from: machine, key: int);
+event eRead: tRead;
+event eValue: (key: int, value: int);
+
+machine Store {
+  var cells: map[int, int];
+
+  on eRead do (r) {
+    send r.from, eValue, (key = r.key, value = cells.get(r.key, 0));
+  }
+}
+```
+
+`halt` is a built-in event. A machine that takes it stops for good, and messages to it are dropped. A machine stops itself with `raise halt;`.

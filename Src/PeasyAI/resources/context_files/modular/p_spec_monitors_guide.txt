@@ -1,89 +1,75 @@
-Here is the P specification monitors guide:
-<P_specification_monitors_guide>
-P specification monitors or spec machines are used to write the safety and liveness specifications the system must satisfy for correctness.
+# P specifications
 
-Syntactically, machines and spec machines in P are very similar in terms of the state machine structure. But, they have some key differences:
-1. spec machines in P are observer machines (imagine runtime monitors); they observe a set of events in the execution of the system and, based on these observed events (may keep track of local states), assert the desired global safety and liveness specifications.
-2. Since spec machines are observer machines, they cannot have any side effects on the system behavior and hence, spec machines cannot perform send, receive, new, and announce.
-3. spec machines are global machines: a test starts one instance for each spec it lists, before the system runs.
-4. Since dynamic creation of monitors is not supported, spec machines cannot use this expression described in <about_this_expression></about_this_expression> tags.
-5. spec machines are synchronously composed with the system that is monitored. The way this is achieved is: each time there is a send or announce of an event during the execution of a system, all the monitors or specifications that are observing that event are executed synchronously at that point.
-6. Another way to imagine this is: just before send or announce of an event, we deliver this event to all the monitors that are observing the event and synchronously execute the monitors at that point.
-7. spec machines can have hot and cold annotations on their states to model liveness specifications.
-8. $, $$, this, new, send, announce, receive, and pop are NOT allowed in monitors.
-9. Entry functions in spec machines CANNOT take any parameter. Give the spec itself parameters instead: `spec AtMost(most: int) observes eNumber { ... }`, and pass them in the test with `check AtMost(5);`.
-10. Never generate empty functions or functions with only comments. Every function declaration must include complete, working implementation with actual executable code. If you create or reference a function, it must be fully implemented, not just a placeholder or TODO comment.
+A `spec` watches events and says which sequences of them are right. It sees each event that it observes at the moment when it is sent or announced, before any machine takes it.
 
-Syntax: spec iden observes eventsList statemachineBody;
-iden is the name of the spec machine, 
-eventsList is the comma separated list of events observed by the spec machine, and 
-statemachineBody is the implementation of the specification and its grammar is similar to the grammar in the <about_state_body_in_machine><about_state_body_in_machine> tags.
+## Something bad never happens
 
-<safety_specification>
-Here is a specification that checks a very simple global invariant that all eRequest events that are being sent by clients in the system have a globally monotonically increasing rId:
-<safety_specification_example>
-/*******************************************************************
-ReqIdsAreMonotonicallyIncreasing observes the eRequest event and
-checks that the payload (Id) associated with the requests sent
-by all concurrent clients in the system is always globally
-monotonically increasing by 1
-*******************************************************************/
-spec ReqIdsAreMonotonicallyIncreasing observes eRequest {
-    // keep track of the Id in the previous request
-    var previousId : int;
-    start state Init {
-        on eRequest do CheckIfReqIdsAreMonotonicallyIncreasing;
-    }
+```p
+type tGrant = (client: machine, lease: int);
+event eGranted: tGrant;
+event eReleased: tGrant;
 
-    fun CheckIfReqIdsAreMonotonicallyIncreasing(req: tRequest) {
-      assert req.rId > previousId, format ("Request Ids not monotonically increasing, got {0}, previously seen Id was {1}", req.rId, previousId);
-      previousId = req.rId;
-    }
+// At most one client holds the lock.
+spec MutualExclusion observes eGranted, eReleased {
+  var holder: option[machine] = none;
+
+  on eGranted do (g) {
+    assert holder == none, f"{g.client} gets the lock, but {holder} has it";
+    holder = g.client;
+  }
+  on eReleased do (g) {
+    if (holder == g.client) { holder = none; }
+  }
 }
-</safety_specification_example>
-</safety_specification>
+```
 
-<liveness_specification>
-1. Mark a state hot while the spec waits for something that must still happen.
-2. Mark a state cold if everything that was asked for has happened there. A state without a mark is neither.
-3. A liveness specification is violated by a run that ends in a hot state, and by a run without end that is in hot states again and again but in cold states only finitely often.
-4. For 'every event X is eventually followed by Y', mark the waiting state hot and the state without open requests cold. Without the cold mark, a correct system that serves requests forever fails.
-5. For 'eventually the system enters a convergence state and stays there', mark the other states hot and leave the convergence state without a mark. With a cold mark, a system that leaves it again and again would pass.
-6. If requests overlap forever, a spec that is cold only when no request is open fails, although each request is answered.
-7. Some test has to bring each such spec into a hot state. Otherwise nothing was ever pending, and `p check` says NOT REACHED instead of PASS.
+## Something good happens in the end
 
-Here is a specification that checks the global liveness property that every event eRequest is eventually followed by a corresponding successful eResponse event:
-<liveness_specification_example>
-/**************************************************************************
-GuaranteedProgress observes the eRequest and eResponse events;
-it asserts that every request is always responded by a successful response.
-***************************************************************************/
-spec GuaranteedProgress observes eRequest, eResponse {
-    // keep track of the pending requests
-    var pendingReqs: set[int];
-    start cold state NopendingRequests {
-        on eRequest goto PendingReqs with AddPendingRequest;
+Mark a state `hot` if something still has to happen, and `cold` if everything that was asked for is done:
+
+```p
+event eRequest: (id: int);
+event eResponse: (id: int);
+
+spec Answered observes eRequest, eResponse {
+  var open: set[int];
+
+  start cold state AllAnswered {
+    on eRequest do (r) { open.add(r.id); goto Waiting; }
+    ignore eResponse;
+  }
+  hot state Waiting {
+    on eRequest do (r) { open.add(r.id); }
+    on eResponse do (r) {
+      open.remove(r.id);
+      if (open.isEmpty()) { goto AllAnswered; }
     }
-
-    hot state PendingReqs {
-      on eResponse do AfterResponse;
-      on eRequest goto PendingReqs with AddPendingRequest;
-    }
-
-    fun AddPendingRequest(req: tRequest) {
-      pendingReqs += (req.rId);
-    }
-
-    fun AfterResponse(resp: tResponse) {
-      assert resp.rId in pendingReqs, format ("unexpected rId: {0} received, expected one of {1}", resp.rId, pendingReqs);
-      if(resp.status == SUCCESS)
-      {
-        pendingReqs -= (resp.rId);
-        if(sizeof(pendingReqs) == 0) // requests already responded
-        goto NopendingRequests;
-      }
-    }
+  }
 }
-</liveness_specification_example>
-</liveness_specification>
-</P_specification_monitors_guide>
+```
+
+1. The spec fails if a run ends in a hot state. It also fails if a run without an end comes back to hot states forever and is in cold states only finitely often.
+2. "Every X is followed by a Y": the waiting state is hot, and the state without open requests is cold.
+3. "In the end the system settles": the other states are hot, and the last one has no mark.
+4. Some test has to bring the spec into a hot state. Otherwise nothing was ever asked for, and `p check` says `NOT REACHED` instead of `PASS`.
+
+## Parameters
+
+```p
+event eTry: int;
+
+spec AtMost(most: int) observes eTry {
+  on eTry do (n) { assert n <= most, f"try {n} of {most}"; }
+}
+```
+
+A test gives the values: `check AtMost(3);`.
+
+## Rules
+
+1. A spec only watches: no `send`, `new`, `announce`, `receive`, `this`, `$`, `choose` or actions.
+2. A spec does nothing unless a test checks it, with `check MutualExclusion;`.
+3. An observed event without a handler in the current state is an error, so write `ignore` for the events that do not matter there.
+4. Some machine of the test must be able to send or announce each observed event.
+5. Specs start before the first machine. If a spec needs facts about the setup, let the driver announce them first.
+6. If a rule is about the fields of machines and not about messages, write an `invariant` (see the guide about tests).

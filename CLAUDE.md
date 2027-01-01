@@ -50,7 +50,9 @@ PeasyAI (Python MCP server over `p --json` in `Src/PeasyAI/`; it never calls a l
 ```bash
 cargo build --bin p
 PATH="$PWD/target/debug:$PATH" python3 -m pytest Src/PeasyAI/tests/test_p4_json_contracts.py \
-  Src/PeasyAI/tests/test_error_parsers.py Src/PeasyAI/tests/test_mcp_contracts.py -v
+  Src/PeasyAI/tests/test_error_parsers.py Src/PeasyAI/tests/test_mcp_contracts.py \
+  Src/PeasyAI/tests/test_guides.py Src/PeasyAI/tests/test_examples.py -v
+python3 Src/PeasyAI/scripts/copy_examples.py           # after changing a model in Tutorial/ or Tst/PortfolioTests/
 (cd Src/PeasyAI && make test-unit)                     # full PeasyAI unit suite
 ```
 

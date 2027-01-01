@@ -13,7 +13,7 @@ use p_backend_plean::{
 };
 use p_driver::verify::{ObligationStatus, VerifyReport, VerifyVerdict};
 use p_driver::{CompileOptions, MemHost};
-use p_plean_emit::EmittedLean;
+use p_plean_emit::{EmittedLean, LeanClaim};
 
 /// Serializes live `lake` invocations across test threads so two `lake build` processes
 /// never contend on the devbox or shared `PLean` build artifacts.
@@ -1057,6 +1057,46 @@ fn only_axioms_of_the_model_are_accepted() {
     }
     // The proof files verified another module.
     assert_eq!(verdict(&[], false), VerifyVerdict::Incomplete);
+}
+
+/// A missing key is not what a reader of `m[k] == m[k]` looks for, so the report names it.
+#[test]
+fn a_property_without_a_proof_says_that_it_needs_values() {
+    let mut emitted = sample_emitted("SoundMod", "");
+    for (name, needs_values) in [("looks_up", true), ("plain", false)] {
+        emitted.claims.push(LeanClaim {
+            name: name.to_string(),
+            lean_name: name.to_string(),
+            span: p_span::Span::DUMMY,
+            meaningless: None,
+            needs_values,
+        });
+    }
+    let reasons = |covered: &[&str]| {
+        let mut report = VerifyReport::new("SoundMod");
+        report.set_verdict(VerifyVerdict::Incomplete);
+        let facts = ProofFacts {
+            check: CheckFacts {
+                safe: true,
+                complete: true,
+                covered: covered.iter().map(|c| c.to_string()).collect(),
+                ..CheckFacts::default()
+            },
+            ..ProofFacts::default()
+        };
+        decide_verdict(&mut report, &emitted, "SoundMod", &facts);
+        let reasons = report.claims.into_iter().map(|c| c.reason);
+        reasons.collect::<Vec<_>>()
+    };
+    let without = reasons(&[]);
+    assert!(
+        without[0]
+            .as_ref()
+            .is_some_and(|r| r.contains("`k in m ==> m[k] > 0`")),
+        "{without:?}"
+    );
+    assert_eq!(without[1].as_deref(), Some("no proof covers it"));
+    assert_eq!(reasons(&["looks_up", "plain"]), [None, None]);
 }
 
 /// A field called `on` or `state` must get another name in Lean, so the emitter has to know every

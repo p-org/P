@@ -1770,15 +1770,237 @@ fn a_call_of_a_function_that_can_fail_is_checked_in_lean() {
         assert!(!safe.contains("assert"), "{safe}");
     }
 
-    let endless = "pure down(n: int): int = if (n == 0) 0 else 4 / n + down(n - 1);";
-    let emitted = emit_with_diagnostics(&model_with(endless, "n = down(p.n);", ""));
-    let errors = error_messages(&emitted);
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("cannot check that 'down' does not fail")),
-        "{errors:?}"
+    let endless = "pure down(n: int): int = if (n == 0) 0 else 4 / n + down(n - 1);
+        pure other(n: int): int = down(n) + 1;";
+    for (step, property) in [
+        ("n = down(p.n);", ""),
+        ("n = other(p.n);", ""),
+        (
+            "",
+            "invariant same: forall (m: Main) :: down(m.n) == down(m.n);",
+        ),
+        (
+            "",
+            "invariant same: forall (m: Main) :: other(m.n) == other(m.n);",
+        ),
+        ("", "axiom same: other(3) == 4;"),
+    ] {
+        let emitted = emit_with_diagnostics(&model_with(endless, step, property));
+        let errors = error_messages(&emitted);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("cannot check that 'down' does not fail")),
+            "{step} {property}: {errors:?}"
+        );
+    }
+    // Nothing is wrong with the function itself.
+    assert!(error_messages(&emit_with_diagnostics(&model_with(endless, "", ""))).is_empty());
+}
+
+/// In Lean, `m[k]` has some value for a missing key too. So a property also says that it can be
+/// evaluated, except where the formula around it says so already.
+#[test]
+fn a_property_says_that_it_has_a_value() {
+    let invariant = |formula: &str| {
+        let emitted = emit_with_diagnostics(&format!(
+            "event eVote: int;
+            pure at(v: map[int, bool], k: int): bool = v[k];
+            pure voted(m: Main, k: int): bool = m.v[k];
+            pure always(k: int): bool = true;
+            machine Main {{ var v: map[int, bool]; var q: seq[int]; var n: int; ignore eVote; }}
+            invariant claim: {formula};
+            test tc {{ system {{ Main }}; main Main; }}"
+        ));
+        assert!(error_messages(&emitted).is_empty(), "{formula}");
+        let lean = lines(&emitted);
+        let text = (lean.lines()).find_map(|l| l.strip_prefix("invariant claim_prop : "));
+        text.unwrap_or_else(|| panic!("{formula}\n{lean}"))
+            .to_string()
+    };
+    let v = |k: &str| format!("((m.v.get {k}).getD false)");
+    let (v1, v2, vk) = (v("1"), v("2"), v("k"));
+    for (body, expected) in [
+        // Without a lookup, nothing is added.
+        ("m.n > 0", "(m.n > 0)".to_string()),
+        ("m.v[1]", format!("((1 ∈ m.v) ∧ ({v1} = true))")),
+        ("!m.v[1]", format!("((1 ∈ m.v) ∧ ({v1} = false))")),
+        (
+            "m.v[1] && m.v[2]",
+            format!("(((1 ∈ m.v) ∧ ({v1} = true)) ∧ ((2 ∈ m.v) ∧ ({v2} = true)))"),
+        ),
+        // The right side only needs a value if it is evaluated, the left side always.
+        (
+            "m.v[1] || m.v[2]",
+            format!("((1 ∈ m.v) ∧ (({v1} = true) ∨ ((2 ∈ m.v) ∧ ({v2} = true))))"),
+        ),
+        (
+            "m.v[1] ==> m.v[2]",
+            format!("((1 ∈ m.v) ∧ (({v1} = true) → ((2 ∈ m.v) ∧ ({v2} = true))))"),
+        ),
+        ("m.n > 0 ==> m.v[1]", format!("((m.n > 0) → ((1 ∈ m.v) ∧ ({v1} = true)))")),
+        // The left side said already that the key is there.
+        ("1 in m.v ==> m.v[1]", format!("((1 ∈ m.v) → ({v1} = true))")),
+        ("1 in m.v && m.n > 0 ==> m.v[1]", format!("(((1 ∈ m.v) ∧ (m.n > 0)) → ({v1} = true))")),
+        ("!(1 in m.v) || m.v[1]", format!("(¬ ((1 ∈ m.v)) ∨ ({v1} = true))")),
+        ("m.v[1] || !m.v[1]", format!("((1 ∈ m.v) ∧ (({v1} = true) ∨ ({v1} = false)))")),
+        // It said something else, or the opposite.
+        (
+            "1 in m.v || m.v[1]",
+            format!("((1 ∈ m.v) ∨ ((1 ∈ m.v) ∧ ({v1} = true)))"),
+        ),
+        ("2 in m.v ==> m.v[1]", format!("((2 ∈ m.v) → ((1 ∈ m.v) ∧ ({v1} = true)))")),
+        (
+            "if (1 in m.v) m.v[1] else m.v[2]",
+            format!("(((1 ∈ m.v) → ({v1} = true)) ∧ (¬ ((1 ∈ m.v)) → ((2 ∈ m.v) ∧ ({v2} = true))))"),
+        ),
+        (
+            "forall (k: int) :: k > 5 ==> m.v[k]",
+            format!("∀ (k : Int), ((k > 5) → ((k ∈ m.v) ∧ ({vk} = true)))"),
+        ),
+        // Every element needs a value, also where one is enough to make the formula true.
+        (
+            "exists (k: int) :: k > 5 && m.v[k]",
+            format!("((∀ (k : Int), ((k > 5) → (k ∈ m.v))) ∧ (∃ (k : Int), ((k > 5) ∧ ({vk} = true))))"),
+        ),
+        (
+            "!forall (k: int) :: m.v[k]",
+            format!("((∀ (k : Int), (k ∈ m.v)) ∧ ¬ (∀ (k : Int), ({vk} = true)))"),
+        ),
+        ("forall (k in m.v) :: m.v[k]", format!("(∀ (k : Int), k ∈ m.v → ({vk} = true))")),
+        (
+            "exists (k in m.v) :: m.v[k]",
+            format!("(∃ (k : Int), k ∈ m.v ∧ ({vk} = true))"),
+        ),
+        ("10 / m.n > 1", "((m.n ≠ 0) ∧ ((10 / m.n) > 1))".to_string()),
+        // A function is evaluated with its arguments, and so are arguments that it does not use.
+        ("at(m.v, 1)", "((1 ∈ m.v) ∧ ((at_ m.v 1) = true))".to_string()),
+        ("voted(m, 1)", format!("((1 ∈ m.v) ∧ ({v1} = true))")),
+        (
+            "always(m.q[0])",
+            "((0 ≤ 0 ∧ 0 < Int.ofNat (m.q).length) ∧ ((always ((m.q).getD (0 : Int).toNat (0 : Int))) = true))"
+                .to_string(),
+        ),
+    ] {
+        let formula = format!("forall (m: Main) :: {body}");
+        assert_eq!(invariant(&formula), format!("∀ (m : Main), {expected}"), "{body}");
+    }
+}
+
+/// The report only mentions values if the formula leaves open whether it has one.
+#[test]
+fn the_report_knows_which_properties_need_values() {
+    for (body, needs_values) in [
+        ("m.n > 0", false),
+        ("m.n in m.v ==> m.v[m.n]", false),
+        ("forall (k in m.v) :: m.v[k]", false),
+        ("m.v[m.n]", true),
+        ("10 / m.n == 1", true),
+    ] {
+        let emitted = emit_with_diagnostics(&format!(
+            "event eVote: int;
+            machine Main {{ var v: map[int, bool]; var n: int; ignore eVote; }}
+            invariant claim: forall (m: Main) :: {body};
+            test tc {{ system {{ Main }}; main Main; }}"
+        ));
+        assert_eq!(emitted.claims[0].needs_values, needs_values, "{body}");
+    }
+}
+
+/// The same holds for everything else that a proof claims or takes as given.
+#[test]
+fn what_a_proof_assumes_has_a_value() {
+    let emitted = emit_with_diagnostics(
+        "event eAdd: set[int];
+        const w: map[int, int];
+        axiom heavy: w[1] > 0;
+        fun Pick(n: int) return (r: int);
+            requires w[n] > 1;
+            ensures w[n] > r;
+        machine Main {
+            var m: map[int, int];
+            var nodes: seq[Main];
+            entry { send this, eAdd, {1}; }
+            on eAdd do (ks) {
+                var n: int;
+                for (k in ks)
+                    invariant same: w[n] > 3;
+                { n = n + 1; }
+                assert nodes[n] is Main;
+            }
+        }
+        init forall (x: Main) :: x.m[3] == 0;
+        test tc { system { Main }; main Main; }",
     );
+    assert!(
+        error_messages(&emitted).is_empty(),
+        "{:?}",
+        error_messages(&emitted)
+    );
+    let lean = lines(&emitted);
+    for text in [
+        "paxiom heavy : ((1 ∈ w) ∧ (((w.get 1).getD (0 : Int)) > 0))",
+        "(((n ∈ w) ∧ (((w.get n).getD (0 : Int)) > 1))) → (((n ∈ w) ∧ (((w.get n).getD (0 : Int)) > (Pick n __call))))",
+        "init-holds (∀ (x : Main), ((3 ∈ x.m) ∧ (((x.m.get 3).getD (0 : Int)) = 0)))",
+        "invariant same : ((n ∈ w) ∧ (((w.get n).getD (0 : Int)) > 3))",
+        "assert (0 ≤ n ∧ n < Int.ofNat (nodes).length)\nassert ((is_Main",
+    ] {
+        assert!(lean.contains(text), "{text}\n{lean}");
+    }
+}
+
+/// A quantifier over messages ranges over those sent so far. Nothing may be asked about the others
+/// before the formula says so.
+#[test]
+fn a_lookup_about_a_message_needs_one_that_was_sent() {
+    let invariant = |formula: &str| {
+        let lean = lines(&emit_with_diagnostics(&format!(
+            "event eVote: (n: int, v: map[int, bool]);
+            const w: map[int, bool];
+            machine Main {{ entry {{ send this, eVote, (n = 1, v = {{1: true}}); }} ignore eVote; }}
+            invariant claim: {formula};
+            test tc {{ system {{ Main }}; main Main; }}"
+        )));
+        (lean.lines())
+            .find_map(|l| l.strip_prefix("invariant claim_prop : "))
+            .unwrap_or_else(|| panic!("{formula}\n{lean}"))
+            .to_string()
+    };
+    let value = "((e.v.get e.n).getD false) = true";
+    for (formula, expected) in [
+        (
+            "forall (e: eVote) :: e.v[e.n]",
+            format!("∀ (e : eVote), sent e s → (((e.n ∈ e.v) ∧ ({value})))"),
+        ),
+        (
+            "forall (e: eVote) :: sent e ==> e.v[e.n]",
+            format!("∀ (e : eVote), ((sent e s) → ((e.n ∈ e.v) ∧ ({value})))"),
+        ),
+        (
+            "forall (e: eVote) :: e.v[e.n] && inflight e ==> e.n > 0",
+            format!(
+                "∀ (e : eVote), sent e s → (((e.n ∈ e.v) ∧ ((({value}) ∧ (inflight e s)) → (e.n > 0))))"
+            ),
+        ),
+        (
+            "new_sends e => e is eVote ==> w[1]",
+            "new_sends e => ((e is eVote) → ((1 ∈ w) ∧ (((w.get 1).getD false) = true)))".into(),
+        ),
+        (
+            "!forall new (e: eVote) :: e.v[e.n]",
+            format!(
+                "((new_sends e => (e is eVote → (e.n ∈ e.v))) ∧ ¬ (new_sends e => (e is eVote → ({value}))))"
+            ),
+        ),
+        (
+            "exists (e: eVote) :: e.v[e.n]",
+            format!(
+                "((∀ (e : eVote), sent e s → ((e.n ∈ e.v))) ∧ (∃ (e : eVote), sent e s ∧ (({value}))))"
+            ),
+        ),
+    ] {
+        assert_eq!(invariant(formula), expected, "{formula}");
+    }
 }
 
 /// Two sets are equal in P if they have the same elements. Inside another collection, Lean would

@@ -122,7 +122,7 @@ jobs:
         run: |
           cargo build --bin p
           python3 Docs/p4-rust/semantics-tests/scripts/verify_expressions.py --p target/debug/p --to 40
-          python3 Docs/p4-rust/semantics-tests/scripts/verify_formulas.py --p target/debug/p --to 8
+          python3 Docs/p4-rust/semantics-tests/scripts/verify_formulas.py --p target/debug/p --to 24
 
   # ============================================================================
   # Tier 3: Nightly Stress Differential Fuzzing & Deterministic Perf Gate

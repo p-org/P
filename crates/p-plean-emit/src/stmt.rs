@@ -478,7 +478,7 @@ impl<'a> StmtEmitter<'a> {
         for inv in invariants {
             let mut sc = SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
                 .with_var_renames(self.var_renames.clone());
-            let body_str = sc.emit_prop_open(&inv.body);
+            let body_str = sc.emit_holds_open(&inv.body);
             if crate::expr::expr_uses_global_world_in_loop(&inv.body) {
                 self.diags.push(
                     Diagnostic::warning(
@@ -715,7 +715,7 @@ impl<'a> StmtEmitter<'a> {
                     let mut sc =
                         SpecExprCtx::new(self.core, self.types, self.pures, Some("s"), true)
                             .with_var_renames(self.var_renames.clone());
-                    let dw_str = sc.emit_prop_open(dw);
+                    let dw_str = sc.emit_holds_open(dw);
                     w.writeln(&format!("done_with {dw_str} ;"));
                 }
                 if let Some(decr) = decreasing {

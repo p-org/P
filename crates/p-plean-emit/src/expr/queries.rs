@@ -183,7 +183,11 @@ impl SpecExprCtx<'_> {
             let conditions: String = (all.has(x, computes).iter())
                 .map(|c| format!("{c} {joined} "))
                 .collect();
-            match then(cx) {
+            let outer = cx.given.len();
+            (cx.given).extend(all.has(x, false).iter().map(|c| format!("({c})")));
+            let then = then(cx);
+            cx.given.truncate(outer);
+            match then {
                 always if always == "True" && matches!(kind, QuantKind::Forall) => always,
                 then => format!("({binder} ({x} : {t}), {conditions}{then})"),
             }
@@ -220,23 +224,37 @@ impl SpecExprCtx<'_> {
             return "True".into();
         }
         self.each(QuantKind::Forall, q, all, |cx| {
-            let body = cx.no_failure(&q.body);
-            let Some(cond) = &q.cond else { return body };
+            let Some(cond) = &q.cond else {
+                return cx.no_failure(&q.body);
+            };
             let fine = cx.no_failure(cond);
+            let body = cx.given(cond, true, &fine, |cx| cx.no_failure(&q.body));
             and(fine, implies(&cx.emit_prop(cond), body))
         })
     }
 
-    /// The condition for evaluating `q` without an error, or "True".
-    pub(super) fn query_does_not_fail(&mut self, q: &HirQuery) -> String {
+    /// What `q` goes through, and the condition for evaluating that without an error, or "True".
+    fn source(&mut self, q: &HirQuery) -> (Source, String) {
         let mut fine = "True".to_string();
         let mut over = Vec::new();
         for part in q.over.parts() {
             fine = and(fine, self.no_failure(part));
             over.push(self.emit_val(part));
         }
-        let source = Source::new(self, q, over);
+        (Source::new(self, q, over), fine)
+    }
+
+    /// The condition for evaluating `q` without an error, or "True".
+    pub(super) fn query_does_not_fail(&mut self, q: &HirQuery) -> String {
+        let (source, fine) = self.source(q);
         and(fine, self.elements_do_not_fail(q, &source))
+    }
+
+    /// Says that the `forall` query `q` can be evaluated without an error and is true.
+    pub(super) fn query_holds(&mut self, q: &HirQuery) -> String {
+        let (source, fine) = self.source(q);
+        let each = self.each(QuantKind::Forall, q, &source, |cx| cx.emit_holds(&q.body));
+        and(fine, each)
     }
 }
 

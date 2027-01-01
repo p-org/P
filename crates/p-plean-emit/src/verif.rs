@@ -183,7 +183,7 @@ pub(crate) fn emit_axioms(
         };
         w.span_marker(format!("paxiom:{name}"), ax.span);
         let mut sc = SpecExprCtx::for_axiom(core, types, pures);
-        let body = sc.emit_prop_open(&ax.body);
+        let body = sc.emit_holds_open(&ax.body);
         w.writeln(&format!("paxiom {name} : {body}"));
         emitted.push(name);
     }
@@ -221,7 +221,7 @@ pub(crate) fn emit_contracts(
         let mut all = |es: &[HirExpr]| -> String {
             let props: Vec<String> = es
                 .iter()
-                .map(|e| format!("({})", sc.emit_prop(e)))
+                .map(|e| format!("({})", sc.emit_holds(e)))
                 .collect();
             props.join(" ∧ ")
         };
@@ -264,7 +264,7 @@ pub(crate) fn emit_inits(
     for (idx, ic) in core.verif.inits.iter().enumerate() {
         w.span_marker(format!("init:{idx}"), ic.span);
         let mut sc = SpecExprCtx::new(core, types, pures, Some("s"), false).for_initial_state();
-        let body = sc.emit_prop_open(&ic.body);
+        let body = sc.emit_holds_open(&ic.body);
         w.writeln(&format!("init-holds ({body})"));
         emitted = true;
     }
@@ -507,9 +507,9 @@ pub(crate) fn emit_invariants_and_proofs(
                         let iname = sanitize_ident(&inv.name);
                         w.span_marker(format!("invariant:{iname}"), inv.span);
                         let mut sc = SpecExprCtx::new(core, types, pures, Some("s"), false);
-                        let body = sc.emit_prop_open(&inv.body);
+                        let body = sc.emit_holds_open(&inv.body);
                         w.writeln(&format!("invariant {iname} : {body}"));
-                        claims.push(claim(core, pures, inv, iname.clone()));
+                        claims.push(claim(core, types, pures, inv, iname.clone()));
                         // Both names can start with a project: `common.L.safe`.
                         let (_, short) = split_project(&inv.name);
                         member_to_group.insert(
@@ -530,14 +530,14 @@ pub(crate) fn emit_invariants_and_proofs(
             VerifItem::Standalone(inv) => {
                 let iname = sanitize_ident(&inv.name);
                 let mut sc = SpecExprCtx::new(core, types, pures, Some("s"), false);
-                let body = sc.emit_prop_open(&inv.body);
+                let body = sc.emit_holds_open(&inv.body);
                 if prove_everything || proved_names.contains(&iname) {
                     let inner_name = types.claim_unique_name(&format!("{iname}_prop"));
                     w.span_marker(format!("invariant:{iname}"), inv.span);
                     w.writeln(&format!("Theorem {iname} {{"));
                     w.indent();
                     w.writeln(&format!("invariant {inner_name} : {body}"));
-                    claims.push(claim(core, pures, inv, inner_name));
+                    claims.push(claim(core, types, pures, inv, inner_name));
                     w.dedent();
                     w.writeln("}");
                     if declared_group_set.insert(iname.clone()) {
@@ -546,7 +546,7 @@ pub(crate) fn emit_invariants_and_proofs(
                 } else {
                     w.span_marker(format!("invariant:{iname}"), inv.span);
                     w.writeln(&format!("invariant {iname} : {body}"));
-                    claims.push(claim(core, pures, inv, iname));
+                    claims.push(claim(core, types, pures, inv, iname));
                 }
             }
         }
@@ -614,7 +614,13 @@ pub(crate) fn invariants_reading_specs(core: &CoreProgram) -> Vec<&HirInvariant>
         .collect()
 }
 
-fn claim(core: &CoreProgram, pures: &PureMeta, inv: &HirInvariant, lean_name: String) -> LeanClaim {
+fn claim(
+    core: &CoreProgram,
+    types: &TypeRegistry,
+    pures: &PureMeta,
+    inv: &HirInvariant,
+    lean_name: String,
+) -> LeanClaim {
     let mut specs = BTreeSet::new();
     collect_spec_refs_transitive(core, &inv.body, &mut specs);
     specs.retain(|s| !pures.specs.lowered.contains_key(s));
@@ -623,8 +629,11 @@ fn claim(core: &CoreProgram, pures: &PureMeta, inv: &HirInvariant, lean_name: St
         .filter_map(|mid| core.machines.get(mid.0 as usize))
         .map(|m| m.name.as_str())
         .collect();
+    let mut sc = SpecExprCtx::new(core, types, pures, Some("s"), false);
+    let needs_values = sc.emit_holds_open(&inv.body) != sc.emit_prop_open(&inv.body);
     LeanClaim {
         name: inv.name.to_string(),
+        needs_values,
         lean_name,
         span: inv.span,
         meaningless: (!names.is_empty()).then(|| {

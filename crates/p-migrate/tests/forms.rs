@@ -22,6 +22,7 @@ event empty;
 machine Main {{
     var s: seq[int]; var ss: seq[seq[int]]; var u: set[int]; var m: map[int, int];
     var ms: map[int, seq[int]]; var p: tPair; var n: int; var x: float; var t: string; var b: bool;
+    var pair: (int, int);
     start state S {{
         entry {{
 {code}
@@ -73,16 +74,33 @@ fn an_insert_at_the_end_appends() {
     check_code("ms[n] += (sizeof(ms[n]), 1);", "ms[n].append(1);");
     check_code("ms[p.a] += (sizeof(ms[p.a]), 1);", "ms[p.a].append(1);");
     check_code("ss[0] += (sizeof(ss[0]), 1);", "ss[0].append(1);");
+    for place in ["ss[n + 1]", "ss[s[n]]", "ss[ss[n][s[0]] - 1]", "ss[pair.0]"] {
+        check_code(
+            &format!("{place} += (sizeof({place}), 1);"),
+            &format!("{place}.append(1);"),
+        );
+    }
     // Another place, or not surely the same one.
     check_code("s += (sizeof(p.b), 1);", "s.insert(p.b.size(), 1);");
     check_code(
         "ss[0] += (sizeof(ss[1]), 1);",
         "ss[0].insert(ss[1].size(), 1);",
     );
-    check_code(
-        "ms[n + 1] += (sizeof(ms[n + 1]), 1);",
-        "ms[n + 1].insert(ms[n + 1].size(), 1);",
-    );
+    for (place, other) in [
+        ("ss[n + 1]", "ss[n - 1]"),
+        ("ss[n + 1]", "ss[n + 2]"),
+        ("ss[n + 1]", "ss[0 + 1]"),
+        ("ss[s[n]]", "ss[s[0]]"),
+        ("ss[s[n]]", "ss[p.b[n]]"),
+        ("ss[pair.0]", "ss[pair.1]"),
+        ("ss[pair.0]", "ss[(1, 2).0]"),
+        ("ss[choose(1)]", "ss[choose(1)]"),
+    ] {
+        check_code(
+            &format!("{place} += (sizeof({other}), 1);"),
+            &format!("{place}.insert({other}.size(), 1);"),
+        );
+    }
     check_code("s += (sizeof(s) - 1, 1);", "s.insert(s.size() - 1, 1);");
 }
 
@@ -92,6 +110,12 @@ fn an_insert_whose_value_changes_the_sequence_does_not_append() {
     check_code(
         "s += (sizeof(s), 1 + touch());",
         "s.insert(s.size(), 1 + touch());",
+    );
+    // The function can also change the index.
+    let code = |last: &str| format!("var l: seq[seq[int]];\n{last}");
+    check_code(
+        &code("l[n] += (sizeof(l[n]), touch());"),
+        &code("l[n].insert(l[n].size(), touch());"),
     );
     // Nothing else can change a variable of the function.
     let code = |last: &str| format!("var l: seq[int];\n{last}");

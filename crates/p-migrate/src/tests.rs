@@ -38,7 +38,11 @@ impl<'a> Modules<'a> {
     }
 
     fn source(&self, e: &ModExpr) -> &Edits<'a> {
-        &self.sources[&e.span().file]
+        self.source_of(e.span().file)
+    }
+
+    pub(crate) fn source_of(&self, file: FileId) -> &Edits<'a> {
+        &self.sources[&file]
     }
 }
 
@@ -109,6 +113,7 @@ impl Migrator<'_> {
     }
 
     pub(crate) fn module(&mut self, d: &NamedModuleDecl) {
+        self.bindings(&d.expr);
         self.module_notes(&d.expr);
         if self.is_changed(&d.expr) {
             let text = self.module_text(&d.expr);
@@ -120,6 +125,7 @@ impl Migrator<'_> {
     }
 
     pub(crate) fn test(&mut self, d: &TestDecl) {
+        self.bindings(&d.expr);
         if let Some(block) = &d.block {
             // `where` only takes simple conditions, which have no old form.
             block.defines.iter().for_each(|def| self.expr(&def.value));

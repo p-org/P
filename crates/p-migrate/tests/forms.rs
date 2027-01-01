@@ -5,48 +5,9 @@ use std::collections::BTreeSet;
 
 use p_migrate::{Options, migrate};
 use p_span::SourceMap;
+use support::{check, migrated, migrated_with};
 
-/// The new text and the notes. Both texts have to be correct, and the new one is final.
-fn migrated_with(source: &str, options: &Options) -> (String, Vec<String>) {
-    let once = |source: &str| {
-        let mut sm = SourceMap::new();
-        let file = sm.add_file("M.p", source.to_string());
-        let parsed = p_syntax::parse(file, source);
-        assert!(parsed.errors.is_empty(), "{:#?}\n{source}", parsed.errors);
-        let files = [parsed.file];
-        let (program, errors) = p_sema::analyze(&sm, &files, true);
-        assert!(!errors.has_errors(), "{:#?}\n{source}", errors.diagnostics);
-        let new = migrate(&sm, &files, &program, options);
-        let place = |span: p_span::Span| &source[span.start as usize..span.end as usize];
-        let notes = new.notes.iter().map(|n| {
-            let span = n.labels[0].span;
-            format!("{}: {}", place(span), n.message)
-        });
-        let notes: Vec<String> = notes.collect();
-        let text = new.texts.into_iter().next();
-        (text.map_or(source.to_string(), |(_, text)| text), notes)
-    };
-    let (text, notes) = once(source);
-    let (again, _) = once(&text);
-    assert_eq!(again, text);
-    (text, notes)
-}
-
-fn migrated(source: &str) -> (String, Vec<String>) {
-    let options = Options {
-        keep_queues: false,
-        ..Options::default()
-    };
-    migrated_with(source, &options)
-}
-
-/// Checks declarations that need nobody to look at them.
-#[track_caller]
-fn check(old: &str, new: &str) {
-    let (text, notes) = migrated(old);
-    assert_eq!(text, new);
-    assert!(notes.is_empty(), "{notes:?}");
-}
+mod support;
 
 /// Checks statements in a machine with some variables.
 #[track_caller]
@@ -70,7 +31,6 @@ machine Main {{
     state Next {{ entry (both: (int, int)) {{ }} ignore e, empty; }}
     fun touch(): int {{ s = []; return 1; }}
 }}
-machine Other {{ start state S {{ entry (both: (int, int)) {{ }} }} }}
 machine Fields(first: int, second: int) {{ start state S {{ }} }}
 fun two(): seq[int] {{ return [1, 2]; }}
 "
@@ -290,15 +250,9 @@ fn a_payload_is_one_value() {
     check_code("raise e, 1, n + 2;", "raise e, (1, n + 2);");
     check_code("announce e, n, n;", "announce e, (n, n);");
     check_code("goto Next, 1, (2);", "goto Next, (1, (2));");
-    check_code("new Other(1, 2);", "new Other((1, 2));");
-    check_code(
-        "var o: machine;\no = new Other((1), (2));",
-        "var o: machine;\no = new Other(((1), (2)));",
-    );
     for same in [
         "send this, e, (1, 2);",
         "goto Next, (1, 2);",
-        "new Other((1, 2));",
         "new Fields(1, 2);",
         "new Fields(first = 1, second = 2);",
         "raise empty;",
@@ -511,7 +465,7 @@ fn loops_in_all_kinds_of_code() {
         "event a; event b;
 machine Main {
     start state S {
-        entry (x: int) { var i: int; foreach (i in [1]) { } }
+        entry { var i: int; foreach (i in [1]) { } }
         exit { var i: int; foreach (i in [1]) { } }
         on a goto T with { var i: int; foreach (i in [1]) { } }
         on b do { receive { case a: { var i: int; foreach (i in [1]) { } } } }
@@ -524,7 +478,7 @@ fun g() { var i: int; foreach (i in [1]) { } }
         "event a; event b;
 machine Main {
     start state S {
-        entry (x: int) { for (i in [1]) { } }
+        entry { for (i in [1]) { } }
         exit { for (i in [1]) { } }
         on a goto T with { for (i in [1]) { } }
         on b do { receive { case a { for (i in [1]) { } } } }
@@ -796,10 +750,13 @@ test c {
 machine Fake { start state S { entry (n: any) { } } }
 machine Main { start state S { entry { new Real(1); } } }
 ";
-    check_notes(
-        &format!("{any}{module}"),
-        &["Fake -> Real: P 4 has no `A -> I`"],
-    );
+    let (text, notes) = migrated(&format!("{any}{module}"));
+    let any = "machine Real(n: int) { start state S { entry { } } }
+machine Fake(n: any) { start state S { entry { } } }
+machine Main { start state S { entry { new Real(1); } } }
+";
+    assert_eq!(text, format!("{any}{module}"));
+    assert_eq!(notes, ["Fake -> Real: P 4 has no `A -> I`"]);
     let halts = "machine Real { start state S { entry { receive { case halt { } } } } }
 machine Fake { start state S { } }
 machine Main { start state S { entry { new Real(); } } }

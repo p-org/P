@@ -50,18 +50,26 @@ machine Server {
   }
 }
 
-machine Main {
+machine Client {
+  var server: Server;
   start state Init {
-    entry {
-      var server: Server;
+    entry (setup: (server: Server, n: int)) {
       var i: int;
-      server = new Server();
-      while (i < nClients) {
+      server = setup.server;
+      while (i < setup.n) {
         send server, eRequest, (client = this, id = i);
         i = i + 1;
       }
     }
     on eAccepted do (id: int) { }
+  }
+}
+
+machine Main {
+  start state Init {
+    entry {
+      new Client((server = new Server(), n = nClients));
+    }
   }
 }
 
@@ -75,7 +83,7 @@ spec NoneTwice observes eAccepted {
   }
 }
 
-module System = { Server, Main };
+module System = { Server, Client, Main };
 
 test param (nClients in [1, 2]) tcAccepted [main=Main]:
   assert NoneTwice in System;
@@ -108,18 +116,24 @@ machine Server [buffer = queue] {
   }
 }
 
-machine Main [buffer = queue] {
+machine Client(server: Server, n: int) [buffer = queue] {
   start state Init {
     entry {
-      var server: Server;
       var i: int;
-      server = new Server();
-      while (i < nClients) {
+      while (i < n) {
         send server, eRequest, (client = this, id = i);
         i = i + 1;
       }
     }
     on eAccepted do (id: int) { }
+  }
+}
+
+machine Main {
+  start state Init {
+    entry {
+      new Client(server = new Server(), n = nClients);
+    }
   }
 }
 
@@ -133,7 +147,7 @@ spec NoneTwice observes eAccepted {
   }
 }
 
-module System = { Server, Main };
+module System = { Server, Client, Main };
 
 test tcAccepted(nClients_value: int in [1, 2]) {
   system System;
@@ -157,6 +171,7 @@ test tcAccepted(nClients_value: int in [1, 2]) {
 | `foreach (x in s)` with `var x` further up | `for (x in s)` |
 | `case eStop: { }` in a `receive` | `case eStop { }` |
 | `on null do` | `on idle do` |
+| `entry (x: (s: Server, n: int))` in a start state, and `new M((s = a, n = 2))` | `machine M(s: Server, n: int)`, and `new M(s = a, n = 2)` |
 | `event e: (int);` and `(3,)` | `event e: int;` and `3` |
 | `send m, e, a, b;` | `send m, e, (a, b);` |
 | `test t [main=M]: assert S in A;` | `test t { system A; main M; check S; }` |
@@ -169,6 +184,10 @@ test tcAccepted(nClients_value: int in [1, 2]) {
 
 **The buffer.** A machine of P 3 takes its messages in the order in which they were sent to it. The default in P 4 will be a bag, which delivers them in any order, like a network. To keep the behaviour, `p migrate` writes `[buffer = queue]` at each machine that takes messages. Remove it from every machine that should work with a real network: this finds the bugs that need two messages to overtake each other. `p migrate --default-buffer` does not write it at all.
 
+**Parameters of machines.** The start state of a machine takes no payload in P 4. Each part of the payload becomes a parameter, which no code can change. A field that only keeps such a part goes, and the parameter gets its name. If a name already means something else in the machine, the parameter is called `start_n` instead of `n`. The payload stays one parameter if the entry code uses it as a whole, or if `new M(f())` computes it.
+
+Two things to know: a parameter stays a part of the state, so an exhaustive search can count more states than before if the entry code only looked at the payload once. And `p verify` cannot follow a machine with parameters that is created in a loop.
+
 **Names of tests with parameters.** `p check` names each variant after the parameter, so `tcAccepted_nClients_1` is now `tcAccepted_nClients_value_1`. Scripts that select such a test with `-tc` need the new name.
 
 ## What a person has to decide
@@ -179,6 +198,7 @@ test tcAccepted(nClients_value: int in [1, 2]) {
 |---|---|
 | `null` as a value, and types that can be `null` | the type `option[T]`, and `none` |
 | `keys(m)`, where the code needs a sequence | `m.keys()` is a set; or collect the keys in a loop |
+| the payload of a start state, if the machine stands behind an interface, or if it needs the same parameters as another machine but not all names are free | `machine M(x: T)` |
 | `interface I(..)`, `A -> I` | the machine itself; `replace A with B in M` puts another machine in its place |
 | `rename A to B in M` | `replace A with B in M` |
 | `hidee`, `hidei` | nothing; give names that clash another name |

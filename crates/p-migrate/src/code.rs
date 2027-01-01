@@ -1,7 +1,7 @@
 //! Statements and expressions.
 
 use p_sema::SymbolRef;
-use p_sema::hir::{MachineId, VarRole};
+use p_sema::hir::VarRole;
 use p_sema::ty::PType;
 use p_span::Span;
 use p_syntax::ast::{
@@ -234,14 +234,15 @@ impl Migrator<'_> {
             Some(SymbolRef::Machine(id)) => Some(id),
             _ => None,
         };
-        let has_params = |m: MachineId| !self.program.machines[m.0 as usize].params.is_empty();
-        if !machine.is_some_and(has_params) {
-            self.pack(args);
+        match machine {
+            Some(m) if !self.program.machines[m.0 as usize].params.is_empty() => {}
+            Some(m) => self.created(m, args),
+            _ => self.pack(args),
         }
     }
 
     /// A payload is one value.
-    fn pack(&mut self, args: &[Expr]) {
+    pub(crate) fn pack(&mut self, args: &[Expr]) {
         if let [first, .., last] = args {
             let (start, end) = (self.outside(first).start, self.outside(last).end);
             self.edits.insert_before(start, "(");
@@ -259,7 +260,7 @@ impl Migrator<'_> {
         // In `new M(x)` and `send(m, e, x)`, they belong to what is in front.
         self.edits.grouped(self.place(e), |before| {
             use TokenKind::*;
-            matches!(before, Comma | LParen | Raise | Announce)
+            matches!(before, Comma | LParen | Eq | Raise | Announce)
         })
     }
 
@@ -379,7 +380,7 @@ impl Migrator<'_> {
     }
 
     /// What separates two statements that stand like the one at `at`, in the block from `start` on.
-    fn space_before(&self, start: u32, at: u32) -> &str {
+    pub(crate) fn space_before(&self, start: u32, at: u32) -> &str {
         let text = &self.edits.text[start as usize..at as usize];
         let line = text.rfind('\n').map_or(" ", |n| &text[n..]);
         if line.trim().is_empty() { line } else { " " }

@@ -145,6 +145,13 @@ impl<'a> Found<'a> {
     }
 }
 
+/// Where this code changes a variable or a part of it.
+pub fn changed_in(body: &FunBody) -> Vec<Span> {
+    let mut found = Found::default();
+    found.body(body);
+    found.changed
+}
+
 fn contains(outer: Span, inner: Span) -> bool {
     outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
 }
@@ -290,7 +297,7 @@ impl Migrator<'_> {
     }
 
     /// `var x, y: int;` without the names that are declared at these places.
-    fn drop_names(&mut self, decl: &VarDecl, unused: &FxHashSet<Span>) {
+    pub(crate) fn drop_names(&mut self, decl: &VarDecl, unused: &FxHashSet<Span>) {
         let is_used = |name: &&Ident| !unused.contains(&name.span);
         let kept: Vec<&str> = (decl.names.iter().filter(is_used))
             .map(Ident::as_str)

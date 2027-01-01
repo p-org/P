@@ -134,7 +134,11 @@ impl<'a> Edits<'a> {
 
     fn push(&mut self, start: u32, end: u32, order: Order, text: String) {
         let (start, end) = (start as usize, end as usize);
-        let is_gone = |(from, to): &(usize, usize)| *from <= start && end <= *to;
+        let is_gone = |(from, to): &(usize, usize)| match order {
+            Order::After => *from < start && end <= *to,
+            Order::Before => *from <= start && end < *to,
+            Order::Replaced => *from <= start && end <= *to,
+        };
         if !self.removed.iter().any(is_gone) {
             // Of those with the same place and order, the first one comes first.
             let number = match order {
@@ -166,6 +170,12 @@ impl<'a> Edits<'a> {
             text.push(' ');
         }
         self.push(start, end, Order::Replaced, text);
+    }
+
+    /// Replaces this part, and ignores later changes in it.
+    pub fn replace_for_good(&mut self, start: u32, end: u32, text: &str) {
+        self.replace(start, end, text);
+        self.removed.push((start as usize, end as usize));
     }
 
     /// Replaces this part, with its comments.

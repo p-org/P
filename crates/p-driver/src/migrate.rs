@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, codes};
-use p_migrate::Options;
+use p_migrate::{Facts, Options};
 use p_span::{SourceMap, Span};
 
 use crate::compile::{CompileOptions, CompileOutput, compile};
@@ -32,8 +32,8 @@ pub struct Migrated {
     pub hints: Vec<Diagnostic>,
     /// The files that stay as they are.
     pub kept: BTreeSet<String>,
-    /// Whether one machine may halt another.
-    pub is_halted: bool,
+    /// What it does with the machines that it may share with others.
+    pub facts: Facts,
     pub source_map: SourceMap,
 }
 
@@ -86,7 +86,7 @@ pub fn migrate(
             let kept = names.filter(|name| !texts.contains_key(*name));
             return Ok(Migrated {
                 kept: kept.cloned().collect(),
-                is_halted: new.is_halted,
+                facts: new.facts,
                 texts,
                 notes: new.notes,
                 hints,
@@ -131,9 +131,11 @@ fn migrate_all(
             .collect()
     };
     let mut all = run(options)?;
-    if all.iter().any(|m| m.is_halted) && !all.iter().all(|m| m.is_halted) {
+    let mut others = Facts::default();
+    all.iter().for_each(|m| others.merge(&m.facts));
+    if all.iter().any(|m| m.facts != others) {
         all = run(&Options {
-            is_halted: true,
+            others,
             ..options.clone()
         })?;
     }

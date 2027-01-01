@@ -406,3 +406,56 @@ fn what_two_projects_say_about_a_file_is_said_once() {
     assert_eq!((rc, said), (0, [true; 3]), "{err}");
     assert_eq!(err.matches("warning").count(), 2, "{err}");
 }
+
+/// How one project creates or replaces a shared machine decides for the other one, too.
+#[test]
+fn projects_agree_about_the_parameters_of_shared_machines() {
+    let common =
+        "machine Node { start state S { entry (x: (n: int, k: int)) { assert x.n < x.k; } } }\n";
+    let a = "machine Main { start state S { entry { new Node((n = 1, k = 2)); } } }\n";
+    let b = "machine Main { start state S { entry { new Node(make()); } } }\n\
+             fun make(): (n: int, k: int) { return (n = 1, k = 2); }\n";
+    let one =
+        "machine Node(x: (n: int, k: int)) { start state S { entry { assert x.n < x.k; } } }\n";
+    let each = "machine Node(n: int, k: int) { start state S { entry { assert n < k; } } }\n";
+    let path = "/repo/common/PSrc/C.p";
+    let mut together = two_projects(a, b, common);
+    let (rc, _, err) = migrate(&mut together, &["App.pproj", "../b"]);
+    assert_eq!((rc, &*err), (0, ""));
+    assert_eq!(text(&together, path), one);
+    assert_eq!(text(&together, "/repo/app/PSrc/M.p"), a);
+    let mut alone = two_projects(a, a, common);
+    assert_eq!(migrate(&mut alone, &["App.pproj", "../b"]).0, 0);
+    assert_eq!(text(&alone, path), each);
+
+    // In one project, both machines need another name for `n`. The other one does not know why.
+    let b = "machine Other { var n: int; start state S { entry (x: (n: int, k: int)) { n = x.n + 1; } } }\n\
+             machine Main { start state S { entry { new Node((n = 1, k = 2)); } } }\n\
+             module M = replace Node with Other in { Main, Node };\n";
+    let mut paired = two_projects(a, b, common);
+    let (rc, _, err) = migrate(&mut paired, &["App.pproj", "../b"]);
+    let said = "error: '/repo/common/PSrc/C.p' would have to become something else";
+    assert_eq!((rc, err.starts_with(said)), (1, true), "{err}");
+    assert_eq!(text(&paired, path), common);
+
+    // If both can see the two machines, they agree. Only `App` puts one in the place of the other.
+    let both = format!(
+        "{common}machine Other {{ var n: int; start state S {{ entry (x: (n: int, k: int)) {{ n = x.n + \
+         1; }} }} }}\n"
+    );
+    let replaces = format!("{a}module M = {{ Main, Other -> Node }};\n");
+    let mut paired = two_projects(&replaces, a, &both);
+    let (rc, _, err) = migrate(&mut paired, &["App.pproj", "../b"]);
+    assert_eq!((rc, &*err), (0, ""));
+    assert!(text(&paired, path).starts_with("machine Node(start_n: int, k: int)"));
+    assert!(text(&paired, "/repo/b/PSrc/M.p").contains("new Node(start_n = 1, k = 2)"));
+
+    // Behind an interface in one of them, a person has to decide for both.
+    let hidden = format!("{common}interface I((n: int, k: int));\n");
+    let binds = a.replace("new Node", "new I") + "module M = { Main, Node -> I };\n";
+    let mut behind = two_projects(&binds, a, &hidden);
+    let (rc, _, err) = migrate(&mut behind, &["App.pproj", "../b"]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(text(&behind, path), hidden);
+    assert_eq!(text(&behind, "/repo/b/PSrc/M.p"), a);
+}

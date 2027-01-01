@@ -40,11 +40,14 @@ impl Migrator<'_> {
             }
             TopDecl::NamedModule(d) => self.module(d),
             TopDecl::Test(d) => self.test(d),
-            TopDecl::Implementation(d) => self.note(
-                d.span,
-                "P 4 has no `implementation`",
-                "remove it; a `module` can hold the machines, and a `test` runs them",
-            ),
+            TopDecl::Implementation(d) => {
+                self.bindings(&d.expr);
+                self.note(
+                    d.span,
+                    "P 4 has no `implementation`",
+                    "remove it; a `module` can hold the machines, and a `test` runs them",
+                );
+            }
             TopDecl::GlobalParam(d) => self.global_param(d),
             TopDecl::Const(d) => {
                 d.ty.iter().for_each(|t| self.type_expr(t));
@@ -127,6 +130,17 @@ impl Migrator<'_> {
 
     fn machine(&mut self, d: &MachineDecl) {
         self.params(&d.params);
+        let name = self.program.full_name(&d.name);
+        let id = self.program.machine_by_name.get(&name);
+        match id.and_then(|id| self.setups.get(id)) {
+            Some(Some(setup)) => self.write_setup(d, &setup.clone()),
+            Some(None) => self.note(
+                d.name.span,
+                "the start state of a machine takes no payload in P 4",
+                format!("give the machine parameters: `machine {name}(x: T)`"),
+            ),
+            None => {}
+        }
         if d.kind == MachineKind::Machine && d.buffer.is_none() && self.needs_queue(d) {
             let params = d.params.last().map(|p| p.span.end);
             let close = params.and_then(|end| self.edits.next_token_of(end, TokenKind::RParen));
@@ -148,7 +162,7 @@ impl Migrator<'_> {
         // One that it only defers stays in the buffer.
         let takes_message = |kind| matches!(kind, On | Ignore);
         self.options.keep_queues
-            && (self.is_halted
+            && (self.facts.is_halted
                 || tokens.any(|t| {
                     takes_message(t.kind) || self.receivers.contains(self.edits.slice(t.span))
                 }))

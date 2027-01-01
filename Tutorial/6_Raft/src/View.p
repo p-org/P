@@ -12,20 +12,18 @@ event eShutdown;
 type tTS = int;
 event eNotifyLog: (timestamp: tTS, server: Server, log: seq[tServerLog]);
 
+// `timeoutRate` is the probability that a node gets an election timeout [0, 100]. It is used to model
+// a network failure (i.e. a follower does not receive a heartbeat).
+// `crashRate` is the probability that a node crashes [0, 100].
 machine View(numServers: int, numClients: int, timeoutRate: int, crashRate: int, start_numFailures: int) [buffer = queue] {
     // the cluster nodes
     var servers: set[Server];
-    // the probability that a node got an election timeout [0, 100]
-    // this is used to model network failure (i.e. a follower does not receive heartbeat)
-    // the probability that a node crashes [0, 100]
     // the total number failures that can be injected
     var numFailures: int;
     // the timer for the view service to perform an action
     var triggerTimer: Timer;
     // the set of clients that have finished all requests
     var clientsDone: set[machine];
-    // the number of clients
-
     // the set of followers, leaders and candidates
     var followers: set[Server];
     var leaders: set[Server];

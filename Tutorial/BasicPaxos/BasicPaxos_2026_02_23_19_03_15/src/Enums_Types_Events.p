@@ -4,11 +4,6 @@ type tAcceptRequestPayload = (proposer: machine, proposalNumber: int, proposedVa
 type tAcceptedPayload = (proposalNumber: int, acceptedValue: int);
 type tLearnPayload = (learnedValue: int);
 
-type tProposerConfig = (acceptors: seq[machine], learners: seq[machine], proposerId: int, valueToPropose: int);
-type tAcceptorConfig = (learners: seq[machine]);
-type tLearnerConfig = (majoritySize: int);
-type tClientConfig = (proposer: machine, valueToPropose: int);
-
 event ePropose: tProposePayload;
 event ePromise: tPromisePayload;
 event eAcceptRequest: tAcceptRequestPayload;

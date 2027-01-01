@@ -161,7 +161,7 @@ fn runs_tutorial_client_server_single_abstract_and_param() {
 
     for plan_name in [
         "tcSingleClient",
-        "tcParameterizedMultipleClients_nClients_2",
+        "tcParameterizedMultipleClients_nClients_value_2",
     ] {
         let (plan_idx, _) = code
             .plan_by_name(plan_name)
@@ -184,7 +184,7 @@ fn runs_tutorial_client_server_single_abstract_and_param() {
         }
     }
 
-    // `tcAbstractServer` exercises module interface binding (`BankServer -> AbstractBankServer`)
+    // `tcAbstractServer` puts `AbstractBankServer` in the place of `BankServer` (`replace`)
     // and contains the intentional `> 10` tutorial bug in `AbstractBankServer.p`, which
     // `BankBalanceIsAlwaysCorrect` catches as an `AssertionFailed`.
     let (abs_idx, _) = code

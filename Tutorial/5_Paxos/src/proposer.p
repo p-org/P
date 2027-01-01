@@ -1,8 +1,8 @@
 type tProposerConfig = (jury: set[Acceptor], school: set[Learner], value_to_propose: int, proposer_id: int);
 
+// `ballot_n` is the ballot number that this proposer uses for all prepares and accepts that it sends.
 machine Proposer(jury: set[Acceptor], school: set[Learner], start_value_to_propose: int, ballot_n: int) [buffer = queue] {
 
-	// The ballot number we use for the prepares and accepts that this proposer sends out
 	var highest_proposal_n: tBallot;
 	var value_to_propose: tValue;
 

@@ -75,8 +75,8 @@ cargo build --release -p p-cli
 Try compiling and model-checking a tutorial project:
 
 ```shell
-p compile --pproj Tutorial/1_ClientServer/ClientServer.pproj
-p check --pproj Tutorial/1_ClientServer/ClientServer.pproj -tc tcSingleClient -s 100
+p compile Tutorial/1_ClientServer
+p check Tutorial/1_ClientServer -tc tcSingleClient -s 100
 ```
 
 Explore all built-in subcommands with `p --help`:

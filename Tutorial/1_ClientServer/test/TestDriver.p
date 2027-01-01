@@ -49,9 +49,7 @@ fun CreateRandomInitialAccounts(numAccounts: int) : map[int, int]
 // setup the client server system with one bank server and `numClients` clients.
 fun SetupClientServerSystem(numClients: int)
 {
-  var i: int;
   var server: BankServer;
-  var accountIds: seq[int];
   var initAccBalance: map[int, int];
 
   // randomly initialize the account balance for all clients
@@ -63,11 +61,8 @@ fun SetupClientServerSystem(numClients: int)
   // initialize the monitors or specifications
   announce eSpec_BankBalanceIsAlwaysCorrect_Init, initAccBalance;
 
-  accountIds = keys(initAccBalance);
-
   // create the clients
-  while(i < accountIds.size()) {
-    new Client(server = server, accountId = accountIds[i], balance = initAccBalance[accountIds[i]]);
-    i = i + 1;
+  for (id in initAccBalance.keys()) {
+    new Client(server = server, accountId = id, balance = initAccBalance[id]);
   }
 }

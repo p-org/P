@@ -1,15 +1,15 @@
 // Foreign type representing the Priority Queue.
 type tPriorityQueue;
 
-/* Foreign functions to perform operations on the Priority Queue */
+/* Foreign functions to perform operations on the Priority Queue. Their code is in `foreign/`. */
 
-// Function to create an empty Priority Queue (default value of any foreign type is null)
+// Function to create an empty Priority Queue.
 fun CreatePriorityQueue(): tPriorityQueue;
 
 // Function to add an element into the priority queue.
 fun AddElement(queue: tPriorityQueue, elem: any, priority: int): tPriorityQueue;
 
-// Function to pick or choose a random element from the Priority Queue
+// Function to look at one element of the Priority Queue.
 fun ChooseElement(queue: tPriorityQueue): any;
 
 // Function to remove the element with highest priority in the queue and return the updated queue after

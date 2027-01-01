@@ -26,7 +26,7 @@ machine RWLBSharedObject(obj: any) [buffer = queue] {
   // current readers
   var currentReaders: set[machine];
   // current writer
-  var currentWriter: machine;
+  var currentWriter: option[machine];
     // contents of the shared obj
     var sharedObj: any;
 
@@ -110,7 +110,7 @@ machine RWLBSharedObject(obj: any) [buffer = queue] {
     on eReleaseWriteLock do (payload : (writer: machine, val: any)){
       assert(payload.writer == currentWriter), "Trying to release lock before acquiring it!!";
       sharedObj = payload.val;
-      currentWriter = null as machine;
+      currentWriter = none;
       goto ChooseReadOrWriteLock;
     }
 

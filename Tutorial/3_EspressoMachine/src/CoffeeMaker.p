@@ -35,8 +35,6 @@ back to the controller if the operation succeeded or errored.
 *****************************************************/
 machine EspressoCoffeeMaker(controller: CoffeeMakerControlPanel) [buffer = queue]
 {
-  // control panel of the coffee machine that sends inputs to the coffee maker
-
   start state WaitForRequests {
     entry {
     }

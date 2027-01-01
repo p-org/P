@@ -64,7 +64,6 @@ a participant and  forwards the read request to that participant.
 ******************************************************************************************/
 machine Coordinator(participants: set[Participant]) [buffer = queue]
 {
-  // set of participants
   // current write transaction being handled
   var currentWriteTransReq: tWriteTransReq;
   // previously seen transaction ids

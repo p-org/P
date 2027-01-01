@@ -11,8 +11,6 @@ event eTimeOut;
 event eDelayedTimeOut;
 
 machine Timer(client: machine) [buffer = queue] {
-  // user/client of the timer
-
   start state Init {
     entry {
       goto WaitForTimerRequests;

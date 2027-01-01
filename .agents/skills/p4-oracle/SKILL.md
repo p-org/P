@@ -13,6 +13,7 @@ description: Run legacy .NET P compiler and PLean verification oracles safely wi
   "$HOME/.dotnet/tools/p" compile -pf <sorted *.p files> -pn <test_name> -o <scratch_dir>
   "$HOME/.dotnet/tools/p" check <scratch_dir>/CSharp/net8.0/<test_name>.dll --outdir <scratch_dir>/out -s 100
   ```
+- The models in `Tutorial/` are written in P 4, which the legacy `p` cannot read. Take the P 3 ones from `master`: `git archive origin/master Tutorial | tar -x -C <scratch_dir>`.
 - Read the cached 424-case golden verdict manifest at `crates/p-driver/tests/golden_424.json` for fast (<2s) CI parity tests.
 
 ## 2. `PLean` Verification Oracle (`${PLEAN_ROOT:-$HOME/p-org/PLean}`)

@@ -188,35 +188,32 @@ fn emits_all_ten_tutorial_advanced_projects() {
     let projects = [
         (
             "ChainReplication",
-            "Tutorial/Advanced/1_ChainReplicationVerification/ChainReplicationVerification.pproj",
+            "Tutorial/Advanced/1_ChainReplicationVerification/p.toml",
         ),
         (
             "TwoPhaseCommitKV",
-            "Tutorial/Advanced/2_TwoPhaseCommitVerification/KeyValue/TwoPhaseCommitVerification.pproj",
+            "Tutorial/Advanced/2_TwoPhaseCommitVerification/KeyValue/p.toml",
         ),
         (
             "TwoPhaseCommitRounds",
-            "Tutorial/Advanced/2_TwoPhaseCommitVerification/Rounds/TwoPhaseCommitVerification.pproj",
+            "Tutorial/Advanced/2_TwoPhaseCommitVerification/Rounds/p.toml",
         ),
         (
             "TwoPhaseCommitSingle",
-            "Tutorial/Advanced/2_TwoPhaseCommitVerification/Single/TwoPhaseCommitVerification.pproj",
+            "Tutorial/Advanced/2_TwoPhaseCommitVerification/Single/p.toml",
         ),
         (
             "RingLeader",
-            "Tutorial/Advanced/3_RingLeaderVerification/RingLeaderVerification.pproj",
+            "Tutorial/Advanced/3_RingLeaderVerification/p.toml",
         ),
-        ("Paxos", "Tutorial/Advanced/4_Paxos/PVerifiedPaxos.pproj"),
-        ("Consensus", "Tutorial/Advanced/5_Consensus/Consensus.pproj"),
+        ("Paxos", "Tutorial/Advanced/4_Paxos/p.toml"),
+        ("Consensus", "Tutorial/Advanced/5_Consensus/p.toml"),
         (
             "DistributedLock",
-            "Tutorial/Advanced/6_DistributedLock/DistributedLock.pproj",
+            "Tutorial/Advanced/6_DistributedLock/p.toml",
         ),
-        ("ShardedKV", "Tutorial/Advanced/7_ShardedKV/ShardedKV.pproj"),
-        (
-            "LockServer",
-            "Tutorial/Advanced/8_LockServer/LockServer.pproj",
-        ),
+        ("ShardedKV", "Tutorial/Advanced/7_ShardedKV/p.toml"),
+        ("LockServer", "Tutorial/Advanced/8_LockServer/p.toml"),
     ];
 
     for (mod_name, rel_pproj) in projects {
@@ -432,8 +429,7 @@ Proof {
 #[test]
 fn synthesizes_auto_machine_kind_invariants_and_avoids_duplicates() {
     // 1. DistributedLock says nothing about `eAccept.source`, but it does about `eGrant.node`.
-    let (_name, sm, core) =
-        compile_pproj("Tutorial/Advanced/6_DistributedLock/DistributedLock.pproj");
+    let (_name, sm, core) = compile_pproj("Tutorial/Advanced/6_DistributedLock/p.toml");
     let emitted_on = emit_protocol_lean(
         &sm,
         &core,
@@ -467,7 +463,7 @@ fn synthesizes_auto_machine_kind_invariants_and_avoids_duplicates() {
 
     // 2. LockServer ALREADY defines `node_send_lock` (`e.sender is Node`) and `node_send_unlock`
     //    -> must NOT duplicate them! Also check `s: Server` binder does not shadow `system s`.
-    let (_name2, sm2, core2) = compile_pproj("Tutorial/Advanced/8_LockServer/LockServer.pproj");
+    let (_name2, sm2, core2) = compile_pproj("Tutorial/Advanced/8_LockServer/p.toml");
     let emitted_ls = emit_protocol_lean(
         &sm2,
         &core2,
@@ -638,7 +634,7 @@ machine Painter {
 
 #[test]
 fn inlines_world_reading_pure_functions_in_sharded_kv() {
-    let (_name, sm, core) = compile_pproj("Tutorial/Advanced/7_ShardedKV/ShardedKV.pproj");
+    let (_name, sm, core) = compile_pproj("Tutorial/Advanced/7_ShardedKV/p.toml");
     let emitted = emit_protocol_lean(
         &sm,
         &core,

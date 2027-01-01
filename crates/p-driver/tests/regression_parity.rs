@@ -1,7 +1,7 @@
 //! Wave 1 hard exit gates:
 //! 1. **424/424** `Tst/RegressionTests/` differential parity against cached `.NET` `master` manifest (`golden_424.json`).
 //! 2. **15/15** `Tst/P4Tests/{ModuleSystem,Verification,Liveness}/` semantic parity.
-//! 3. **22/22** `Tutorial/` and `Tutorial/Advanced/` `.pproj` compilation & `p-ir` lowering.
+//! 3. **22/22** projects of `Tutorial/`: compilation & `p-ir` lowering.
 //! 4. Automated workspace crate DAG & `#![forbid(unsafe_code)]` purity guard.
 
 use std::path::{Path, PathBuf};
@@ -194,59 +194,33 @@ fn p4_gap_closing_semantic_fixtures() {
 fn compiles_all_22_tutorial_projects_to_core_ir() {
     let root = repo_root();
     let host = FsHost;
-    let mut pprojs = Vec::new();
+    let mut projects = Vec::new();
     let mut stack = vec![root.join("Tutorial")];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).expect("read_dir") {
             let p = e.expect("entry").path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().and_then(|s| s.to_str()) == Some("pproj") {
-                pprojs.push(p);
+            } else if p.ends_with("p.toml") {
+                projects.push(p);
             }
         }
     }
-    pprojs.sort();
-    assert_eq!(pprojs.len(), 22);
+    projects.sort();
+    assert_eq!(projects.len(), 22);
 
     let mut failures = Vec::new();
-    for pproj in &pprojs {
-        let p_str = pproj.to_string_lossy().into_owned();
-        let is_legacy_foreign = p_str.ends_with("TwoPhaseCommit.pproj")
-            && !p_str.contains("Advanced")
-            || p_str.ends_with("PriorityQueue.pproj");
-
-        if is_legacy_foreign {
-            // Must fail cleanly without --ignore-foreign-files.
-            let rejected = compile(
-                &host,
-                &CompileOptions {
-                    pproj: Some(p_str.clone()),
-                    ..Default::default()
-                },
-            );
-            if rejected.ok {
-                failures.push(format!(
-                    "{p_str}: expected P0004 rejection without --ignore-foreign-files"
-                ));
-            }
-        }
-
-        let out = compile(
-            &host,
-            &CompileOptions {
-                pproj: Some(p_str.clone()),
-                ignore_foreign_files: is_legacy_foreign,
-                ..Default::default()
-            },
-        );
+    for project in &projects {
+        let path = project.to_string_lossy().into_owned();
+        let options = CompileOptions {
+            pproj: Some(path.clone()),
+            ..Default::default()
+        };
+        let out = compile(&host, &options);
         if !out.ok || out.core_ir.is_none() {
-            let diags: Vec<String> = out
-                .diagnostics
-                .iter()
-                .map(|d| d.render_short(&out.source_map))
-                .collect();
-            failures.push(format!("{p_str}: compile failed | diags={diags:?}"));
+            let diags = out.diagnostics.iter();
+            let diags: Vec<String> = diags.map(|d| d.render_short(&out.source_map)).collect();
+            failures.push(format!("{path}: compile failed | diags={diags:?}"));
         }
     }
 

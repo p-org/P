@@ -828,7 +828,7 @@ impl Host for FsHost {
     fn write_stderr(&mut self, _text: &str) {}
 }
 
-/// One-line `cargo test` harness compiling a `.pproj` or `.p` files (with
+/// One-line `cargo test` harness compiling a project or `.p` files (with
 /// `ignore_foreign_files: true`) and executing `p-checker` with a Rust [`ForeignRegistry`].
 pub struct ForeignCheckHarness {
     compile_output: CompileOutput,
@@ -837,14 +837,14 @@ pub struct ForeignCheckHarness {
 }
 
 impl ForeignCheckHarness {
-    /// Compiles a `.pproj` file on disk with `ignore_foreign_files: true` (ignoring legacy
-    /// `.cs`/`.java` files in tutorial `.pproj`s) and attaches `registry`.
-    pub fn from_pproj(
-        pproj_path: impl AsRef<Path>,
+    /// Compiles the project of a `p.toml` or `.pproj` on disk and attaches `registry`. C# and Java
+    /// files of a `.pproj` are ignored.
+    pub fn from_project(
+        path: impl AsRef<Path>,
         registry: Arc<ForeignRegistry>,
     ) -> Result<Self, String> {
         let opts = CompileOptions {
-            pproj: Some(pproj_path.as_ref().to_string_lossy().into_owned()),
+            pproj: Some(path.as_ref().to_string_lossy().into_owned()),
             ignore_foreign_files: true,
             ..CompileOptions::default()
         };

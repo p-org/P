@@ -4,12 +4,10 @@ Each client issues N non-deterministic write-transactions,
 if the transaction succeeds then it performs a read-transaction on the same key and asserts the value.
 ******************************************************************************************/
 machine Client(coordinator: Coordinator, n: int, id: int) [buffer = queue] {
-  // the coordinator machine
   // current transaction issued by the client
   var currTransaction : tTrans;
   // number of transactions to be issued
   var N: int;
-  // uniqie client Id
 
   start state Init {
     entry {

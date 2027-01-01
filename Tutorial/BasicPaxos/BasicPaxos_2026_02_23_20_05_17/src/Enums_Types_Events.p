@@ -1,9 +1,3 @@
-// Types for machine configurations
-type tProposerConfig = (acceptors: seq[machine], learners: seq[machine], proposerId: int, valueToPropose: int);
-type tAcceptorConfig = (learners: seq[machine]);
-type tLearnerConfig = (majoritySize: int);
-type tClientConfig = (proposer: machine, valueToPropose: int);
-
 // Types for event payloads
 type tProposePayload = (proposer: machine, proposalNumber: int, proposedValue: int);
 type tPromisePayload = (proposer: machine, highestProposalSeen: int, acceptedValue: int, acceptedProposal: int);

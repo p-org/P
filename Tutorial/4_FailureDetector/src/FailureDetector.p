@@ -12,8 +12,6 @@ The nodes that do not send a pong message after multiple attempts are marked as 
 and notified to the client nodes so that they can update their view of the system.
 ***************************************************/
 machine FailureDetector(nodes: set[Node], clients: set[Client]) [buffer = queue] {
-  // set of nodes to be monitored
-  // set of registered clients
   // num of ping attempts made
   var attempts: int;
   // set of alive nodes

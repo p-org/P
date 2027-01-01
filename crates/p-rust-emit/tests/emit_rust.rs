@@ -523,7 +523,7 @@ fn main() {
 
 #[test]
 fn tutorial_distributed_lock_emits_compiles_and_runs() {
-    let core = compile_project("Tutorial/Advanced/6_DistributedLock/DistributedLock.pproj");
+    let core = compile_project("Tutorial/Advanced/6_DistributedLock/p.toml");
     let emitted = emit_rust(
         &core,
         &RustEmitOptions {
@@ -590,7 +590,7 @@ fn main() {
 
 #[test]
 fn tutorial_client_server_monitors_and_machines_compile_and_run() {
-    let core = compile_project("Tutorial/1_ClientServer/ClientServer.pproj");
+    let core = compile_project("Tutorial/1_ClientServer/p.toml");
     let emitted = emit_rust(
         &core,
         &RustEmitOptions {

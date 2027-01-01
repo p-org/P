@@ -1,7 +1,7 @@
 event E: int;
 event Unit;
 
-machine Main {
+machine Main [buffer = queue] {
     start state S {
 		entry {
 			new N(this);
@@ -9,12 +9,12 @@ machine Main {
 		}
 		exit {
 			receive {
-				case E: (payload: int) {}
+				case E (payload: int) {}
 			}
 		}
 		on Unit goto T with {
 			receive {
-				case E: (payload: int) {}
+				case E (payload: int) {}
 			}
 		}
 	}
@@ -23,9 +23,9 @@ machine Main {
 	}
 }
 
-machine N {
+machine N(t: machine) {
 	start state S {
-		entry (t: machine) {
+		entry {
 			send t, E, 0;
 			send t, E, 0;
 		}

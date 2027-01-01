@@ -13,10 +13,10 @@ machine Main {
 
 }
 
-machine N {
+machine N [buffer = queue] {
     fun DoReceive() {
 		receive {
-			case E: (payload: int) {}
+			case E (payload: int) {}
 		}	
 	}
 

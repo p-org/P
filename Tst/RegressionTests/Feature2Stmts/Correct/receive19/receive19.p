@@ -13,21 +13,21 @@ machine Main {
 	}
 }
 
-machine Receiver {
+machine Receiver [buffer = queue] {
 	start state Init {
 		entry {
 			var i : int;
 			var x : int;
 			while (i < 2) {
 				receive {
-					case e1: (xx : int) {
+					case e1 (xx : int) {
 						if (xx == 2) {
 							return;
 						}
 						x = xx;
 					}
 				}
-				print format("x = {0}\n", x);
+				print f"x = {x}\n";
 				i = i + 1;
 			}
 			print "done!\n";

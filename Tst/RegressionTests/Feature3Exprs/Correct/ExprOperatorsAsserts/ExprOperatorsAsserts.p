@@ -95,18 +95,18 @@ machine Main {
 		
 	      /////////////////////////sequences:
 		
-		  s12 += (0,true);
-		  s12 += (1, !s12[0]);      //OK, unary NOT operator
+		  s12.insert(0, true);
+		  s12.insert(1, !s12[0]);      //OK, unary NOT operator
 		  assert(s12[1] == false);  //holds
 		
-		  s2 += (0,1);
-		  s2 += (1, - s2[0]);    //OK, unary NEG operator
+		  s2.insert(0, 1);
+		  s2.insert(1, - s2[0]);    //OK, unary NEG operator
 		  assert(s2[1] == -1);   //holds
 		
 		  /////////////////////////maps:
 		  m1[0] = 1;
 		  assert (0 in m1);      //holds
-		  i = keys(m1)[0];
+		  i = m1.keys()[0];
 		  assert(i == 0);        //holds
 		
 		  m1[1] = 3;
@@ -124,23 +124,23 @@ machine Main {
 		  m3[0] = true;
 		  m3[2] = false;
 		  assert(m3[0] == !m3[2]);   //holds; unary NOT operator
-		  assert (sizeof(m3) == 2);  //holds
+		  assert (m3.size() == 2);  //holds
 		
 		  ////////////////////////tuple with sequence and map:
 		  // var s: seq[int];
 		  // var tmp3: map[int, seq[int]];
 		  // var t : (a: seq [int], b: map[int, seq[int]]);
-		  s += (0,1);
+		  s.insert(0, 1);
 		  tmp3[0] = s;
 		  t = (a = s, b = tmp3);
 		
-		  t.a += (0,2);
+		  t.a.insert(0, 2);
 		  assert ( t.a[0] == 2 );         //holds
 		
-		  t.a += (1,2);
+		  t.a.insert(1, 2);
 		  assert ( t.a[1] == 2 );         //holds
 		
-		  t.a += (0,3);
+		  t.a.insert(0, 3);
 		  assert ( t.a[0] == 3 );         //holds
 		  assert ( t.a[1] == 2 );         //holds
 		
@@ -149,7 +149,7 @@ machine Main {
 		  assert(s[0] == 1);             //holds
 		  assert(tmp3[0][0] == 1);      //holds
 		  assert(t.b[0][0] == 1);       //holds
-		  s += (0,2);
+		  s.insert(0, 2);
 		  assert(s[0] == 2 && s[1] == 1);  //holds
 		  //tmp3 and t.b are not affected by update of s:
 		  assert(tmp3[0][0] == 1);      //holds
@@ -162,25 +162,25 @@ machine Main {
 		
 		  ////////////////////////map: [bool, seq[(a: int, b: int)]]
 		  //var s4, s8: seq[(int,int)];
-		  s4 += (0,(0,0));
-		  s4 += (1,(1,1));
-		  s4 += (2, (2,2));
+		  s4.insert(0, (0,0));
+		  s4.insert(1, (1,1));
+		  s4.insert(2, (2,2));
 		
-		  s8 += (0,(1,2));
-		  s8 += (1,(2,3));
-		  s8 += (2,(3,4));
+		  s8.insert(0, (1,2));
+		  s8.insert(1, (2,3));
+		  s8.insert(2, (3,4));
 		
 		  assert(s4[0].0 + s8[1].1 - s8[2].0 == 0);   //holds
 		  assert(s4[1].0 * s8[1].1 / s8[2].0 == 1);   //holds
 		
 		  // Regression Tests for in operator for a sequence
-		  s13 += (0, 4);
+		  s13.insert(0, 4);
 		  assert((4 in s13) == true);
 		  assert((5 in s13) == false);
 		
-		  s14 += (0, 1);
-		  s14 += (1, true);
-		  s14 += (2, (3, 4));
+		  s14.insert(0, 1);
+		  s14.insert(1, true);
+		  s14.insert(2, (3, 4));
 		  assert((1 in s14) == true);
 		  assert((true in s14) == true);
 		  assert(((3, 4) in s14) == true);
@@ -209,11 +209,9 @@ machine Main {
     }
 }
 
-machine XYZ {
-	var ss: seq[int];
+machine XYZ(ss: seq[int]) {
 	start state init {
-		entry (payload: seq[int]) {
-		    ss = payload;
+		entry {
 			assert(ss[0] == 3);            //holds
 		}
 		

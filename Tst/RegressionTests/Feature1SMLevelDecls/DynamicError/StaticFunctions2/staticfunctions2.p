@@ -17,12 +17,12 @@ fun F2(m: machine) {
 fun F3()
 {
 	receive {
-		case b : {
+		case b {
 		receive {
-			case a :
+			case a
 			{
 				receive {
-				case b : {assert(false);}
+				case b {assert(false);}
 				}
 			}
 		}
@@ -30,7 +30,7 @@ fun F3()
 	}
 }
 
-machine Main {
+machine Main [buffer = queue] {
 	start state S {
 		entry {
 			raise a;

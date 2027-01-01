@@ -4,7 +4,7 @@
 
  event E1;
 
- machine Main {
+ machine Main [buffer = queue] {
   start state Init {
     entry {
       send this, E1;
@@ -22,7 +22,7 @@
   }
   state S {
     entry (payload: int) {
-      assert (payload != 1000), format ("Expected payload to be 1000, actual payload is {0}", payload);
+      assert (payload != 1000), f"Expected payload to be 1000, actual payload is {payload}";
     }
   }
   fun testFunc() {
@@ -30,4 +30,8 @@
   }
 }
 
-test DefaultImpl [main=Main]: assert M in { Main };
+test DefaultImpl {
+  system { Main };
+  main Main;
+  check M;
+}

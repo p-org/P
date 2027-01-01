@@ -13,9 +13,9 @@ machine Main {
     {
        entry
        {
-		st += (4);
-        st += (5);
-        st += (4);
+		st.add(4);
+        st.add(5);
+        st.add(4);
 		st[1] = 3;
 		raise halt;
        }

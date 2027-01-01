@@ -2,7 +2,7 @@
 // exit function is never executed, since control never leaves the Real1_Init state
 event E2;
 
-machine Main {
+machine Main [buffer = queue] {
     start state Real1_Init {
         entry {
         }

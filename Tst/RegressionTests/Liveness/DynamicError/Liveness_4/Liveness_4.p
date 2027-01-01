@@ -1,7 +1,7 @@
 event x;
 event y : machine;
 
-machine Main {
+machine Main [buffer = queue] {
     var id: machine;
     start state S
     {
@@ -30,7 +30,7 @@ machine Main {
     }
   }
 
-  machine M2
+  machine M2 [buffer = queue]
   {
     start state S1
     {

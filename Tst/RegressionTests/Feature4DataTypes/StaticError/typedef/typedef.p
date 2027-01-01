@@ -30,7 +30,7 @@ machine Main {
 	var sb: SeqB;
 	state S2 {
 		entry {
-			sb += (0,0);	
+			sb.insert(0, 0);	
 		}
 	}
 

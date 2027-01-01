@@ -10,7 +10,7 @@ spec First observes local {
 	}
 }
 
-machine Main {
+machine Main [buffer = queue] {
 	start state Init {
 		entry {
 			send this, local;

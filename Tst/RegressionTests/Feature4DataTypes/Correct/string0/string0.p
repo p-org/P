@@ -17,7 +17,7 @@ machine Main {
 		s = "h";
 		t = s + "f";
 		assert "hf"==t;
-		v = format("a{0}l{1}", s, "l");
+		v = f"a{s}l{"l"}";
 		assert v == "ahll";
 		
 	    }

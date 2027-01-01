@@ -14,13 +14,11 @@ machine Server {
     }
 }
 
-machine Client {
-    var server: Server;
+machine Client(server: Server) {
     var x: int;
 
     start state Init {
-        entry (s: Server) {
-            server = s;
+        entry {
             // This should produce a static error - cannot access machine fields
             x = server.database;
         }

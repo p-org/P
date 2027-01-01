@@ -5,7 +5,7 @@ event Pong;
 event Success;
 event PongIgnored;
 
-machine Main {
+machine Main [buffer = queue] {
     var pongId: machine;
 	var count1: int;
     start state Ping_Init {
@@ -37,7 +37,7 @@ machine Main {
      }
 }
 
-machine PONG {
+machine PONG [buffer = queue] {
 	var count2: int;
     start state Pong_WaitPing {
         entry { }

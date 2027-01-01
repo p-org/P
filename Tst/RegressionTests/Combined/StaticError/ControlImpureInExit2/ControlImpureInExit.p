@@ -8,7 +8,7 @@ event E2;
 event E3;
 event unit;
 
-machine Main {
+machine Main [buffer = queue] {
     var i: int;	
     start state Real1_Init {
         entry {

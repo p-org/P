@@ -14,7 +14,7 @@ event E5 : bool;
 event E6 : int;
 event E7 : bool;
 
-machine Main {
+machine Main [buffer = queue] {
     var XYZ: bool;
 	var mac: machine;
 	var ev0: event;
@@ -28,14 +28,14 @@ machine Main {
     start state Real1_Init {
         entry {
 			mac = new Real2(this);
-			sev += (0,E0);
-			sev += (1,E1);
-			sev += (2,E2);
-			sev += (3,E3);
-			sev += (4,E4);
+			sev.insert(0, E0);
+			sev.insert(1, E1);
+			sev.insert(2, E2);
+			sev.insert(3, E3);
+			sev.insert(4, E4);
 			
-			sAny += (0, E2);
-			sAny += (1, true);
+			sAny.insert(0, E2);
+			sAny.insert(1, true);
 			
 			mev[0] = E0;
 			mev[2] = E2;
@@ -44,7 +44,7 @@ machine Main {
 			raise ev2, E1;  		
         } 	
         on E2 do Action1;
-		on null goto Real1_S1;
+		on idle goto Real1_S1;
 		ignore E0;
 		ignore E1;
 		ignore E3;
@@ -73,14 +73,12 @@ machine Main {
     }
 	
 }
-machine Real2 {
+machine Real2(mac1: machine) [buffer = queue] {
 	var pl: bool;
 	var ev3: event;
-	var mac1: machine;
 	start state Real2_Init {
-		entry (payload: machine) {	
+		entry {	
 			ev3 = E4;
-			mac1 = payload;
 		}
 		on E2 do (payload: event) {
 			//assert(payload == E1);  //passes
@@ -98,7 +96,7 @@ machine Real2 {
 		on E0 do (payload: any) {}
 		on E3 do (payload: bool) {}
 		
-		on null goto Real2_S1;
+		on idle goto Real2_S1;
 		exit {
 			send mac1, ev3, null; //sending E4, E1 or E0
 		}

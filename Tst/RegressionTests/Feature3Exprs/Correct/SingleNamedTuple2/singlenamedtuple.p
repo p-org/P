@@ -1,6 +1,6 @@
-machine M {
+machine M(m: machine) {
         start state _ {
-		entry (deps: (m: machine)) {
+		entry {
 		//entry (m: machine) {
 		}
 	}
@@ -9,7 +9,7 @@ machine M {
 machine Main {
 	start state _ {
 		entry {
-			new M((m = this, ));
+			new M(m = this);
 			//new M(this);
 		}
 	}

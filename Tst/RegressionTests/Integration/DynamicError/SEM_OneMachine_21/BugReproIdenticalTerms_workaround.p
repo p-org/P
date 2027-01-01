@@ -3,7 +3,7 @@
 //Formula terms for asserts on lines 7 and 16 are made different
 //Compare this XYZ to BugReproIdenticalTerms.p
 event E;
-machine Main {
+machine Main [buffer = queue] {
 	start state Init {
 		entry { raise E; }
 		exit { assert (false); }  //unreachable

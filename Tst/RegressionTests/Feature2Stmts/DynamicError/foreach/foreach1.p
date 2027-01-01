@@ -11,29 +11,27 @@
 
  	start state Init {
  		entry {
- 			var iter: int;
-            var iterTup: (a:int, b:int);
  			var sum: int;
 
             // initialize the data structures
  			Initialize();
 
             // iterate over a set of integers
- 			foreach(iter in ints)
+ 			for(iter in ints)
  			{
  				sum = sum + iter;
  			}
 
             assert sum == 234, "Incorrect sum";
             // iterate over a set of tuples
-            foreach(iterTup in tups)
+            for(iterTup in tups)
             {
                 assert iterTup.a < iterTup.b, "Incorrect entries in tuples";
             }
 
             // iterate over a seq of integers
             sum = 0;
-            foreach(iter in intq)
+            for(iter in intq)
             {
                 sum = sum + iter;
             }
@@ -42,29 +40,29 @@
 
             // We allow iterating over a set or a seq.
             // Hence to iterate over a map, we can use the `keys` or `values` primitive
-            foreach(iter in keys(mapI))
+            for(iter in mapI.keys())
             {
-                assert iter != choose(keys(mapI)), "Iter can be one of the value picked by choose!";
+                assert iter != choose(mapI.keys()), "Iter can be one of the value picked by choose!";
             }
  		}
  	}
 
     fun Initialize() {
-        ints += (100);
-        ints += (134);
+        ints.add(100);
+        ints.add(134);
 
-        tups += ((a = 1, b = 4));
-        tups += ((a=3, b=100));
-        tups += ((a=4, b=44));
+        tups.add((a = 1, b = 4));
+        tups.add((a=3, b=100));
+        tups.add((a=4, b=44));
 
-        intq += (0, 130);
-        intq += (1, 4);
-        intq += (2, 100);
+        intq.insert(0, 130);
+        intq.insert(1, 4);
+        intq.insert(2, 100);
 
-        mapI += (100, 4);
-        mapI += (23, 44);
-        mapI += (55, 2222);
-        mapI += (4, 66);
+        mapI.insertNew(100, 4);
+        mapI.insertNew(23, 44);
+        mapI.insertNew(55, 2222);
+        mapI.insertNew(4, 66);
     }
  }
 

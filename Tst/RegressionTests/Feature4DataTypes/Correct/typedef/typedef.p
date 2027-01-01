@@ -3,7 +3,7 @@ type compTup2 = (first: compTup1, second: seq[compTup1]);
 
 event XYZ : compTup2;
 
-machine Main {
+machine Main [buffer = queue] {
 	var compVal2 : compTup2;
 	var compVal1 : compTup1;
 	start state S1 {
@@ -13,7 +13,7 @@ machine Main {
 			compVal1.second.1 = false;
 			
 			compVal2.first = compVal1;
-			compVal2.second += (0, compVal1);
+			compVal2.second.insert(0, compVal1);
 			
 			send this, XYZ, compVal2;
 		}
@@ -21,7 +21,7 @@ machine Main {
 			assert(payload.first.first == 1);
 			assert(payload.first.second.0 == 100);
 			assert(payload.first.second.1 == false);
-			assert(sizeof(payload.second) == 1);
+			assert(payload.second.size() == 1);
 		}
 	}
 }

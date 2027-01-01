@@ -2,7 +2,7 @@ event x : (int, int);
 event a;
 event y;
 
-machine Main {
+machine Main [buffer = queue] {
 		var id: machine;
 		var part: map[int, int];
 		start state S
@@ -13,7 +13,7 @@ machine Main {
 				new M2(this);
 				CreateSMR(container, (this, false, 0));
 				receive {
-					case x : (payload: (int, int)) { part[payload.0] =  payload.1; }
+					case x (payload: (int, int)) { part[payload.0] =  payload.1; }
 				}
 				CREATECONTAINER();
 				CreateSMR(container, (this, false, 1));
@@ -28,13 +28,13 @@ machine Main {
 	}
 
 
-	machine M2
+	machine M2(payload: machine)
 	{
 		var id: machine;
 		var part: map[int, int];
 		start state S
 		{
-			entry (payload: machine) {
+			entry {
 				send payload, x, (0, 0);
 			}
 		}

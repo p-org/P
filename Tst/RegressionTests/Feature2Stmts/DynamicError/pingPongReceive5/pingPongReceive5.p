@@ -1,7 +1,7 @@
 event ping: (sender: machine, id: int);
 event pong: (id: int);
 
-machine Main {
+machine Main [buffer = queue] {
   var follower: machine;
 
   start state Init {
@@ -12,44 +12,44 @@ machine Main {
 
       if (id == 0) {
         send follower, ping, (sender=this, id=id);
-        print format ("(first) {0}: ping sent", id);
+        print f"(first) {id}: ping sent";
         receive {
-          case pong: (rsp: (id: int)) {
+          case pong (rsp: (id: int)) {
               id = rsp.id*2;
-              print format ("(first) {0}: pong received", id);
+              print f"(first) {id}: pong received";
          }
         }
       }
-      assert (id == 2), format("expected id to be 2, got {0}", id);
+      assert (id == 2), f"expected id to be 2, got {id}";
 
       while(id < 4) {
         send follower, ping, (sender=this, id=id);
-        print format ("(inside) {0}: ping sent", id);
+        print f"(inside) {id}: ping sent";
         receive {
-            case pong: (rsp: (id: int)) {
+            case pong (rsp: (id: int)) {
                 id = rsp.id;
-                print format ("(inside) {0}: pong received", id);
+                print f"(inside) {id}: pong received";
            }
         }
-        print format ("(inside) {0}: done", id);
+        print f"(inside) {id}: done";
       }
-      assert (id == 4), format("expected id to be 4, got {0}", id);
+      assert (id == 4), f"expected id to be 4, got {id}";
 
       send follower, ping, (sender=this, id=id);
-      print format ("(outside) {0}: ping sent", id);
+      print f"(outside) {id}: ping sent";
       receive {
-        case pong: (rsp: (id: int)) {
+        case pong (rsp: (id: int)) {
             id = rsp.id;
-            print format ("(outside) {0}: pong received", id);
+            print f"(outside) {id}: pong received";
           }
       }
 
-      assert (id != 5), format("expected id to be 5, got {0}", id); // error
+      assert (id != 5), f"expected id to be 5, got {id}"; // error
     }
   }
 }
 
-machine Follower {
+machine Follower [buffer = queue] {
   start state Init {
     on ping do (payload: (sender: machine, id: int)) {
       send payload.sender, pong, (id = payload.id+1,);

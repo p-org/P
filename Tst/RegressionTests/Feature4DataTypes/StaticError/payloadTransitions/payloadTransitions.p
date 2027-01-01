@@ -4,7 +4,7 @@ event mySeq : seq[int];
 event myMapSeq : (first: map[int, int], sec : seq[bool]);
 event unit;
 
-machine Main {
+machine Main [buffer = queue] {
 	var INT : int;
 	var BOOL : bool;
 	var MACH : machine;
@@ -41,7 +41,7 @@ machine Main {
 
 
 		
-		on null goto State1 with (payload: any) {
+		on idle goto State1 with (payload: any) {
 			MACH = payload;
 			INT = payload;
 		}

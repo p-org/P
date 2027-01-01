@@ -20,12 +20,12 @@ machine Main {
     {
        entry
        {
-		st += (4);
-        st += (5);
-        st -= (4);
-        st1 += (false);	
-		st1 += (true);
-		tmp = sizeof(st);
+		st.add(4);
+        st.add(5);
+        st.remove(4);
+        st1.add(false);	
+		st1.add(true);
+		tmp = st.size();
 		b = st1[1];
 		raise halt;
        }

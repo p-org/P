@@ -5,7 +5,7 @@ event F : int;
 event G: seq[int];
 event Unit;
 
-machine Main {
+machine Main [buffer = queue] {
 	var x : int;
 	start state Init {
 		entry {
@@ -18,11 +18,11 @@ machine Main {
 		entry {
 			send this, F, 10;
 			receive {
-				case F: (payload1: int) { 	
+				case F (payload1: int) { 	
 					assert(payload1 == 10);
 					send this, G, default(seq[int]);
 					receive {
-						case G : (payload2: seq[int]) { assert(sizeof(payload2) == 0); raise E;}
+						case G (payload2: seq[int]) { assert(payload2.size() == 0); raise E;}
 					}
 				}
 			}

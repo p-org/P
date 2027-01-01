@@ -24,21 +24,21 @@ machine Main {
        entry
        {
 	      /////////////////////////sequences:
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
           s1 = s;
-          s -= (0);
-		  assert(sizeof(s) == 1);   //holds
-          s -= (0);
-		  assert(sizeof(s) == 0);   //holds	
+          s.removeAt(0);
+		  assert(s.size() == 1);   //holds
+          s.removeAt(0);
+		  assert(s.size() == 0);   //holds	
 		
-		  s += (0,5);
-		  s += (0,6);
+		  s.insert(0, 5);
+		  s.insert(0, 6);
 		  assert (s[0] == 6);       //holds
 		  assert (s[1] == 5);       //holds
 		
-		  s -= (1);
-		  assert (sizeof(s) == 1);   //holds
+		  s.removeAt(1);
+		  assert (s.size() == 1);   //holds
 		
 		  if (false && (s[1] == 1)) {;};
 		  if (true || (s[1] == 1)) {;};
@@ -64,11 +64,9 @@ machine Main {
     }
 }
 
-machine XYZ {
-	var ss: seq[int];
+machine XYZ(ss: seq[int]) {
 	start state init {
-		entry (payload: seq[int]) {
-		    ss = payload;
+		entry {
 			assert(ss[0] == 3);            //holds
 		}
 		

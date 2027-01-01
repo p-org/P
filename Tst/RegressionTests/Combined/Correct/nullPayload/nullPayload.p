@@ -1,6 +1,6 @@
 event ev : any;
 
-machine Main {
+machine Main [buffer = queue] {
   start state Init {
     entry {
       send this, ev, (s = null,);

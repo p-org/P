@@ -1,7 +1,7 @@
 event ping: (sender: machine, id: int);
 event pong: (id: int);
 
-machine Main {
+machine Main [buffer = queue] {
   var follower: machine;
 
   start state Init {
@@ -12,32 +12,32 @@ machine Main {
 
       while(id < 2) {
         send follower, ping, (sender=this, id=id);
-        print format ("(inside) {0}: ping sent", id);
+        print f"(inside) {id}: ping sent";
         receive {
-            case pong: (rsp: (id: int)) {
+            case pong (rsp: (id: int)) {
                 id = rsp.id;
-                print format ("(inside) {0}: pong received", id);
+                print f"(inside) {id}: pong received";
            }
         }
-        print format ("(inside) {0}: done", id);
+        print f"(inside) {id}: done";
       }
-      assert (id == 2), format("expected id to be 2, got {0}", id);
+      assert (id == 2), f"expected id to be 2, got {id}";
 
       send follower, ping, (sender=this, id=id);
-      print format ("(outside) {0}: ping sent", id);
+      print f"(outside) {id}: ping sent";
       receive {
-        case pong: (rsp: (id: int)) {
+        case pong (rsp: (id: int)) {
             id = rsp.id;
-            print format ("(outside) {0}: pong received", id);
+            print f"(outside) {id}: pong received";
           }
       }
 
-      assert (id == 3), format("expected id to be 3, got {0}", id);
+      assert (id == 3), f"expected id to be 3, got {id}";
     }
   }
 }
 
-machine Follower {
+machine Follower [buffer = queue] {
   start state Init {
     on ping do (payload: (sender: machine, id: int)) {
       send payload.sender, pong, (id = payload.id+1,);

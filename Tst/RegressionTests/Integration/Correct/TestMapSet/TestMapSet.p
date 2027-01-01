@@ -19,7 +19,7 @@ fun ReplicateMapSet()
   mapmap[default(map[int,int])] = 1;
   setmap[default(set[int])] = 2;
 
-  print format("seqmap: {0}", seqmap[default(seq[int])]);
-  print format("mapmap: {0}", mapmap[default(map[int,int])]);
-  print format("setmap: {0}", setmap[default(set[int])]);
+  print f"seqmap: {seqmap[default(seq[int])]}";
+  print f"mapmap: {mapmap[default(map[int,int])]}";
+  print f"setmap: {setmap[default(set[int])]}";
 }

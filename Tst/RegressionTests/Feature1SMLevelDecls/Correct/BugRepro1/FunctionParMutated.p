@@ -5,7 +5,7 @@
 event Ping : int;
 event Success;
 
-machine Main {
+machine Main [buffer = queue] {
     var x: int;
 	var y: int;
     start state Ping_Init {

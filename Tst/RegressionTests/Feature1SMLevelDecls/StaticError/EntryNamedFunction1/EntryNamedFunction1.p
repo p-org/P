@@ -10,11 +10,11 @@ machine Main {
     }
 }
 
-machine m1 {
+machine m1(payload: int) {
    	start state S{
    		entry foo;
    	}
-    fun foo (payload: int){
+    fun foo (){
    		assert payload == 4;
     }
 }

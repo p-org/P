@@ -6,7 +6,7 @@ event E3;
 event E4;
 event unit;
 
-machine Main {
+machine Main [buffer = queue] {
     var ghost_machine: machine;
     start state Real_Init {
         entry {
@@ -40,11 +40,9 @@ machine Main {
 
 }
 
-machine Ghost {
-    var real_machine: machine;
+machine Ghost(real_machine: machine) [buffer = queue] {
     start state Ghost_Init {
-        entry (payload: machine) {
-	      real_machine = payload;
+        entry {
         }
         on E1 goto Ghost_S1;
     }

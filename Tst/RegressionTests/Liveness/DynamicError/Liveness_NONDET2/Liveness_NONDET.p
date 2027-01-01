@@ -8,7 +8,7 @@ event Loop;
 event Waiting;
 event Computing;
 
-machine Main {
+machine Main [buffer = queue] {
        start state WaitForUser
        {
             entry {

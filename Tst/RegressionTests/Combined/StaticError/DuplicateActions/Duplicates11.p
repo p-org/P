@@ -7,7 +7,7 @@ event a;
 event b;
 event c;
 
-machine m2 {	
+machine m2 [buffer = queue] {	
 	start state S1 {	
 	on a goto S2;
 	on b goto S1;

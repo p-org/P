@@ -1,6 +1,6 @@
-machine Main {
+machine Main(payload: int) {
     start state Init {
-        entry (payload: int) {};
+        entry {};
         exit {
             assert true;
         }

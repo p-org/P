@@ -4,7 +4,7 @@ type compMap = map[slot, compTup1];
 
 event XYZ : compMap;
 
-machine Main {
+machine Main [buffer = queue] {
 	var map1 : compMap;
 	var slot1 : slot;
 	var slot2 : slot;

@@ -6,9 +6,9 @@ machine Main {
   }
 }
 
-machine M2 {
+machine M2(payload: (n: int, s: string)) {
   start state Init {
-    entry(payload : (n: int, s: string)) {
+    entry {
     }
   }
 }

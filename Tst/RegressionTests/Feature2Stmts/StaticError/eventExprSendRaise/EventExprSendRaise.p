@@ -3,7 +3,7 @@
 event E1;
 event E2;
 
-machine Main {
+machine Main [buffer = queue] {
     var XYZ: bool;
 	var ev1: event;
 	var ev2: event;

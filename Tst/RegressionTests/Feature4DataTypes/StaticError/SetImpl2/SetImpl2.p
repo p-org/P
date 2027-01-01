@@ -20,12 +20,12 @@ machine Main {
     {
        entry
        {
-		st += (4);
-                st += (5);
-                st -= (4);
-                st1 += (false);	
-		tmp = sizeof(st);
-		st2 += (st1);  // Type mismatch
+		st.add(4);
+                st.add(5);
+                st.remove(4);
+                st1.add(false);	
+		tmp = st.size();
+		st2.add(st1);  // Type mismatch
        }
     }
 }

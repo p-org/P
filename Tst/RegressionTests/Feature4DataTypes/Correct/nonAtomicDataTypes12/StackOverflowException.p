@@ -52,40 +52,40 @@ machine Main {
 		  assert (ts.b == 4);     //holds
 		
 	      /////////////////////////sequences of int/any:
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
 
-          s -= (0);
-		  assert(sizeof(s) == 1);   //holds
+          s.removeAt(0);
+		  assert(s.size() == 1);   //holds
 		  //assert (s[1] == 1);        //"index out-of-bounds" error by zinger and runtime
-          s -= (0);
-		  assert(sizeof(s) == 0);   //holds	
+          s.removeAt(0);
+		  assert(s.size() == 0);   //holds	
 		  //s -= (0);                 //Zing/runtime error
 		
-		  s += (0,5);
-		  s += (0,6);
+		  s.insert(0, 5);
+		  s.insert(0, 6);
 		  assert (s[0] == 6);       //holds
 		  assert (s[1] == 5);       //holds
 		
-		  s -= (1);
-		  assert (sizeof(s) == 1);   //holds
+		  s.removeAt(1);
+		  assert (s.size() == 1);   //holds
 		
-		  s += (0,1);
+		  s.insert(0, 1);
 		  assert(s[0] == 1);       //holds
 		  s[0] = 2;
 		  assert(s[0] ==2);        //holds
 		  i = 0;
 		  assert(s[i] == 2);       //holds
 		
-		  s1 += (0,true);
-		  s1 += (1,false);
+		  s1.insert(0, true);
+		  s1.insert(1, false);
 		  //s1 += (1,1);
-		  assert (sizeof(s1) == 2);   //holds
-		  s1 += (0,1);             //OK
+		  assert (s1.size() == 2);   //holds
+		  s1.insert(0, 1);             //OK
 		
-		  s5 += (0, true);
-		  s5 += (1, false);
-		  assert (sizeof(s5) == 2);   //holds
+		  s5.insert(0, true);
+		  s5.insert(1, false);
+		  assert (s5.size() == 2);   //holds
 		
 		  s1 = s;
 		  assert(s1[0] == 2);        //holds
@@ -93,13 +93,13 @@ machine Main {
 		  /////////////////////////maps:
 		  m1[0] = 1;
 		  assert (0 in m1);      //holds
-		  i = keys(m1)[0];
+		  i = m1.keys()[0];
 		  assert(i == 0);        //holds
 		  assert(m1[0] == 1);    //holds
 		  m1[0] = 2;
 		  assert(m1[0] == 2);    //holds
-		  m1 -= (0);
-		  assert (sizeof(m1) == 0);  //holds
+		  m1.remove(0);
+		  assert (m1.size() == 0);  //holds
 		  m1[0] = 2;
 		  i = 0;
 		  assert(m1[i] == 2);    //holds
@@ -107,71 +107,71 @@ machine Main {
 		
 		  m3[0] = true;
 		  m3[2] = false;
-		  assert (sizeof(m3) == 2);  //holds
+		  assert (m3.size() == 2);  //holds
 		
 		  m4 = m1;
 		  assert (m4[i] == 2);          //holds
 		
 		  /////////////////////////sequence of non-atomic types:
 		  ////seq of seq's:
-		  s3 += (0,s5);
-		  s3 += (1,s1);
+		  s3.insert(0, s5);
+		  s3.insert(1, s1);
 		  assert (s3[0] == s5);                  //holds
 		  assert (s3[1] == s1);                  //holds
 		  assert (s3[1][0] == 2);              //holds
 		
 		  s3[1] = s5;
 		  assert (s3[1][0] == true);          //holds
-		  assert (sizeof(s3) == 2);           //holds
+		  assert (s3.size() == 2);           //holds
 		
-		  s3 -= (1);
-		  s3 -= 0;
-		  assert (sizeof(s3) == 0);   //holds
+		  s3.removeAt(1);
+		  s3.removeAt(0);
+		  assert (s3.size() == 0);   //holds
 		
 		  ////seq of maps:
-		  s6 += (0,m1);
+		  s6.insert(0, m1);
 		  assert (s6[0] == m1);      //holds
 		  assert (s6[0][0] == 2);    //holds
-		  s6 += (1,m3);
-		  assert (sizeof(s6) == 2);   //holds
-		  assert (keys(s6[0])[1] == 1);  //holds
+		  s6.insert(1, m3);
+		  assert (s6.size() == 2);   //holds
+		  assert (s6[0].keys()[1] == 1);  //holds
 		
 		  assert (s6[1][2] == false);     //holds
 		  s6[1][2] = true;
 		  assert (s6[1][2] == true);     //holds
 		
 		  s6[1][3] = true;               //OK
-		  assert (sizeof(s6[1]) == 3);   //holds
+		  assert (s6[1].size() == 3);   //holds
 		
 		  s6[1] = m1;
 		  assert (s6[1][0] == 2);       //holds
 		
 		  /////////////////////////sequence as payload:
-		  s2 += (0,1);
-          s2 += (0,3);
+		  s2.insert(0, 1);
+          s2.insert(0, 3);
 	      mac = new XYZ(s2);
 		
 		  ////////////////////////tuple (a: seq [int], b: map[int, seq[int]]):
-		  s7 += (0,1);
+		  s7.insert(0, 1);
 		  tmp3[0] = s7;
 		  t = (a = s7, b = tmp3);
-		  assert (sizeof(t.a) == 1);      //holds
+		  assert (t.a.size() == 1);      //holds
 		
-		  t.a += (0,2);
+		  t.a.insert(0, 2);
 		  assert ( t.a[0] == 2 );         //holds
-		  assert (sizeof(t.a) == 2);      //holds
+		  assert (t.a.size() == 2);      //holds
 		
-		  t.a += (1,3);
+		  t.a.insert(1, 3);
 		  assert ( t.a[1] == 3 );         //holds
 		  assert ( t.a[2] == 1 );         //holds
-		  assert (sizeof(t.a) == 3);      //holds
+		  assert (t.a.size() == 3);      //holds
 		
-		  t.a += (0,5);
+		  t.a.insert(0, 5);
 		  assert ( t.a[0] == 5 );         //holds
 		  assert ( t.a[1] == 2 );         //holds
 		  assert ( t.a[3] == 1 );         //holds
 		
-		  assert ( sizeof(t.a) == 4 );     //holds
+		  assert ( t.a.size() == 4 );     //holds
 		
 		  assert (t.b == tmp3);         //holds
 		  assert (t.b[0] == s7);        //holds
@@ -187,9 +187,9 @@ machine Main {
 		  m5[1] = false;
 		  m5[2] = 2;
 		  m5[3] = true;
-		  i = keys(m5)[0];
+		  i = m5.keys()[0];
 		  assert (i == 0);           //holds
-		  i = keys(m5)[3];
+		  i = m5.keys()[3];
 		  assert (i == 3);           //holds
 		
 		  m6 = m5;
@@ -210,13 +210,13 @@ machine Main {
 		
 		  ////////////////////////map: [bool, seq[(a: int, b: int)]]
 		  //var s4, s8: seq[(int,int)];
-		  s4 += (0,(a=0,b=0));
-		  s4 += (1,(a=1,b=1));
-		  s4 += (2, (a=2,b=2));
+		  s4.insert(0, (a=0,b=0));
+		  s4.insert(1, (a=1,b=1));
+		  s4.insert(2, (a=2,b=2));
 		
-		  s8 += (0,(a=1,b=1));
-		  s8 += (1,(a=2,b=2));
-		  s8 += (2,(a=3,b=3));
+		  s8.insert(0, (a=1,b=1));
+		  s8.insert(1, (a=2,b=2));
+		  s8.insert(2, (a=3,b=3));
 		
 		  m7[true] = s4;
 		  m7[false] = s8;
@@ -267,11 +267,9 @@ machine Main {
     }
 }
 
-machine XYZ {
-	var ss: seq[int];
+machine XYZ(ss: seq[int]) {
 	start state init {
-		entry (payload: seq[int]) {
-		    ss = payload;
+		entry {
 			assert(ss[0] == 3);            //holds
 		}
 		

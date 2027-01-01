@@ -6,11 +6,11 @@ machine Main {
 
     fun reverse(l:seq[int]):seq[int] {
         i = 0;
-        s = sizeof(l);
+        s = l.size();
         while (i < s) {
             t = l[i];
-            l -= (i);
-            l += (0, t);
+            l.removeAt(i);
+            l.insert(0, t);
             i = i + 1;
         }
 
@@ -22,7 +22,7 @@ machine Main {
         while (swapped) {
             i = 0;
             swapped = false;
-            while (i < sizeof(l) - 1) {
+            while (i < l.size() - 1) {
                 if (l[i] > l[i+1]) {
                     t = l[i];
                     l[i] = l[i+1];
@@ -38,7 +38,7 @@ machine Main {
 
     fun IsSorted(l:seq[int]):bool {
         i = 0;
-        while (i < sizeof(l) - 1) {
+        while (i < l.size() - 1) {
             if (l[i] > l[i+1])
                 return false;
             i = i + 1;
@@ -51,12 +51,12 @@ machine Main {
         entry {
             i = 0;
             while (i < 10) {
-                rev += (0, i);
-                sorted += (sizeof(sorted), i);
+                rev.insert(0, i);
+                sorted.append(i);
                 i = i + 1;
             }
 
-            assert(sizeof(rev) == 10);
+            assert(rev.size() == 10);
             // Assert that simply reversing the list produces a sorted list
             sorted = reverse(rev);
             //assert(sizeof(sorted) == 10);
@@ -66,7 +66,7 @@ machine Main {
             assert(!b);
             // Assert that BubbleSort returns the sorted list
             sorted = BubbleSort(rev);
-            assert(sizeof(sorted) == 10);
+            assert(sorted.size() == 10);
             b = IsSorted(sorted);
             assert(b);
             b = IsSorted(rev);

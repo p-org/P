@@ -4,7 +4,7 @@ event myNmTuple : (first:int, sec:bool);
 event mySeq : seq[int];
 event myMapSeq : (first: map[int, int], sec : seq[bool]);
 
-machine Main {
+machine Main [buffer = queue] {
 	var INT : int;
 	var BOOL : bool;
 	var MACH : machine;
@@ -33,9 +33,9 @@ machine Main {
 		entry {
 			m[0] = 1;
 			m[1] = 2;
-			s += (0, true);
-			s += (1, false);
-			s += (2, true);
+			s.insert(0, true);
+			s.insert(1, false);
+			s.insert(2, true);
 			send this, myTuple, (1, true);
 			send this, myNmTuple, (first = 0, sec = false);
 			send this, myMapSeq, (first = m, sec = s);

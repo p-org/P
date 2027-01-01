@@ -6,7 +6,7 @@ event E2;
 event E3;
 event unit;
 
-machine Main {
+machine Main [buffer = queue] {
     var XYZ: bool;  //init with "false"
     start state Real1_Init {
 		ignore E1;
@@ -16,7 +16,7 @@ machine Main {
 		on unit do { send this, E1;
 		             send this, E2;
 		             send this, E3;
-					 receive { case E3 : { XYZ = true; } }
+					 receive { case E3 { XYZ = true; } }
 						}
 		on E2 do Action2;
 

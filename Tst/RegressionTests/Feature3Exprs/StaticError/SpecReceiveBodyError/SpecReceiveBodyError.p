@@ -16,7 +16,7 @@ spec Watcher observes E {
     start state Init {
         on E do (p: int) {
             receive {
-                case UndeclaredEvt: (q: int) {
+                case UndeclaredEvt (q: int) {
                     var x: bool;
                     x = "str";
                 }

@@ -2,7 +2,7 @@ event x : (event, int);
 event a : int;
 event y;
 
-machine Main {
+machine Main [buffer = queue] {
 		var id: machine;
 		start state S
 		{

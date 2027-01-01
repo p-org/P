@@ -6,7 +6,7 @@ event Done;
 event Waiting : int;
 event Computing;
 
-machine Main {
+machine Main [buffer = queue] {
        start state Init {
 			entry { raise Unit; }
 			on Unit goto WaitForUser;

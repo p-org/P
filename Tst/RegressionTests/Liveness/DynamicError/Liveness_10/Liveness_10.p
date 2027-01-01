@@ -6,7 +6,7 @@ event Done;
 event Waiting;
 event Computing;
 
-machine Driver {
+machine Driver [buffer = queue] {
        start state WaitForUser
        {
             entry {
@@ -43,7 +43,10 @@ spec WatchDog observes Computing, Waiting
 }
 
 // asserts the liveness monitor
-test tcLiveness [main = Driver]:
-  assert WatchDog in { Driver };
+test tcLiveness {
+  system { Driver };
+  main Driver;
+  check WatchDog;
+}
 
 

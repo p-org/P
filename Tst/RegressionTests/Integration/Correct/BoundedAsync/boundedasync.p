@@ -4,7 +4,7 @@ event myCount:int;
 event Req;
 event Resp;
 
-machine Main {
+machine Main [buffer = queue] {
 	var p1:machine;
 	var p2:machine;
 	var p3:machine;
@@ -44,15 +44,13 @@ machine Main {
     }
 }
 
-machine Process {
+machine Process(parent: machine) [buffer = queue] {
 	var count:int;
-	var parent:machine;
 	var other1:machine;
 	var other2:machine;
 	
         start state _init {
-			entry (payload: machine) {
-				  parent = payload;
+			entry {
 				  raise unit;
 			}
             on unit goto inits;

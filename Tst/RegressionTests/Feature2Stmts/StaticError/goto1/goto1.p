@@ -21,7 +21,7 @@ fun F1(m: machine)
 	goto UndefState;            //error: "undefined state"
 }
 
-machine Main {
+machine Main [buffer = queue] {
 	   start state Init {
 		  entry {
 			 goto T, true;     //error: "invalid payload type in goto"

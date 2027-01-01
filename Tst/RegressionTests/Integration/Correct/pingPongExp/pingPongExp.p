@@ -12,19 +12,15 @@ machine Main {
     entry {
       Follower0 = new Follower();
       Follower1 = new Follower();
-      Controller = new Controller((_follower0 = Follower0, _follower1 = Follower1));
+      Controller = new Controller(Follower0 = Follower0, Follower1 = Follower1);
     }
   }
 }
 
-machine Controller {
-  var Follower0: machine;
-  var Follower1: machine;
+machine Controller(Follower0: machine, Follower1: machine) [buffer = queue] {
 
   start state Init {
-    entry (payload: (_follower0: machine, _follower1: machine)) {
-      Follower0 = payload._follower0;
-      Follower1 = payload._follower1;
+    entry {
       goto Send;
     }
   }
@@ -46,7 +42,7 @@ machine Controller {
   state Done {}
 }
 
-machine Follower {
+machine Follower [buffer = queue] {
   start state Init {
     on ping0 do (sender: machine) {
       send sender, pong0;

@@ -2,7 +2,7 @@ event Ping : machine;
 event Pong;
 event Success;
 
-machine Main {
+machine Main [buffer = queue] {
     var pongId: machine;
 
     start state Ping_Init {
@@ -28,7 +28,7 @@ machine Main {
     state Done { }
 }
 
-machine PONG {
+machine PONG [buffer = queue] {
     start state Pong_WaitPing {
         entry { }
         on Ping goto Pong_SendPong;

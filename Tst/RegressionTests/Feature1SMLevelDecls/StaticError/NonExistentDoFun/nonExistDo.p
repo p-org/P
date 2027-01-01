@@ -6,7 +6,7 @@ event d;
 event e;
 
 
-machine Main {
+machine Main [buffer = queue] {
 	var x: int;
 	start state Init {
 		entry {

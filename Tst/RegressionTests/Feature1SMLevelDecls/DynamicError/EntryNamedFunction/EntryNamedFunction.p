@@ -12,7 +12,7 @@ machine Main {
     }
 }
 
-machine m1 {
+machine m1(payload: int) [buffer = queue] {
    	start state S{
    		entry foo1;
 
@@ -20,18 +20,18 @@ machine m1 {
           assert false;
         }
    	}
-    fun foo1 (payload: int){
+    fun foo1 (){
    		assert payload != 4;
     }
     
 }
 
 
-machine m2 {
+machine m2(payload: machine) {
     start state S{
         entry foo2;
     }
-    fun foo2 (payload: machine){
+    fun foo2 (){
         send payload,E0;
     }
 }

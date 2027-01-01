@@ -8,7 +8,7 @@ type TUP = (first: int, second: int);
 fun PrintTime() {
 	//something here
 }
-machine Main {
+machine Main [buffer = queue] {
 	var cl: machine;
 	var randomTup : TUP;
 	start state Init{
@@ -27,14 +27,12 @@ machine Main {
 	}
 }
 
-machine client
+machine client(sr: machine) [buffer = queue]
 {
-	var sr: machine;
 	var tmr: machine;
 	var counter: int;
 	start state Init{
-		entry (arg: machine){
-			sr = arg;
+		entry{
 			tmr = new Timer(this);
 			counter = 0;
 			raise unit;
@@ -63,7 +61,7 @@ machine client
 			send sr, req;
 			counter = counter + 1;
 			receive {
-				case resp: (arg: TUP){ /*UpdateTuple(arg);*/ }
+				case resp (arg: TUP){ /*UpdateTuple(arg);*/ }
 			}
 			raise next;
 		}

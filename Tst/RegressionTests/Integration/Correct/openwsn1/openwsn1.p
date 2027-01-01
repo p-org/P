@@ -51,29 +51,28 @@ machine Main {
 			N3 = new OpenWSN_Mote(2);
 			N4 = new OpenWSN_Mote(1);
 			//initalize the slot machine
-			templ += (0, N1); templ += (0, N2); templ += (0, N3); templ += (0, N4);
+			templ.insert(0, N1); templ.insert(0, N2); templ.insert(0, N3); templ.insert(0, N4);
 			slotT = new SlotTimerMachine(templ);
-			templ -= 0; templ -= 0; templ -= 0; templ -= 0; assert(sizeof(templ) == 0);
+			templ.removeAt(0); templ.removeAt(0); templ.removeAt(0); templ.removeAt(0); assert(templ.size() == 0);
 			//initialize the connection
-			templ += (0, N2);
+			templ.insert(0, N2);
 			send N1, Initialize, (slotT,templ);
-			templ -= 0; assert(sizeof(templ) == 0);
-			templ += (0, N1); templ += (0, N3); templ += (0, N4);
+			templ.removeAt(0); assert(templ.size() == 0);
+			templ.insert(0, N1); templ.insert(0, N3); templ.insert(0, N4);
 			send N2, Initialize, (slotT,templ);
-			templ -= 0; templ -= 0; templ -= 0; assert(sizeof(templ) == 0);
-			templ += (0, N2); templ += (0, N4);
+			templ.removeAt(0); templ.removeAt(0); templ.removeAt(0); assert(templ.size() == 0);
+			templ.insert(0, N2); templ.insert(0, N4);
 			send N3, Initialize, (slotT,templ);
-			templ -= 0; templ -= 0; assert(sizeof(templ) == 0);
-			templ += (0, N2); templ += (0, N3);
+			templ.removeAt(0); templ.removeAt(0); assert(templ.size() == 0);
+			templ.insert(0, N2); templ.insert(0, N3);
 			send N4, Initialize, (slotT,templ);
-			templ -= 0; templ -= 0; assert(sizeof(templ) == 0);			
+			templ.removeAt(0); templ.removeAt(0); assert(templ.size() == 0);			
 		}
 	}
 
 }
-machine OpenWSN_Mote {
+machine OpenWSN_Mote(myRank: int) [buffer = queue] {
 	//my ID
-	var myRank:int;
 	//temp variable
 	var temp: int;
 	var check : bool;
@@ -93,9 +92,8 @@ machine OpenWSN_Mote {
 	start state init_mote {
 		defer newSlot;
 		ignore Data;
-		entry (payload: int){
+		entry{
 			//init the connections
-			myRank = payload;
 			myTimeParent = (null as machine, 10000);
 			lastSynched = 0;	
 		
@@ -143,7 +141,7 @@ machine OpenWSN_Mote {
 		if(target == null)
 		{
 			//choose non-det
-			i = sizeof(myNeighbours) - 1;
+			i = myNeighbours.size() - 1;
 			while(i>= 0)
 			{
 				if($)
@@ -223,7 +221,7 @@ machine OpenWSN_Mote {
 				
 			send slotTimer, endSlot;
 		}}
-		on null goto WaitForNewSlot with
+		on idle goto WaitForNewSlot with
 		{
 			send slotTimer, endSlot;
 		}
@@ -250,14 +248,12 @@ machine OpenWSN_Mote {
 	
 }
 
-machine SlotTimerMachine {
-	var AllMotes:seq[machine];
+machine SlotTimerMachine(AllMotes: seq[machine]) [buffer = queue] {
 	var i: int;
 	var counter: int;
 	start state init{
-		entry (payload : seq[machine]){
+		entry{
 			counter = 0;
-			AllMotes = payload;
 			raise Local;
 		}
 		on Local goto SendNewSlot;
@@ -265,7 +261,7 @@ machine SlotTimerMachine {
 	
 	state SendNewSlot {
 		entry {
-			i = sizeof(AllMotes) - 1;
+			i = AllMotes.size() - 1;
 			while(i>=0)
 			{
 				send AllMotes[i], newSlot, (true, (null as machine, null as machine));
@@ -278,7 +274,7 @@ machine SlotTimerMachine {
 	
 	fun increaseCounter() {
 		counter = counter + 1;
-		if(counter == sizeof(AllMotes))
+		if(counter == AllMotes.size())
 		{
 			counter = 0;
 			raise Local;

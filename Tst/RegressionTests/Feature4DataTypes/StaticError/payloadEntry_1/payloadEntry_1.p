@@ -3,7 +3,7 @@ event myNmTuple : (first:int, sec:bool);
 event mySeq : seq[int];
 event myMapSeq : (first: map[int, int], sec : seq[bool]);
 
-machine Main {
+machine Main [buffer = queue] {
 	var INT : int;
 	var BOOL : bool;
 	var MACH : machine;
@@ -25,7 +25,7 @@ machine Main {
 			BOOL = payload.sec[2];
 		}
 		
-		on null goto State2;
+		on idle goto State2;
 	}
 	
 	state State3 {

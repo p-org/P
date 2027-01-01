@@ -4,7 +4,7 @@ event PING : machine;
 event PONG;
 event SUCCESS;
 
-machine Main {
+machine Main [buffer = queue] {
     var server: machine;
 	var XYZ: bool;
     start state Init {
@@ -34,7 +34,7 @@ machine Main {
     }
 }
 
-machine Server {
+machine Server [buffer = queue] {
     start state WaitPing {
         on PING goto SendPong;
     }

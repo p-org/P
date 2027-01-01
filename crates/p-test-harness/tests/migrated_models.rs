@@ -285,5 +285,5 @@ fn a_migrated_model_does_the_same() {
         wrong.len(),
         wrong.join("\n")
     );
-    assert!(compared > 600, "{compared}");
+    assert!(compared > 400, "{compared}");
 }

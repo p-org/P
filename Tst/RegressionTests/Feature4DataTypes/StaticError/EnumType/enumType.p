@@ -48,7 +48,7 @@ machine Main {
 		  assert t1 == default(Tuple);
 		
 		  assert v1 == default(SeqFoo);
-		  assert sizeof(v1) == 0;
+		  assert v1.size() == 0;
 		
 		  /////////////////////////tuples of enum type:
 		  t1 = (x = foo1, y = bar2);
@@ -64,55 +64,55 @@ machine Main {
 		  //assert t1.x == foo1 && t1.y == bar2;
 		
 	      /////////////////////////sequences with enum type:
-		  v1 += (0, foo1);
-		  v1 += (1, foo2);
+		  v1.insert(0, foo1);
+		  v1.insert(1, foo2);
 		  v3 = v1;
-		  v1 -= (1);
+		  v1.removeAt(1);
 		
-		  v1 += (0, foo3);
-		  v1 += (0, foo4);
-		  v1 -= (1);
+		  v1.insert(0, foo3);
+		  v1.insert(0, foo4);
+		  v1.removeAt(1);
 		  assert (foo3 in v1);             //error: "assert" expects a boolean value", "in" expects a map"
 		  //Removal of 5th element from sequence of size 1:
-		  v1 -= (5,7);               //static error: "index must be an integer"
+		  v1.removeAt((5,7));               //static error: "index must be an integer"
 		
 		  v1 = default(SeqFoo);
-		  v1 += (0,foo1);
+		  v1.insert(0, foo1);
 		  v1[0] = foo2;
 		  v1[true] = foo3;           //error
-		  v1 += (1,null);           //error
-		  v1 -= (foo() - 1);         //OK
+		  v1.insert(1, null);           //error
+		  v1.removeAt(foo() - 1);         //OK
 		
 		  /////////////////////////sequence of enum type as payload:
 		  v1 = default(SeqFoo);
-		  v1 += (0,foo1);
-          v1 += (0,foo3);
+		  v1.insert(0, foo1);
+          v1.insert(0, foo3);
 	      mac = new XYZ(v1);
 		
 		  /////////////////////////map with sequences of enum type:
 		  v1 = default(SeqFoo);
-		  v1 += (0,foo1);
-		  v1 += (1,foo2);
+		  v1.insert(0, foo1);
+		  v1.insert(1, foo2);
 		  t2[0] = v1;
 		  //assert t2[0][0] == foo1 && t2[0][1] = foo2;    //holds
 		  //assert 0 in t2;                                //holds
-		  i = keys(t2)[0];
+		  i = t2.keys()[0];
 		  //assert(i == 0);                               //holds
 		  //assert values(t2)[0][0] == foo1;                //holds
 		  //assert t2[0][0] == foo1;                     //holds
 		  //assert sizeof(t2) == 1;                     //holds
-		  t2 -= (0);
+		  t2.remove(0);
 		  //assert sizeof(t2) == 0;                     //holds
 		  //i = 0;
 		  assert t2[i] == v1;                            //holds
 
 		  v3 = default(SeqFoo);
-		  v3 += (0,foo3);
-		  v3 += (1,foo4);
+		  v3.insert(0, foo3);
+		  v3.insert(1, foo4);
 		  t2[1] = v3;	
 		  //assert sizeof(t2) == 2;                     //holds
 		  //assert t2[1][0] == foo3 && t2[1][1] = foo4;    //holds
-		  t2 -= (1);
+		  t2.remove(1);
 		  //assert sizeof(t2) == 1;                     //holds
 		
 		  ////////////////////////sequence of maps (casting any => map[int, SeqFoo] is involved)
@@ -120,16 +120,16 @@ machine Main {
 		  //var t2: MapIntSeqFoo;
 		  //type MapIntSeqFoo = map[int, SeqFoo];
 		  v1 = default(SeqFoo);
-		  v1 += (0,foo1);
-		  v1 += (1,foo2);
+		  v1.insert(0, foo1);
+		  v1.insert(1, foo2);
 		  t2[0] = v1;
 		  v3 = default(SeqFoo);
-		  v3 += (0,foo3);
-		  v3 += (1,foo4);
+		  v3.insert(0, foo3);
+		  v3.insert(1, foo4);
 		  t2[1] = v3;
 		
 		  s6 = default(seq[any]);
-		  s6 += (0,t2);                        //OK
+		  s6.insert(0, t2);                        //OK
 		  t2 = default(MapIntSeqFoo);
 		  t2 = s6[0];                  //error
 		
@@ -138,10 +138,10 @@ machine Main {
 		
 		  ////////////////////////////map of sequences of enum type
 		  v1 = default(SeqFoo);
-		  v1 += (0,foo1);
+		  v1.insert(0, foo1);
 		  v1[1] = foo2;
 		  v3 = default(SeqFoo);
-		  v3 += (0,foo3);
+		  v3.insert(0, foo3);
 		  v3[1] = foo4;
 		  //t2 += (0, v1);
 		  //t2 += (1,v3);
@@ -181,11 +181,9 @@ machine Main {
 	}
 }
 
-machine XYZ {
-	var ss: SeqFoo;
+machine XYZ(ss: SeqFoo) {
 	start state init {
-		entry (payload: SeqFoo) {
-		    ss = payload;
+		entry {
 			//assert(ss[0] == foo3);            //holds
 		}	
 	}

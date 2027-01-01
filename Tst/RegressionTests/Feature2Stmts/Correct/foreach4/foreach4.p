@@ -8,16 +8,15 @@
 
  	start state Init {
  		entry {
- 			var iter: int;
  			var sum: int;
- 			ss += (100);
- 			ss += (134);
- 			ss += (123);
- 			ss += (245);
+ 			ss.add(100);
+ 			ss.add(134);
+ 			ss.add(123);
+ 			ss.add(245);
 
- 			foreach(iter in ss)
+ 			for(iter in ss)
  			{
- 			    print format ("Iter = {0}, Sum = {1}", iter, sum);
+ 			    print f"Iter = {iter}, Sum = {sum}";
  			    assert sum <= 100, "Incorrect sum inside loop";
  				if (iter == 134) {
  				    continue;
@@ -28,7 +27,7 @@
  				}
  			}
 
-            print format ("Final Sum = {0}", sum);
+            print f"Final Sum = {sum}";
  			assert sum == 223, "Incorrect sum outside loop";
  		}
  	}

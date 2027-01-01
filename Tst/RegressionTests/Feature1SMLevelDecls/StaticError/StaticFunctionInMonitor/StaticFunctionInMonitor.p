@@ -23,4 +23,8 @@ machine Main {
 	}
 }
 
-test X [main=Main]: assert M in {Main};
+test X {
+  system {Main};
+  main Main;
+  check M;
+}

@@ -29,11 +29,9 @@ event goEnd;
 /*
 All the external APIs which are called by the protocol
 */
-machine Timer {
-	var target: machine;
+machine Timer(target: machine) [buffer = queue] {
 	start state Init {
-		entry (payload: machine) {
-			target = payload;
+		entry {
 			raise(Unit);
 		}
 		on Unit goto Loop;
@@ -63,16 +61,14 @@ machine Timer {
 	}
 }
 
-machine Replica {
-	var coordinator: machine;
+machine Replica(coordinator: machine) [buffer = queue] {
     var dataValues: map[int,int];
 	var pendingWriteReq: (seqNum: int, key: int, val: int);
 	var lastSeqNum: int;
 	var shouldCommit : bool;
 	
     start state Init {
-	    entry (payload : machine){
-			coordinator = payload;
+	    entry{
 			lastSeqNum = 0;
 			raise Unit;
 		}
@@ -121,10 +117,9 @@ machine Replica {
 	}
 }
 
-machine Coordinator {
+machine Coordinator(numReplicas: int) [buffer = queue] {
 	var dataValues: map[int,int];
 	var replicas: seq[machine];
-	var numReplicas: int;
 	var i: int;
 	var pendingWriteReq: (client: machine, key: int, val: int);
 	var replica: machine;
@@ -134,13 +129,12 @@ machine Coordinator {
 	var key: int;
 	var readResult: (bool, int);
 	start state Init {
-		entry (payload : int) {
-			numReplicas = payload;
+		entry {
 			assert (numReplicas > 0);
 			i = 0;
 			while (i < numReplicas) {
 				replica = new Replica(this);
-				replicas += (i, replica);
+				replicas.insert(i, replica);
 				i = i + 1;
 			}
 			currSeqNum = 0;
@@ -159,11 +153,11 @@ machine Coordinator {
 			if($)
 				send replicas[0], READ_REQ_REPLICA, key;
 			else
-				send replicas[sizeof(replicas) - 1], READ_REQ_REPLICA, key;
+				send replicas[replicas.size() - 1], READ_REQ_REPLICA, key;
 			receive
 			{
-				case REP_READ_FAIL : { readResult = (true, -1); }
-				case REP_READ_SUCCESS : (payload1 : int) { readResult = (false, payload1); }
+				case REP_READ_FAIL { readResult = (true, -1); }
+				case REP_READ_SUCCESS (payload1 : int) { readResult = (false, payload1); }
 			}
 			if(readResult.0)
 				raise(READ_FAIL);
@@ -185,7 +179,7 @@ machine Coordinator {
 	fun DoWrite(pendingWriteReq : (client:machine, key:int, val:int)) {
 		currSeqNum = currSeqNum + 1;
 		i = 0;
-		while (i < sizeof(replicas)) {
+		while (i < replicas.size()) {
 			send replicas[i], REQ_REPLICA, (seqNum=currSeqNum, key =pendingWriteReq.key, val=pendingWriteReq.val);
 			i = i + 1;
 		}
@@ -202,7 +196,7 @@ machine Coordinator {
 
 	fun DoGlobalAbort() {
 		i = 0;
-		while (i < sizeof(replicas)) {
+		while (i < replicas.size()) {
 			send replicas[i], GLOBAL_ABORT, currSeqNum;
 			i = i + 1;
 		}
@@ -212,7 +206,7 @@ machine Coordinator {
 	state CountVote {
 		entry (payload: any) {
 			if (i == 0) {
-				while (i < sizeof(replicas)) {
+				while (i < replicas.size()) {
 					send replicas[i], GLOBAL_COMMIT, currSeqNum;
 					i = i + 1;
 				}
@@ -258,16 +252,14 @@ machine Coordinator {
 	}
 }
 
-machine Client {
-    var coordinator: machine;
+machine Client(coordinator: machine, payload_1: int) [buffer = queue] {
 	var mydata : int;
 	var counter : int;
 
 	
 	start state Init {
-	    entry (payload :(machine, int)){
-	        coordinator = payload.0;
-			mydata = payload.1;
+	    entry{
+			mydata = payload_1;
 			counter = 0;
 			raise(Unit);
 		}
@@ -306,8 +298,8 @@ machine Main {
     start state Init {
 	    entry {
 	        coordinator = new Coordinator(2);
-			new Client((coordinator, 100));
-			new Client((coordinator, 200));
+			new Client(coordinator, 100);
+			new Client(coordinator, 200);
 		}
 	}
 }

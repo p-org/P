@@ -125,8 +125,8 @@ machine Main {
 		  assert (mac == a);           //holds
 		
 		  ////////////////////////// map vs seq:
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
 		  m1 = s as map[int,int];   //error	
 		  m1[0] = 1;
 		  m1[1] = 2;
@@ -145,8 +145,8 @@ machine Main {
 		  s = a as seq[int];         //dynamic error: "value must be a member of type"
 
 
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
 		  a = s;                      //OK
 		  a += (0,2);                   //error
 		  ////////////////////////// tuple vs any:
@@ -183,8 +183,8 @@ machine Main {
 		  tt = (1,1);
 		  s = tt as seq[int];   //error
 		  s = default(seq[int]);
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
 		  tt = s as (int, int);     //error
 
 		  ////////////////////////// Casts in event payload:
@@ -209,8 +209,8 @@ machine Main {
 		  send mac, ET2, (a = 2, b = false);  //OK
 		  /////////////////////////////////////// seq payload:
 		  s = default(seq[int]);
-		  s += (0, 1);
-          s += (1, 2);
+		  s.insert(0, 1);
+          s.insert(1, 2);
 		  send mac, ESEQ1, s;                 //OK
 		
 		  s1 = s;
@@ -236,7 +236,7 @@ machine Main {
     }
 }
 
-machine XYZ {
+machine XYZ [buffer = queue] {
 	var ss: seq[int];
 	var yt: int;
 	var bt: bool;

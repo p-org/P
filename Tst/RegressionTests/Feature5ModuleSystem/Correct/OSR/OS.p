@@ -1,4 +1,4 @@
-machine SwitchMachine
+machine SwitchMachine [buffer = queue]
 sends eSwitchStatusChange;
 {
 	var Driver: OSRDriverInterface;
@@ -23,7 +23,7 @@ sends eSwitchStatusChange;
     }
 }
 
-machine LEDMachine
+machine LEDMachine [buffer = queue]
 sends eTransferSuccess, eTransferFailure;
 {
 	var Driver: OSRDriverInterface;
@@ -72,7 +72,7 @@ sends eTransferSuccess, eTransferFailure;
 	}
 }
 
-machine TimerMachine
+machine TimerMachine [buffer = queue]
 sends eTimerFired, eStoppingFailure, eStoppingSuccess;
 {
 	var Driver : OSRDriverInterface;

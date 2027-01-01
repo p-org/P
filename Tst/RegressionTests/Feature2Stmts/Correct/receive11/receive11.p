@@ -22,7 +22,7 @@ machine A {
 	}
 }
 
-machine Main {
+machine Main [buffer = queue] {
 	var x : int;
 	var m : machine;
 	start state Init {
@@ -36,12 +36,16 @@ machine Main {
 		entry {
 			send this, G;
 			receive {
-				case G: { send this, E, 10; m = new A();}
+				case G { send this, E, 10; m = new A();}
 			}
 		}
 		on E do (payload: int) {}
 	}
 }
 
-test DefaultImpl [main=Main]: assert M in { Main, A };
+test DefaultImpl {
+  system { Main, A };
+  main Main;
+  check M;
+}
 

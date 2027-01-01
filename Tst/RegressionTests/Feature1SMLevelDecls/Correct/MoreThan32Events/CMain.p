@@ -64,7 +64,7 @@ event E11;
 event E12;
 event E13;
 
-machine DownloadManagerMachine {
+machine DownloadManagerMachine [buffer = queue] {
     start state Begin
     {
     on BeginDownload do {}
@@ -83,7 +83,7 @@ machine DownloadManagerMachine {
     state CloneArtifactPart
     {
 	on halt do {}
-	on null do {}
+	on idle do {}
     on CancelDownload do {}
     on ClonePartFromArtifactOperationComplete do {}
     on BeginDownloadInternal do {}
@@ -125,7 +125,7 @@ machine DownloadManagerMachine {
 
 
 
-machine Main {
+machine Main [buffer = queue] {
 	    // Fields:
 
 

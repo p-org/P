@@ -3,16 +3,16 @@ type T = (source: machine);
 
 event E: T;
 
-machine M {
+machine M(m: machine) {
         start state _ {
-		entry (m: machine) {
+		entry {
 			send m, E, (source = this, );
 			//send m, E, this;
 		}
 	}
 }
 
-machine Main {
+machine Main [buffer = queue] {
 	start state _ {
 		ignore E;
 

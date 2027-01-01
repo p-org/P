@@ -11,7 +11,6 @@
 
  	start state Init {
  		entry {
-      var iterTup: (a:int, b:int);
  			var sum: int;
 
 
@@ -23,7 +22,7 @@
 
       assert sum == 234, "Incorrect sum";
       // iterate over a set of tuples
-      foreach(iterTup in tups)
+      for(iterTup in tups)
       {
           assert iterTup.a < iterTup.b, "Incorrect entries in tuples";
       }
@@ -39,13 +38,13 @@
 
       // We allow iterating over a set or a seq.
       // Hence to iterate over a map, we can use the `keys` or `values` primitive
-      foreach(iter in keys(mapI))
+      foreach(iter in mapI.keys())
       {
           assert iter in mapI, "Key should be in the map";
           mapI[iter] = 0;
       }
       // assert that all values are zero
-      foreach(iter in values(mapI))
+      foreach(iter in mapI.values())
       {
           assert iter == 0, "All values must be zero!";
       }
@@ -53,13 +52,13 @@
       // You can mutate the collection while iterating over it.
       // This is because we are iterating over a clone of the collection.
       // assert that all values are zero
-      foreach(iter in keys(mapI))
+      foreach(iter in mapI.keys())
       {
           if(mapI[iter] == 0)
-              mapI -= (iter);
+              mapI.remove(iter);
       }
 
-      assert sizeof(mapI) == 0, "There should be no value in the map!";
+      assert mapI.size() == 0, "There should be no value in the map!";
  		}
  	}
  }

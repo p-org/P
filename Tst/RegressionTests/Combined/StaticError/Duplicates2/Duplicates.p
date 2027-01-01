@@ -3,7 +3,7 @@
 
 event x;
 
-machine Main {
+machine Main [buffer = queue] {
 	start state S1 {
 	}
 	state S1 {

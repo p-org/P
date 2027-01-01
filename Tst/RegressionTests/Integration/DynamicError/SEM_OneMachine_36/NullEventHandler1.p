@@ -4,7 +4,7 @@
 event E1;
 event unit;
 
-machine Main {
+machine Main [buffer = queue] {
     var XYZ: bool;  //init with "false"
     start state Real1_Init {
         entry {
@@ -12,7 +12,7 @@ machine Main {
         }
 		on unit do { send this, E1; }
         on E1 do Action2;
-        on null goto Real1_S2;
+        on idle goto Real1_S2;
         exit {   }
 	}
 	

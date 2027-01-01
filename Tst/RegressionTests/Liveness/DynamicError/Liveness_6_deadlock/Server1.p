@@ -3,7 +3,7 @@ event Search;
 event SearchStarted;
 event SearchFinished;
 
-machine Main
+machine Main [buffer = queue]
 {
    var store : seq[int];
 
@@ -13,7 +13,7 @@ machine Main
       {
          send  this, SearchStarted;
          receive {
-         	case Search: {}
+         	case Search {}
          }
       }
       ignore SearchStarted;

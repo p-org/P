@@ -184,8 +184,9 @@ fn exported(output: &CompileOutput) -> [Result<BTreeMap<String, usize>, Vec<Stri
     let core = output.core_ir.as_ref().expect("the program has no errors");
     let words = |text: String| {
         let mut words = BTreeMap::new();
-        let is_other = |c: char| !c.is_ascii_alphabetic() && c != '_' && c != '.';
+        let is_other = |c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.';
         for word in text.split(is_other) {
+            let word = word.replace(|c: char| c.is_ascii_digit(), "");
             let word = word.to_ascii_lowercase().replace("common_", "");
             let word = word.replace("common.", "");
             *words

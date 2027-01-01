@@ -19,7 +19,7 @@ machine Main {
     start state S {
         entry {
             var m: machine;
-            m = new UnknownIface(undeclaredA, undeclaredB);
+            m = new UnknownIface((undeclaredA, undeclaredB));
         }
     }
 }

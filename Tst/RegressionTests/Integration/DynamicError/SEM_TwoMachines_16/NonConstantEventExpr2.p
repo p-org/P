@@ -3,7 +3,7 @@
 event E1 : int;
 event E2 : bool;
 
-machine Main {
+machine Main [buffer = queue] {
     var XYZ: bool;
 	var mac: machine;
 	var ev1: event;
@@ -18,7 +18,7 @@ machine Main {
 			raise ev1, 100;  		
         } 	
         on E1 do (payload: int) { Action1(payload); }
-		on null goto Real1_S1;  //unreachable
+		on idle goto Real1_S1;  //unreachable
 		//on E2 do Action2;
         exit {
 			ev2 = E2;
@@ -32,7 +32,7 @@ machine Main {
     }
 	
 }
-machine Real2 {
+machine Real2 [buffer = queue] {
 	var pl: bool;
 	start state Real2_Init {
 		entry {	

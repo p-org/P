@@ -1,6 +1,6 @@
 event a;
 event b;
-machine Main {
+machine Main [buffer = queue] {
 	start state X1 {
 		entry {
 			foo(5);
@@ -10,7 +10,7 @@ machine Main {
 		exit {
 
 		}
-		on null goto X2 with { }
+		on idle goto X2 with { }
 	}
 
 	fun foo(x : int) {

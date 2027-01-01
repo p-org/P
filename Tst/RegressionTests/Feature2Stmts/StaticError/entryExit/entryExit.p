@@ -6,7 +6,7 @@ event d;
 event e;
 
 
-machine Main {
+machine Main [buffer = queue] {
 	var x: int;
 	start state Init {
 		entry {
@@ -44,7 +44,7 @@ machine Main {
 	
 }
 
-machine xx {
+machine xx [buffer = queue] {
 	var x : int;
 	fun foo (){
 		if($)
@@ -65,7 +65,7 @@ machine xx {
 				x = x + 1;
 		}
 		
-		on null goto init with {
+		on idle goto init with {
 			if($)
 			{
 				x = x + 1;

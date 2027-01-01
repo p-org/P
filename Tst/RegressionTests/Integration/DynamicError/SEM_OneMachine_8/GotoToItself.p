@@ -7,7 +7,7 @@
 event E2;
 event E1;
 
-machine Main {
+machine Main [buffer = queue] {
     start state Real1_Init {
         entry {
 			send this, E1;

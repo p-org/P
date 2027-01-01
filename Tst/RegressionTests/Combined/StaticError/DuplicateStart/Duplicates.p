@@ -1,6 +1,6 @@
-machine m2 {	
+machine m2(x: bool) {	
 	start state S1 {
-    entry Foo;
+    entry { Foo(x); }
 	}
 
   start state S2 {

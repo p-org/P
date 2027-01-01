@@ -9,7 +9,7 @@ fun _CREATECONTAINER() : machine {
 	return retVal;
 }
 
-machine Container {
+machine Container [buffer = queue] {
 	start state Init {
 		
 	}

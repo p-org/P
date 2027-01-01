@@ -9,13 +9,13 @@ machine Main {
        {
        		var i: int;
        		var total: int;
-       		s += (1);
-       		s += (2);
-       		s += (2);
-       		s += (3);
-       		s += (4);
+       		s.add(1);
+       		s.add(2);
+       		s.add(2);
+       		s.add(3);
+       		s.add(4);
 
-       		while(i < sizeof(s))
+       		while(i < s.size())
        		{
        			total = total + s[i];
        			i = i + 1;

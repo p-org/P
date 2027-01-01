@@ -10,7 +10,7 @@ event eProposeCase : (r: round, q: quorum, maxr : round, v : value);
 event eCastVote : (n : mid, v : value, r : round);
 event eDecide : (n : mid, r:round, v:value, q:quorum);
 
-machine Global {
+machine Global(driver: machine, mids: seq[mid], maxRound: int, maxValue: int) [buffer = queue] {
   var one_a : map[round, bool];
   var one_b_max_vote : map[mid, map[round, map[round, map[value, bool]]]];
   var one_b : map[mid, map[round, bool]];
@@ -19,14 +19,10 @@ machine Global {
   var vote : map[mid, map[round, map[value, bool]]];
   var decision : map[mid, map[round, map[value, bool]]];
   var member : map[mid, map[quorum, bool]];
-  var mids : seq[mid];
-  var maxRound : int;
   var maxQuorum : int;
-  var maxValue : int;
-  var driver : machine;
 
   start state Init {
-    entry (pld : (driver : machine, ids : seq[mid], maxRound : int, maxValue : int)) {
+    entry {
       var i : int;
       var j : int;
       var k : int;
@@ -39,10 +35,6 @@ machine Global {
       var roundBoolMap : map[round, bool];
       var valBoolMap : map[value, bool];
       var quorumBoolMap : map[quorum, bool];
-      driver = pld.driver;
-      mids = pld.ids;
-      maxRound = pld.maxRound;
-      maxValue = pld.maxValue;
       while (i < maxRound) {
         one_a[i] = false;
         proposal[i] = valBoolMap;
@@ -55,7 +47,7 @@ machine Global {
       }
       i = 0;
       j = 0;
-      while (i < sizeof(mids)) {
+      while (i < mids.size()) {
         print("init2");
         one_b_max_vote[mids[i]] = one_b_max_vote_mid;
         one_b[mids[i]] = roundBoolMap;
@@ -97,9 +89,9 @@ machine Global {
         member[0][0] = true;
         member[0][1] = true;
         // size of quorum 0
-        quorumSize = choose(sizeof(mids) - 1) + 1;
+        quorumSize = choose(mids.size() - 1) + 1;
         // overlap size
-        overlapSize = choose(sizeof(mids) - 1) + 1;
+        overlapSize = choose(mids.size() - 1) + 1;
         i = 1;
         while (i < quorumSize) {
           member[i][0] = true;
@@ -108,7 +100,7 @@ machine Global {
           }
           i = i + 1;
         }
-        while (i < sizeof(mids)) {
+        while (i < mids.size()) {
           member[i][1] = choose();
           i = i + 1;
         }
@@ -211,7 +203,7 @@ machine Global {
   }
 }
 
-machine Main {
+machine Main [buffer = queue] {
   var global : machine;
   var mids : seq[mid];
   var maxRounds : int;
@@ -225,10 +217,10 @@ machine Main {
       maxVal = 2;
       maxQuorum = 2;
       while (i < 1) {
-        mids += (i, i);
+        mids.insert(i, i);
         i = i + 1;
       }
-      global = new Global((driver=this, ids=mids, maxRound = maxRounds, maxValue = maxVal));
+      global = new Global(driver=this, mids=mids, maxRound = maxRounds, maxValue = maxVal);
       raise eNext;
     }
 

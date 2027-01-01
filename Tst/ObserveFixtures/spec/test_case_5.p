@@ -19,7 +19,7 @@ spec AlternatingInts observes eNewAlternatingInt {
     newKey = logEntry.key;
     newValue = logEntry.value;
 
-    if(!(newKey in keys(expectedValues))) {
+    if(!(newKey in expectedValues)) {
         expectedValues[newKey] = newValue;
     }
 
@@ -33,7 +33,7 @@ spec AlternatingInts observes eNewAlternatingInt {
     
     if(newValue != expectedVal) {
       assert false,
-        format("Validation failed for key {0}! newValue: {1}, expectedValue: {2}", newKey, newValue, expectedVal);
+        f"Validation failed for key {newKey}! newValue: {newValue}, expectedValue: {expectedVal}";
     }
   }
 }

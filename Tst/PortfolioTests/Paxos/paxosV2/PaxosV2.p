@@ -10,7 +10,7 @@ event eProposeCase : (r: round, q: quorum, maxr : round, v : value);
 event eCastVote : (n : mid, v : value, r : round);
 event eDecide : (n : mid, r:round, v:value, q:quorum);
 
-machine Global {
+machine Global(driver: machine, mids: seq[mid], start_maxRound: int, maxQuorum: int, maxValue: int) [buffer = queue] {
   var one_a : map[round, bool];
   var one_b_max_vote : map[mid, map[round, map[round, map[value, bool]]]];
   var one_b : map[mid, map[round, bool]];
@@ -19,14 +19,10 @@ machine Global {
   var vote : map[mid, map[round, map[value, bool]]];
   var decision : map[mid, map[round, map[value, bool]]];
   var member : map[mid, map[quorum, bool]];
-  var mids : seq[mid];
   var maxRound : int;
-  var maxQuorum : int;
-  var maxValue : int;
-  var driver : machine;
 
   start state Init {
-    entry (pld : (driver : machine, ids : seq[mid], maxRound : int, maxQuorum : int, maxValue : int)) {
+    entry {
       var i : int;
       var j : int;
       var k : int;
@@ -37,11 +33,7 @@ machine Global {
       var roundBoolMap : map[round, bool];
       var valBoolMap : map[value, bool];
       var quorumBoolMap : map[quorum, bool];
-      driver = pld.driver;
-      mids = pld.ids;
-      maxRound = pld.maxRound;
-      maxQuorum = pld.maxQuorum;
-      maxValue = pld.maxValue;
+      maxRound = start_maxRound;
       while (i < maxRound) {
         one_a[i] = false;
         proposal[i] = valBoolMap;
@@ -54,7 +46,7 @@ machine Global {
       }
       i = 0;
       j = 0;
-      while (i < sizeof(mids)) {
+      while (i < mids.size()) {
         print("init2");
         one_b_max_vote[mids[i]] = one_b_max_vote_mid;
         one_b[mids[i]] = roundBoolMap;
@@ -92,7 +84,7 @@ machine Global {
       while (i < maxQuorum) {
         j = i + 1;
         while (j < maxQuorum) {
-          n = mids[choose(sizeof(mids) - 1)];
+          n = mids[choose(mids.size() - 1)];
           member[n][k] = true;
           member[n][j] = true;
           j = j + 1;
@@ -176,7 +168,7 @@ machine Global {
             one_b[pld.node][pld.r] = true;
           }
 
-          print(format("one_b_max_vote {0}%s", one_b_max_vote[pld.node][pld.r][pld.maxr][pld.v]));
+          print(f"one_b_max_vote {one_b_max_vote[pld.node][pld.r][pld.maxr][pld.v]}%s");
 
           i = 0;
           while (i < maxRound) {
@@ -222,7 +214,7 @@ machine Global {
       }
 
       i = 0;
-      while (run && (i < sizeof(mids))) {
+      while (run && (i < mids.size())) {
         if (member[mids[i]][pld.q]) {
           // note: this isn't correct in V1
           run = run && one_b[mids[i]][pld.r];
@@ -243,7 +235,7 @@ machine Global {
       if (run2) {
         i = 0;
         exists = false;
-        while (i < sizeof(mids)) {
+        while (i < mids.size()) {
           if (member[mids[i]][pld.q]) {
             if (i in vote) {
               exists = exists || vote[i][pld.maxr][pld.v];
@@ -260,7 +252,7 @@ machine Global {
       i = 0;
       j = 0;
       k = 0;
-      while (i < sizeof(mids)) {
+      while (i < mids.size()) {
         j = 0;
         while (j < maxRound) {
           k = 0;
@@ -331,7 +323,7 @@ machine Global {
       print("decide");
       run = true;
       // forall N . member(N, q) -> vote(N, r, v);
-      while (i < sizeof(mids)) {
+      while (i < mids.size()) {
         run = run && vote[mids[i]][pld.r][pld.v];
         i = i + 1;
       }
@@ -360,7 +352,7 @@ machine Global {
 
 }
 
-machine Main {
+machine Main [buffer = queue] {
   var global : machine;
   var mids : seq[mid];
   var maxRounds : int;
@@ -374,10 +366,10 @@ machine Main {
       maxVal = 3;
       maxQuorum = 2;
       while (i < 6) {
-        mids += (i, i);
+        mids.insert(i, i);
         i = i + 1;
       }
-      global = new Global((driver=this, ids=mids, maxRound = maxRounds, maxQuorum = maxQuorum, maxValue = maxVal));
+      global = new Global(driver=this, mids=mids, start_maxRound = maxRounds, maxQuorum = maxQuorum, maxValue = maxVal);
       raise eNext;
     }
 

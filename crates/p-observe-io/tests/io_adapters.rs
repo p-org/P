@@ -1,5 +1,5 @@
 //! Integration tests for `p-observe-io`: multi-file parallel & k-way ingestion, OTel JSON logs,
-//! streaming `BufRead` (`--stdin`), live TCP listener (`127.0.0.1:0`), and `.pproj` compilation.
+//! streaming `BufRead` (`--stdin`), live TCP listener (`127.0.0.1:0`), and the compilation of a project.
 
 use std::io::{Cursor, Write};
 use std::net::{TcpListener, TcpStream};
@@ -26,10 +26,7 @@ fn fixtures_root() -> PathBuf {
 
 #[test]
 fn otel_and_stdin_bufread_streaming_against_compiled_p_spec() {
-    let p_spec = fixtures_root()
-        .join("spec")
-        .join("pSpecs")
-        .join("test_case_4.p");
+    let p_spec = fixtures_root().join("spec").join("test_case_4.p");
     let factory = compile_p_project_to_factory(
         None,
         &[p_spec],
@@ -107,17 +104,17 @@ fn otel_and_stdin_bufread_streaming_against_compiled_p_spec() {
 
 #[test]
 fn live_tcp_listener_ingests_jsonl_from_multiple_clients() {
-    let lock_pproj = fixtures_root()
+    let lock_project = fixtures_root()
         .join("examples")
         .join("LockServerPObserve")
-        .join("LockServerPObserve.pproj");
+        .join("p.toml");
     let factory = compile_p_project_to_factory(
-        Some(&lock_pproj),
+        Some(&lock_project),
         &[],
         &["MutualExclusion".to_string()],
         Arc::new(ForeignRegistry::new()),
     )
-    .expect("compile LockServerPObserve.pproj");
+    .expect("compile LockServerPObserve");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().unwrap();
@@ -225,10 +222,7 @@ fn multi_file_kway_merge_and_parallel_unsorted_file_ingestion() {
     )
     .unwrap();
 
-    let p_spec = fixtures_root()
-        .join("spec")
-        .join("pSpecs")
-        .join("test_case_5.p");
+    let p_spec = fixtures_root().join("spec").join("test_case_5.p");
 
     // 1. Sorted k-way merge path via `observe_p_project`.
     let sorted_cfg = ObserveIoConfig {
@@ -283,10 +277,7 @@ fn tcp_fail_fast_terminates_promptly_with_unbounded_connections() {
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
-    let p_spec = fixtures_root()
-        .join("spec")
-        .join("pSpecs")
-        .join("test_case_5.p");
+    let p_spec = fixtures_root().join("spec").join("test_case_5.p");
     let factory = compile_p_project_to_factory(
         None,
         &[p_spec],
@@ -339,10 +330,7 @@ fn tcp_split_frame_across_read_timeout_reassembles_without_corruption() {
     // timeout), then sending the rest MUST reassemble the exact line without losing bytes.
     use std::time::Duration;
 
-    let p_spec = fixtures_root()
-        .join("spec")
-        .join("pSpecs")
-        .join("test_case_5.p");
+    let p_spec = fixtures_root().join("spec").join("test_case_5.p");
     let factory = compile_p_project_to_factory(
         None,
         &[p_spec],
@@ -393,10 +381,7 @@ fn tcp_split_frame_across_read_timeout_reassembles_without_corruption() {
 fn oversized_line_is_rejected_on_reader_and_tcp() {
     // Regression test for CRIT-13: lines exceeding `max_line_bytes` (even without a newline)
     // must be rejected cleanly with an error rather than allocating unbounded memory.
-    let p_spec = fixtures_root()
-        .join("spec")
-        .join("pSpecs")
-        .join("test_case_5.p");
+    let p_spec = fixtures_root().join("spec").join("test_case_5.p");
     let factory = compile_p_project_to_factory(
         None,
         &[p_spec],
@@ -477,10 +462,7 @@ fn multi_file_windowed_ingestion_paces_files_by_timestamp() {
     std::fs::write(&f1, s1).unwrap();
     std::fs::write(&f2, s2).unwrap();
 
-    let p_spec = fixtures_root()
-        .join("spec")
-        .join("pSpecs")
-        .join("test_case_5.p");
+    let p_spec = fixtures_root().join("spec").join("test_case_5.p");
     let factory = compile_p_project_to_factory(
         None,
         &[p_spec],

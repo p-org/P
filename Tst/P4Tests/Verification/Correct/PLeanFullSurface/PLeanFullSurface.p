@@ -4,9 +4,9 @@ event ePing: Node;
 event ePong: option[int];
 ghost event eGhostAudit: int;
 
-paxiom positive_quorum: forall (x: int) :: x > 0 ==> x >= 1;
+axiom positive_quorum: forall (x: int) :: x > 0 ==> x >= 1;
 
-machine Node {
+machine Node [buffer = queue] {
   var peers: set[Node];
   var count: int;
   ghost var ghostSent: int;
@@ -14,7 +14,6 @@ machine Node {
   start state Idle {
     on ePing do (replyTo: Node) {
       var i: int;
-      var p: Node;
       i = 0;
       while (i < 2)
         invariant bound: i >= 0 && i <= 2;
@@ -23,8 +22,8 @@ machine Node {
       {
         i = i + 1;
       }
-      foreach (p in peers)
-        invariant sent_ok: new_sends e => inflight e;
+      for (p in peers)
+        invariant sent_ok: forall new (e: event) :: inflight e;
       {
         send p, ePong, default(option[int]);
       }
@@ -38,18 +37,18 @@ machine Node {
   }
 }
 
-init-holds forall (n: Node) :: n.count == 0 && n is Idle;
+init forall (n: Node) :: n.count == 0 && n is Idle;
 
-Lemma helpers {
+lemma helpers {
   invariant non_neg: forall (n: Node) :: n.count >= 0;
 }
 
-Theorem safety {
+theorem safety {
   invariant pong_after_ping:
-    forall (q: ePong) :: received(q) ==> exists (p: ePing) :: sent p && p ≺ q && p <~ q;
+    forall (q: ePong) :: received(q) ==> exists (p: ePing) :: sent p && p before q;
 }
 
-Proof MainProof {
+proof MainProof {
   prove helpers;
   prove safety using helpers;
 }

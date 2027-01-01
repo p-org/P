@@ -7,12 +7,8 @@ event eReplyP2 : (acceptor : int, b : int);
 event eRecvP3 : (acceptor : int, b : int);
 event eNext;
 
-machine Global {
-  var acceptors : seq[int];
-  var leaders : seq[int];
+machine Global(driver: machine, acceptors: seq[int], leaders: seq[int], slots: seq[int], ballots: seq[int], M: int) [buffer = queue] {
   var vals : seq[int];
-  var slots : seq[int];
-  var ballots : seq[int];
   // acceptor
   var maxBal : map[int, int];
   var hVal : map[int, map[int, map[int, map[int, bool]]]];
@@ -43,12 +39,9 @@ machine Global {
   var SatQ1 : map[int, bool];
   var SatQ2 : map[int, bool];
   var highestP1ABallot : int;
-  var driver : machine;
-  var M : int;
 
   start state Init {
-    entry (pld : (driver : machine, acceptSeq : seq[int], leadSeq : seq[int],
-           slotSeq : seq[int], ballotSeq : seq[int], M : int)) {
+    entry {
       var i : int;
       var j : int;
       var emptyVSet : map[int, bool];
@@ -56,94 +49,88 @@ machine Global {
       var emptySlotSet : map[int, map[int, bool]];
       var emptyValSet : map[int, map[int, map[int, bool]]];
       var quorumMap : map[int, bool];
-      M = pld.M;
-      driver = pld.driver;
       highestP1ABallot = -1;
-      acceptors = pld.acceptSeq;
-      leaders = pld.leadSeq;
-      slots = pld.slotSeq;
-      ballots = pld.ballotSeq;
       vals = leaders;
-      vals += (sizeof(vals), -1);
+      vals.append(-1);
       emptyVSet[-1] = false;
       i = 0;
-      while (i < sizeof(vals)) {
+      while (i < vals.size()) {
         emptyVSet[vals[i]] = false;
         i = i + 1;
       }
       i = 0;
       emptyBalVSet[-1] = emptyVSet;
-      while (i < sizeof(ballots) + M) {
+      while (i < ballots.size() + M) {
         emptyBalVSet[i] = emptyVSet;
         i = i + 1;
       }
       i = 0;
       emptySlotSet[-1] = emptyVSet;
       emptyValSet[-1] = emptyBalVSet;
-      while (i < sizeof(slots)) {
+      while (i < slots.size()) {
         emptySlotSet[slots[i]] = emptyVSet;
         emptyValSet[slots[i]] = emptyBalVSet;
         i = i + 1;
       }
       // acceptor initialization
       i = 0;
-      while (i < sizeof(acceptors)) {
-        maxBal += (acceptors[i], -1);
-        hVal += (acceptors[i], emptyValSet);
+      while (i < acceptors.size()) {
+        maxBal.insertNew(acceptors[i], -1);
+        hVal.insertNew(acceptors[i], emptyValSet);
         hVal[acceptors[i]][-1][-1][-1] = true;
-        decided += (acceptors[i], emptySlotSet);
+        decided.insertNew(acceptors[i], emptySlotSet);
         i = i + 1;
       }
       // leader initialization
       i = 0;
-      while (i < sizeof(leaders)) {
-        b += (leaders[i], leaders[i] - sizeof(acceptors));
-        s += (leaders[i], 1);
-        elected += (leaders[i], false);
-        lv += (leaders[i], -1);
-        pVal += (leaders[i], emptyValSet);
+      while (i < leaders.size()) {
+        b.insertNew(leaders[i], leaders[i] - acceptors.size());
+        s.insertNew(leaders[i], 1);
+        elected.insertNew(leaders[i], false);
+        lv.insertNew(leaders[i], -1);
+        pVal.insertNew(leaders[i], emptyValSet);
         pVal[leaders[i]][-1][-1][-1] = true;
-        pc += (leaders[i], 0);
+        pc.insertNew(leaders[i], 0);
         i = i + 1;
       }
       // sent acc msgs
       i = 0;
-      while (i < sizeof(ballots) + M) {
-        SentP1A += (i, false);
-        SentP2A += (i, emptyValSet);
-        SentP3A += (i, emptySlotSet);
-        SentP1B += (i, emptyValSet);
-        SentP2B += (i, emptyVSet);
+      while (i < ballots.size() + M) {
+        SentP1A.insertNew(i, false);
+        SentP2A.insertNew(i, emptyValSet);
+        SentP3A.insertNew(i, emptySlotSet);
+        SentP1B.insertNew(i, emptyValSet);
+        SentP2B.insertNew(i, emptyVSet);
         SatQ1[i] = false;
         SatQ2[i] = false;
         i = i + 1;
       }
       i = 0;
-      while (i < sizeof(acceptors)) {
+      while (i < acceptors.size()) {
         p1BSenderBallot[acceptors[i]] = SatQ1;
         p2BSenderBallot[acceptors[i]] = SatQ1;
         i = i + 1;
       }
-      quorumMap += (1, false);
-      quorumMap += (2, false);
-      quorumMap += (3, false);
-      quorumMap += (4, false);
-      q1 += (0, quorumMap);
+      quorumMap.insertNew(1, false);
+      quorumMap.insertNew(2, false);
+      quorumMap.insertNew(3, false);
+      quorumMap.insertNew(4, false);
+      q1.insert(0, quorumMap);
       q1[0][1] = true;
       q1[0][2] = true;
-      q1 += (1, quorumMap);
+      q1.insert(1, quorumMap);
       q1[1][3] = true;
       q1[1][4] = true;
-      q2 += (0, quorumMap);
+      q2.insert(0, quorumMap);
       q2[0][1] = true;
       q2[0][2] = true;
-      q2 += (1, quorumMap);
+      q2.insert(1, quorumMap);
       q2[1][2] = true;
       q2[1][4] = true;
-      q2 += (2, quorumMap);
+      q2.insert(2, quorumMap);
       q2[2][1] = true;
       q2[2][4] = true;
-      q2 += (3, quorumMap);
+      q2.insert(3, quorumMap);
       q2[3][2] = true;
       q2[3][3] = true;
     }
@@ -158,26 +145,26 @@ machine Global {
       var l : int;
       var m : int;
       var chose : bool;
-      while (i < sizeof(acceptors)) {
+      while (i < acceptors.size()) {
         j = 0;
-        while (j < sizeof(ballots)) {
+        while (j < ballots.size()) {
           if (ballots[j] >= maxBal[acceptors[i]]) {
             if (ballots[j] > maxBal[acceptors[i]] && SentP1A[ballots[j]]) {
-              choices += (sizeof(choices), (0, acceptors[i], ballots[j]));
+              choices.append((0, acceptors[i], ballots[j]));
             }
             k = 0;
             chose = false;
-            while (!chose && (k < sizeof(slots))) {
+            while (!chose && (k < slots.size())) {
               l = 0;
-              while (!chose && (l < sizeof(ballots) + M)) {
+              while (!chose && (l < ballots.size() + M)) {
                 m = 0;
-                while (!chose && (m < sizeof(vals))) {
+                while (!chose && (m < vals.size())) {
                   if (SentP2A[ballots[j]][slots[k]][l][vals[m]]) {
                     if (ballots[j] > maxBal[acceptors[i]]) {
-                      choices += (sizeof(choices), (1, acceptors[i], ballots[j]));
+                      choices.append((1, acceptors[i], ballots[j]));
                       chose = true;
                     } else if (!hVal[acceptors[i]][slots[k]][l][vals[m]]) {
-                      choices += (sizeof(choices), (1, acceptors[i], ballots[j]));
+                      choices.append((1, acceptors[i], ballots[j]));
                       chose = true;
                     }
                   }
@@ -193,7 +180,7 @@ machine Global {
         i = i + 1;
       }
       i = 0;
-      while (i < sizeof(leaders)) {
+      while (i < leaders.size()) {
         if((pc[leaders[i]] == 0 && (s[leaders[i]] in slots) && (b[leaders[i]] in ballots)) ||
            !(pc[leaders[i]] == 0)) {
           if (pc[leaders[i]] == 0) {
@@ -205,44 +192,44 @@ machine Global {
               pc[leaders[i]] = 3;
             }
             else {
-              choices += (sizeof(choices), (3, leaders[i], b[leaders[i]]));
+              choices.append((3, leaders[i], b[leaders[i]]));
             }
           }
           if (pc[leaders[i]] == 2 || pc[leaders[i]] == 4) {
             // CP1L - collect responses
             if (pc[leaders[i]] == 2 && SatQ1[b[leaders[i]]]) {
-              //canCollectP1 += (sizeof(canCollectP1), leaders[i]);
-              choices += (sizeof(choices), (4, leaders[i], b[leaders[i]]));
+              //canCollectP1.append(leaders[i]);
+              choices.append((4, leaders[i], b[leaders[i]]));
             }
             // CP2L - collect responses
             if (pc[leaders[i]] == 4 && SatQ2[b[leaders[i]]]) {
-              //canCollectP2 += (sizeof(canCollectP2), leaders[i]);
-              choices += (sizeof(choices), (6, leaders[i], b[leaders[i]]));
+              //canCollectP2.append(leaders[i]);
+              choices.append((6, leaders[i], b[leaders[i]]));
             }
             if (highestP1ABallot > b[leaders[i]]) {
               // CP1L - collect responses
               if (pc[leaders[i]] == 2) {
-                //canCollectP1 += (sizeof(canCollectP1), leaders[i]);
-                choices += (sizeof(choices), (4, leaders[i], b[leaders[i]]));
+                //canCollectP1.append(leaders[i]);
+                choices.append((4, leaders[i], b[leaders[i]]));
               }
               // CP2L - collect responses
               if (pc[leaders[i]] == 4) {
-                //canCollectP2 += (sizeof(canCollectP2), leaders[i]);
-                choices += (sizeof(choices), (6, leaders[i], b[leaders[i]]));
+                //canCollectP2.append(leaders[i]);
+                choices.append((6, leaders[i], b[leaders[i]]));
               }
             }
           }
           // phase 2
           if (pc[leaders[i]] == 3) {
             // P2L
-            choices += (sizeof(choices), (5, leaders[i], b[leaders[i]]));
+            choices.append((5, leaders[i], b[leaders[i]]));
           }
         }
         i = i + 1;
       }
 
-      if (sizeof(choices) > 0) {
-        choice = choices[choose(sizeof(choices) - 1)];
+      if (choices.size() > 0) {
+        choice = choices[choose(choices.size() - 1)];
         if (choice.0 == 0) {
           raise eReplyP1, (acceptor=choice.1, b=choice.2);
         }
@@ -276,11 +263,11 @@ machine Global {
       print("replyP1");
       maxBal[pld.acceptor] = pld.b;
       i = 0;
-      while (i < sizeof(ballots) + M) {
+      while (i < ballots.size() + M) {
         j = 0;
-        while (j < sizeof(slots)) {
+        while (j < slots.size()) {
           k = 0;
-          while (k < sizeof(vals)) {
+          while (k < vals.size()) {
             SentP1B[pld.b][slots[j]][i][vals[k]] = hVal[pld.acceptor][slots[j]][i][vals[k]];
             k = k + 1;
           }
@@ -292,10 +279,10 @@ machine Global {
       // reevaluate SatQ1
       i = 0;
       exists = false;
-      while (i < sizeof(q1)) {
+      while (i < q1.size()) {
         j = 0;
         forall = true;
-        while (j < sizeof(acceptors)) {
+        while (j < acceptors.size()) {
           if (q1[i][acceptors[j]] && !p1BSenderBallot[acceptors[j]][pld.b]) {
             forall = false;
           }
@@ -319,14 +306,14 @@ machine Global {
       print("replyP2");
       maxBal[pld.acceptor] = pld.b;
       i = 0;
-      while (i < sizeof(ballots) + M) {
+      while (i < ballots.size() + M) {
         j = 0;
-        while (j < sizeof(slots)) {
+        while (j < slots.size()) {
           k = 0;
-          while (k < sizeof(vals)) {
+          while (k < vals.size()) {
             if (SentP2A[pld.b][slots[j]][i][vals[k]] &&
                 !hVal[pld.acceptor][slots[j]][i][vals[k]]) {
-              choices += (sizeof(choices), (slots[j], i, vals[k]));
+              choices.append((slots[j], i, vals[k]));
             }
             k = k + 1;
           }
@@ -334,18 +321,18 @@ machine Global {
         }
         i = i + 1;
       }
-      assert(sizeof(choices) != 0);
-      choice = choices[choose(sizeof(choices) - 1)];
+      assert(choices.size() != 0);
+      choice = choices[choose(choices.size() - 1)];
       hVal[pld.acceptor][choice.0][choice.1][choice.2] = true;
       SentP2B[pld.b][choice.2] = true;
       p2BSenderBallot[pld.acceptor][pld.b] = true;
       // reevaluate SatQ2
       i = 0;
       exists = false;
-      while (i < sizeof(q2)) {
+      while (i < q2.size()) {
         j = 0;
         forall = true;
-        while (j < sizeof(acceptors)) {
+        while (j < acceptors.size()) {
           if (q2[i][acceptors[j]] && !p2BSenderBallot[acceptors[j]][pld.b]) {
             forall = false;
           }
@@ -362,7 +349,7 @@ machine Global {
       b[leader] = b[leader] + M;
       print("sendP1");
       SentP1A[b[leader]] = true;
-      if ((b[leader] > highestP1ABallot) && b[leader] <= ballots[sizeof(ballots) - 1]) {
+      if ((b[leader] > highestP1ABallot) && b[leader] <= ballots[ballots.size() - 1]) {
         highestP1ABallot = b[leader];
       }
       pc[leader] = 2;
@@ -377,11 +364,11 @@ machine Global {
       if (highestP1ABallot <= b[leader]) {
         elected[leader] = true;
         i = 0;
-        while (i < sizeof(ballots) + M) {
+        while (i < ballots.size() + M) {
           j = 0;
-          while (j < sizeof(slots)) {
+          while (j < slots.size()) {
             k = 0;
-            while (k < sizeof(vals)) {
+            while (k < vals.size()) {
               if (SentP1B[b[leader]][slots[j]][i][vals[k]]) {
                 pVal[leader][slots[j]][i][vals[k]] = true;
               }
@@ -404,13 +391,13 @@ machine Global {
       print("sendP2");
       // count cardinality of pVal
       i = 0;
-      while (i < sizeof(ballots) + M) {
+      while (i < ballots.size() + M) {
         j = 0;
-        while (j < sizeof(slots)) {
+        while (j < slots.size()) {
           k = 0;
-          while (k < sizeof(vals)) {
+          while (k < vals.size()) {
             if (pVal[leader][slots[j]][i][vals[k]]) {
-              pVals += (sizeof(pVals), (slots[j], i, vals[k]));
+              pVals.append((slots[j], i, vals[k]));
             }
             k = k + 1;
           }
@@ -418,10 +405,10 @@ machine Global {
         }
         i = i + 1;
       }
-      if (sizeof(pVals) == 0) {
+      if (pVals.size() == 0) {
         SentP2A[b[leader]][s[leader]][b[leader]][leader] = true;
       } else {
-        i = choose(sizeof(pVals) - 1);
+        i = choose(pVals.size() - 1);
         SentP2A[b[leader]][pVals[i].0][pVals[i].1][pVals[i].2] = true;
       }
       pc[leader] = 4;
@@ -437,9 +424,9 @@ machine Global {
         elected[leader] = false;
       } else {
         i = 0;
-        while (i < sizeof(vals)) {
+        while (i < vals.size()) {
           if(SentP2B[b[leader]][vals[i]]) {
-            vvs += (sizeof(vvs), vals[i]);
+            vvs.append(vals[i]);
           }
           i = i + 1;
         }
@@ -459,7 +446,7 @@ machine Global {
   }
 }
 
-machine Main {
+machine Main [buffer = queue] {
   var acceptors : seq[int];
   var leaders : seq[int];
   var slots : seq[int];
@@ -478,26 +465,26 @@ machine Main {
       MAXB = 5;
       i = 1;
       while (i <= N) {
-        acceptors += (sizeof(acceptors), i);
+        acceptors.append(i);
         i = i + 1;
       }
       i = N + 1;
       while (i <= N + M) {
-        leaders += (sizeof(leaders), i);
+        leaders.append(i);
         i = i + 1;
       }
       i = 1;
       while (i <= STOP) {
-        slots += (sizeof(slots), i);
+        slots.append(i);
         i = i + 1;
       }
       i = 0;
       while (i <= MAXB) {
-        ballots += (sizeof(ballots), i);
+        ballots.append(i);
         i = i + 1;
       }
-      global = new Global((driver=this, acceptSeq=acceptors, leadSeq=leaders,
-                           slotSeq=slots, ballotSeq=ballots, M=M));
+      global = new Global(driver=this, acceptors=acceptors, leaders=leaders,
+                           slots=slots, ballots=ballots, M=M);
       raise eNext;
     }
 

@@ -1,21 +1,17 @@
 event eNext;
 
-machine DAO {
+machine DAO(driver: machine, BALANCE: int, amount: int) [buffer = queue] {
   var pc : int;
-  var driver : machine;
   var bankBalance : int;
-  var amount : int;
   var stackCount : int;
   var malloryBalance : int;
   var attack : int;
 
   start state Init {
-    entry (pld : (driver : machine, BALANCE : int, AMOUNT : int)) {
+    entry {
       pc = 0;
-      bankBalance = pld.BALANCE;
-      amount = pld.AMOUNT;
+      bankBalance = BALANCE;
       attack = 3;
-      driver = pld.driver;
     }
     on eNext do {
       // withdraw
@@ -45,11 +41,11 @@ machine DAO {
     }
   }
 }
-machine Main {
+machine Main [buffer = queue] {
   var dao : machine;
   start state Init {
     entry {
-      dao = new DAO((driver=this, BALANCE=500, AMOUNT=5));
+      dao = new DAO(driver=this, BALANCE=500, amount=5);
       send dao, eNext;
     }
     on eNext do {

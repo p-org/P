@@ -19,11 +19,11 @@ spec IncreasingInts observes eNewIncreasingInt {
     newKey = logEntry.key;
     newValue = logEntry.value;
 
-    if (!(newKey in keys(highestValues))) {  // If the key is not found in our map
+    if (!(newKey in highestValues)) {  // If the key is not found in our map
       highestValues[newKey] = newValue;
     } else {
       if (newValue <= highestValues[newKey]) {
-        assert false, format("Validation failed for key {0}! newValue: {1}, highestValue: {2}", newKey, newValue, highestValues[newKey]);
+        assert false, f"Validation failed for key {newKey}! newValue: {newValue}, highestValue: {highestValues[newKey]}";
       } else {
         highestValues[newKey] = newValue;
       }

@@ -4,7 +4,7 @@
 event eRetry;
 event eSucceeded;
 
-machine Retrier {
+machine Retrier [buffer = queue] {
   start state Working {
     entry {
       send this, eRetry;
@@ -28,5 +28,8 @@ spec EventuallySucceeds observes eSucceeded {
   cold state Done {}
 }
 
-test tcFairChoiceExitsHot [main=Retrier]:
-  assert EventuallySucceeds in { Retrier };
+test tcFairChoiceExitsHot {
+  system { Retrier };
+  main Retrier;
+  check EventuallySucceeds;
+}

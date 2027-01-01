@@ -40,26 +40,26 @@ spec MutualExclusion observes eLockResp, eReleaseResp {
   start state WaitForReqAndResp {
     on eLockResp do (resp: tLockResp) {
       // assert only see lock success if nobody acquired lock at that time
-      if (resp.lockId in keys(lockClientPair)) {
-        assert resp.status == LOCK_ERROR, format ("Lock {0} is already acquired, expects lock error but received lock success.", resp.lockId);
+      if (resp.lockId in lockClientPair) {
+        assert resp.status == LOCK_ERROR, f"Lock {resp.lockId} is already acquired, expects lock error but received lock success.";
       }
       else {
-        assert resp.status == LOCK_SUCCESS, format ("Expect success lock lockId: {0} in lock response, but received failed lock.", resp.lockId);
-        lockClientPair += (resp.lockId, resp.clientId);
+        assert resp.status == LOCK_SUCCESS, f"Expect success lock lockId: {resp.lockId} in lock response, but received failed lock.";
+        lockClientPair.insertNew(resp.lockId, resp.clientId);
       }
     }
     // assert only see release success if the lock is being aquired by the client
      on eReleaseResp do (resp: tReleaseResp) {
       if (resp.lockId in lockClientPair) {
         if (resp.clientId == lockClientPair[resp.lockId]) {
-            assert resp.status == RELEASE_SUCCESS, format ("Expect success release locId: {0} in release response, but received failed release. rId: {1}", resp.lockId, resp.rId);
-            lockClientPair -= (resp.lockId);
+            assert resp.status == RELEASE_SUCCESS, f"Expect success release locId: {resp.lockId} in release response, but received failed release. rId: {resp.rId}";
+            lockClientPair.remove(resp.lockId);
         }
         else {
-        assert resp.status == RELEASE_ERROR, format ("Lock {0} is being acquired by other clients in release request, should have returned release error. rId: {1}", resp.lockId, resp.rId);
+        assert resp.status == RELEASE_ERROR, f"Lock {resp.lockId} is being acquired by other clients in release request, should have returned release error. rId: {resp.rId}";
         }
       } else {
-        assert resp.status == RELEASE_ERROR, format ("Lock {0} in the release request hasn't being acquired yet, should have returned release error. rId: {1}", resp.lockId, resp.rId);
+        assert resp.status == RELEASE_ERROR, f"Lock {resp.lockId} in the release request hasn't being acquired yet, should have returned release error. rId: {resp.rId}";
       }
     }
   }
@@ -83,13 +83,13 @@ spec ResponseOnlyOnRequest observes eLockReq, eLockResp, eReleaseReq, eReleaseRe
     }
 
     on eReleaseResp do (resp: tReleaseResp) {
-	    assert resp.rId in keys(pendingReleaseRequests), format("rId: {0} was not requested.", resp.rId);
-      pendingReleaseRequests -= (resp.rId);
+	    assert resp.rId in pendingReleaseRequests, f"rId: {resp.rId} was not requested.";
+      pendingReleaseRequests.remove(resp.rId);
     }
 
     on eLockResp do (resp: tLockResp) {
-      assert resp.rId in keys(pendingLockRequests), format("rId: {0} was not requested.", resp.rId);
-      pendingLockRequests -= (resp.rId);
+      assert resp.rId in pendingLockRequests, f"rId: {resp.rId} was not requested.";
+      pendingLockRequests.remove(resp.rId);
     }
   }
 }

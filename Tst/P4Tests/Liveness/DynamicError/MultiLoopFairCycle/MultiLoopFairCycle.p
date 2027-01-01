@@ -5,7 +5,7 @@ event eStep;
 event eDone;
 event eStop;
 
-machine LoopWorker {
+machine LoopWorker [buffer = queue] {
   start state Running {
     entry {
       send this, eStep;
@@ -32,5 +32,8 @@ spec LivenessSpec observes eStep, eDone {
   cold state Done {}
 }
 
-test tcMultiLoopFairCycle [main=LoopWorker]:
-  assert LivenessSpec in { LoopWorker };
+test tcMultiLoopFairCycle {
+  system { LoopWorker };
+  main LoopWorker;
+  check LivenessSpec;
+}

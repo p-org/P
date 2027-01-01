@@ -5,30 +5,24 @@ event eFail : int;
 event eCommit : int;
 event eAbort : int;
 
-machine TransactionCommit {
+machine TransactionCommit(driver: machine, start_RM: int, RMMAYFAIL: bool, TMMAYFAIL: bool) [buffer = queue] {
   var RM : seq[int];
   // 0 - working, 1 - prepared, 2 - committed, 3 - aborted, 4 - failed
   var rmState : seq[int];
   // 0 - init, 1 - hidden, 2 - commit, 3 - abort
   var tmState : int;
-  var RMMAYFAIL : bool;
-  var TMMAYFAIL : bool;
-  var driver : machine;
   var tManagerPC : int;
   var btManagerPC : int;
 
   start state Init {
-    entry (pld : (driver : machine, RM : int, RMMAYFAIL : bool, TMMAYFAIL : bool)) {
+    entry {
       var i : int;
       i = 0;
-      while (i < pld.RM) {
-        RM += (sizeof(RM), i);
-        rmState += (sizeof(rmState), 0);
+      while (i < start_RM) {
+        RM.append(i);
+        rmState.append(0);
         i = i + 1;
       }
-      RMMAYFAIL = pld.RMMAYFAIL;
-      TMMAYFAIL = pld.TMMAYFAIL;
-      driver = pld.driver;
     }
 
     on eNext do {
@@ -44,21 +38,21 @@ machine TransactionCommit {
       var last : int;
       allPrepared = true;
       i = 0;
-      while (i < sizeof(RM)) {
+      while (i < RM.size()) {
         // rmState is "working" or "prepared"
         if (rmState[RM[i]] < 2) {
           // prepare
           if (rmState[RM[i]] == 0) {
             allPrepared = false;
-            choices += (sizeof(choices), (0, RM[i]));
+            choices.append((0, RM[i]));
           }
           // decide
           if ((tmState == 2) || (rmState[RM[i]] == 0 || tmState == 3)) {
-            choices += (sizeof(choices), (1, RM[i]));
+            choices.append((1, RM[i]));
           }
           // fail
           if (RMMAYFAIL) {
-            choices += (sizeof(choices), (2, RM[i]));
+            choices.append((2, RM[i]));
           }
         } else {
           allPrepared = false;
@@ -75,23 +69,23 @@ machine TransactionCommit {
       last = tmState;
       if (tManagerPC == 0) {
         if (canCommit && tmState != 2) {
-          choices += (sizeof(choices), (3, 0));
+          choices.append((3, 0));
         }
         if (canAbort && tmState != 3) {
-          choices += (sizeof(choices), (4, 0));
+          choices.append((4, 0));
         }
       }
       if (btManagerPC == 0) {
         if (canCommit && tmState == 1) {
-          choices += (sizeof(choices), (3, 1));
+          choices.append((3, 1));
         }
         if (canAbort && tmState == 1) {
-          choices += (sizeof(choices), (4, 1));
+          choices.append((4, 1));
         }
       }
 
-      if (sizeof(choices) > 0) {
-        choice = choose(sizeof(choices) - 1);
+      if (choices.size() > 0) {
+        choice = choose(choices.size() - 1);
         if (choices[choice].0 == 0) {
           raise ePrepare, choices[choice].1;
         }
@@ -165,11 +159,11 @@ machine TransactionCommit {
   }
 }
 
-machine Main {
+machine Main [buffer = queue] {
   var global : machine;
   start state Init {
     entry {
-      global = new TransactionCommit((driver=this, RM=5, RMMAYFAIL=true, TMMAYFAIL=true));
+      global = new TransactionCommit(driver=this, start_RM=5, RMMAYFAIL=true, TMMAYFAIL=true);
       send global, eNext;
     }
 

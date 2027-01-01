@@ -1,30 +1,26 @@
 event eNext;
 
-machine ChangRoberts {
+machine ChangRoberts(driver: machine, N: int, ids: map[int, int]) [buffer = queue] {
   var nodes : seq[int];
-  var ids : map[int, int];
   var msgs : map[int, seq[int]];
   var newMsgs : seq[int];
-  var driver : machine;
   var initiator : map[int, bool];
   var st : map[int, int];
   var pc : map[int, int];
   start state Init {
-    entry (pld : (driver : machine, N : int, Id : map[int, int])) {
+    entry {
       var i : int;
       var emptySeq : seq[int];
-      driver = pld.driver;
-      ids = pld.Id;
-      while (i < pld.N) {
-        nodes += (i, i + 1);
-        msgs += (i + 1, emptySeq);
-        initiator += (i + 1, choose());
+      while (i < N) {
+        nodes.insert(i, i + 1);
+        msgs.insertNew(i + 1, emptySeq);
+        initiator.insertNew(i + 1, choose());
         if (initiator[i + 1]) {
-          st += (i + 1, 0);
+          st.insertNew(i + 1, 0);
         } else {
-          st += (i + 1, 1);
+          st.insertNew(i + 1, 1);
         }
-        pc += (i + 1, 0);
+        pc.insertNew(i + 1, 0);
         i = i + 1;
       }
     }
@@ -34,8 +30,8 @@ machine ChangRoberts {
       var j : int;
       var choices : seq[(int, int, int, int)];
       var newMsgs : seq[int];
-      while (i < sizeof(nodes)) {
-        if (i + 1 == sizeof(nodes)) {
+      while (i < nodes.size()) {
+        if (i + 1 == nodes.size()) {
           succ = 0;
         } else {
           succ = i + 1;
@@ -43,20 +39,20 @@ machine ChangRoberts {
         if (pc[nodes[i]] == 0) {
           if(initiator[nodes[i]]) {
             if (!(ids[nodes[i]] in msgs[nodes[succ]])) {
-              choices += (sizeof(choices), (0, nodes[i], nodes[succ], ids[nodes[i]]));
+              choices.append((0, nodes[i], nodes[succ], ids[nodes[i]]));
             }
           } else {
             pc[nodes[i]] = 1;
           }
         } else {
-          while (j < sizeof(msgs[nodes[i]])) {
+          while (j < msgs[nodes[i]].size()) {
             if (!(msgs[nodes[i]][j] in msgs[nodes[succ]]) &&
                 ((st[nodes[i]] == 1) || msgs[nodes[i]][j] < ids[nodes[i]])) {
-              choices += (sizeof(choices), (1, nodes[i], nodes[succ], msgs[nodes[i]][j]));
+              choices.append((1, nodes[i], nodes[succ], msgs[nodes[i]][j]));
             } else {
               if (st[nodes[i]] != 2) {
                 if(msgs[nodes[i]][j] == ids[nodes[i]]) {
-                  choices += (sizeof(choices), (2, nodes[i], 0, msgs[nodes[i]][j]));
+                  choices.append((2, nodes[i], 0, msgs[nodes[i]][j]));
                 }
               }
             }
@@ -65,18 +61,18 @@ machine ChangRoberts {
         }
         i = i + 1;
       }
-      if (sizeof(choices) > 0) {
-        i = choose(sizeof(choices) - 1);
+      if (choices.size() > 0) {
+        i = choose(choices.size() - 1);
         if (choices[i].0 == 0) {
           print("n0");
-          msgs[choices[i].2] += (sizeof(msgs[choices[i].2]), choices[i].3);
+          msgs[choices[i].2].append(choices[i].3);
           pc[choices[i].1] = 1;
         } else {
           // first msg update
           j = 0;
-          while (j < sizeof(msgs[choices[i].1])) {
+          while (j < msgs[choices[i].1].size()) {
             if (msgs[choices[i].1][j] != choices[i].3) {
-              newMsgs += (sizeof(newMsgs), msgs[choices[i].1][j]);
+              newMsgs.append(msgs[choices[i].1][j]);
             }
             j = j + 1;
           }
@@ -84,7 +80,7 @@ machine ChangRoberts {
           if (choices[i].0 == 1) {
             print("n1");
             st[choices[i].1] = 1;
-            msgs[choices[i].2] += (sizeof(msgs[choices[i].2]), choices[i].3);
+            msgs[choices[i].2].append(choices[i].3);
           } else {
             print("win");
             st[choices[i].1] = 2;
@@ -95,22 +91,22 @@ machine ChangRoberts {
     }
   }
 }
-machine Main {
+machine Main [buffer = queue] {
   var changRoberts : machine;
   start state Init {
     entry {
       var ids : map[int,int];
-      ids += (1, 3);
-      ids += (2, 2);
-      ids += (3, 7);
-      ids += (4, 8);
-      ids += (5, 9);
-      ids += (6, 10);
-      ids += (7, 1);
-      ids += (8, 4);
-      ids += (9, 6);
-      ids += (10, 5);
-      changRoberts = new ChangRoberts((driver=this, N=6, Id=ids));
+      ids.insertNew(1, 3);
+      ids.insertNew(2, 2);
+      ids.insertNew(3, 7);
+      ids.insertNew(4, 8);
+      ids.insertNew(5, 9);
+      ids.insertNew(6, 10);
+      ids.insertNew(7, 1);
+      ids.insertNew(8, 4);
+      ids.insertNew(9, 6);
+      ids.insertNew(10, 5);
+      changRoberts = new ChangRoberts(driver=this, N=6, ids=ids);
       send changRoberts, eNext;
     }
     on eNext do {

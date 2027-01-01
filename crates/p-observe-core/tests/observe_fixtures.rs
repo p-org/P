@@ -55,15 +55,15 @@ fn fixtures_root() -> PathBuf {
         .join("ObserveFixtures")
 }
 
-fn compile_pproj_to_code(pproj_path: &Path) -> Arc<p_vm::code::Code> {
+fn compile_project(path: &Path) -> Arc<p_vm::code::Code> {
     let resolved = load_project(
         &TestFs,
-        &pproj_path.to_string_lossy(),
+        &path.to_string_lossy(),
         &LoadOptions {
             ignore_foreign_files: true,
         },
     )
-    .unwrap_or_else(|e| panic!("failed to load {}: {e:?}", pproj_path.display()));
+    .unwrap_or_else(|e| panic!("failed to load {}: {e:?}", path.display()));
 
     let mut sm = SourceMap::new();
     let mut parsed_files = Vec::new();
@@ -84,7 +84,7 @@ fn compile_pproj_to_code(pproj_path: &Path) -> Arc<p_vm::code::Code> {
     assert!(
         !sema_diag.has_errors(),
         "sema errors in {}: {:?}",
-        pproj_path.display(),
+        path.display(),
         sema_diag.diagnostics
     );
 
@@ -98,12 +98,12 @@ fn compile_pproj_to_code(pproj_path: &Path) -> Arc<p_vm::code::Code> {
     assert!(
         !ir_diag.has_errors(),
         "IR lowering errors in {}: {:?}",
-        pproj_path.display(),
+        path.display(),
         ir_diag.diagnostics
     );
 
     p_vm::compile::compile_program(&core)
-        .unwrap_or_else(|e| panic!("p-vm compile failed for {}: {e:?}", pproj_path.display()))
+        .unwrap_or_else(|e| panic!("p-vm compile failed for {}: {e:?}", path.display()))
 }
 
 // ---------------------------------------------------------------------------
@@ -653,18 +653,14 @@ fn run_fixture_entry(
 #[test]
 fn all_279_observe_fixtures_pass_100_percent() {
     let root = fixtures_root();
-    let code = compile_pproj_to_code(&root.join("spec").join("p_specs.pproj"));
+    let code = compile_project(&root.join("p.toml"));
 
     let mut accounted_files: BTreeSet<PathBuf> = BTreeSet::new();
 
-    // Account for spec files (`p_specs.pproj` + `test_case_{2..7}.p`).
-    accounted_files.insert(root.join("spec").join("p_specs.pproj"));
+    // Account for spec files (`p.toml` + `test_case_{2..7}.p`).
+    accounted_files.insert(root.join("p.toml"));
     for tc in 2..=7u8 {
-        accounted_files.insert(
-            root.join("spec")
-                .join("pSpecs")
-                .join(format!("test_case_{tc}.p")),
-        );
+        accounted_files.insert(root.join("spec").join(format!("test_case_{tc}.p")));
         accounted_files.insert(
             root.join("logs")
                 .join("params")
@@ -802,12 +798,12 @@ fn all_279_observe_fixtures_pass_100_percent() {
 
     // 3. Example project: `LockServerPObserve` compiles cleanly and monitors happy + buggy traces.
     let lock_dir = root.join("examples").join("LockServerPObserve");
-    let lock_pproj = lock_dir.join("LockServerPObserve.pproj");
-    let lock_spec = lock_dir.join("PSpec").join("LockServerCorrect.p");
-    accounted_files.insert(lock_pproj.clone());
+    let lock_project = lock_dir.join("p.toml");
+    let lock_spec = lock_dir.join("spec").join("LockServerCorrect.p");
+    accounted_files.insert(lock_project.clone());
     accounted_files.insert(lock_spec);
 
-    let lock_code = compile_pproj_to_code(&lock_pproj);
+    let lock_code = compile_project(&lock_project);
     let lock_factory =
         VmMonitorFactory::from_code(lock_code, &[], Arc::new(ForeignRegistry::new())).unwrap();
     assert_eq!(

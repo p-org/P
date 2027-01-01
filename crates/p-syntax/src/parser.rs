@@ -3335,6 +3335,14 @@ impl<'a> Parser<'a> {
     fn parse_if_expr(&mut self) -> Result<Expr, ()> {
         let start = self.bump().span;
         self.expect(TokenKind::LParen)?;
+        if self.at(TokenKind::Var) {
+            let text = "`if (var x = ..)` is a statement and gives no value";
+            let help =
+                "write `o.getOr(d)` for the value inside an option `o`, or `d` if it has none";
+            let error = Diagnostic::error(self.peek().span, text).with_help(help);
+            self.errors.push(error.with_code(p_diag::codes::E_SYNTAX));
+            return Err(());
+        }
         let cond = self.parse_expr()?;
         self.expect(TokenKind::RParen)?;
         let then = self.parse_expr()?;

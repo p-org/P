@@ -321,23 +321,16 @@ impl Migrator<'_> {
         self.edits.replace(value.end, span.end, ");");
     }
 
-    /// Whether a function that `value` calls can change `lhs`, a field of the machine.
+    /// Whether a function that `value` calls can change a field of the machine that `lhs` names.
     fn may_change(&self, lhs: &LValue, value: &Expr) -> bool {
-        let mut place = lhs;
-        while let LValue::NamedField(base, ..)
-        | LValue::TupleIndex(base, ..)
-        | LValue::Index(base, ..) = place
-        {
-            place = base;
-        }
-        let is_field = match self.symbol_of(place.span()) {
+        let is_field = |t: &Token| match self.symbol_of(t.span) {
             Some(SymbolRef::Var(id)) => self.program.vars[id.0 as usize].role == VarRole::Field,
-            _ => true,
+            _ => false,
         };
-        let span = self.place(value);
-        let tokens = self.edits.tokens_in(span.start, span.end);
         let is_function = |t: &Token| matches!(self.symbol_of(t.span), Some(SymbolRef::Fun(_)));
-        is_field && tokens.iter().any(is_function)
+        let (lhs, value) = (lhs.span(), self.place(value));
+        let tokens = |span: Span| self.edits.tokens_in(span.start, span.end).iter();
+        tokens(lhs).any(is_field) && tokens(value).any(is_function)
     }
 
     fn loop_invariants(&mut self, invariants: &[LoopInvariant]) {
@@ -783,7 +776,7 @@ fn is_size_of(e: &Expr, lhs: &LValue) -> bool {
     }
 }
 
-/// Whether `e` reads just what `lvalue` names. An index has to be a name or a number.
+/// Whether `e` reads just what `lvalue` names.
 fn is_same_place(e: &Expr, lvalue: &LValue) -> bool {
     match (e, lvalue) {
         (Expr::Ident(a), LValue::Var(b)) => a.name == b.name,
@@ -794,13 +787,14 @@ fn is_same_place(e: &Expr, lvalue: &LValue) -> bool {
             index == n && is_same_place(base, of)
         }
         (Expr::Index { base, index, .. }, LValue::Index(of, at, _)) => {
-            is_same_place(base, of) && is_same_index(index, at)
+            is_same_place(base, of) && is_same_value(index, at)
         }
         _ => false,
     }
 }
 
-fn is_same_index(a: &Expr, b: &Expr) -> bool {
+/// Whether the two are written the same, and one always gives the value of the other.
+fn is_same_value(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
         (Expr::Ident(a), Expr::Ident(b)) => a.name == b.name,
         (Expr::Int(a, _), Expr::Int(b, _)) => a == b,
@@ -813,7 +807,37 @@ fn is_same_index(a: &Expr, b: &Expr) -> bool {
             Expr::FieldAccess {
                 base: b, field: g, ..
             },
-        ) => f.name == g.name && is_same_index(a, b),
+        ) => f.name == g.name && is_same_value(a, b),
+        (
+            Expr::TupleAccess {
+                base: a, index: i, ..
+            },
+            Expr::TupleAccess {
+                base: b, index: j, ..
+            },
+        ) => i == j && is_same_value(a, b),
+        (
+            Expr::Index {
+                base: a, index: i, ..
+            },
+            Expr::Index {
+                base: b, index: j, ..
+            },
+        ) => is_same_value(a, b) && is_same_value(i, j),
+        (
+            Expr::Binary {
+                op: a,
+                lhs: l,
+                rhs: r,
+                ..
+            },
+            Expr::Binary {
+                op: b,
+                lhs: m,
+                rhs: s,
+                ..
+            },
+        ) => a == b && is_same_value(l, m) && is_same_value(r, s),
         _ => false,
     }
 }

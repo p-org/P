@@ -39,8 +39,8 @@ spec DualNodesBinary observes eConfigReceivedDualNodesBinary, eNewLogEntryDualNo
 
   fun ValidateLogEntry(logEntry: tLogEntryDualNodesBinary) {
     key = logEntry.key;
-    if(!(key in keys(totalCounters))) {
-      assert false, format("Key provided for ValidateLogEntry has not been initialized. Key received: {0}", key);
+    if(!(key in totalCounters)) {
+      assert false, f"Key provided for ValidateLogEntry has not been initialized. Key received: {key}";
     }
 
     totalCounters[key] = totalCounters[key] + 1;
@@ -62,26 +62,26 @@ spec DualNodesBinary observes eConfigReceivedDualNodesBinary, eNewLogEntryDualNo
     errorFound = false;
   
     if (!(key in totalCounters)) {
-      assert false, format("Key provided for ValidateFinalCount does not exist. Key: {0}", key);
+      assert false, f"Key provided for ValidateFinalCount does not exist. Key: {key}";
     }
     
     // Check for incorrect counts and build error message
     if (node1Counters[key] != expectedNode1Counts[key]) {
-      errorMessage = errorMessage + format("node1 expected value: {0}, actual value: {1}; ", expectedNode1Counts[key], node1Counters[key]);
+      errorMessage = errorMessage + f"node1 expected value: {expectedNode1Counts[key]}, actual value: {node1Counters[key]}; ";
       errorFound = true;
     }
     if (node2Counters[key] != expectedNode2Counts[key]) {
-      errorMessage = errorMessage + format("node2 expected value: {0}, actual value: {1}; ", expectedNode2Counts[key], node2Counters[key]);
+      errorMessage = errorMessage + f"node2 expected value: {expectedNode2Counts[key]}, actual value: {node2Counters[key]}; ";
       errorFound = true;
     }
     if (totalCounters[key] != expectedTotalValues[key]) {
-      errorMessage = errorMessage + format("total expected value: {0}, actual value: {1}; ", expectedTotalValues[key], totalCounters[key]);
+      errorMessage = errorMessage + f"total expected value: {expectedTotalValues[key]}, actual value: {totalCounters[key]}; ";
       errorFound = true;
     }
     
     // Assert false if any error found
     if (errorFound) {
-      assert false, format("Incorrect counts for key {0}: {1}", key, errorMessage);
+      assert false, f"Incorrect counts for key {key}: {errorMessage}";
     }
   }
 }

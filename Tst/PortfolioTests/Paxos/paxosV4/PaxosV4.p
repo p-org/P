@@ -10,7 +10,7 @@ event eProposeCase;
 event eCastVote;
 event eDecide;
 
-machine Global {
+machine Global(driver: machine, mids: seq[mid], maxRound: int, maxQuorum: int, maxValue: int) [buffer = queue] {
   var one_a : map[round, bool];
   var one_b_max_vote : map[mid, map[round, map[round, map[value, bool]]]];
   var one_b : map[mid, map[round, bool]];
@@ -19,14 +19,9 @@ machine Global {
   var vote : map[mid, map[round, map[value, bool]]];
   var decision : map[mid, map[round, map[value, bool]]];
   var member : map[mid, map[quorum, bool]];
-  var mids : seq[mid];
-  var maxRound : int;
-  var maxQuorum : int;
-  var maxValue : int;
-  var driver : machine;
 
   start state Init {
-    entry (pld : (driver : machine, ids : seq[mid], maxRound : int, maxQuorum : int, maxValue : int)) {
+    entry {
       var i : int;
       var j : int;
       var k : int;
@@ -37,11 +32,6 @@ machine Global {
       var roundBoolMap : map[round, bool];
       var valBoolMap : map[value, bool];
       var quorumBoolMap : map[quorum, bool];
-      driver = pld.driver;
-      mids = pld.ids;
-      maxRound = pld.maxRound;
-      maxQuorum = pld.maxQuorum;
-      maxValue = pld.maxValue;
       while (i < maxRound) {
         one_a[i] = false;
         proposal[i] = valBoolMap;
@@ -54,7 +44,7 @@ machine Global {
       }
       i = 0;
       j = 0;
-      while (i < sizeof(mids)) {
+      while (i < mids.size()) {
         print("init2");
         one_b_max_vote[mids[i]] = one_b_max_vote_mid;
         one_b[mids[i]] = roundBoolMap;
@@ -111,7 +101,7 @@ machine Global {
         i = i + 1;
       }
       if (add) {
-        choices += (m, 0);
+        choices.insert(m, 0);
         m = m + 1;
       }
       i = 0;
@@ -119,7 +109,7 @@ machine Global {
       while (i < maxRound) {
         if (one_a[i]) {
           j = 0;
-          while (j < sizeof(mids)) {
+          while (j < mids.size()) {
             if(!left_rnd[mids[j]][i]) {
               add = true;
             }
@@ -129,7 +119,7 @@ machine Global {
         i = i + 1;
       }
       if (add) {
-        choices += (m, 1);
+        choices.insert(m, 1);
         m = m + 1;
       }
       add = false;
@@ -148,7 +138,7 @@ machine Global {
           while (j < maxQuorum) {
             trackImpl = true;
             k = 0;
-            while (k < sizeof(mids)) {
+            while (k < mids.size()) {
               if (member[mids[k]][j] && !one_b[mids[k]][i]) {
                 trackImpl = false;
               }
@@ -164,7 +154,7 @@ machine Global {
         i = i + 1;
       }
       if (add) {
-        choices += (m, 2);
+        choices.insert(m, 2);
         m = m + 1;
       }
 
@@ -172,7 +162,7 @@ machine Global {
       add = false;
       while (i < maxRound) {
         j = 0;
-        while (j < sizeof(mids)) {
+        while (j < mids.size()) {
           k = 0;
           while (k < maxValue) {
             if ((!left_rnd[mids[j]][i]) && proposal[i][k] && !vote[mids[j]][i][k]) {
@@ -185,13 +175,13 @@ machine Global {
         i = i + 1;
       }
       if (add) {
-        choices += (m, 3);
+        choices.insert(m, 3);
         m = m + 1;
       }
 
       add = false;
       i = 0;
-      while (i < sizeof(mids)) {
+      while (i < mids.size()) {
         j = 0;
         while (j < maxRound) {
           k = 0;
@@ -210,7 +200,7 @@ machine Global {
         i = i + 1;
       }
       if (add) {
-        choices += (m, 4);
+        choices.insert(m, 4);
       }
 
       choice = choose(choices);
@@ -234,12 +224,12 @@ machine Global {
       print("send");
       while (i < maxRound) {
         if (!one_a[i]) {
-          choices += (j, i);
+          choices.insert(j, i);
           j = j + 1;
         }
         i = i + 1;
       }
-      if (sizeof(choices) > 0) {
+      if (choices.size() > 0) {
         one_a[choose(choices)] = true;
         send driver, eNext;
       }
@@ -262,19 +252,19 @@ machine Global {
       while (i < maxRound) {
         if (one_a[i]) {
           j = 0;
-          while (j < sizeof(mids)) {
+          while (j < mids.size()) {
             if(!left_rnd[mids[j]][i]) {
-              roundNodeChoices += (k, (r=i, n=mids[j]));
+              roundNodeChoices.insert(k, (r=i, n=mids[j]));
             }
             j = j + 1;
           }
         }
         i = i + 1;
       }
-      if (sizeof(roundNodeChoices) > 0) {
+      if (roundNodeChoices.size() > 0) {
         j = 0;
         k = 0;
-        i = choose(sizeof(roundNodeChoices) - 1);
+        i = choose(roundNodeChoices.size() - 1);
         r = roundNodeChoices[i].r;
         n = roundNodeChoices[i].n;
         i = 0;
@@ -293,17 +283,17 @@ machine Global {
         j = 0;
         while (i < maxValue) {
           if (vote[n][maxr][i]) {
-            valChoices += (j, i);
+            valChoices.insert(j, i);
             j = j + 1;
           }
           i = i + 1;
         }
-        if (sizeof(valChoices) > 0) {
+        if (valChoices.size() > 0) {
           i = 0;
           j = 0;
-          while (i < sizeof(valChoices)) {
+          while (i < valChoices.size()) {
             if(!one_b_max_vote[n][r][maxr][valChoices[i]] || !one_b[n][r]) {
-              valChoices2 += (j, valChoices[i]);
+              valChoices2.insert(j, valChoices[i]);
               j = j + 1;
             }
             i = i + 1;
@@ -313,13 +303,13 @@ machine Global {
           j = 0;
           while (i < maxValue) {
             if(!one_b_max_vote[n][r][maxr][i] || !one_b[n][r]) {
-              valChoices2 += (j, i);
+              valChoices2.insert(j, i);
               j = j + 1;
             }
             i = i + 1;
           }
         }
-        if (sizeof(valChoices2) > 0) {
+        if (valChoices2.size() > 0) {
           v = choose(valChoices2);
           one_b_max_vote[n][r][maxr][v] = true;
           one_b[n][r] = true;
@@ -365,14 +355,14 @@ machine Global {
           while (j < maxQuorum) {
             trackImpl = true;
             k = 0;
-            while (k < sizeof(mids)) {
+            while (k < mids.size()) {
               if (member[mids[k]][j] && !one_b[mids[k]][i]) {
                 trackImpl = false;
               }
               k = k + 1;
             }
             if (trackImpl) {
-              roundQuorumChoices += (l, (r=i, q=j));
+              roundQuorumChoices.insert(l, (r=i, q=j));
               l = l + 1;
             }
             j = j + 1;
@@ -381,13 +371,13 @@ machine Global {
         i = i + 1;
       }
 
-      if (sizeof(roundQuorumChoices) > 0) {
-        i = choose(sizeof(roundQuorumChoices) - 1);
+      if (roundQuorumChoices.size() > 0) {
+        i = choose(roundQuorumChoices.size() - 1);
         r = roundQuorumChoices[i].r;
         q = roundQuorumChoices[i].q;
         i = 0;
         k = 0;
-        while (i < sizeof(mids)) {
+        while (i < mids.size()) {
           j = 0;
           while (j < r) {
             k = 0;
@@ -404,23 +394,23 @@ machine Global {
 
         i = 0;
         k = 0;
-        while (i < sizeof(mids)) {
+        while (i < mids.size()) {
           j = 0;
           while (j < maxValue) {
             if (vote[mids[i]][maxr][j]) {
-              valChoices += (k, j);
+              valChoices.insert(k, j);
               k = k + 1;
             }
             j = j + 1;
           }
           i = i + 1;
         }
-        if (sizeof(valChoices) > 0) {
+        if (valChoices.size() > 0) {
           i = 0;
           j = 0;
-          while (i < sizeof(valChoices)) {
+          while (i < valChoices.size()) {
             if(!proposal[r][valChoices[i]]) {
-              valChoices2 += (j, valChoices[i]);
+              valChoices2.insert(j, valChoices[i]);
               j = j + 1;
             }
             i = i + 1;
@@ -430,13 +420,13 @@ machine Global {
           j = 0;
           while (i < maxValue) {
             if(!proposal[r][i]) {
-              valChoices2 += (j, i);
+              valChoices2.insert(j, i);
               j = j + 1;
             }
             i = i + 1;
           }
         }
-        if (sizeof(valChoices2) > 0) {
+        if (valChoices2.size() > 0) {
           proposal[r][choose(valChoices2)] = true;
           send driver, eNext;
         }
@@ -457,11 +447,11 @@ machine Global {
       print("cast");
       while (i < maxRound) {
         j = 0;
-        while (j < sizeof(mids)) {
+        while (j < mids.size()) {
           k = 0;
           while (k < maxValue) {
             if ((!left_rnd[mids[j]][i]) && proposal[i][k] && !vote[mids[j]][i][k]) {
-              nvrChoice += (l, (n=mids[j], v=k, r=i));
+              nvrChoice.insert(l, (n=mids[j], v=k, r=i));
               l = l + 1;
             }
             k = k + 1;
@@ -470,8 +460,8 @@ machine Global {
         }
         i = i + 1;
       }
-      if (sizeof(nvrChoice) > 0) {
-        i = choose(sizeof(nvrChoice) - 1);
+      if (nvrChoice.size() > 0) {
+        i = choose(nvrChoice.size() - 1);
         n = nvrChoice[i].n;
         v = nvrChoice[i].v;
         r = nvrChoice[i].v;
@@ -493,7 +483,7 @@ machine Global {
       var q : quorum;
       var n : mid;
       print("decide");
-      while (i < sizeof(mids)) {
+      while (i < mids.size()) {
         j = 0;
         while (j < maxRound) {
           k = 0;
@@ -501,7 +491,7 @@ machine Global {
             l = 0;
             while (l < maxQuorum) {
               if (vote[mids[i]][j][k] || !member[mids[i]][l]) {
-                rvqChoice += (m, (r=j, v=k, q=l));
+                rvqChoice.insert(m, (r=j, v=k, q=l));
                 m = m + 1;
               }
               l = l + 1;
@@ -512,21 +502,21 @@ machine Global {
         }
         i = i + 1;
       }
-      if (sizeof(rvqChoice) > 0) {
-        i = choose(sizeof(rvqChoice) - 1);
+      if (rvqChoice.size() > 0) {
+        i = choose(rvqChoice.size() - 1);
         r = rvqChoice[i].r;
         v = rvqChoice[i].v;
         q = rvqChoice[i].q;
         i = 0;
         j = 0;
-        while (i < sizeof(mids)) {
+        while (i < mids.size()) {
           if (!decision[n][r][v]) {
-            nodeChoice += (j, i);
+            nodeChoice.insert(j, i);
             j = j + 1;
           }
           i = i + 1;
         }
-        if (sizeof(nodeChoice) > 0) {
+        if (nodeChoice.size() > 0) {
           n = choose(nodeChoice);
           decision[n][r][v] = true;
           send driver, eNext;
@@ -544,7 +534,7 @@ machine Global {
   }
 }
 
-machine Main {
+machine Main [buffer = queue] {
   var global : machine;
   var mids : seq[mid];
   var maxRounds : int;
@@ -558,10 +548,10 @@ machine Main {
       maxVal = 3;
       maxQuorum = 2;
       while (i < 6) {
-        mids += (i, i);
+        mids.insert(i, i);
         i = i + 1;
       }
-      global = new Global((driver=this, ids=mids, maxRound = maxRounds, maxQuorum = maxQuorum, maxValue = maxVal));
+      global = new Global(driver=this, mids=mids, maxRound = maxRounds, maxQuorum = maxQuorum, maxValue = maxVal);
     }
 
     on eNext do {

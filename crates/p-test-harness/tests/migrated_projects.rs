@@ -13,12 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use p_driver::{CompileOptions, MemHost, compile, run_cli};
 use serde_json::Value;
 
-const FOLDERS: [&str; 4] = [
-    "Tutorial",
-    "Tst/PortfolioTests",
-    "Tst/P4Tests",
-    "Tst/ObserveFixtures",
-];
+const FOLDERS: [&str; 2] = ["Tst/Migrate", "Tst/P4Tests"];
 
 fn repository() -> PathBuf {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

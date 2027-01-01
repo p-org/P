@@ -66,12 +66,11 @@ spec BankBalanceIsAlwaysCorrect observes eWithDrawReq,  eWithDrawResp, eSpec_Ban
     }
     on eWithDrawReq do (req: tWithDrawReq) {
         assert false,
-          format ("Unknown accountId {0} in the withdraw request. Valid accountIds = {1}",
-            req.accountId, keys(bankBalance));
+          f"Unknown accountId {req.accountId} in the withdraw request. Valid accountIds = {bankBalance.keys()}";
     }
     on eWithDrawResp do (resp: tWithDrawResp) {
       assert resp.accountId in bankBalance,
-        format ("Unknown accountId {0} in the withdraw response!", resp.accountId);
+        f"Unknown accountId {resp.accountId} in the withdraw response!";
     }
   }
 
@@ -79,24 +78,22 @@ spec BankBalanceIsAlwaysCorrect observes eWithDrawReq,  eWithDrawResp, eSpec_Ban
     on eWithDrawReq do (req: tWithDrawReq) {
 //      assert false, format("WORKING NOPA!") ;
       assert req.accountId in bankBalance,
-        format ("Unknown accountId {0} in the withdraw request. Valid accountIds = {1}",
-          req.accountId, keys(bankBalance));
+        f"Unknown accountId {req.accountId} in the withdraw request. Valid accountIds = {bankBalance.keys()}";
       pendingWithDraws[req.rId] = req;
     }
 
     on eWithDrawResp do (resp: tWithDrawResp) {
       assert resp.accountId in bankBalance,
-        format ("Unknown accountId {0} in the withdraw response!", resp.accountId);
+        f"Unknown accountId {resp.accountId} in the withdraw response!";
       assert resp.rId in pendingWithDraws,
-        format ("Unknown rId {0} in the withdraw response!", resp.rId);
+        f"Unknown rId {resp.rId} in the withdraw response!";
       assert resp.balance >= 10,
         "Bank balance in all accounts must always be greater than or equal to 10!!";
 
       if(resp.status == WITHDRAW_SUCCESS)
       {
         assert resp.balance == bankBalance[resp.accountId] - pendingWithDraws[resp.rId].amount,
-          format ("Bank balance for the account {0} is {1} and not the expected value {2}, Bank is lying!",
-            resp.accountId, resp.balance, bankBalance[resp.accountId] - pendingWithDraws[resp.rId].amount);
+          f"Bank balance for the account {resp.accountId} is {resp.balance} and not the expected value {bankBalance[resp.accountId] - pendingWithDraws[resp.rId].amount}, Bank is lying!";
         // update the new account balance
         bankBalance[resp.accountId] = resp.balance;
       }
@@ -104,12 +101,10 @@ spec BankBalanceIsAlwaysCorrect observes eWithDrawReq,  eWithDrawResp, eSpec_Ban
       {
         // bank can only reject a request if it will drop the balance below 10
         assert bankBalance[resp.accountId] - pendingWithDraws[resp.rId].amount < 10,
-          format ("Bank must accept the withdraw request for {0}, bank balance is {1}!",
-            pendingWithDraws[resp.rId].amount, bankBalance[resp.accountId]);
+          f"Bank must accept the withdraw request for {pendingWithDraws[resp.rId].amount}, bank balance is {bankBalance[resp.accountId]}!";
         // if withdraw failed then the account balance must remain the same
         assert bankBalance[resp.accountId] == resp.balance,
-          format ("Withdraw failed BUT the account balance changed! actual: {0}, bank said: {1}",
-            bankBalance[resp.accountId], resp.balance);
+          f"Withdraw failed BUT the account balance changed! actual: {bankBalance[resp.accountId]}, bank said: {resp.balance}";
       }
     }
   }
@@ -125,21 +120,21 @@ spec GuaranteedWithDrawProgress observes eWithDrawReq, eWithDrawResp {
 
   start state NopendingRequests {
     on eWithDrawReq goto PendingReqs with (req: tWithDrawReq) {
-      pendingWDReqs += (req.rId);
+      pendingWDReqs.add(req.rId);
     }
   }
 
   hot state PendingReqs {
     on eWithDrawResp do (resp: tWithDrawResp) {
       assert resp.rId in pendingWDReqs,
-        format ("unexpected rId: {0} received, expected one of {1}", resp.rId, pendingWDReqs);
-      pendingWDReqs -= (resp.rId);
-      if(sizeof(pendingWDReqs) == 0) // all requests have been responded
+        f"unexpected rId: {resp.rId} received, expected one of {pendingWDReqs}";
+      pendingWDReqs.remove(resp.rId);
+      if(pendingWDReqs.size() == 0) // all requests have been responded
         goto NopendingRequests;
     }
 
     on eWithDrawReq goto PendingReqs with (req: tWithDrawReq){
-      pendingWDReqs += (req.rId);
+      pendingWDReqs.add(req.rId);
     }
   }
 }

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Legacy Dynamic (263/263) + PortfolioTests (16+2) + Fest Eval Scenario Suites CI Parity.
+//! Legacy Dynamic (263/263) + PortfolioTests + Fest Eval Scenario Suites CI Parity.
 //!
 //! Closes the CI blind spot where static compilation alone was tested on `Tst/RegressionTests/`:
 //! 1. All **263 dynamic (`DynamicError` + `Correct`)** cases in `Tst/RegressionTests/` that P 4
@@ -8,9 +8,9 @@
 //!    - **130/130 valid `Correct`** pass with 0 bugs across every plan,
 //!    - **3/3 quarantined legacy-broken `Correct`** (`Feature5ModuleSystem/Correct/{Elevator,ElevatorMod,OSR}`)
 //!      verified to compile and reproduce their documented dynamic failure (matching legacy `.NET` `rc=1`).
-//! 2. All **16 valid distributed protocols** in `Tst/PortfolioTests/` plus the 2 valid `.pproj`
-//!    sub-projects (`Timer.pproj` & `FailureInjector.pproj`): full `p-driver` -> `p-ir` -> `p-vm`
-//!    compilation, bounded deterministic `BugFindingEngine` smoke check, and idempotent `p_syntax::format_p`.
+//! 2. All distributed protocols in `Tst/PortfolioTests/`, 17 files and a project with two libraries:
+//!    the verdict of `p check` for every test, with the message and the place of a bug, and idempotent
+//!    `p_syntax::format_p`.
 //! 3. All **3 Fest evaluation scenario suites** in `eval/fest-scenario-coverage/` (`ClientServer`,
 //!    `Paxos`, `TwoPhaseCommit`) paired with their `Tutorial/` models: compile + `FeedbackPctEngine`
 //!    execution + v1 camelCase `ScenarioCoverageReport` JSON verification.
@@ -25,7 +25,7 @@ use p_checker::{
     BugFindingEngine, CHECK_SCHEMA_VERSION, CheckConfig, SCENARIO_COVERAGE_VERSION,
     ScenarioCoverageReport, Strategy, TimelineRepr, Verdict,
 };
-use p_driver::{CompileOptions, Host, MemHost, compile};
+use p_driver::{CompileOptions, Host, MemHost, compile, run_cli};
 use p_syntax::{FormatOptions, format_p};
 use p_vm::ForeignRegistry;
 use p_vm::compile::compile_program;
@@ -421,240 +421,200 @@ fn legacy_dynamic_regression_parity() {
     );
 }
 
+type KnownBug = (&'static str, &'static str, &'static str);
+
+/// The models of `Tst/PortfolioTests`, with the tests in which the checker finds a bug: the name of
+/// the test, its message, and the line of the model. These are faults of the models, and the checker
+/// of P 3 finds them at the same places. Only the tests `..WithFailure` are new.
+const PORTFOLIO: &[(&str, &[KnownBug])] = &[
+    ("2PC/2PCwithBTM/TwoPC.p", &[]),
+    (
+        "2PC/TwoPhaseCommit",
+        &[
+            ("tcMultipleClientsNoFailure", OTHER_RECORD, "assert"),
+            (
+                "tcMultipleClientsWithFailure",
+                WAITS,
+                "state ConfirmTransaction",
+            ),
+            ("tcMultipleClientsNoFailureMoreData", OTHER_RECORD, "assert"),
+            (
+                "tcMultipleClientsWithFailureMoreData",
+                WAITS,
+                "state ConfirmTransaction",
+            ),
+            (
+                "tcMultipleClientsNoFailureMoreParticipants",
+                OTHER_RECORD,
+                "assert",
+            ),
+            (
+                "tcMultipleClientsWithFailureMoreParticipants",
+                WAITS,
+                "state ConfirmTransaction",
+            ),
+        ],
+    ),
+    ("BenOr/BenOr.p", &[]),
+    ("ChangRob/ChangRoberts.p", &[]),
+    ("DAO/DAO.p", &[]),
+    ("German/German.p", &[]),
+    (
+        "HClock/HLC.p",
+        &[(
+            "Default",
+            "assertion failed",
+            "assert(choices.size() != 0);",
+        )],
+    ),
+    (
+        "Paxos/Paxos/Paxos.p",
+        &[(
+            "Default",
+            "assertion failed",
+            "assert(choices.size() != 0);",
+        )],
+    ),
+    (
+        "Paxos/Paxos_map/Paxos_map.p",
+        &[(
+            "Default",
+            "assertion failed",
+            "assert(choices.size() != 0);",
+        )],
+    ),
+    (
+        "Paxos/Paxos_seq/Paxos_seq.p",
+        &[(
+            "Default",
+            "assertion failed",
+            "assert(choices.size() != 0);",
+        )],
+    ),
+    ("Paxos/paxosV2/PaxosV2.p", &[]),
+    (
+        "Paxos/paxosV3/PaxosV3.p",
+        &[("Default", "assertion failed", "assert(!decision[n][r][i]);")],
+    ),
+    ("Paxos/paxosV4/PaxosV4.p", &[]),
+    ("Paxos/paxosV5/PaxosV5.p", &[]),
+    ("Paxos/paxosV5_no_requires/PaxosV5.p", &[]),
+    ("Streamlet/str0.p", &[]),
+    ("TokenRing/TokenRing.p", &[]),
+    (
+        "VoldKV/VoldChain.p",
+        &[(
+            "Default",
+            "duplicate key inserted into map",
+            "msg.insertNew(",
+        )],
+    ),
+];
+/// Another client has written the same record.
+const OTHER_RECORD: &str = "Record read is not same as what was written by the client";
+/// The client reads from a participant that failed.
+const WAITS: &str =
+    "is stuck in state 'ConfirmTransaction', waiting in `receive` for eReadTransResp";
+
+/// Every model file or project below `dir`, as its path from `root`.
+fn portfolio_models(root: &Path, dir: &Path, found: &mut Vec<String>) {
+    let name = |path: &Path| {
+        path.strip_prefix(root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    if dir.join("p.toml").is_file() {
+        return found.push(name(dir));
+    }
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            portfolio_models(root, &path, found);
+        } else if path.extension().is_some_and(|e| e == "p") {
+            found.push(name(&path));
+        }
+    }
+}
+
 #[test]
-fn portfolio_distributed_protocols_compile_and_smoke_check() {
-    let start = Instant::now();
-    let root = repo_root();
-    let host = FsHost;
-    let registry = Arc::new(ForeignRegistry::new());
-    let fmt_opts = FormatOptions::default();
+fn portfolio_models_have_the_expected_verdicts() {
+    let root = repo_root().join("Tst/PortfolioTests");
+    let mut models = Vec::new();
+    portfolio_models(&root, &root, &mut models);
+    models.sort();
+    let mut expected: Vec<&str> = PORTFOLIO.iter().map(|(model, _)| *model).collect();
+    expected.sort();
+    assert_eq!(models, expected);
 
-    const STANDALONE_PORTFOLIO_SUITES: &[(&str, &str)] = &[
-        ("BenOr", "Tst/PortfolioTests/BenOr/BenOr.p"),
-        ("ChangRob", "Tst/PortfolioTests/ChangRob/ChangRoberts.p"),
-        ("DAO", "Tst/PortfolioTests/DAO/DAO.p"),
-        ("German", "Tst/PortfolioTests/German/German.p"),
-        ("HClock", "Tst/PortfolioTests/HClock/HLC.p"),
-        ("Streamlet", "Tst/PortfolioTests/Streamlet/str0.p"),
-        ("VoldKV", "Tst/PortfolioTests/VoldKV/VoldChain.p"),
-        (
-            "2PC/2PCwithBTM",
-            "Tst/PortfolioTests/2PC/2PCwithBTM/TwoPC.p",
-        ),
-        ("Paxos/Paxos", "Tst/PortfolioTests/Paxos/Paxos/Paxos.p"),
-        (
-            "Paxos/Paxos_map",
-            "Tst/PortfolioTests/Paxos/Paxos_map/Paxos_map.p",
-        ),
-        (
-            "Paxos/Paxos_seq",
-            "Tst/PortfolioTests/Paxos/Paxos_seq/Paxos_seq.p",
-        ),
-        (
-            "Paxos/paxosV2",
-            "Tst/PortfolioTests/Paxos/paxosV2/PaxosV2.p",
-        ),
-        (
-            "Paxos/paxosV3",
-            "Tst/PortfolioTests/Paxos/paxosV3/PaxosV3.p",
-        ),
-        (
-            "Paxos/paxosV4",
-            "Tst/PortfolioTests/Paxos/paxosV4/PaxosV4.p",
-        ),
-        (
-            "Paxos/paxosV5",
-            "Tst/PortfolioTests/Paxos/paxosV5/PaxosV5.p",
-        ),
-        (
-            "Paxos/paxosV5_no_requires",
-            "Tst/PortfolioTests/Paxos/paxosV5_no_requires/PaxosV5.p",
-        ),
-    ];
-
-    const PORTFOLIO_SUBPROJECTS: &[(&str, &str)] = &[
-        (
-            "2PC/Common/Timer",
-            "Tst/PortfolioTests/2PC/TwoPhaseCommit/Common/Timer/Timer.pproj",
-        ),
-        (
-            "2PC/Common/FailureInjector",
-            "Tst/PortfolioTests/2PC/TwoPhaseCommit/Common/FailureInjector/FailureInjector.pproj",
-        ),
-    ];
-
-    // Explicitly documented legacy-broken PortfolioTests (2 excluded from the 16+2 valid suite):
-    // 1. `Tst/PortfolioTests/TokenRing/TokenRing.p`: uses removed P 1.x queue-bound syntax
-    //    (`machine Node assume 100`) that legacy `.NET` P 2.x also rejected.
-    // 2. `Tst/PortfolioTests/2PC/TwoPhaseCommit/TwoPhaseCommit.pproj`: upstream `.pproj` has
-    //    broken `<IncludeProject>../Common/{Timer,FailureInjector}/...` relative paths pointing
-    //    one directory too high (`Common/` lives at `./Common/` alongside the `.pproj`; both
-    //    sub-projects are validated directly in `PORTFOLIO_SUBPROJECTS` above).
-    const EXCLUDED_LEGACY_BROKEN_PORTFOLIO_TESTS: &[&str] = &[
-        "Tst/PortfolioTests/TokenRing/TokenRing.p",
-        "Tst/PortfolioTests/2PC/TwoPhaseCommit/TwoPhaseCommit.pproj",
-    ];
-    for rel in EXCLUDED_LEGACY_BROKEN_PORTFOLIO_TESTS {
-        assert!(
-            root.join(rel).is_file(),
-            "documented legacy-broken portfolio fixture missing: {rel}"
-        );
-    }
-
-    assert_eq!(STANDALONE_PORTFOLIO_SUITES.len(), 16);
-    assert_eq!(PORTFOLIO_SUBPROJECTS.len(), 2);
-
-    let smoke_cfg = CheckConfig {
-        schedules: 3,
-        max_steps: 500,
-        seed: 42,
-        strategy: Strategy::Random,
-        workers: 1,
-        shrink_bug_trace: false,
-        run_lints: false,
-        collect_coverage: false,
-        stop_on_first_bug: true,
-        ..CheckConfig::default()
-    };
-
-    let mut failures = Vec::new();
-    let mut smoke_checked = 0usize;
-    let mut formatted_files = 0usize;
-
-    let mut check_protocol = |label: &str, opts: CompileOptions| {
-        let compiled = compile(&host, &opts);
-        if !compiled.ok || compiled.core_ir.is_none() {
-            failures.push(format!(
-                "{label}: compile failed: {:?}",
-                format_diags(&compiled)
-            ));
-            return;
-        }
-
-        let p_files = compiled
-            .project
-            .as_ref()
-            .map(|p| p.p_files.clone())
-            .unwrap_or_default();
-        if p_files.is_empty() {
-            failures.push(format!("{label}: resolved 0 .p files"));
-            return;
-        }
-
-        for path in &p_files {
-            let src = match std::fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    failures.push(format!("{label}: failed to read '{path}': {e}"));
-                    continue;
+    let wrong = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for (model, expected) in PORTFOLIO {
+            let (path, wrong) = (root.join(model), &wrong);
+            scope.spawn(move || {
+                // A rare bug needs more schedules, and ends the check.
+                let schedules = if expected.is_empty() { "300" } else { "2000" };
+                let found = portfolio_bugs(&path, schedules);
+                let is_right =
+                    |((test, message, line), expected): (&(String, String, String), _)| {
+                        let (name, text, code): &KnownBug = expected;
+                        test == name && message.contains(text) && line.contains(code)
+                    };
+                if found.len() != expected.len() || !found.iter().zip(*expected).all(is_right) {
+                    wrong.lock().unwrap().push(format!("{model}: {found:#?}"));
                 }
-            };
-            match format_p(&src, &fmt_opts) {
-                Ok(fmt1) => match format_p(&fmt1, &fmt_opts) {
-                    Ok(fmt2) => {
-                        if fmt1 != fmt2 {
-                            failures
-                                .push(format!("{label}: format_p is not idempotent on '{path}'"));
-                        } else {
-                            formatted_files += 1;
-                        }
-                    }
-                    Err(diags) => {
-                        failures.push(format!(
-                            "{label}: second format_p pass failed on '{path}': {diags:?}"
-                        ));
-                    }
-                },
-                Err(diags) => {
-                    failures.push(format!(
-                        "{label}: first format_p pass failed on '{path}': {diags:?}"
-                    ));
-                }
-            }
+            });
         }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
 
-        let core = compiled.core_ir.as_ref().unwrap();
-        let code = match compile_program(core) {
-            Ok(c) => c,
-            Err(diags) => {
-                failures.push(format!("{label}: bytecode compile failed: {diags:?}"));
-                return;
-            }
-        };
-
-        if !code.plans.is_empty() {
-            let run1 = BugFindingEngine::check_plan(
-                Arc::clone(&code),
-                0,
-                Arc::clone(&registry),
-                &smoke_cfg,
-            );
-            let run2 = BugFindingEngine::check_plan(
-                Arc::clone(&code),
-                0,
-                Arc::clone(&registry),
-                &smoke_cfg,
-            );
-            if run1.report.schedules_explored == 0 {
-                failures.push(format!("{label}: smoke check explored 0 schedules"));
-                return;
-            }
-            if run1.report.ok != run2.report.ok
-                || run1.report.bugs_found != run2.report.bugs_found
-                || run1.report.schedules_explored != run2.report.schedules_explored
-            {
-                failures.push(format!(
-                    "{label}: nondeterministic smoke check with seed=42 (run1: ok={}, bugs={}, s={}; run2: ok={}, bugs={}, s={})",
-                    run1.report.ok,
-                    run1.report.bugs_found,
-                    run1.report.schedules_explored,
-                    run2.report.ok,
-                    run2.report.bugs_found,
-                    run2.report.schedules_explored
-                ));
-                return;
-            }
-            smoke_checked += 1;
-        }
+/// What `p check` finds in a model: the test, the message, and the line of the model.
+fn portfolio_bugs(path: &Path, schedules: &str) -> Vec<(String, String, String)> {
+    let mut host = MemHost::new();
+    let folder = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap()
     };
-
-    for (label, rel) in STANDALONE_PORTFOLIO_SUITES {
-        let abs = root.join(rel).to_string_lossy().into_owned();
-        check_protocol(
-            label,
-            CompileOptions {
-                pfiles: vec![abs],
-                ..Default::default()
-            },
-        );
+    add_folder(&mut host, folder);
+    for (file, source) in &host.files {
+        if file.ends_with(".p") {
+            let once = format_p(source, &FormatOptions::default()).unwrap();
+            let twice = format_p(&once, &FormatOptions::default()).unwrap();
+            assert_eq!(once, twice, "{file}");
+        }
     }
-
-    for (label, rel) in PORTFOLIO_SUBPROJECTS {
-        let abs = root.join(rel).to_string_lossy().into_owned();
-        check_protocol(
-            label,
-            CompileOptions {
-                pproj: Some(abs),
-                ..Default::default()
-            },
-        );
-    }
-
-    let elapsed = start.elapsed().as_secs_f64();
-    eprintln!(
-        "[portfolio_distributed_protocols_compile_and_smoke_check] 16 standalone + 2 subprojects verified ({smoke_checked} smoke-checked, {formatted_files} .p files idempotently formatted) in {elapsed:.2}s"
-    );
-
-    assert!(
-        failures.is_empty(),
-        "PortfolioTests verification failed ({} issue(s)):\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-    assert!(
-        smoke_checked >= 16,
-        "expected all 16 standalone portfolio protocols to execute a smoke check, got {smoke_checked}"
-    );
+    let path = path.to_str().unwrap();
+    let args = [
+        "check",
+        path,
+        "-s",
+        schedules,
+        "--seed",
+        "42",
+        "--json",
+        "--no-shrink",
+    ];
+    let code = run_cli(args.map(String::from), &mut host);
+    let report: serde_json::Value =
+        serde_json::from_str(&host.stdout).unwrap_or_else(|_| panic!("{path}: {}", host.stderr));
+    let reports = report["reports"].as_array().unwrap();
+    assert_eq!(code, if report["ok"] == true { 0 } else { 1 }, "{path}");
+    let text = |value: &serde_json::Value| value.as_str().unwrap().to_string();
+    let bug = |report: &serde_json::Value| {
+        if report["verdict"] == "pass" {
+            return None;
+        }
+        let bug = &report["bug"];
+        let source = &host.files[bug["span"]["file"].as_str().unwrap()];
+        let line = bug["span"]["line"].as_u64().unwrap() as usize;
+        let line = source.lines().nth(line - 1).unwrap().to_string();
+        Some((text(&report["test_case"]), text(&bug["message"]), line))
+    };
+    reports.iter().filter_map(bug).collect()
 }
 
 fn add_folder(host: &mut MemHost, folder: &Path) {

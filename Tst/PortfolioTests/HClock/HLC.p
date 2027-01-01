@@ -2,23 +2,15 @@ event eNext;
 event LRec : int;
 event Send : int;
 
-machine HLC {
+machine HLC(driver: machine, N: int, MaxT: int, Eps: int) [buffer = queue] {
   var pcL : map[int, int];
   var PC : map[int, int];
   var L : map[int, int];
   var C : map[int, int];
   var msg : map[int, (l : int, c : int)];
-  var MaxT : int;
-  var N : int;
-  var Eps : int;
-  var driver : machine;
   start state Init {
-    entry (pld : (driver : machine, N : int, MaxT : int, Eps : int)) {
+    entry {
       var i : int;
-      driver = pld.driver;
-      N = pld.N;
-      MaxT = pld.MaxT;
-      Eps = pld.Eps;
       i = 1;
       while (i <= N) {
         pcL[i] = 0;
@@ -52,12 +44,12 @@ machine HLC {
             k = k + 1;
           }
           if (forall) {
-            choices += (sizeof(choices), j);
+            choices.append(j);
           }
         }
         j = j + 1;
       }
-      if (sizeof(choices) > 0) {
+      if (choices.size() > 0) {
         j = choose(choices);
         PC[j] = PC[j] + 1;
         if (choose()) {
@@ -101,24 +93,24 @@ machine HLC {
       while (i <= N) {
         if (i != j) {
           if ((msg[i].l != L[j]) || (msg[i].c != C[j])) {
-            choices += (sizeof(choices), i);
+            choices.append(i);
           }
         }
         i = i + 1;
       }
-      assert(sizeof(choices) != 0);
-      i = choose(sizeof(choices) - 1);
+      assert(choices.size() != 0);
+      i = choose(choices.size() - 1);
       msg[choices[i]] = ((l = L[j], c = C[j]));
       pcL[j] = 0;
       send driver, eNext;
     }
   }
 }
-machine Main {
+machine Main [buffer = queue] {
   var hlc : machine;
   start state Init {
     entry {
-      hlc = new HLC((driver=this, N=3, MaxT=5, Eps=2));
+      hlc = new HLC(driver=this, N=3, MaxT=5, Eps=2);
       send hlc, eNext;
     }
     on eNext do {

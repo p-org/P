@@ -47,7 +47,7 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn find_projects(dir: &Path, extension: &str) -> Vec<PathBuf> {
+fn find_projects(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -56,7 +56,7 @@ fn find_projects(dir: &Path, extension: &str) -> Vec<PathBuf> {
             let p = entry.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().and_then(|s| s.to_str()) == Some(extension) {
+            } else if p.ends_with("p.toml") {
                 out.push(p);
             }
         }
@@ -111,46 +111,26 @@ fn p4tests_relative_include_precedence() {
     assert!(proj.p_files.iter().any(|p| p.ends_with("Shared.p")));
 }
 
-#[test]
-fn loads_all_22_tutorials() {
-    let projects = find_projects(&repo_root().join("Tutorial"), "toml");
-    assert_eq!(projects.len(), 22);
-    for project in &projects {
-        let path = project.to_str().unwrap();
-        let loaded = load_project(&StdFs, path, &LoadOptions::default());
-        let loaded = loaded.unwrap_or_else(|e| panic!("{path}: {e:?}"));
-        assert!(!loaded.p_files.is_empty(), "{path}");
-        assert!(loaded.ignored_foreign_files.is_empty(), "{path}");
-    }
+fn loads(project: &Path) {
+    let path = project.to_str().unwrap();
+    let loaded = load_project(&StdFs, path, &LoadOptions::default());
+    let loaded = loaded.unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    assert!(!loaded.p_files.is_empty(), "{path}");
+    assert!(loaded.ignored_foreign_files.is_empty(), "{path}");
 }
 
 #[test]
-fn loads_portfolio_and_observe_pprojs() {
-    let root = repo_root();
-    for dir in ["Tst/PortfolioTests", "Tst/ObserveFixtures"] {
-        let pprojs = find_projects(&root.join(dir), "pproj");
-        assert!(!pprojs.is_empty(), "expected .pproj files in {dir}");
-        for pproj in &pprojs {
-            let p_str = pproj.to_str().unwrap();
-            let res = load_project(
-                &StdFs,
-                p_str,
-                &LoadOptions {
-                    ignore_foreign_files: true,
-                },
-            );
-            if p_str.ends_with("Tst/PortfolioTests/2PC/TwoPhaseCommit/TwoPhaseCommit.pproj") {
-                // Upstream file references ../Common/ even though Common/ sits inside TwoPhaseCommit/.
-                let errs = res.unwrap_err();
-                assert!(
-                    errs.diagnostics
-                        .iter()
-                        .all(|e| e.code == Some(codes::P_MISSING_PATH))
-                );
-            } else {
-                let proj = res.unwrap_or_else(|e| panic!("failed to load {p_str}: {e:?}"));
-                assert!(!proj.p_files.is_empty(), "{p_str} discovered zero .p files");
-            }
-        }
+fn loads_all_22_tutorials() {
+    let projects = find_projects(&repo_root().join("Tutorial"));
+    assert_eq!(projects.len(), 22);
+    projects.iter().for_each(|project| loads(project));
+}
+
+#[test]
+fn loads_portfolio_and_observe_projects() {
+    for (dir, count) in [("Tst/PortfolioTests", 3), ("Tst/ObserveFixtures", 2)] {
+        let projects = find_projects(&repo_root().join(dir));
+        assert_eq!(projects.len(), count, "{dir}");
+        projects.iter().for_each(|project| loads(project));
     }
 }

@@ -4,17 +4,13 @@ event EvalP2Case1 : (process : int, val : int);
 event EvalP2Case2 : (process : int, val : int);
 event EvalP2Case3 : int;
 
-machine BenOr {
+machine BenOr(driver: machine, N: int, INPUT: seq[int], MAXROUND: int, F: int) [buffer = queue] {
   var pc : map[int, int];
   var r : map[int, int];
   var p1v : map[int, int];
   var p2v : map[int, int];
   var decided : map[int, int];
   var processes : seq[int];
-  var N : int;
-  var MAXROUND : int;
-  var F : int;
-  var driver : machine;
   var SentP1Msgs : map[int, seq[(int, int)]];
   var SentP1MsgsV : map[int, map[int, seq[int]]];
   var ValSetP1Msgs : map[int, seq[int]];
@@ -23,21 +19,17 @@ machine BenOr {
   var ValSetP2Msgs : map[int, seq[int]];
 
   start state Init {
-    entry (pld : (driver : machine, N : int, INPUT : seq[int], MAXROUND : int, F : int)) {
+    entry {
       var i : int;
       var pairSeq : seq[(int, int)];
       var intSeq : seq[int];
       var valMap : map[int, seq[int]];
-      driver = pld.driver;
-      N = pld.N;
-      MAXROUND = pld.MAXROUND;
-      F = pld.F;
       i = 0;
       while (i < N) {
-        processes += (i, i + 1);
+        processes.insert(i, i + 1);
         pc[i + 1] = 0;
         r[i + 1] = 1;
-        p1v[i + 1] = pld.INPUT[i];
+        p1v[i + 1] = INPUT[i];
         p2v[i + 1] = -1;
         decided[i + 1] = -1;
         i = i + 1;
@@ -71,10 +63,10 @@ machine BenOr {
         if (pc[processes[i]] == 0) {
           if (r[processes[i]] <= MAXROUND) {
             if (!((processes[i], p1v[processes[i]]) in SentP1Msgs[r[processes[i]]])) {
-              SentP1Msgs[r[processes[i]]] += (sizeof(SentP1Msgs[r[processes[i]]]), (processes[i], p1v[processes[i]]));
-              SentP1MsgsV[r[processes[i]]][p1v[processes[i]]] += (sizeof(SentP1MsgsV[r[processes[i]]][p1v[processes[i]]]), processes[i]);
+              SentP1Msgs[r[processes[i]]].append((processes[i], p1v[processes[i]]));
+              SentP1MsgsV[r[processes[i]]][p1v[processes[i]]].append(processes[i]);
               if (!(p1v[processes[i]] in ValSetP1Msgs[r[processes[i]]])) {
-                ValSetP1Msgs[r[processes[i]]] += (sizeof(ValSetP1Msgs[r[processes[i]]]), p1v[processes[i]]);
+                ValSetP1Msgs[r[processes[i]]].append(p1v[processes[i]]);
               }
               change = true;
             }
@@ -83,16 +75,16 @@ machine BenOr {
           }
         }
         else if (pc[processes[i]] == 1) {
-          if (sizeof(SentP1Msgs[r[processes[i]]]) >= N - F) {
+          if (SentP1Msgs[r[processes[i]]].size() >= N - F) {
             // can do EvalP1(r)
-            if (2 * sizeof(SentP1MsgsV[r[processes[i]]][0]) > N ||
-                2 * sizeof(SentP1MsgsV[r[processes[i]]][1]) > N) {
+            if (2 * SentP1MsgsV[r[processes[i]]][0].size() > N ||
+                2 * SentP1MsgsV[r[processes[i]]][1].size() > N) {
               // make sure there is a choice that will change the value of p2v
               j = 0;
-              while (j < sizeof(ValSetP1Msgs[r[processes[i]]])) {
-                if (2 * sizeof(SentP1MsgsV[r[processes[i]]][ValSetP1Msgs[r[processes[i]]][j]]) > N) {
+              while (j < ValSetP1Msgs[r[processes[i]]].size()) {
+                if (2 * SentP1MsgsV[r[processes[i]]][ValSetP1Msgs[r[processes[i]]][j]].size() > N) {
                   if (ValSetP1Msgs[r[processes[i]]][j] != p2v[processes[i]]) {
-                    choices += (sizeof(choices), (0, processes[i], ValSetP1Msgs[r[processes[i]]][j]));
+                    choices.append((0, processes[i], ValSetP1Msgs[r[processes[i]]][j]));
                   }
                 }
                 j = j + 1;
@@ -101,10 +93,10 @@ machine BenOr {
               // does not execute the branch in Eval1, so advance to CP2
               if (!((processes[i], p2v[processes[i]]) in SentP2Msgs[r[processes[i]]])) {
                 change = true;
-                SentP2Msgs[r[processes[i]]] += (sizeof(SentP2Msgs[r[processes[i]]]), (processes[i], p2v[processes[i]]));
-                SentP2MsgsV[r[processes[i]]][p2v[processes[i]]] += (sizeof(SentP2MsgsV[r[processes[i]]][p2v[processes[i]]]), processes[i]);
+                SentP2Msgs[r[processes[i]]].append((processes[i], p2v[processes[i]]));
+                SentP2MsgsV[r[processes[i]]][p2v[processes[i]]].append(processes[i]);
                 if (!(p2v[processes[i]] in ValSetP2Msgs[r[processes[i]]])) {
-                  ValSetP2Msgs[r[processes[i]]] += (sizeof(ValSetP2Msgs[r[processes[i]]]), p2v[processes[i]]);
+                  ValSetP2Msgs[r[processes[i]]].append(p2v[processes[i]]);
                 }
                 pc[processes[i]] = 2;
               }
@@ -112,16 +104,16 @@ machine BenOr {
           }
         }
         else if (pc[processes[i]] == 2) {
-          if (sizeof(SentP2Msgs[r[processes[i]]]) >= N - F) {
+          if (SentP2Msgs[r[processes[i]]].size() >= N - F) {
             // can do EvalP2(r)
-            if (sizeof(SentP2MsgsV[r[processes[i]]][0]) > F ||
-                sizeof(SentP2MsgsV[r[processes[i]]][1]) > F) {
+            if (SentP2MsgsV[r[processes[i]]][0].size() > F ||
+                SentP2MsgsV[r[processes[i]]][1].size() > F) {
               j = 0;
-              while (j < sizeof(ValSetP2Msgs[r[processes[i]]])) {
+              while (j < ValSetP2Msgs[r[processes[i]]].size()) {
                 if (ValSetP2Msgs[r[processes[i]]][j] != -1) {
                   if ((p1v[processes[i]] != ValSetP2Msgs[r[processes[i]]][j]) ||
                       (decided[processes[i]] != ValSetP2Msgs[r[processes[i]]][j])) {
-                    choices += (sizeof(choices), (1, processes[i], ValSetP2Msgs[r[processes[i]]][j]));
+                    choices.append((1, processes[i], ValSetP2Msgs[r[processes[i]]][j]));
                   }
                 }
                 j = j + 1;
@@ -129,25 +121,25 @@ machine BenOr {
             } else {
               j = 0;
               added = false;
-              while (j < sizeof(ValSetP2Msgs[r[processes[i]]])) {
+              while (j < ValSetP2Msgs[r[processes[i]]].size()) {
                 if (ValSetP2Msgs[r[processes[i]]][j] != -1) {
                   if (p1v[processes[i]] != ValSetP2Msgs[r[processes[i]]][j]) {
-                    choices += (sizeof(choices), (2, processes[i], ValSetP2Msgs[r[processes[i]]][j]));
+                    choices.append((2, processes[i], ValSetP2Msgs[r[processes[i]]][j]));
                     added = true;
                   }
                 }
                 j = j + 1;
               }
               if (!added) {
-                choices += (sizeof(choices), (3, processes[i], 0));
+                choices.append((3, processes[i], 0));
               }
             }
           }
         }
         i = i + 1;
       }
-      if (sizeof(choices) > 0) {
-        i = choose(sizeof(choices) - 1);
+      if (choices.size() > 0) {
+        i = choose(choices.size() - 1);
         choice = choices[i];
         if (choice.0 == 0) {
           raise EvalP1, (process=choice.1, val=choice.2);
@@ -167,10 +159,10 @@ machine BenOr {
       print("EvalP1");
       p2v[pld.process] = pld.val;
       if (!((pld.process, p2v[pld.process]) in SentP2Msgs[r[pld.process]])) {
-        SentP2Msgs[r[pld.process]] += (sizeof(SentP2Msgs[r[pld.process]]), (pld.process, p2v[pld.process]));
-        SentP2MsgsV[r[pld.process]][p2v[pld.process]] += (sizeof(SentP2MsgsV[r[pld.process]][p2v[pld.process]]), pld.process);
+        SentP2Msgs[r[pld.process]].append((pld.process, p2v[pld.process]));
+        SentP2MsgsV[r[pld.process]][p2v[pld.process]].append(pld.process);
         if (!(p2v[pld.process] in ValSetP2Msgs[r[pld.process]])) {
-          ValSetP2Msgs[r[pld.process]] += (sizeof(ValSetP2Msgs[r[pld.process]]), p2v[pld.process]);
+          ValSetP2Msgs[r[pld.process]].append(p2v[pld.process]);
         }
       }
       pc[pld.process] = 2;
@@ -212,7 +204,7 @@ machine BenOr {
 }
 
 
-machine Main {
+machine Main [buffer = queue] {
   var benor : machine;
   start state Init {
     entry {
@@ -222,12 +214,12 @@ machine Main {
       var F : int;
       F = 2;
       N = 4;
-      INPUT += (0, 0);
-      INPUT += (1, 1);
-      INPUT += (2, 1);
-      INPUT += (3, 1);
+      INPUT.insert(0, 0);
+      INPUT.insert(1, 1);
+      INPUT.insert(2, 1);
+      INPUT.insert(3, 1);
       MAXROUND = 3;
-      benor = new BenOr((driver=this, N=N, INPUT=INPUT, MAXROUND=MAXROUND, F=F));
+      benor = new BenOr(driver=this, N=N, INPUT=INPUT, MAXROUND=MAXROUND, F=F);
       send benor, eNext;
     }
     on eNext do {

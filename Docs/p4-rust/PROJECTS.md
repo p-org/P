@@ -28,7 +28,7 @@ p check a.p b.p            # only these files, without a project
 
 This also holds for `compile`, `export`, `verify` and `observe`. `p fmt` without files formats those of the project. The language server uses the nearest project that has the open file.
 
-A `.pproj` file still works. It counts only in the current folder, and only if there is no `p.toml`.
+A `.pproj` file still works. It counts only in the current folder, and only if there is no `p.toml`. [`p migrate`](MIGRATING.md#project-files) turns it into a `p.toml`.
 
 ## Settings of `p check`
 

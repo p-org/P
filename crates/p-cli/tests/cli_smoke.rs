@@ -585,3 +585,39 @@ fn migrate_writes_the_files_of_a_project() {
     assert_eq!(rc, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn migrate_moves_the_files_of_an_old_project() {
+    let project = "<Project><ProjectName>Lock</ProjectName><InputFiles><PFile>./PSrc/</PFile><PFile>\
+                   ./PTst/</PFile><PFile>./Spec/</PFile></InputFiles></Project>";
+    let files = [
+        ("lock/Lock.pproj", project),
+        // `Spec/S.p` and `spec/S.p` are the same file on some computers.
+        ("lock/Spec/S.p", "type tLock = int;\n"),
+        ("lock/PSrc/deep/M.p", "machine Main { start state S { } }\n"),
+        ("lock/PSrc/README.md", "about"),
+        ("lock/PTst/T.p", "test tc { system { Main }; main Main; }\n"),
+    ];
+    let dir = folder_with("migrate_moves", &files);
+    let (rc, out, err) = run_in(&dir, &["migrate", "lock"]);
+    assert_eq!((rc, &*err), (0, ""), "{out}");
+    assert!(out.ends_with("Rewrote 4 files\n"), "{out}");
+    let there = |path: &str| dir.join("lock").join(path).exists();
+    let paths = [
+        "p.toml",
+        "src/deep/M.p",
+        "test/T.p",
+        "spec/S.p",
+        "PSrc/README.md",
+    ];
+    for path in paths {
+        assert!(there(path), "{path}");
+    }
+    // Only folders that are empty go.
+    for path in ["Lock.pproj", "PSrc/deep", "PTst"] {
+        assert!(!there(path), "{path}");
+    }
+    let (rc, out, _) = run_in(&dir, &["check", "lock", "-s", "5"]);
+    assert_eq!(rc, 0, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -4,16 +4,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use p_diag::{Diagnostic, codes};
 use p_migrate::{Facts, Options};
+use p_project::PROJECT_FILE;
 use p_span::{SourceMap, Span};
 
 use crate::compile::{CompileOptions, CompileOutput, compile};
 use crate::host::Host;
+use crate::migrate_project::{Moved, new_projects};
 
 const USAGE: &str = "Usage: p migrate [PROJECT... | FILE.p...] [--check] [--default-buffer]
 
 Rewrites the files of a P 3 model to the syntax of P 4, in place. The model has to compile. What each
 file does stays the same, and so do its layout and its comments. What has no counterpart that is
-always right, such as `null`, stays as it is, and p says where a person has to look.
+always right, such as `null`, stays as it is, and p says where a person has to look. A .pproj becomes
+a p.toml, and its files move to src/, spec/ and test/.
 
 PROJECT is a folder with a p.toml, or a .pproj file. Without one, p looks for a p.toml in the current
 folder and then in the folders above it. Name all .pproj files that include the same project in one
@@ -24,7 +27,6 @@ command, because that project changes too.
 ";
 
 /// The new texts of the files of a model that change, and what a person has to look at.
-#[derive(Debug)]
 pub struct Migrated {
     pub texts: BTreeMap<String, String>,
     pub notes: Vec<Diagnostic>,
@@ -35,6 +37,8 @@ pub struct Migrated {
     /// What it does with the machines that it may share with others.
     pub facts: Facts,
     pub source_map: SourceMap,
+    /// The model in its new form.
+    pub output: CompileOutput,
 }
 
 /// Migrates a model that compiles. Otherwise returns its errors as text.
@@ -91,6 +95,7 @@ pub fn migrate(
                 notes: new.notes,
                 hints,
                 source_map: out.source_map,
+                output: again,
             });
         }
         let known = options.open_tests.len();
@@ -277,23 +282,41 @@ pub fn run_migrate_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         }
     };
     let texts: BTreeMap<&String, &String> = all.iter().flat_map(|m| &m.texts).collect();
-    for (path, text) in &texts {
-        if is_check {
-            host.write_stdout(&format!("{path} is in the syntax of P 3\n"));
-        } else if let Err(e) = host.write_file(path, text) {
-            host.write_stderr(&format!("error: could not write '{path}': {e}\n"));
+    let roots = all.iter().filter_map(|m| {
+        let root_file = m.output.project.as_ref()?.root_file.clone()?;
+        root_file
+            .to_ascii_lowercase()
+            .ends_with(".pproj")
+            .then_some((root_file, &m.output))
+    });
+    let roots: Vec<(String, &CompileOutput)> = roots.collect();
+    let (moved, stays) = match new_projects(host, &roots) {
+        Ok(moved) => (moved, None),
+        Err(why) => (Moved::default(), Some(old_project(&roots[0].0, &why))),
+    };
+    let changed = match write(host, &texts, &moved, is_check) {
+        Ok(changed) => changed,
+        Err(text) => {
+            host.write_stderr(&text);
             return 1;
-        } else {
-            host.write_stdout(&format!("{path}\n"));
         }
-    }
+    };
     // What two projects say about the file that they share is said once.
     let render = |new: &Migrated, notes: &[Diagnostic]| -> Vec<String> {
-        let notes = notes.iter();
-        notes.map(|n| n.render_pretty(&new.source_map)).collect()
+        // The files have their new places by now.
+        let mut sm = SourceMap::new();
+        for file in new.source_map.files() {
+            let place = moved.places.get(&file.name).filter(|_| !is_check);
+            sm.add_file(place.unwrap_or(&file.name), file.text.as_str());
+        }
+        notes.iter().map(|n| n.render_pretty(&sm)).collect()
     };
     let mut said = BTreeSet::new();
-    let notes = all.iter().flat_map(|new| render(new, &new.notes));
+    let stays = stays.map(|note| note.render_pretty(&SourceMap::new()));
+    let notes = all
+        .iter()
+        .flat_map(|new| render(new, &new.notes))
+        .chain(stays);
     let notes: Vec<String> = notes.filter(|note| said.insert(note.clone())).collect();
     let hints = all.iter().flat_map(|new| render(new, &new.hints));
     let hints: Vec<String> = hints.filter(|hint| said.insert(hint.clone())).collect();
@@ -309,7 +332,7 @@ pub fn run_migrate_cmd(args: &[String], host: &mut dyn Host) -> i32 {
             format!("{n} files")
         }
     };
-    let summary = match (texts.len(), is_check) {
+    let summary = match (changed, is_check) {
         (0, _) => "Nothing to rewrite".to_string(),
         (n, true) => format!("{} would change", files(n)),
         (n, false) => format!("Rewrote {}", files(n)),
@@ -320,5 +343,57 @@ pub fn run_migrate_cmd(args: &[String], host: &mut dyn Host) -> i32 {
         n => format!("; {n} places need a person"),
     };
     host.write_stdout(&format!("{summary}{left}\n"));
-    i32::from(is_check && !texts.is_empty())
+    i32::from(is_check && changed > 0)
+}
+
+/// Writes the new texts, each at its new place, and says so. Returns how many files change.
+fn write(
+    host: &mut dyn Host,
+    texts: &BTreeMap<&String, &String>,
+    moved: &Moved,
+    is_check: bool,
+) -> Result<usize, String> {
+    let olds = texts.keys().copied().chain(moved.places.keys());
+    let olds: BTreeSet<&String> = olds.chain(moved.projects.keys()).collect();
+    let place = |old: &String| moved.places.get(old).or_else(|| moved.projects.get(old));
+    if is_check {
+        for old in &olds {
+            let text = match place(old).filter(|new| new != old) {
+                Some(new) => format!("{old} would become {new}\n"),
+                None => format!("{old} is in the syntax of P 3\n"),
+            };
+            host.write_stdout(&text);
+        }
+        return Ok(olds.len());
+    }
+    // Everything has its new place before something goes.
+    for old in &olds {
+        let new = place(old).unwrap_or(old);
+        let text = moved.texts.get(new).unwrap_or_else(|| texts[old]);
+        host.write_file(new, text)
+            .map_err(|e| format!("error: could not write '{new}': {e}\n"))?;
+    }
+    // `Src/A.p` and `src/A.p` can be the same file.
+    let new_files = olds.iter().map(|old| place(old).unwrap_or(old));
+    let new_files: Vec<_> = new_files.map(|new| host.canonicalize(new)).collect();
+    for old in &olds {
+        let Some(new) = place(old).filter(|new| new != old) else {
+            host.write_stdout(&format!("{old}\n"));
+            continue;
+        };
+        if !new_files.contains(&host.canonicalize(old)) {
+            host.remove_file(old)
+                .map_err(|e| format!("error: could not remove '{old}': {e}\n"))?;
+        }
+        host.write_stdout(&format!("{old} -> {new}\n"));
+    }
+    Ok(olds.len())
+}
+
+fn old_project(path: &str, why: &str) -> Diagnostic {
+    let text = format!("'{path}' does not become a {PROJECT_FILE}: {why}");
+    let note = Diagnostic::bare_warning(text).with_code(codes::E_DEPRECATED_SYNTAX);
+    note.with_help(
+        "a P 4 project is a folder with a `p.toml`, and with `src/`, `spec/` and `test/`",
+    )
 }

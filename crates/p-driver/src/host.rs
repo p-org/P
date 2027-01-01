@@ -13,6 +13,10 @@ pub trait Host {
     fn read_dir(&self, dir: &str) -> Result<Vec<String>, String>;
     fn canonicalize(&self, path: &str) -> Result<String, String>;
     fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String>;
+    /// Removes a file, and the folders above it that are empty then.
+    fn remove_file(&mut self, path: &str) -> Result<(), String> {
+        Err(format!("'{path}' cannot be removed here"))
+    }
     fn write_stdout(&mut self, text: &str);
     fn write_stderr(&mut self, text: &str);
 }
@@ -130,6 +134,19 @@ impl Host for MemHost {
 
     fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String> {
         self.add_file(path, contents);
+        Ok(())
+    }
+
+    fn remove_file(&mut self, path: &str) -> Result<(), String> {
+        let norm = self.normalize_path(path);
+        if self.files.remove(&norm).is_none() {
+            return Err(format!("file not found: {norm}"));
+        }
+        let mut folder = parent_of(&norm);
+        while let Some(dir) = folder.filter(|dir| self.read_dir(dir).is_ok_and(|d| d.is_empty())) {
+            self.dirs.remove(dir);
+            folder = parent_of(dir);
+        }
         Ok(())
     }
 

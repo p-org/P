@@ -51,6 +51,17 @@ impl Host for NativeHost {
         std::fs::write(p, contents).map_err(|e| e.to_string())
     }
 
+    fn remove_file(&mut self, path: &str) -> Result<(), String> {
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        // This fails for the first folder that still has something in it.
+        for folder in Path::new(path).ancestors().skip(1) {
+            if std::fs::remove_dir(folder).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn write_stdout(&mut self, text: &str) {
         let mut out = std::io::stdout();
         let _ = out.write_all(text.as_bytes());
